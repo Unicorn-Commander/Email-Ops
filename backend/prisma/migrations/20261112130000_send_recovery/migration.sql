@@ -1,0 +1,7 @@
+ALTER TYPE "EmailMessageStatus" ADD VALUE IF NOT EXISTS 'UNKNOWN_OUTCOME';
+ALTER TYPE "AgentActionKind" ADD VALUE IF NOT EXISTS 'SEND_RECOVERED';
+
+ALTER TABLE "email_messages"
+  ADD COLUMN "outboundMessageId" TEXT,
+  ADD COLUMN "sendAttempts" INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN "sendFailureReason" TEXT;

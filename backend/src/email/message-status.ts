@@ -35,6 +35,7 @@ export const STATUS_RANK: Record<EmailMessageStatus, number> = {
   BOUNCED: 40,
   FAILED: 40,
   REJECTED: 40,
+  UNKNOWN_OUTCOME: 40,
 };
 
 /**

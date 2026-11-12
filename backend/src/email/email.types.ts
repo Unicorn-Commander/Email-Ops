@@ -243,6 +243,8 @@ export interface ComposeInput {
 export interface AgentInboxView {
   id: string;
   message_id: string | null;
+  message_status?: string | null;
+  send_failure_reason?: string | null;
   kind: string;
   approval_tier: 'owner_admin' | 'mailbox_owner';
   approval_reason: string | null;

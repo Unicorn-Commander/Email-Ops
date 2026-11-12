@@ -52,6 +52,7 @@ import {
   holdPolicyOf,
   coerceStagedMessage,
   ApiError,
+  apiPost,
   type AgentInboxItemView,
   type AgentView,
   type AutoSentItemView,
@@ -616,6 +617,9 @@ export function ReviewPanel({
   // ── Approve / Reject (pending only; success is API-confirmed, never assumed) ─
   const approveVerb = isCleanup ? 'Run cleanup' : 'Approve & send';
   const sendsAt = queueItem?.sends_at ? Date.parse(queueItem.sends_at) : NaN;
+  const unknownOutcome = (queueItem as (AgentInboxItemView & { message_status?: string }) | null)?.message_status === 'unknown_outcome';
+  const failedReason = (queueItem as (AgentInboxItemView & { message_status?: string; send_failure_reason?: string }) | null)?.message_status === 'failed'
+    ? (queueItem as AgentInboxItemView & { send_failure_reason?: string }).send_failure_reason : null;
   const deferred = Number.isFinite(sendsAt) && sendsAt > Date.now();
   async function handleApprove(sendAt?: Date) {
     if (!onApprove || !queueItem) return;
@@ -625,7 +629,7 @@ export function ReviewPanel({
     }
     const targets = isCleanup ? deriveCleanupTargets(queueItem.payload) : null;
     const ok = await confirm({
-      title: isCleanup ? 'Approve this cleanup batch?' : 'Send this email?',
+      title: isCleanup ? 'Approve this cleanup batch?' : unknownOutcome ? 'Retry a message that may have been sent?' : 'Send this email?',
       description: isCleanup
         ? targets
           ? `${cleanupTargetsSentence(targets)} ${
@@ -636,7 +640,7 @@ export function ReviewPanel({
                   : 'This moves them out of the inbox.'
             }`
           : `The staged batch will run (${queueItem.summary ?? 'cleanup'}).`
-        : `It will be delivered to ${
+        : unknownOutcome ? 'Check the Sent folder first. This retry could deliver a second copy.' : `It will be delivered to ${
             message?.to_addresses.join(', ') || queueItem.to_address || 'the recipient'
           }, drafted by ${agentLabel(queueItem.drafted_by)}. This can't be unsent.${
             trustAddresses.length > 0 && trustChoice
@@ -649,6 +653,23 @@ export function ReviewPanel({
     if (!ok) return;
     setActing('approve');
     setActionError(null);
+    if (unknownOutcome && workspaceId) {
+      try {
+        await apiPost(`/workspaces/${encodeURIComponent(workspaceId)}/agent-inbox/${encodeURIComponent(queueItem.id)}/approve`, {
+          note: note.trim() || undefined,
+          confirmUnknownOutcome: true,
+          ...(trustAddresses.length > 0 ? { trustRecipients: trustChoice } : {}),
+          ...(factualCorrection ? { factual_correction: true } : {}),
+          ...(canEditBody ? { body: editedBody } : {}),
+        });
+        onClose();
+        window.location.reload();
+      } catch (error) {
+        setActionError(error instanceof Error ? error.message : 'Could not retry.');
+        setActing(null);
+      }
+      return;
+    }
     const res = await onApprove(
       note.trim() || undefined,
       {
@@ -803,6 +824,18 @@ export function ReviewPanel({
             )}
 
             {policy && <HoldBanner policy={policy} pending={pending} />}
+            {unknownOutcome && (
+              <p role="alert" className="rounded-token border border-warning/35 bg-warning-subtle/60 p-3 text-sm text-warning">
+                This message may have been sent. Check Sent before retrying. A retry may deliver a second copy.
+              </p>
+            )}
+            {failedReason && (
+              <p role="alert" className="rounded-token border border-danger/35 bg-danger/10 p-3 text-sm text-danger">
+                Send failed: {failedReason}{queueItem?.sends_at && Date.parse(queueItem.sends_at) > Date.now()
+                  ? ` Retry scheduled for ${formatWhen(queueItem.sends_at) ?? queueItem.sends_at}.`
+                  : ''}
+              </p>
+            )}
 
             {isCleanup && queueItem ? (
               <CleanupAffectedList item={queueItem} />
@@ -1017,7 +1050,7 @@ export function ReviewPanel({
                     ? isCleanup
                       ? 'Running…'
                       : 'Sending…'
-                    : approveVerb}
+                    : unknownOutcome ? 'I checked Sent, retry' : approveVerb}
                 </Button>
               )}
               {!isCleanup && onApprove && (
