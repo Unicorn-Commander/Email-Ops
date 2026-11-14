@@ -545,6 +545,8 @@ export interface ApproveOptions {
   body?: string;
   /** Whether the approver checked that the draft needed a factual correction. */
   factualCorrection?: boolean;
+  /** Defer delivery until this future instant, in the user's local picker timezone. */
+  sendAt?: Date;
 }
 
 /** Approve a pending draft (this SENDS it). */
@@ -564,6 +566,7 @@ export async function approveAgentInboxItem(
       ...(opts?.factualCorrection !== undefined
         ? { factual_correction: opts.factualCorrection }
         : {}),
+      ...(opts?.sendAt ? { send_at: opts.sendAt.toISOString() } : {}),
     },
     token,
   );

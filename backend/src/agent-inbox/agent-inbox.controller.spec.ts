@@ -95,6 +95,39 @@ describe('AgentInboxController (delegation)', () => {
     expect(out).toMatchObject({ inbox: { state: 'approved' }, message: { status: 'sent' } });
   });
 
+  it('POST approve passes a future send_at to the existing approval service', async () => {
+    const peekAgentInboxKind = jest.fn().mockResolvedValue(AgentInboxKind.EMAIL);
+    const approveAgentInboxItem = jest.fn().mockResolvedValue({ inbox: { state: 'approved' }, message: null });
+    const ctrl = make({ peekAgentInboxKind, approveAgentInboxItem });
+    const sendAt = new Date(Date.now() + 15 * 60_000);
+
+    await ctrl.approve(WS, userWith(bothSkus), 'item-10', { send_at: sendAt.toISOString() });
+
+    expect(approveAgentInboxItem).toHaveBeenCalledWith(
+      WS,
+      'kc-sub-aaron',
+      'item-10',
+      null,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      sendAt,
+    );
+  });
+
+  it('POST approve rejects a past send_at before the service can act', async () => {
+    const peekAgentInboxKind = jest.fn().mockResolvedValue(AgentInboxKind.EMAIL);
+    const approveAgentInboxItem = jest.fn();
+    const ctrl = make({ peekAgentInboxKind, approveAgentInboxItem });
+
+    await expect(
+      ctrl.approve(WS, userWith(bothSkus), 'item-11', { send_at: '2020-01-01T09:00:00.000Z' }),
+    ).rejects.toThrow('send_at must be in the future');
+    expect(approveAgentInboxItem).not.toHaveBeenCalled();
+  });
+
   it('POST bulk-approve delegates the selected ids and preserves the human-sized throttle', async () => {
     const peekAgentInboxKind = jest.fn().mockResolvedValue(AgentInboxKind.EMAIL);
     const bulkApproveAgentInboxItems = jest.fn().mockResolvedValue({
