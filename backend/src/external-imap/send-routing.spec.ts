@@ -273,6 +273,7 @@ describe('external IMAP existing send routing authorization', () => {
       payload: { sends_at: '2026-01-01T00:00:00Z' },
       message: { ...draft.message, sendAt: new Date('2026-01-01T00:00:00Z') },
     });
+    tx.emailMessage.findUnique.mockResolvedValue({ sendAttempts: 1 });
     process.env.EXTERNAL_IMAP_WORKSPACE_IDS = 'workspace-two';
     await expect(
       service.approveAgentInboxItem('workspace-one', 'owner-one', 'item-one'),
@@ -286,7 +287,7 @@ describe('external IMAP existing send routing authorization', () => {
     expect(smtp.sockets).toHaveLength(0);
     expect(tx.agentInboxItem.update).toHaveBeenCalledWith({
       where: { id: 'item-one' },
-      data: { state: 'PENDING' },
+      data: expect.objectContaining({ state: 'APPROVED', payload: expect.objectContaining({ sends_at: expect.any(String) }) }),
     });
     expect(tx.emailMessage.update).toHaveBeenCalledWith({
       where: { id: 'message-one' },

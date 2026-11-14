@@ -190,7 +190,8 @@ describe('external mailbox SMTP send gate', () => {
     process.env.EXTERNAL_IMAP_SEND_ENABLED = 'true';
     const { provider, transport, client } = harness();
     transport.run.mockRejectedValueOnce(Object.assign(new Error('lost reply'), { unknownOutcome: true }));
-    expect(await provider.send(mailbox, { ...request('approval'), outboundMessageId: '<stable@example.com>' }))
+    const req = { ...request('approval'), outboundMessageId: '<stable@example.com>' };
+    expect(await provider.send(mailbox, req))
       .toMatchObject({ accepted: false, reason: 'UNKNOWN_OUTCOME' });
     expect(client.append).not.toHaveBeenCalled();
     expect(await provider.findSentByMessageId(mailbox, '<stable@example.com>')).toBe(true);

@@ -38,7 +38,7 @@ describe('SchedulingService', () => {
       emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) } };
     const { service, stalwart, email } = make({ tx, systemClient });
-    stalwart.listFolderThreads = jest.fn().mockResolvedValue({ threads: found ? [{ id: 'thread-1' }] : [] });
+    stalwart.listFolderThreads = jest.fn().mockResolvedValue({ threads: found ? [{ id: 'thread-1' }] : [], total: found ? 1 : 0 });
     stalwart.getThreadDetail = jest.fn().mockResolvedValue(found ? [{ messageIdHeader: 'claim@example.com' }] : []);
     expect(await service.reconcileAgentInboxClaims(now)).toBe(1);
     expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
@@ -46,6 +46,8 @@ describe('SchedulingService', () => {
     }));
     expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(found ? 0 : 1);
     expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(1);
+    expect(stalwart.listFolderThreads).toHaveBeenCalledWith(mailbox.emailAddress,
+      { folder: 'sent', query: '', limit: 100, offset: 0 });
     expect(email.composeEmail).not.toHaveBeenCalled();
   });
 

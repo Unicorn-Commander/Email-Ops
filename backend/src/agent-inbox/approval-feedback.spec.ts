@@ -435,6 +435,8 @@ describe('approval feedback REST and MCP contracts', () => {
         false,
         WorkspaceRole.MEMBER,
         value,
+        undefined,
+        false,
       );
       expect(single).toHaveBeenNthCalledWith(
         2,
@@ -504,6 +506,7 @@ describe('approval feedback REST and MCP contracts', () => {
       WorkspaceRole.MEMBER,
       undefined,
       edited,
+      false,
     );
     expect(single).toHaveBeenNthCalledWith(
       2,

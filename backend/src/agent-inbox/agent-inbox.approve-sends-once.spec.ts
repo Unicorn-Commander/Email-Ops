@@ -401,8 +401,31 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
           jest.advanceTimersByTime(delay * 60_000);
         }
       }
-      await service.approveAgentInboxItem(WS_A, UID_A, row.id);
+      expect(row.state).toBe(AgentInboxState.PENDING);
       expect(engine).toHaveBeenCalledTimes(3);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('backs off a deferred pending draft after a clean failure', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-12T12:00:00Z'));
+    try {
+      const row = makeRow('deferred', WS_A);
+      row.message.sendAt = new Date('2026-11-12T11:59:00Z');
+      row.payload = { sends_at: row.message.sendAt.toISOString() };
+      const { service, engine } = harness([row]);
+      engine.mockResolvedValue({ accepted: false, providerMessageId: null, threadId: null,
+        lane: 'fictional', reason: 'Rejected before submission' });
+
+      await expect(service.approveAgentInboxItem(WS_A, UID_A, row.id)).rejects.toThrow('Rejected before submission');
+      expect(row.state).toBe(AgentInboxState.APPROVED);
+      expect(row.message.status).toBe(EmailMessageStatus.FAILED);
+      expect(row.message.sendAttempts).toBe(1);
+      expect(row.message.sendAt?.getTime()).toBe(Date.now() + 5 * 60_000);
+      expect(row.payload).toMatchObject({ sends_at: row.message.sendAt?.toISOString() });
+      await service.approveAgentInboxItem(WS_A, UID_A, row.id);
+      expect(engine).toHaveBeenCalledTimes(1);
     } finally {
       jest.useRealTimers();
     }
