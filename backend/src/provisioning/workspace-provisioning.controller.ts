@@ -226,7 +226,8 @@ export class WorkspaceProvisioningController {
   async get(@Query() query: ProvisionWorkspaceQuery) {
     const orgId = query.org_id ?? query.org_uuid;
     // No caller documents a list of every workspace; one org's token reads one org.
-    if (!orgId) throw new NotFoundException('No provisioned workspace exists for this organization.');
+    if (!orgId)
+      throw new NotFoundException('No provisioned workspace exists for this organization.');
     return this.provisioning.get(orgId);
   }
 

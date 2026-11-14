@@ -212,7 +212,11 @@ export class MemberRemovalService {
   ): Promise<boolean> {
     if (!tenancyEnabled((key) => this.config?.get<string>(key) ?? process.env[key])) return true;
     const others = await tx.membership.count({
-      where: { userKey: subject, workspaceId: { not: workspaceId }, status: MembershipStatus.ACTIVE },
+      where: {
+        userKey: subject,
+        workspaceId: { not: workspaceId },
+        status: MembershipStatus.ACTIVE,
+      },
     });
     return others === 0;
   }

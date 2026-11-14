@@ -97,7 +97,10 @@ export class WorkspaceProvisioningService {
   }
 
   /** PATCH by the workspace id in the path with the contract's `state`. */
-  async setStateById(workspaceId: string, state: WorkspaceState): Promise<ProvisionedWorkspaceView> {
+  async setStateById(
+    workspaceId: string,
+    state: WorkspaceState,
+  ): Promise<ProvisionedWorkspaceView> {
     const workspace = await this.findMappedById(workspaceId);
     return this.patch({ orgId: workspace.opsCenterOrgId!, status: state });
   }
