@@ -342,7 +342,7 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
     expect(rows[0].message.status).toBe(EmailMessageStatus.UNKNOWN_OUTCOME);
     await expect(service.approveAgentInboxItem(WS_A, UID_A, 'item-1')).rejects.toThrow('Check Sent');
     expect(engine).toHaveBeenCalledTimes(1);
-    await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', null, false, false, undefined, undefined, undefined, true);
+    await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', null, false, false, undefined, undefined, undefined, undefined, true);
     expect(engine).toHaveBeenCalledTimes(2);
     expect(engine.mock.calls[0][1]).toMatchObject({ headers: expect.arrayContaining([{ name: 'Message-ID', value: '<stable@example.com>' }]) });
     expect(engine.mock.calls[1][1]).toMatchObject({ headers: expect.arrayContaining([{ name: 'Message-ID', value: '<stable@example.com>' }]) });
@@ -488,8 +488,41 @@ describe('agent-inbox approve: the REST front door (controller over the real ser
     const controller = new AgentInboxController(service, {
       assertCanReviewInbox: jest.fn().mockResolvedValue(WS_A),
     } as never);
-    return { controller, engine };
+    return { controller, service, engine };
   }
+
+  it('approves with send_at, then recovers the due send with the same Message-ID', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-12T12:00:00Z'));
+    try {
+      const row = makeRow('scheduled-recovery', WS_A);
+      const { controller, service, engine } = controllerFor([row]);
+      const sendAt = new Date(Date.now() + 60_000);
+
+      await controller.approve(WS_A, userA, row.id, { send_at: sendAt.toISOString() });
+      expect(engine).not.toHaveBeenCalled();
+      expect(row.state).toBe(AgentInboxState.APPROVED);
+      expect(row.message.sendAt).toEqual(sendAt);
+      expect(row.payload).toMatchObject({ sends_at: sendAt.toISOString() });
+
+      jest.advanceTimersByTime(60_000);
+      engine.mockRejectedValueOnce(new Error('Fictional timeout after submit'));
+      await expect(service.approveAgentInboxItem(WS_A, UID_A, row.id)).rejects.toThrow('may have been sent');
+      expect(row.message.status).toBe(EmailMessageStatus.UNKNOWN_OUTCOME);
+      await expect(service.approveAgentInboxItem(WS_A, UID_A, row.id)).rejects.toThrow('Check Sent');
+      expect(engine).toHaveBeenCalledTimes(1);
+
+      await controller.approve(WS_A, userA, row.id, { confirmUnknownOutcome: true });
+      expect(row.message.status).toBe(EmailMessageStatus.SENT);
+      expect(engine).toHaveBeenCalledTimes(2);
+      for (const [, request] of engine.mock.calls) {
+        expect(request).toMatchObject({
+          headers: [{ name: 'Message-ID', value: row.message.outboundMessageId }],
+        });
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it('approve: the controller 200s with the approved item and the message queued to the send lane once', async () => {
     const rows = [makeRow('item-1', WS_A)];

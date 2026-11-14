@@ -114,6 +114,7 @@ describe('AgentInboxController (delegation)', () => {
       undefined,
       undefined,
       sendAt,
+      false,
     );
   });
 
