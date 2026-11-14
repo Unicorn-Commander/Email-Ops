@@ -68,11 +68,10 @@ if not getattr(socket, '_uc_ipv4_pref', False):
 
 
 SCOPES = [
-    # Full Gmail scope: batch_delete uses users.messages.batchDelete, which
-    # Google only permits under https://mail.google.com/ (gmail.modify is NOT
-    # sufficient). Must match the Keycloak google IdP defaultScope.
-    'https://mail.google.com/',
-    'https://www.googleapis.com/auth/gmail.readonly',
+    # Gmail cleanup is trash-only, so the former mail.google.com scope is no
+    # longer needed. gmail.modify covers every read and label-edit call here;
+    # gmail.send remains explicit for outbound mail.
+    'https://www.googleapis.com/auth/gmail.modify',
     'https://www.googleapis.com/auth/gmail.send',
 ]
 
@@ -664,14 +663,9 @@ class GmailProvider(EmailProvider):
         return trashed
 
     def batch_delete(self, message_ids: List[str]) -> int:
-        deleted = 0
-        for i in range(0, len(message_ids), 100):
-            batch = message_ids[i:i + 100]
-            self.service.users().messages().batchDelete(
-                userId='me', body={'ids': batch}
-            ).execute()
-            deleted += len(batch)
-        return deleted
+        raise RuntimeError(
+            'Gmail permanent deletion is disabled; use batch_trash instead.'
+        )
 
     def batch_archive(self, message_ids: List[str], label: Optional[str] = None) -> int:
         changed = 0

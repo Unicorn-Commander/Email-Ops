@@ -13,7 +13,7 @@ from email import policy
 
 import pytest
 
-from providers.gmail_provider import GmailProvider, _FOLDER_QUERY
+from providers.gmail_provider import GmailProvider, SCOPES, _FOLDER_QUERY
 from providers.microsoft_provider import MicrosoftGraphProvider, _FOLDER_ID
 
 
@@ -66,6 +66,10 @@ class _FakeMessages:
 
     def batchModify(self, **kwargs):
         self._sink.append(("messages.batchModify", kwargs))
+        return _GmailExec({})
+
+    def batchDelete(self, **kwargs):
+        self._sink.append(("messages.batchDelete", kwargs))
         return _GmailExec({})
 
     def import_(self, **kwargs):
@@ -323,6 +327,31 @@ def test_gmail_batch_spam_adds_spam_and_drops_inbox():
         "addLabelIds": ["SPAM"],
         "removeLabelIds": ["INBOX"],
     }
+
+
+def test_gmail_batch_trash_uses_modify_and_permanent_delete_is_rejected():
+    provider, sink = _make_gmail()
+
+    assert provider.batch_trash(["m1", "m2"]) == 2
+
+    modify_calls = [c for c in sink if c[0] == "messages.batchModify"]
+    assert len(modify_calls) == 1
+    assert modify_calls[0][1]["body"] == {
+        "ids": ["m1", "m2"],
+        "addLabelIds": ["TRASH"],
+    }
+    assert not [c for c in sink if c[0] == "messages.batchDelete"]
+
+    with pytest.raises(RuntimeError, match="permanent deletion is disabled"):
+        provider.batch_delete(["m1"])
+    assert not [c for c in sink if c[0] == "messages.batchDelete"]
+
+
+def test_gmail_scopes_use_modify_and_send_only():
+    assert SCOPES == [
+        "https://www.googleapis.com/auth/gmail.modify",
+        "https://www.googleapis.com/auth/gmail.send",
+    ]
 
 
 def test_gmail_batch_restore_inbox_adds_inbox_and_drops_spam_trash():
