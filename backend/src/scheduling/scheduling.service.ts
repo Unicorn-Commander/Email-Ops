@@ -72,9 +72,12 @@ export class SchedulingService {
           if (mailbox.provider === 'external_imap') {
             found = this.externalImap ? await this.externalImap.findSentByMessageId(mailbox, row.message.outboundMessageId) : null;
           } else if (!this.mailProvider.handles(mailbox) && this.stalwart.isConfigured()) {
+            // The folder API searches free text, not the Message-ID header.
+            // Inspect an exhaustive Sent page and compare the actual header.
+            // A missing folder or a partial page cannot prove absence.
             const listed = await this.stalwart.listFolderThreads(mailbox.emailAddress,
-              { folder: 'sent', query: row.message.outboundMessageId, limit: 100, offset: 0 });
-            if (listed.threads.length > 0 && !(listed.total && listed.total > listed.threads.length)) {
+              { folder: 'sent', query: '', limit: 100, offset: 0 });
+            if (listed.total !== undefined && listed.total <= listed.threads.length) {
               found = false;
               for (const thread of listed.threads) {
                 const detail = await this.stalwart.getThreadDetail(mailbox.emailAddress, thread.id);
@@ -96,9 +99,10 @@ export class SchedulingService {
           : EmailMessageStatus.UNKNOWN_OUTCOME;
         const retryAt = found === false && row.message!.sendAt && row.message!.sendAttempts < 3
           ? new Date(now.getTime() + 5 * 60_000) : null;
-        await tx.emailMessage.updateMany({ where: { id: row.messageId!, status: EmailMessageStatus.QUEUED },
+        const changed = await tx.emailMessage.updateMany({ where: { id: row.messageId!, status: EmailMessageStatus.QUEUED },
           data: { status, sendFailureReason: found === true ? null : found === false ? 'Recovered claim: not found in Sent' : 'UNKNOWN_OUTCOME',
             ...(found === true ? { sentAt: now } : {}), ...(retryAt ? { sendAt: retryAt } : {}) } });
+        if (!changed.count) return;
         if (retryAt) {
           const payload = row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload)
             ? row.payload as Record<string, unknown> : {};
@@ -106,7 +110,7 @@ export class SchedulingService {
             payload: { ...payload, sends_at: retryAt.toISOString() } as Prisma.InputJsonValue,
           } });
         }
-        if (found === null || (found === false && !row.message!.sendAt)) {
+        if (found === null || (found === false && (!retryAt || !row.message!.sendAt))) {
           await tx.agentInboxItem.update({ where: { id: row.id }, data: { state: AgentInboxState.PENDING } });
         }
         await tx.agentActionEvent.create({ data: { workspaceId: row.workspaceId, kind: AgentActionKind.SEND_RECOVERED,

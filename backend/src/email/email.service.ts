@@ -337,6 +337,7 @@ type ApprovePrep =
       kitId: string | null;
       req: SendReq;
       scheduledApproval?: boolean;
+      scheduledSend: boolean;
       feedback: ApprovalFeedback;
       payload: Record<string, unknown>;
       bodySha256: string | null;
@@ -4399,6 +4400,7 @@ export class EmailService {
           kitId: item.message.kitId ?? null,
           mailbox: mailbox ?? null,
           scheduledApproval,
+          scheduledSend: Boolean(item.message.sendAt && this.readSendAt(item.payload)),
           payload: item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
             ? item.payload as Record<string, unknown> : {},
           bodySha256: item.bodySha256 ?? null,
@@ -4576,13 +4578,19 @@ export class EmailService {
         await this.stampSendResult(tx, prep.messageId, result);
         if (result.unknownOutcome) {
           await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
-        } else if (prep.scheduledApproval) {
+        } else if (prep.scheduledSend) {
           const attempts = await tx.emailMessage.findUnique({ where: { id: prep.messageId }, select: { sendAttempts: true } });
-          const delays = [5, 15, 45];
+          const delays = [5, 15];
           if (attempts && attempts.sendAttempts < 3) {
             const sendAt = new Date(Date.now() + delays[attempts.sendAttempts - 1] * 60_000);
             await tx.emailMessage.update({ where: { id: prep.messageId }, data: { sendAt } });
-            await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { payload: { ...prep.payload, sends_at: sendAt.toISOString() } as Prisma.InputJsonValue } });
+            await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: {
+              state: AgentInboxState.APPROVED,
+              payload: { ...prep.payload, sends_at: sendAt.toISOString() } as Prisma.InputJsonValue,
+            } });
+          } else {
+            // Expose the final FAILED reason in the normal review queue.
+            await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
           }
         } else {
           await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
@@ -6482,6 +6490,7 @@ export class EmailService {
       reason: r.reason ?? null,
       unknownOutcome: !r.accepted && (
         r.reason?.includes('no response') === true ||
+        (r.lane === 'james' && r.reason === 'james submission returned no id') ||
         (r.lane === 'postmark' && !/^HTTP \d+$/.test(r.reason ?? '') && !r.reason?.includes('not configured'))
       ),
     };
