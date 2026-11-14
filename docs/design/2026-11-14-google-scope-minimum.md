@@ -72,6 +72,12 @@ and sends with `MAIL FROM`, `RCPT TO`, and `DATA` at
 credentials, not `mail.google.com`. There is no Google IMAP or SMTP XOAUTH2 use in
 this repository.
 
+The sovereign Stalwart and James lanes mention IMAP/SMTP as server compatibility or
+submission terminology, but their implementation transport is JMAP, not a Google
+OAuth IMAP/SMTP client: Stalwart documents JMAP JSON POST transport at
+`backend/src/stalwart/stalwart.client.ts:4-14`, and James documents JMAP-native
+reads and JMAP EmailSubmission at `backend/src/stalwart/james.client.ts:5-15`.
+
 ## Does trash replace `clean_delete`?
 
 Not without changing the product contract. `clean_delete` is advertised as a
