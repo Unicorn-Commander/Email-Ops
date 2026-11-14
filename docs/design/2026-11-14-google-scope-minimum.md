@@ -4,13 +4,16 @@ Status: research only. No behavior change is included in this document.
 
 ## Conclusion
 
-The current shipped `clean_delete` path permanently deletes Gmail messages through
-`users.messages.batchDelete`, so the current code cannot drop
-`https://mail.google.com/`. The external IMAP/SMTP feature is unrelated to the
-Google OAuth scope: it uses a separate mailbox username/password and raw SMTP
-authentication. If Aaron approves changing `clean_delete` to trash semantics, the
-Gmail API surface can be served by `gmail.modify` alone, subject to the scope facts
-and uncertainties recorded below.
+The current shipped `clean_delete` path is advertised as permanent deletion at
+`backend/src/mcp/mcp.service.ts:814-826` and reaches Gmail
+`users.messages.batchDelete` at `cleaner-engine/providers/gmail_provider.py:666-674`,
+so the current code cannot drop `https://mail.google.com/`. The external IMAP/SMTP
+feature is unrelated to the Google OAuth scope: it uses a separate mailbox
+username/password and raw SMTP authentication at
+`backend/src/external-imap/imap-connection.ts:116-123` and
+`backend/src/external-imap/smtp-connection.ts:151-181`. If Aaron approves changing
+`clean_delete` to trash semantics, the Gmail API surface can be served by
+`gmail.modify` alone, subject to the scope facts and uncertainties recorded below.
 
 ## Gmail API inventory and documented minimums
 
@@ -140,7 +143,8 @@ outside this repository and must be located in the Keycloak realm configuration.
 ## Recommendation
 
 Do not change the scope or behavior as part of verification preparation. Keep
-`mail.google.com` while `clean_delete` remains a permanent `batchDelete` feature.
+`mail.google.com` while `clean_delete` remains a permanent `batchDelete` feature
+(`cleaner-engine/providers/gmail_provider.py:666-674`).
 Aaron should decide whether permanent deletion is a required shipped feature. If he
 accepts trash-only cleanup, approve a separate design change that updates the
 contract and both execution paths, then request only `gmail.modify` in the Gmail
