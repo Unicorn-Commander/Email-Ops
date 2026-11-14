@@ -359,12 +359,16 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
     });
     expect(res.status).toBe('sent');
     const sent = stalwart.sendCalls[0].req;
+    const row = await prisma.emailMessage.findUnique({ where: { id: res.id } });
+    expect(row?.outboundMessageId).toEqual(expect.stringMatching(/^<[^<>]+@[^<>]+>$/));
     // Loop guard (a): the auto-reply stamp rides on the wire.
-    expect(sent.headers).toEqual([{ name: 'X-UC-Agent-Autoreply', value: '1' }]);
+    expect(sent.headers).toEqual([
+      { name: 'X-UC-Agent-Autoreply', value: '1' },
+      { name: 'Message-ID', value: row?.outboundMessageId },
+    ]);
     // The transparency footer landed in BOTH bodies and in the SoR row.
     expect(sent.body).toContain('AI agent, sent autonomously');
     expect(sent.bodyHtml).toContain('AI agent, sent autonomously');
-    const row = await prisma.emailMessage.findUnique({ where: { id: res.id } });
     expect(row?.body).toContain('AI agent, sent autonomously');
   });
 
@@ -485,7 +489,11 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
       externalRef: `w7-human-${Date.now()}`,
     });
     expect(res.status).toBe('sent');
-    expect(stalwart.sendCalls[0].req.headers).toBeUndefined();
+    const row = await prisma.emailMessage.findUnique({ where: { id: res.id } });
+    expect(row?.outboundMessageId).toEqual(expect.stringMatching(/^<[^<>]+@[^<>]+>$/));
+    expect(stalwart.sendCalls[0].req.headers).toEqual([
+      { name: 'Message-ID', value: row?.outboundMessageId },
+    ]);
     expect(stalwart.sendCalls[0].req.body).toBe('human mail');
   });
 
