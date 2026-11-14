@@ -36,6 +36,9 @@ describe('send-time picker surfaces', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Set' }));
     assert.match(screen.getByRole('alert').textContent ?? '', /future/);
     assert.equal(picked.length, 0);
+    fireEvent.click(screen.getByRole('button', { name: 'Send later' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve and send at...' }));
+    assert.match(screen.getByRole('menu', { name: 'Approve and send at...' }).textContent ?? '', /in .+/);
   });
 
   it('passes a future preset to the caller', () => {
