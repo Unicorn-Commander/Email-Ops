@@ -1,19 +1,21 @@
 # Google Gmail scope minimum
 
-Status: research only. No behavior change is included in this document.
+Status: implemented on 2026-11-14. Gmail cleanup is Trash-only; Microsoft cleanup is unchanged.
 
 ## Conclusion
 
-The current shipped `clean_delete` path is advertised as permanent deletion at
-`backend/src/mcp/mcp.service.ts:814-826` and reaches Gmail
-`users.messages.batchDelete` at `cleaner-engine/providers/gmail_provider.py:666-674`,
-so the current code cannot drop `https://mail.google.com/`. The external IMAP/SMTP
-feature is unrelated to the Google OAuth scope: it uses a separate mailbox
-username/password and raw SMTP authentication at
+Gmail `clean_delete` now creates and verifies the existing archive, then adds the
+`TRASH` label with `users.messages.batchModify`; it never calls
+`users.messages.batchDelete`. A direct request for Gmail permanent deletion fails
+clearly in the provider. Microsoft cleanup keeps its existing permanent-delete
+and typed-`ARCHIVE` behavior. The requested Gmail OAuth scopes are now
+`https://www.googleapis.com/auth/gmail.modify` and
+`https://www.googleapis.com/auth/gmail.send`. The trade is that Gmail cleanup is
+recoverable from Trash only until Gmail automatically empties it after 30 days.
+The external IMAP/SMTP feature is unrelated to the Google OAuth scope: it uses a
+separate mailbox username/password and raw SMTP authentication at
 `backend/src/external-imap/imap-connection.ts:116-123` and
-`backend/src/external-imap/smtp-connection.ts:151-181`. If Aaron approves changing
-`clean_delete` to trash semantics, the Gmail API surface can be served by
-`gmail.modify` alone, subject to the scope facts and uncertainties recorded below.
+`backend/src/external-imap/smtp-connection.ts:151-181`.
 
 ## Gmail API inventory and documented minimums
 
@@ -26,27 +28,26 @@ whole provider.
 
 | Gmail method and use | Repository call sites | Minimum scope for this use |
 | --- | --- | --- |
-| `users.getProfile` for the profile and totals | `cleaner-engine/providers/gmail_provider.py:191-198` | `gmail.metadata` is the narrowest documented read scope, per Google docs. `gmail.readonly`, `gmail.modify`, and `mail.google.com` also authorize it. |
-| `users.messages.list` for stats, message listing, and inbound polling | `cleaner-engine/providers/gmail_provider.py:211-223`, `cleaner-engine/providers/gmail_provider.py:243-248`, `cleaner-engine/providers/gmail_provider.py:505-515` | `gmail.readonly` is the effective minimum here. Per Google docs, `gmail.metadata` can authorize the list method, but the code supplies Gmail search `q`; Google docs say `q` is not allowed with `gmail.metadata`. |
-| `users.messages.get` for metadata, full reader bodies, and raw export | `cleaner-engine/providers/gmail_provider.py:256-275`, `cleaner-engine/providers/gmail_provider.py:519-527`, `cleaner-engine/providers/gmail_provider.py:762-775` | `gmail.readonly` is the effective minimum. The metadata-only branch can use `gmail.metadata` per Google docs, but full and raw payloads require a body-capable read scope. |
-| `users.threads.list` and `users.threads.get` for thread summaries, reader bodies, and reply headers | `cleaner-engine/providers/gmail_provider.py:375-394`, `cleaner-engine/providers/gmail_provider.py:435-450`, `cleaner-engine/providers/gmail_provider.py:631-639` | `gmail.readonly` is the effective minimum because the code uses `q` and `format='full'`. Per Google docs, the thread methods also accept `gmail.metadata`, `gmail.modify`, and `mail.google.com`, subject to the same metadata limitation. |
-| `users.messages.send` for new mail and replies | `cleaner-engine/providers/gmail_provider.py:621-628` | `gmail.send` is the narrowest documented send scope, per Google docs. `gmail.compose`, `gmail.modify`, and `mail.google.com` are broader alternatives. |
-| `users.messages.batchModify` for trash, archive, read/unread, star, spam, and restore | `cleaner-engine/providers/gmail_provider.py:655-664`, `cleaner-engine/providers/gmail_provider.py:676-694`, `cleaner-engine/providers/gmail_provider.py:696-707`, `cleaner-engine/providers/gmail_provider.py:709-720`, `cleaner-engine/providers/gmail_provider.py:722-739`, `cleaner-engine/providers/gmail_provider.py:741-760` | `gmail.modify`, per Google docs. `gmail.labels` is not a substitute: the code changes message labels through `messages.batchModify`, and it does not call a `users.labels.*` method. |
-| `users.messages.batchDelete` for permanent cleanup | `cleaner-engine/providers/gmail_provider.py:666-674` | `mail.google.com` only, per Google docs and the provider's existing comment at `cleaner-engine/providers/gmail_provider.py:70-77`. `gmail.modify` is not sufficient. |
-| `users.messages.import` for archive restore | `cleaner-engine/providers/gmail_provider.py:781-797`; the restore caller is `cleaner-engine/backup/manager.py:326-352` | `gmail.modify`, per Google docs. `mail.google.com` is a broader alternative. |
-| `users.messages.attachments.get` for attachment bytes | `cleaner-engine/providers/gmail_provider.py:803-815` | `gmail.readonly` is the safe effective minimum for returned bytes. Google-generated method scope lists may also show `gmail.metadata`; whether that scope is accepted for attachment bytes is not verified here, so do not rely on it. |
+| `users.getProfile` for the profile and totals | `cleaner-engine/providers/gmail_provider.py:191-198` | `gmail.modify` in the requested set; narrower metadata access is not enough for the provider's other reads. |
+| `users.messages.list` for stats, message listing, and inbound polling | `cleaner-engine/providers/gmail_provider.py:211-223`, `cleaner-engine/providers/gmail_provider.py:243-248`, `cleaner-engine/providers/gmail_provider.py:505-515` | `gmail.modify` in the requested set. The code supplies Gmail search `q`, so metadata-only access is not enough. |
+| `users.messages.get` for metadata, full reader bodies, and raw export | `cleaner-engine/providers/gmail_provider.py:256-275`, `cleaner-engine/providers/gmail_provider.py:519-527`, `cleaner-engine/providers/gmail_provider.py:762-775` | `gmail.modify` in the requested set. Full and raw payloads require a body-capable read scope. |
+| `users.threads.list` and `users.threads.get` for thread summaries, reader bodies, and reply headers | `cleaner-engine/providers/gmail_provider.py:375-394`, `cleaner-engine/providers/gmail_provider.py:435-450`, `cleaner-engine/providers/gmail_provider.py:631-639` | `gmail.modify` in the requested set because the code uses `q` and `format='full'`. |
+| `users.messages.send` for new mail and replies | `cleaner-engine/providers/gmail_provider.py:621-628` | `gmail.send` is requested explicitly for outbound mail. |
+| `users.messages.batchModify` for trash, archive, read/unread, star, spam, and restore | `cleaner-engine/providers/gmail_provider.py:655-664`, `cleaner-engine/providers/gmail_provider.py:676-694`, `cleaner-engine/providers/gmail_provider.py:696-707`, `cleaner-engine/providers/gmail_provider.py:709-720`, `cleaner-engine/providers/gmail_provider.py:722-739`, `cleaner-engine/providers/gmail_provider.py:741-760` | `gmail.modify`. `gmail.labels` is not a substitute: the code changes message labels through `messages.batchModify`, and it does not call a `users.labels.*` method. |
+| Former `users.messages.batchDelete` permanent-cleanup path | `cleaner-engine/providers/gmail_provider.py:666-668` | No scope: the provider rejects this operation, and all shipped Gmail cleanup uses `batchModify` with `TRASH`. |
+| `users.messages.import` for archive restore | `cleaner-engine/providers/gmail_provider.py:781-797`; the restore caller is `cleaner-engine/backup/manager.py:326-352` | `gmail.modify`. |
+| `users.messages.attachments.get` for attachment bytes | `cleaner-engine/providers/gmail_provider.py:803-815` | `gmail.modify` in the requested set; returned attachment bytes require body-capable access. |
 
-There is no `users.messages.delete` or `users.messages.trash` call. The only
-permanent Gmail operation is `users.messages.batchDelete` at
-`cleaner-engine/providers/gmail_provider.py:666-674`. Gmail trash is implemented by
+There is no `users.messages.delete` or `users.messages.trash` call. The provider
+rejects its former permanent-delete method, and Gmail trash is implemented by
 adding the `TRASH` label through `users.messages.batchModify` at
 `cleaner-engine/providers/gmail_provider.py:655-664`; restore removes that label at
 `cleaner-engine/providers/gmail_provider.py:741-760`.
 
-The current OAuth list is `mail.google.com`, `gmail.readonly`, and `gmail.send` at
-`cleaner-engine/providers/gmail_provider.py:70-77`. The full-mail scope is required
-by the shipped permanent delete path. The other two entries describe narrower read
-and send permissions, but they do not make `batchDelete` legal.
+The current OAuth list is `gmail.modify` and `gmail.send` at
+`cleaner-engine/providers/gmail_provider.py:70-76`. `gmail.modify` covers every
+remaining Gmail read, label edit, archive restore, and Trash operation in the
+inventory; `gmail.send` remains explicit for outbound mail.
 
 ## IMAP, SMTP, and XOAUTH2
 
@@ -80,55 +81,31 @@ reads and JMAP EmailSubmission at `backend/src/stalwart/james.client.ts:5-15`.
 
 ## Does trash replace `clean_delete`?
 
-Not without changing the product contract. `clean_delete` is advertised as a
-permanent-delete batch at `backend/src/mcp/mcp.service.ts:814-826` and
-`backend/src/mcp/mcp-manifest.catalog.ts:1056-1058`; its implementation stages
-`mode='delete'` at `backend/src/mcp/mcp.tools.ts:1548-1567`. Direct execution also
-requires typed `ARCHIVE` confirmation and creates a verified archive before calling
-the engine's delete operation at
-`backend/src/connected-accounts/connected-accounts.service.ts:392-438`. The
-approval execution path repeats the archive-then-`batchDelete` sequence at
-`backend/src/connected-accounts/connected-accounts.service.ts:1131-1152`.
-
-Trash can serve as a safer replacement only if Aaron accepts that `clean_delete`
-no longer means permanent deletion and the approval, UI, audit, backup, and restore
-wording are changed together. The engine already exposes a separate trash route at
-`cleaner-engine/app.py:537-544`, while its delete route calls `batch_delete` at
-`cleaner-engine/app.py:547-554`. The change must preserve the existing protection
-and explicit-selection gates, not silently reinterpret a permanent-delete request.
+Yes. `clean_delete` retains `mode='delete'` so both direct and approval execution
+create and verify the archive first, but Gmail persists the visible action as
+Trash and calls `batchTrash`; Microsoft retains its existing `batchDelete` path.
+The Gmail approval description states the 30-day Trash retention trade. Protection,
+explicit selection, and human approval gates remain in place.
 
 ## Smallest scope set and exact change points
 
-For every currently shipped Gmail feature, including permanent cleanup, the
-smallest scope set is the one-element set `{https://mail.google.com/}`. No narrower
-set can authorize `batchDelete`. The current three-entry list is therefore
-over-specified for method authorization but not over-privileged in its decisive
-requirement: the full-mail scope is forced by that one feature.
+For the remaining shipped Gmail API surface, `gmail.modify` covers every read,
+label edit, archive restore import, and Trash operation in the table. The shipped
+request list is therefore `gmail.modify + gmail.send`: the send scope stays explicit
+for outbound mail, while the former full-mail and redundant read-only entries are
+gone.
 
-If Aaron approves trash semantics for `clean_delete`, the smallest single-scope set
-for the remaining shipped Gmail API surface is
-`{https://www.googleapis.com/auth/gmail.modify}`. It covers the message label edits,
-archive restore import, reads, and send path described above, per the documented
-method scope alternatives. `gmail.readonly + gmail.send + gmail.labels` is not
-enough because `batchModify` and `messages.import` still require `gmail.modify`.
-`gmail.labels` is unnecessary because no label-resource endpoint is used.
+The implemented change points are:
 
-The exact lines that would need review, but are intentionally unchanged here, are:
-
-1. Replace the declaration at `cleaner-engine/providers/gmail_provider.py:70-77`.
-2. Change the permanent-delete implementation at
-   `cleaner-engine/providers/gmail_provider.py:666-674` and the engine route at
-`cleaner-engine/app.py:547-554`, or retire that route in favor of the existing
-trash route at `cleaner-engine/app.py:537-544`.
-3. Change the staged mode and description at
+1. Replace the declaration and permanent-delete guard at
+   `cleaner-engine/providers/gmail_provider.py:70-668`.
+2. Change the staged action and description at
    `backend/src/mcp/mcp.tools.ts:1548-1567` and
    `backend/src/mcp/mcp.service.ts:814-826`.
-4. Change both direct and approval delete branches at
+3. Change both direct and approval delete branches at
    `backend/src/connected-accounts/connected-accounts.service.ts:423-438` and
-   `backend/src/connected-accounts/connected-accounts.service.ts:1131-1152`, including the archive/confirmation semantics if permanent delete
-   is no longer offered. Update the user-facing descriptions at
-   `docs/connect-your-mailbox.md:29-38` and
-   `infrastructure/README-deploy.md:7-12`.
+   `backend/src/connected-accounts/connected-accounts.service.ts:1131-1168`,
+   preserving archive-before-action and Microsoft behavior.
 
 ## Where the `google-gmail` Keycloak scope is declared
 
@@ -146,14 +123,7 @@ broker configuration at `docs/connect-your-mailbox.md:24-27`. Therefore the actu
 Keycloak Google broker scope list, and any alias spelling such as `google-gmail`, is
 outside this repository and must be located in the Keycloak realm configuration.
 
-## Recommendation
+## Follow-up
 
-Do not change the scope or behavior as part of verification preparation. Keep
-`mail.google.com` while `clean_delete` remains a permanent `batchDelete` feature
-(`cleaner-engine/providers/gmail_provider.py:666-674`).
-Aaron should decide whether permanent deletion is a required shipped feature. If he
-accepts trash-only cleanup, approve a separate design change that updates the
-contract and both execution paths, then request only `gmail.modify` in the Gmail
-provider and the external Keycloak broker configuration. The actual realm export
-must be inspected before changing the broker, because this clone does not declare
-`google-gmail` or its scope list.
+The Keycloak Google broker scope must still be updated separately after merge;
+this repository does not declare the realm export or its broker scope list.

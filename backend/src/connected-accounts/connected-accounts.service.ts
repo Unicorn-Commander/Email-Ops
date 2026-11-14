@@ -359,14 +359,16 @@ export class ConnectedAccountsService {
 
     // REST parity with MCP/chat: destructive batches STAGE for human approval by
     // default. Immediate execution requires an explicit confirm flag (and for
-    // permanent delete, a typed ARCHIVE token). The approval path passes
+    // Microsoft permanent delete, a typed ARCHIVE token). The approval path passes
     // confirm:true via executeCleanupInternal, not this public entrypoint.
     if (!options.confirm) {
       const action =
         mode === 'trash'
           ? CleanupActionKind.TRASH
           : mode === 'delete' || mode === 'archive_purge'
-            ? CleanupActionKind.DELETE
+            ? provider === 'gmail'
+              ? CleanupActionKind.TRASH
+              : CleanupActionKind.DELETE
             : CleanupActionKind.TRASH;
       // Re-plan from criteria for a fresh protection gate, then INTERSECT with
       // the client's explicit selection so the staged batch (and later approve)
@@ -390,11 +392,12 @@ export class ConnectedAccountsService {
     }
 
     if (
+      provider !== 'gmail' &&
       (mode === 'delete' || mode === 'archive_purge') &&
       (options.confirmToken ?? '').trim() !== 'ARCHIVE'
     ) {
       throw new BadRequestException(
-        'Permanent delete requires typed confirmation: set confirm_token to "ARCHIVE".',
+        'Microsoft permanent delete requires typed confirmation: set confirm_token to "ARCHIVE".',
       );
     }
 
@@ -421,7 +424,8 @@ export class ConnectedAccountsService {
         let completedCount = 0;
 
         if (mode === 'delete' || mode === 'archive_purge') {
-          action = CleanupActionKind.DELETE;
+          const gmailTrash = provider === 'gmail';
+          action = gmailTrash ? CleanupActionKind.TRASH : CleanupActionKind.DELETE;
           archiveRef = await this.createVerifiedGarageArchive({
             workspaceId,
             provider,
@@ -433,8 +437,10 @@ export class ConnectedAccountsService {
             archiveRetained: vault,
           });
           const count = this.assertEngineApplied(
-            await this.engine.batchDelete(provider, credentials, requested),
-            'delete',
+            gmailTrash
+              ? await this.engine.batchTrash(provider, credentials, requested)
+              : await this.engine.batchDelete(provider, credentials, requested),
+            gmailTrash ? 'trash' : 'delete',
           );
           completedCount = count.count;
         } else if (mode === 'trash') {
@@ -792,14 +798,23 @@ export class ConnectedAccountsService {
     // executeCleanupInternal runs the real engine unsubscribe against the
     // sender group in the staged criteria.
 
-    const summary = this.batchSummary(mode, provider, plan.safe.length, null);
+    const effectiveAction =
+      provider === 'gmail' && (mode === 'delete' || mode === 'archive_purge')
+        ? CleanupActionKind.TRASH
+        : action;
+    const summary = this.batchSummary(
+      effectiveAction === CleanupActionKind.TRASH ? 'trash' : mode,
+      provider,
+      plan.safe.length,
+      null,
+    );
     const criteria = plan.criteria as CleanupCriteria;
     const staged = await this.prisma.withWorkspace(workspaceId, requestedByUcUid, async (tx) => {
       const batch = await tx.cleanupBatch.create({
         data: {
           workspaceId,
           provider,
-          action,
+          action: effectiveAction,
           mode,
           state: CleanupBatchState.PENDING,
           criteria: plan.criteria as any,
@@ -818,14 +833,14 @@ export class ConnectedAccountsService {
           payload: {
             batch_id: batch.id,
             provider,
-            action,
+            action: effectiveAction,
             mode,
             criteria: plan.criteria as any,
             plan: plan as any,
             // A compact, bounded "what would this touch" preview so the approval
             // surfaces (ReviewCard / in-chat card / MCP) can show the concrete
             // targets — top senders + counts — not just the one-line summary.
-            targets: cleanupTargetsFromPlan(action, provider, plan) as any,
+            targets: cleanupTargetsFromPlan(effectiveAction, provider, plan) as any,
           },
           state: AgentInboxState.PENDING,
           draftedBy: 'email-ops-agent',
@@ -865,7 +880,7 @@ export class ConnectedAccountsService {
       provider,
       mode,
       batch_id: staged.batchId,
-      action,
+      action: effectiveAction,
       plan,
       result: this.cleanupResult({
         completed: 0,
@@ -1129,7 +1144,8 @@ export class ConnectedAccountsService {
         'organize',
       );
     } else if (mode === 'delete' || mode === 'archive_purge') {
-      action = 'delete';
+      const gmailTrash = provider === 'gmail';
+      action = gmailTrash ? 'trash' : 'delete';
       const archiveRetained = options.archiveRetained ?? false;
       const archiveExpiresAt = archiveRetained ? null : this.daysFromNow(7);
       const archiveRef = await this.createVerifiedGarageArchive({
@@ -1143,12 +1159,18 @@ export class ConnectedAccountsService {
         archiveRetained,
       });
       count = this.assertEngineApplied(
-        await this.engine.batchDelete(
-          provider,
-          this.credentialsFor(provider, accessToken),
-          requested,
-        ),
-        'delete',
+        gmailTrash
+          ? await this.engine.batchTrash(
+              provider,
+              this.credentialsFor(provider, accessToken),
+              requested,
+            )
+          : await this.engine.batchDelete(
+              provider,
+              this.credentialsFor(provider, accessToken),
+              requested,
+            ),
+        gmailTrash ? 'trash' : 'delete',
       );
       // NOTE: The engine returns a single count for batch operations, not per-ID failures.
       // Therefore, "failed" is an estimate: requested - completed. This is the best available
