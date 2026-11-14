@@ -70,7 +70,7 @@ function calendarEventPayload(input: CalendarEventInput): CalendarEventInput {
     allDay && /^\d{4}-\d{2}-\d{2}$/.test(input.end)
       ? input.end
       : isoDate(input.end, 'end').toISOString();
-  if (new Date(end).getTime() <= new Date(start).getTime() && !allDay) {
+  if (!allDay && new Date(end).getTime() <= new Date(start).getTime()) {
     throw new BadRequestException('Calendar event end must be after start.');
   }
   if (allDay && end <= start)

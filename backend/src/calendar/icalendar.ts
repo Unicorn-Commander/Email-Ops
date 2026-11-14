@@ -329,22 +329,19 @@ function attendeeFromProperty(property: IcalProperty): CalendarAttendee {
   };
 }
 
-function dateToken(date: Date): string {
-  return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}`;
-}
-
 function dateTimeToken(date: Date): string {
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
 }
 
-function inputDate(value: string, allDay: boolean): Date {
-  if (allDay && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    const [year, month, day] = value.split('-').map(Number);
-    return new Date(Date.UTC(year, month - 1, day));
-  }
+function inputDate(value: string): Date {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) throw new Error(`Invalid calendar date: ${value}`);
   return date;
+}
+
+function inputDateToken(value: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error(`Invalid calendar date: ${value}`);
+  return value.replace(/-/g, '');
 }
 
 function line(name: string, value: string, params?: Record<string, string>): string {
@@ -474,9 +471,16 @@ export function parseICalendarEvents(
 export function serializeICalendarEvent(input: CalendarEventInput): string {
   const uid = input.uid ?? `event-${Date.now()}@email-ops`;
   const allDay = input.all_day === true;
-  const start = inputDate(input.start, allDay);
-  const end = inputDate(input.end, allDay);
-  if (end.getTime() <= start.getTime()) throw new Error('Calendar event end must be after start.');
+  const start = allDay ? input.start : inputDate(input.start);
+  const end = allDay ? input.end : inputDate(input.end);
+  if (allDay) {
+    inputDateToken(start as string);
+    inputDateToken(end as string);
+    if ((end as string) <= (start as string))
+      throw new Error('Calendar event end must be after start.');
+  } else if ((end as Date).getTime() <= (start as Date).getTime()) {
+    throw new Error('Calendar event end must be after start.');
+  }
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
@@ -486,9 +490,11 @@ export function serializeICalendarEvent(input: CalendarEventInput): string {
     line('UID', escapeText(uid)),
     line('DTSTAMP', dateTimeToken(new Date())),
     allDay
-      ? line('DTSTART', dateToken(start), { VALUE: 'DATE' })
-      : line('DTSTART', dateTimeToken(start)),
-    allDay ? line('DTEND', dateToken(end), { VALUE: 'DATE' }) : line('DTEND', dateTimeToken(end)),
+      ? line('DTSTART', inputDateToken(start as string), { VALUE: 'DATE' })
+      : line('DTSTART', dateTimeToken(start as Date)),
+    allDay
+      ? line('DTEND', inputDateToken(end as string), { VALUE: 'DATE' })
+      : line('DTEND', dateTimeToken(end as Date)),
     line('SUMMARY', escapeText(input.summary.trim())),
   ];
   if (input.description) lines.push(line('DESCRIPTION', escapeText(input.description)));
