@@ -21,7 +21,7 @@ interface WallTime {
 }
 
 interface ParsedDate {
-  date: Date;
+  date: Date | null;
   wall: WallTime;
   allDay: boolean;
   timezone: string;
@@ -43,7 +43,10 @@ function unescapeText(value: string): string {
 }
 
 function escapeText(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/([,;])/g, '\\$1').replace(/\r?\n/g, '\\n');
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/([,;])/g, '\\$1')
+    .replace(/\r?\n/g, '\\n');
 }
 
 function xmlSafeParam(value: string): string {
@@ -183,9 +186,10 @@ function parseCalendarDate(property: IcalProperty, fallbackTimezone: string): Pa
   const wall = wallFromValue(property.value.replace(/Z$/, ''));
   if (!wall) return null;
   const allDay = property.params.VALUE?.toUpperCase() === 'DATE' || /^\d{8}$/.test(property.value);
-  const timezone = property.params.TZID ?? (property.value.endsWith('Z') ? 'UTC' : fallbackTimezone);
+  const timezone =
+    property.params.TZID ?? (property.value.endsWith('Z') ? 'UTC' : fallbackTimezone);
   const date = allDay
-    ? new Date(Date.UTC(wall.year, wall.month - 1, wall.day))
+    ? null
     : property.value.endsWith('Z')
       ? new Date(wallAsUtc(wall))
       : zonedWallToUtc(wall, timezone);
@@ -216,7 +220,8 @@ interface RecurrenceRule {
 function parseUntil(value: string, timezone: string): Date | null {
   const wall = wallFromValue(value.replace(/Z$/, ''));
   if (!wall) return null;
-  if (/^\d{8}$/.test(value)) return new Date(Date.UTC(wall.year, wall.month - 1, wall.day, 23, 59, 59));
+  if (/^\d{8}$/.test(value))
+    return new Date(Date.UTC(wall.year, wall.month - 1, wall.day, 23, 59, 59));
   return value.endsWith('Z') ? new Date(wallAsUtc(wall)) : zonedWallToUtc(wall, timezone);
 }
 
@@ -248,18 +253,25 @@ function parseRule(value: string, timezone: string): RecurrenceRule | null {
 
 function occurrenceWalls(start: WallTime, rule: RecurrenceRule, rangeEnd: Date): WallTime[] {
   const output: WallTime[] = [];
-  const maxDays = Math.min(20_000, Math.max(370, dayDifference(start, partsForTimezone(rangeEnd, 'UTC')) + 14));
+  const maxDays = Math.min(
+    20_000,
+    Math.max(370, dayDifference(start, partsForTimezone(rangeEnd, 'UTC')) + 14),
+  );
   for (let dayOffset = 0; dayOffset <= maxDays; dayOffset += 1) {
     const candidate = addWallDays(start, dayOffset);
     const candidateDate = new Date(wallAsUtc(candidate));
     if (candidateDate.getTime() > rangeEnd.getTime() + 370 * 86_400_000) break;
-    const dayOfWeek = new Date(Date.UTC(candidate.year, candidate.month - 1, candidate.day)).getUTCDay();
+    const dayOfWeek = new Date(
+      Date.UTC(candidate.year, candidate.month - 1, candidate.day),
+    ).getUTCDay();
     const weekOffset = Math.floor(dayOffset / 7);
     const inFrequency =
       rule.frequency === 'DAILY'
         ? dayOffset % rule.interval === 0
         : weekOffset % rule.interval === 0 &&
-          (rule.byDay.length === 0 ? dayOfWeek === new Date(Date.UTC(start.year, start.month - 1, start.day)).getUTCDay() : rule.byDay.includes(dayOfWeek));
+          (rule.byDay.length === 0
+            ? dayOfWeek === new Date(Date.UTC(start.year, start.month - 1, start.day)).getUTCDay()
+            : rule.byDay.includes(dayOfWeek));
     const inMonth = rule.byMonthDay.length === 0 || rule.byMonthDay.includes(candidate.day);
     if (inFrequency && inMonth) output.push(candidate);
     if (rule.count !== null && output.length >= rule.count) break;
@@ -267,29 +279,44 @@ function occurrenceWalls(start: WallTime, rule: RecurrenceRule, rangeEnd: Date):
   return output;
 }
 
-function occurrenceDates(start: ParsedDate, rule: RecurrenceRule | null, rangeEnd: Date): ParsedDate[] {
+function occurrenceDates(
+  start: ParsedDate,
+  rule: RecurrenceRule | null,
+  rangeEnd: Date,
+): ParsedDate[] {
   if (!rule) return [start];
   const walls = occurrenceWalls(start.wall, rule, rangeEnd);
   return walls
     .map((wall) => ({
-      date: start.allDay
-        ? new Date(Date.UTC(wall.year, wall.month - 1, wall.day))
-        : zonedWallToUtc(wall, start.timezone),
+      date: start.allDay ? null : zonedWallToUtc(wall, start.timezone),
       wall,
       allDay: start.allDay,
       timezone: start.timezone,
       dateKey: dateKey(wall),
     }))
-    .filter((candidate) => !rule.until || candidate.date.getTime() <= rule.until.getTime());
+    .filter(
+      (candidate) =>
+        !rule.until ||
+        (start.allDay
+          ? candidate.dateKey <= dateKey(partsForTimezone(rule.until, 'UTC'))
+          : candidate.date!.getTime() <= rule.until.getTime()),
+    );
 }
 
-function displayDate(date: Date, timezone: string, allDay: boolean): string {
-  if (allDay) return new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', dateStyle: 'medium' }).format(date);
+export function formatCalendarDate(value: string): string {
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return value;
+  const month = Number(match[2]);
+  return `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][month - 1] ?? match[2]} ${Number(match[3])}, ${match[1]}`;
+}
+
+function displayDate(date: Date | string, timezone: string, allDay: boolean): string {
+  if (allDay) return formatCalendarDate(date as string);
   return new Intl.DateTimeFormat('en-US', {
     timeZone: timezone,
     dateStyle: 'medium',
     timeStyle: 'short',
-  }).format(date);
+  }).format(date as Date);
 }
 
 function attendeeFromProperty(property: IcalProperty): CalendarAttendee {
@@ -302,22 +329,19 @@ function attendeeFromProperty(property: IcalProperty): CalendarAttendee {
   };
 }
 
-function dateToken(date: Date): string {
-  return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}`;
-}
-
 function dateTimeToken(date: Date): string {
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
 }
 
-function inputDate(value: string, allDay: boolean): Date {
-  if (allDay && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    const [year, month, day] = value.split('-').map(Number);
-    return new Date(Date.UTC(year, month - 1, day));
-  }
+function inputDate(value: string): Date {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) throw new Error(`Invalid calendar date: ${value}`);
   return date;
+}
+
+function inputDateToken(value: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error(`Invalid calendar date: ${value}`);
+  return value.replace(/-/g, '');
 }
 
 function line(name: string, value: string, params?: Record<string, string>): string {
@@ -356,46 +380,80 @@ export function parseICalendarEvents(
     const start = parseCalendarDate(startProperty, displayTimezone);
     if (!start) continue;
     const endProperty = first(properties, 'DTEND');
-    const duration = first(properties, 'DURATION') ? parseDuration(first(properties, 'DURATION')!.value) : null;
+    const duration = first(properties, 'DURATION')
+      ? parseDuration(first(properties, 'DURATION')!.value)
+      : null;
     const end = endProperty
       ? parseCalendarDate(endProperty, start.timezone)
       : {
-          date: new Date(start.date.getTime() + (duration ?? (start.allDay ? 86_400_000 : 3_600_000))),
+          date: start.allDay ? null : new Date(start.date!.getTime() + (duration ?? 3_600_000)),
           wall: addWallDays(start.wall, start.allDay ? 1 : 0),
           allDay: start.allDay,
           timezone: start.timezone,
-          dateKey: dateKey(start.wall),
+          dateKey: dateKey(addWallDays(start.wall, start.allDay ? 1 : 0)),
         };
     if (!end) continue;
-    const durationMs = end.date.getTime() - start.date.getTime();
+    const allDay = start.allDay && end.allDay;
+    if (start.allDay !== end.allDay) continue;
+    const durationDays = allDay ? Math.max(1, dayDifference(start.wall, end.wall)) : null;
+    const durationMs =
+      !allDay && start.date && end.date ? end.date.getTime() - start.date.getTime() : null;
     const ruleProperty = first(properties, 'RRULE');
     const rule = ruleProperty ? parseRule(ruleProperty.value, start.timezone) : null;
     const exdates = all(properties, 'EXDATE').flatMap((property) =>
-      property.value.split(',').map((value) => parseCalendarDate({ ...property, value }, start.timezone)?.date.getTime()),
+      property.value.split(',').map((value) => {
+        const parsed = parseCalendarDate({ ...property, value }, start.timezone);
+        return parsed ? (start.allDay ? parsed.dateKey : parsed.date?.getTime()) : undefined;
+      }),
     );
-    const uid = unescapeText(first(properties, 'UID')?.value ?? `event-${start.date.getTime()}`);
+    const uid = unescapeText(first(properties, 'UID')?.value ?? `event-${start.dateKey}`);
     const summary = unescapeText(first(properties, 'SUMMARY')?.value ?? '(untitled)');
-    const description = first(properties, 'DESCRIPTION') ? unescapeText(first(properties, 'DESCRIPTION')!.value) : null;
-    const location = first(properties, 'LOCATION') ? unescapeText(first(properties, 'LOCATION')!.value) : null;
+    const description = first(properties, 'DESCRIPTION')
+      ? unescapeText(first(properties, 'DESCRIPTION')!.value)
+      : null;
+    const location = first(properties, 'LOCATION')
+      ? unescapeText(first(properties, 'LOCATION')!.value)
+      : null;
     const organizer = first(properties, 'ORGANIZER')?.value.replace(/^mailto:/i, '') ?? null;
     const status = first(properties, 'STATUS')?.value ?? null;
     const url = first(properties, 'URL')?.value ?? null;
     const attendees = all(properties, 'ATTENDEE').map(attendeeFromProperty);
     for (const occurrence of occurrenceDates(start, rule, rangeEnd)) {
-      const occurrenceEnd = new Date(occurrence.date.getTime() + durationMs);
-      if (exdates.some((excluded) => excluded === occurrence.date.getTime())) continue;
-      if (occurrenceEnd <= rangeStart || occurrence.date >= rangeEnd) continue;
+      const occurrenceEnd = allDay
+        ? dateKey(addWallDays(occurrence.wall, durationDays ?? 1))
+        : new Date(occurrence.date!.getTime() + (durationMs ?? 0));
+      if (
+        exdates.some(
+          (excluded) => excluded === (allDay ? occurrence.dateKey : occurrence.date?.getTime()),
+        )
+      )
+        continue;
+      if (allDay) {
+        const rangeStartKey = dateKey(partsForTimezone(rangeStart, 'UTC'));
+        const rangeEndKey = dateKey(partsForTimezone(rangeEnd, 'UTC'));
+        if (occurrenceEnd <= rangeStartKey || occurrence.dateKey >= rangeEndKey) continue;
+      } else if (occurrenceEnd <= rangeStart || occurrence.date! >= rangeEnd) continue;
+      const startValue = allDay ? occurrence.dateKey : occurrence.date!.toISOString();
+      const endValue = allDay ? (occurrenceEnd as string) : (occurrenceEnd as Date).toISOString();
       views.push({
-        id: rule ? `${uid}:${occurrence.date.toISOString()}` : uid,
+        id: rule ? `${uid}:${startValue}` : uid,
         uid,
         etag: null,
         summary,
         description,
         location,
-        start: occurrence.date.toISOString(),
-        end: occurrenceEnd.toISOString(),
-        display_start: displayDate(occurrence.date, displayTimezone, occurrence.allDay),
-        display_end: displayDate(occurrenceEnd, displayTimezone, occurrence.allDay),
+        start: startValue,
+        end: endValue,
+        display_start: displayDate(
+          allDay ? occurrence.dateKey : occurrence.date!,
+          displayTimezone,
+          allDay,
+        ),
+        display_end: displayDate(
+          allDay ? (occurrenceEnd as string) : (occurrenceEnd as Date),
+          displayTimezone,
+          allDay,
+        ),
         timezone: occurrence.timezone || displayTimezone,
         all_day: occurrence.allDay,
         recurrence_rule: ruleProperty?.value ?? null,
@@ -413,9 +471,16 @@ export function parseICalendarEvents(
 export function serializeICalendarEvent(input: CalendarEventInput): string {
   const uid = input.uid ?? `event-${Date.now()}@email-ops`;
   const allDay = input.all_day === true;
-  const start = inputDate(input.start, allDay);
-  const end = inputDate(input.end, allDay);
-  if (end.getTime() <= start.getTime()) throw new Error('Calendar event end must be after start.');
+  const start = allDay ? input.start : inputDate(input.start);
+  const end = allDay ? input.end : inputDate(input.end);
+  if (allDay) {
+    inputDateToken(start as string);
+    inputDateToken(end as string);
+    if ((end as string) <= (start as string))
+      throw new Error('Calendar event end must be after start.');
+  } else if ((end as Date).getTime() <= (start as Date).getTime()) {
+    throw new Error('Calendar event end must be after start.');
+  }
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
@@ -425,11 +490,11 @@ export function serializeICalendarEvent(input: CalendarEventInput): string {
     line('UID', escapeText(uid)),
     line('DTSTAMP', dateTimeToken(new Date())),
     allDay
-      ? line('DTSTART', dateToken(start), { VALUE: 'DATE' })
-      : line('DTSTART', dateTimeToken(start)),
+      ? line('DTSTART', inputDateToken(start as string), { VALUE: 'DATE' })
+      : line('DTSTART', dateTimeToken(start as Date)),
     allDay
-      ? line('DTEND', dateToken(end), { VALUE: 'DATE' })
-      : line('DTEND', dateTimeToken(end)),
+      ? line('DTEND', inputDateToken(end as string), { VALUE: 'DATE' })
+      : line('DTEND', dateTimeToken(end as Date)),
     line('SUMMARY', escapeText(input.summary.trim())),
   ];
   if (input.description) lines.push(line('DESCRIPTION', escapeText(input.description)));

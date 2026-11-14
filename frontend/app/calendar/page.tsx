@@ -14,7 +14,9 @@ import {
 } from '@/components/ui';
 import { ApiError } from '@/lib/api';
 import { listMailboxes, type MailboxView } from '@/lib/mailboxApi';
+import { useHydratedUser } from '@/components/account/useHydratedUser';
 import { CalendarDevicesPanel } from '@/components/calendar/CalendarDevicesPanel';
+import { CalendarMailboxPicker } from '@/components/calendar/CalendarMailboxPicker';
 import {
   createEvent,
   deleteEvent,
@@ -41,6 +43,7 @@ type LoadState = 'loading' | 'ready' | 'error' | 'empty';
 const DISPLAY_TIMEZONE = 'America/New_York';
 const DEMO_MAILBOX_ID = 'demo-mailbox';
 const DEMO_CALENDAR_ID = 'demo-calendar';
+const CALENDAR_MAILBOX_STORAGE_PREFIX = 'calendar-mailbox:';
 
 const DEMO_CALENDAR: CalendarView = {
   id: DEMO_CALENDAR_ID,
@@ -91,7 +94,7 @@ const DEMO_EVENTS: CalendarEvent[] = [
   demoEvent('demo-review', 'Project review', '2026-10-27T18:30:00.000Z', '2026-10-27T19:15:00.000Z', {
     location: 'Video room',
   }),
-  demoEvent('demo-all-day', 'Planning day', '2026-10-29T00:00:00.000Z', '2026-10-30T00:00:00.000Z', {
+  demoEvent('demo-all-day', 'Planning day', '2026-10-29', '2026-10-30', {
     all_day: true,
     display_start: 'Oct 29, 2026',
     display_end: 'Oct 30, 2026',
@@ -123,6 +126,25 @@ function formatDateTime(date: Date): string {
     dateStyle: 'medium',
     timeStyle: 'short',
   }).format(date);
+}
+
+function formatCalendarDate(value: string): string {
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return value;
+  return `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(match[2]) - 1] ?? match[2]} ${Number(match[3])}, ${match[1]}`;
+}
+
+function calendarMailboxStorageKey(workspaceId: string): string {
+  return `${CALENDAR_MAILBOX_STORAGE_PREFIX}${workspaceId}`;
+}
+
+function readStoredCalendarMailbox(workspaceId: string): string | null {
+  if (typeof window === 'undefined') return null;
+  return window.localStorage.getItem(calendarMailboxStorageKey(workspaceId));
+}
+
+function writeStoredCalendarMailbox(workspaceId: string, mailboxId: string): void {
+  if (typeof window !== 'undefined') window.localStorage.setItem(calendarMailboxStorageKey(workspaceId), mailboxId);
 }
 
 function formatDay(date: Date): string {
@@ -251,11 +273,13 @@ function errorMessage(error: unknown, fallback: string): string {
 
 export default function CalendarPage() {
   const { activeWorkspace, load: workspaceLoad } = useActiveWorkspace();
+  const user = useHydratedUser();
   const workspaceId = activeWorkspace?.workspace_id ?? null;
   const [mode, setMode] = useState<CalendarMode>('month');
   const [cursor, setCursor] = useState(() => new Date());
   const [mailboxes, setMailboxes] = useState<MailboxView[]>([]);
   const [mailboxId, setMailboxId] = useState('');
+  const [calendarsByMailbox, setCalendarsByMailbox] = useState<Record<string, CalendarView[]>>({});
   const [calendars, setCalendars] = useState<CalendarView[]>([]);
   const [calendarId, setCalendarId] = useState('');
   const [events, setEvents] = useState<CalendarEvent[]>([]);
@@ -282,13 +306,34 @@ export default function CalendarPage() {
         (mailbox) => mailbox.active && ['james', 'stalwart'].includes((mailbox.provider ?? 'stalwart').toLowerCase()),
       );
       setMailboxes(available);
-      const selected = available.find((mailbox) => mailbox.id === mailboxId) ?? available.find((mailbox) => mailbox.is_default) ?? available[0];
+      if (available.length === 0) throw new Error('No Davis-backed mailbox is available in this workspace.');
+      const results = await Promise.all(available.map(async (mailbox) => {
+        try {
+          const result = await listCalendars(workspaceId, mailbox.id);
+          return { mailbox, calendars: result.items, failed: false };
+        } catch {
+          return { mailbox, calendars: [], failed: true };
+        }
+      }));
+      const byMailbox = Object.fromEntries(results.map((result) => [result.mailbox.id, result.calendars]));
+      setCalendarsByMailbox(byMailbox);
+      const storedMailboxId = readStoredCalendarMailbox(workspaceId);
+      const ownWithCalendar = results.find(
+        (result) =>
+          result.calendars.length > 0 &&
+          result.mailbox.owner_kind === 'HUMAN' &&
+          ((!!user?.email && result.mailbox.email_address.toLowerCase() === user.email.toLowerCase()) ||
+            (!!user?.id && result.mailbox.owner_key === user.id)),
+      );
+      const selected = available.find((mailbox) => mailbox.id === storedMailboxId) ?? ownWithCalendar?.mailbox ?? results.find((result) => result.calendars.length > 0)?.mailbox ?? available.find((mailbox) => mailbox.owner_kind === 'HUMAN') ?? available[0];
       if (!selected) throw new Error('No Davis-backed mailbox is available in this workspace.');
+      const selectedCalendars = byMailbox[selected.id] ?? [];
       setMailboxId(selected.id);
-      const calendarResult = await listCalendars(workspaceId, selected.id);
-      setCalendars(calendarResult.items);
-      setCalendarId((current) => calendarResult.items.some((item) => item.id === current) ? current : calendarResult.items[0]?.id ?? '');
-      setLoad(calendarResult.items.length ? 'ready' : 'empty');
+      if (storedMailboxId || user?.email) writeStoredCalendarMailbox(workspaceId, selected.id);
+      setCalendars(selectedCalendars);
+      setCalendarId((current) => selectedCalendars.some((item) => item.id === current) ? current : selectedCalendars[0]?.id ?? '');
+      setEvents([]);
+      setLoad(selectedCalendars.length ? 'ready' : 'empty');
     } catch (loadError) {
       if (process.env.NODE_ENV !== 'production') {
         setDemoMode(true);
@@ -304,7 +349,7 @@ export default function CalendarPage() {
         setError(errorMessage(loadError, 'Could not load the calendar.'));
       }
     }
-  }, [workspaceId, mailboxId]);
+  }, [workspaceId, user?.email, user?.id]);
 
   useEffect(() => {
     if (!workspaceId) {
@@ -349,6 +394,17 @@ export default function CalendarPage() {
   }, [workspaceId, mailboxId, calendarId, range.start, range.end, demoMode]);
 
   const refresh = () => void loadResources();
+  const selectMailbox = (nextMailboxId: string) => {
+    if (!workspaceId) return;
+    const nextCalendars = calendarsByMailbox[nextMailboxId] ?? [];
+    setMailboxId(nextMailboxId);
+    writeStoredCalendarMailbox(workspaceId, nextMailboxId);
+    setCalendars(nextCalendars);
+    setCalendarId(nextCalendars[0]?.id ?? '');
+    setEvents([]);
+    setError(null);
+    setLoad(nextCalendars.length ? 'loading' : 'empty');
+  };
   const shift = (amount: number) => {
     setCursor((current) => {
       const next = new Date(current);
@@ -360,7 +416,10 @@ export default function CalendarPage() {
   };
 
   const eventsForDay = useCallback(
-    (day: Date) => events.filter((event) => dateKey(new Date(event.start)) === dateKey(day)),
+    (day: Date) => events.filter((event) => {
+      const dayKey = dateKey(day);
+      return event.all_day ? event.start <= dayKey && dayKey < event.end : dateKey(new Date(event.start)) === dayKey;
+    }),
     [events],
   );
 
@@ -385,8 +444,8 @@ export default function CalendarPage() {
     setError(null);
     try {
       if (demoMode) {
-        const start = input.all_day ? `${input.start}T00:00:00.000Z` : input.start;
-        const end = input.all_day ? `${input.end}T00:00:00.000Z` : input.end;
+        const start = input.start;
+        const end = input.end;
         const next = demoEvent(editor.id ?? `demo-${Date.now()}`, input.summary, start, end, {
           all_day: input.all_day,
           location: input.location ?? null,
@@ -456,6 +515,7 @@ export default function CalendarPage() {
           {error && <p role="status" className="mt-3 text-sm text-warning">{error}</p>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <CalendarMailboxPicker mailboxes={mailboxes} value={mailboxId} onChange={selectMailbox} />
           <Button variant="secondary" size="sm" onClick={refresh} leading={<RefreshIcon className="h-4 w-4" />}>
             Refresh
           </Button>
@@ -478,6 +538,11 @@ export default function CalendarPage() {
           <p className="mt-1 text-sm text-tertiary">{error ?? 'The calendar could not be loaded.'}</p>
           <Button className="mt-4" variant="secondary" onClick={refresh}>Try again</Button>
         </Card>
+      ) : calendars.length === 0 ? (
+        <Card padded>
+          <p className="text-sm font-medium text-primary">No calendar is connected for this mailbox.</p>
+          <p className="mt-1 text-sm text-tertiary">Choose another mailbox above, or ask an administrator to connect a calendar before trying again.</p>
+        </Card>
       ) : (
         <>
           <Card className="overflow-hidden">
@@ -489,7 +554,6 @@ export default function CalendarPage() {
                 <h2 className="ml-1 text-sm font-semibold text-primary sm:text-base">{title}</h2>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {mailboxes.length > 1 && <Select aria-label="Mailbox" value={mailboxId} onChange={(event) => setMailboxId(event.target.value)} className="max-w-[180px]"><option value="">Mailbox</option>{mailboxes.map((mailbox) => <option key={mailbox.id} value={mailbox.id}>{mailbox.email_address}</option>)}</Select>}
                 {calendars.length > 1 && <Select aria-label="Calendar" value={calendarId} onChange={(event) => setCalendarId(event.target.value)} className="max-w-[170px]"><option value="">Calendar</option>{calendars.map((calendar) => <option key={calendar.id} value={calendar.id}>{calendar.display_name}</option>)}</Select>}
                 <div className="flex rounded-token border border-border bg-surface-base p-0.5" role="group" aria-label="Calendar view">
                   {(['month', 'week', 'day', 'agenda'] as CalendarMode[]).map((item) => <button key={item} type="button" aria-pressed={mode === item} onClick={() => setMode(item)} className={cn('rounded-[7px] px-2.5 py-1.5 text-xs font-medium capitalize transition-colors', mode === item ? 'bg-accent/15 text-accent' : 'text-tertiary hover:text-primary')}>{item}</button>)}
@@ -507,7 +571,7 @@ export default function CalendarPage() {
       )}
 
       {activeWorkspace && load !== 'loading' && (
-        <CalendarDevicesPanel workspaceId={workspaceId} mailboxes={mailboxes} unavailable={demoMode} />
+        <CalendarDevicesPanel workspaceId={workspaceId} mailboxes={mailboxes} mailboxId={mailboxId} unavailable={demoMode} />
       )}
 
       <Dialog
@@ -574,7 +638,7 @@ function EventPill({ event, onClick }: { event: CalendarEvent; onClick: () => vo
 
 function Agenda({ events, onSelect, onCreate }: { events: CalendarEvent[]; onSelect: (event: CalendarEvent) => void; onCreate: () => void }) {
   const sorted = [...events].sort((left, right) => left.start.localeCompare(right.start));
-  return <div className="p-4 sm:p-6"><div className="mb-4 flex items-center justify-between"><div><h3 className="text-sm font-semibold text-primary">Upcoming events</h3><p className="mt-1 text-xs text-muted">A chronological view of this calendar range.</p></div><Button variant="secondary" size="sm" onClick={onCreate} leading={<PlusIcon className="h-4 w-4" />}>Add</Button></div>{sorted.length === 0 ? <div className="rounded-token border border-dashed border-border p-8 text-center text-sm text-muted">Nothing scheduled here.</div> : <div className="divide-y divide-subtle">{sorted.map((event) => <button type="button" key={`${event.id}-${event.start}`} onClick={() => onSelect(event)} className="flex w-full items-start gap-4 py-4 text-left hover:bg-surface-overlay"><div className="w-24 shrink-0 text-xs text-tertiary"><span className="block font-semibold text-primary">{new Intl.DateTimeFormat('en-US', { timeZone: DISPLAY_TIMEZONE, month: 'short', day: 'numeric' }).format(new Date(event.start))}</span><span className="mt-1 block">{event.all_day ? 'All day' : new Intl.DateTimeFormat('en-US', { timeZone: DISPLAY_TIMEZONE, hour: 'numeric', minute: '2-digit' }).format(new Date(event.start))}</span></div><div className="min-w-0"><p className="truncate text-sm font-medium text-primary">{event.summary}</p>{event.location && <p className="mt-1 truncate text-xs text-tertiary">{event.location}</p>}{event.description && <p className="mt-1 line-clamp-2 text-xs text-muted">{event.description}</p>}</div></button>)}</div>}</div>;
+  return <div className="p-4 sm:p-6"><div className="mb-4 flex items-center justify-between"><div><h3 className="text-sm font-semibold text-primary">Upcoming events</h3><p className="mt-1 text-xs text-muted">A chronological view of this calendar range.</p></div><Button variant="secondary" size="sm" onClick={onCreate} leading={<PlusIcon className="h-4 w-4" />}>Add</Button></div>{sorted.length === 0 ? <div className="rounded-token border border-dashed border-border p-8 text-center text-sm text-muted">Nothing scheduled here.</div> : <div className="divide-y divide-subtle">{sorted.map((event) => <button type="button" key={`${event.id}-${event.start}`} onClick={() => onSelect(event)} className="flex w-full items-start gap-4 py-4 text-left hover:bg-surface-overlay"><div className="w-24 shrink-0 text-xs text-tertiary"><span className="block font-semibold text-primary">{event.all_day ? formatCalendarDate(event.start) : new Intl.DateTimeFormat('en-US', { timeZone: DISPLAY_TIMEZONE, month: 'short', day: 'numeric' }).format(new Date(event.start))}</span><span className="mt-1 block">{event.all_day ? 'All day' : new Intl.DateTimeFormat('en-US', { timeZone: DISPLAY_TIMEZONE, hour: 'numeric', minute: '2-digit' }).format(new Date(event.start))}</span></div><div className="min-w-0"><p className="truncate text-sm font-medium text-primary">{event.summary}</p>{event.location && <p className="mt-1 truncate text-xs text-tertiary">{event.location}</p>}{event.description && <p className="mt-1 line-clamp-2 text-xs text-muted">{event.description}</p>}</div></button>)}</div>}</div>;
 }
 
 function EventEditor({
