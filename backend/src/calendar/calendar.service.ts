@@ -16,7 +16,7 @@ import {
   CalendarView,
   DEFAULT_CALENDAR_TIMEZONE,
 } from './calendar.types';
-import { parseICalendarEvents, serializeICalendarEvent } from './icalendar';
+import { formatCalendarDate, parseICalendarEvents, serializeICalendarEvent } from './icalendar';
 
 interface VisibleMailbox extends CalendarCredentialMailbox {
   workspaceId: string;
@@ -394,8 +394,9 @@ export class CalendarService {
     mailboxId: string,
     calendarId: string,
   ): CalendarEventView {
-    const start = new Date(input.start);
-    const end = new Date(input.end);
+    const allDay = input.all_day === true;
+    const start = allDay ? input.start : new Date(input.start).toISOString();
+    const end = allDay ? input.end : new Date(input.end).toISOString();
     return {
       id: href,
       uid: input.uid!,
@@ -406,12 +407,12 @@ export class CalendarService {
       summary: input.summary,
       description: input.description ?? null,
       location: input.location ?? null,
-      start: start.toISOString(),
-      end: end.toISOString(),
-      display_start: displayDate(start, input.timezone ?? DEFAULT_CALENDAR_TIMEZONE),
-      display_end: displayDate(end, input.timezone ?? DEFAULT_CALENDAR_TIMEZONE),
+      start,
+      end,
+      display_start: displayDate(start, input.timezone ?? DEFAULT_CALENDAR_TIMEZONE, allDay),
+      display_end: displayDate(end, input.timezone ?? DEFAULT_CALENDAR_TIMEZONE, allDay),
       timezone: input.timezone ?? DEFAULT_CALENDAR_TIMEZONE,
-      all_day: input.all_day === true,
+      all_day: allDay,
       recurrence_rule: input.recurrence_rule ?? null,
       attendees: (input.attendees ?? []).map((address) => ({ address, name: null, role: null, status: null })),
       organizer: input.organizer ?? null,
@@ -464,6 +465,7 @@ function uidFromHref(href: string): string {
   return decodeURIComponent(last.replace(/\.ics(?:#.*)?$/, '')) || randomUUID();
 }
 
-function displayDate(date: Date, timezone: string): string {
-  return new Intl.DateTimeFormat('en-US', { timeZone: timezone, dateStyle: 'medium', timeStyle: 'short' }).format(date);
+function displayDate(date: string | Date, timezone: string, allDay = false): string {
+  if (allDay) return formatCalendarDate(date as string);
+  return new Intl.DateTimeFormat('en-US', { timeZone: timezone, dateStyle: 'medium', timeStyle: 'short' }).format(date as Date);
 }
