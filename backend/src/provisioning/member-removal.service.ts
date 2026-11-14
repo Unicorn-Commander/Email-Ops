@@ -1,0 +1,247 @@
+import {
+  BadGatewayException,
+  BadRequestException,
+  Injectable,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { CalendarBridgeClient } from '../calendar/calendar-bridge.client';
+import { tenancyEnabled } from '../common/workspace/feature-flags';
+
+/** What one removal revokes, by credential kind. Counts only, never secrets. */
+export interface RevocationPlan {
+  /** Calendar device keys this person created in this workspace (bound). */
+  calendar_device_keys: number;
+  /** Remembered approval sessions of this person in this workspace (bound). */
+  approval_sessions: number;
+  /**
+   * Personal access tokens (not bound to one workspace). Revoked only when no
+   * other active membership remains, or when this app does not enforce
+   * membership; otherwise the membership check refuses them here at request time.
+   */
+  personal_access_tokens: number;
+}
+
+export interface MemberRemovalResult {
+  /** False when the subject had no membership here; nothing was changed. */
+  removed: boolean;
+  revoked: RevocationPlan;
+}
+
+export interface MemberRemovalOptions {
+  /**
+   * Refuse to remove the last active OWNER. The app's own member screen sets
+   * this; the control plane owns membership and is not second-guessed.
+   */
+  protectLastOwner?: boolean;
+}
+
+const NOTHING: RevocationPlan = {
+  calendar_device_keys: 0,
+  approval_sessions: 0,
+  personal_access_tokens: 0,
+};
+
+/**
+ * THE member-removal function. Both the control plane's
+ * DELETE /provisioning/workspaces/:id/members/:subject and the app's own
+ * DELETE /workspaces/:id/members/:userKey call `remove`, so the rule is the same:
+ *
+ * - credentials bound to this workspace (calendar device keys the person
+ *   created here, approval sessions the person remembered here) are revoked
+ *   with the membership;
+ * - credentials not bound to one workspace (personal access tokens) are revoked
+ *   only with the person's last active membership, or always when tenancy is
+ *   off (this app then does not enforce membership at request time);
+ * - nothing in another workspace is touched;
+ * - revocation is a `revokedAt` stamp, so a credential never comes back when
+ *   the person is added again.
+ *
+ * Device keys live at Davis, so Davis confirms each revoke before the single
+ * database transaction stamps the rows and deletes the membership. If Davis
+ * cannot confirm, nothing changes in this database and the call can be retried.
+ */
+@Injectable()
+export class MemberRemovalService {
+  private readonly bridge: CalendarBridgeClient;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() bridge?: CalendarBridgeClient,
+    @Optional() private readonly config?: ConfigService,
+  ) {
+    this.bridge = bridge ?? new CalendarBridgeClient(config ?? new ConfigService());
+  }
+
+  /** What `remove` would revoke now. Read-only: shown before a removal is confirmed. */
+  async plan(workspaceId: string, subject: string): Promise<RevocationPlan & { member: boolean }> {
+    const membership = await this.prisma.membership.findUnique({
+      where: { userKey_workspaceId: { userKey: subject, workspaceId } },
+    });
+    if (!membership) return { member: false, ...NOTHING };
+    const userIds = await this.userIds(subject);
+    return this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+      const now = new Date();
+      const [keys, sessions, revokesPats] = await Promise.all([
+        tx.calendarDeviceKey.count({ where: this.boundKeyWhere(workspaceId, userIds, now) }),
+        tx.approvalSession.count({ where: this.boundSessionWhere(workspaceId, userIds) }),
+        this.revokesUnbound(tx, workspaceId, subject),
+      ]);
+      const pats = revokesPats
+        ? await tx.personalAccessToken.count({ where: this.patWhere(userIds) })
+        : 0;
+      return {
+        member: true,
+        calendar_device_keys: keys,
+        approval_sessions: sessions,
+        personal_access_tokens: pats,
+      };
+    });
+  }
+
+  async remove(
+    workspaceId: string,
+    subject: string,
+    options: MemberRemovalOptions = {},
+  ): Promise<MemberRemovalResult> {
+    const membership = await this.prisma.membership.findUnique({
+      where: { userKey_workspaceId: { userKey: subject, workspaceId } },
+    });
+    if (!membership) return { removed: false, revoked: { ...NOTHING } };
+
+    const userIds = await this.userIds(subject);
+    const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);
+
+    return this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+      if (options.protectLastOwner) {
+        await tx.$executeRaw`
+          SELECT 1 FROM "memberships"
+          WHERE "workspaceId" = ${workspaceId} AND "role"::text = 'OWNER' AND "status"::text = 'ACTIVE'
+          FOR UPDATE`;
+      }
+      const fresh = await tx.membership.findUnique({
+        where: { userKey_workspaceId: { userKey: subject, workspaceId } },
+      });
+      if (!fresh) return { removed: false, revoked: { ...NOTHING } };
+      if (
+        options.protectLastOwner &&
+        fresh.role === WorkspaceRole.OWNER &&
+        fresh.status === MembershipStatus.ACTIVE &&
+        (await tx.membership.count({
+          where: { workspaceId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
+        })) <= 1
+      ) {
+        throw new BadRequestException('An organization must keep at least one active owner.');
+      }
+
+      const revokedAt = new Date();
+      const keys = confirmedAtDavis.length
+        ? await tx.calendarDeviceKey.updateMany({
+            where: { workspaceId, id: { in: confirmedAtDavis }, revokedAt: null },
+            data: { revokedAt },
+          })
+        : { count: 0 };
+      // A key created between the Davis call and this transaction was not
+      // revoked at Davis; roll back rather than report a removal that leaks it.
+      const leftover = await tx.calendarDeviceKey.count({
+        where: this.boundKeyWhere(workspaceId, userIds, revokedAt),
+      });
+      if (leftover > 0) {
+        throw new ServiceUnavailableException(
+          'A calendar device key changed during removal. Retry the removal.',
+        );
+      }
+
+      const sessions = await tx.approvalSession.updateMany({
+        where: this.boundSessionWhere(workspaceId, userIds),
+        data: { revokedAt },
+      });
+
+      const revokesPats = await this.revokesUnbound(tx, workspaceId, subject);
+      const pats = revokesPats
+        ? await tx.personalAccessToken.updateMany({
+            where: this.patWhere(userIds),
+            data: { revokedAt },
+          })
+        : { count: 0 };
+
+      await tx.membership.delete({
+        where: { userKey_workspaceId: { userKey: subject, workspaceId } },
+      });
+
+      return {
+        removed: true,
+        revoked: {
+          calendar_device_keys: keys.count,
+          approval_sessions: sessions.count,
+          personal_access_tokens: pats.count,
+        },
+      };
+    });
+  }
+
+  /** Davis is authoritative for device keys: confirm every revoke first. */
+  private async revokeDeviceKeysAtDavis(workspaceId: string, userIds: string[]): Promise<string[]> {
+    if (userIds.length === 0) return [];
+    const keys = await this.prisma.withWorkspace(workspaceId, null, (tx) =>
+      tx.calendarDeviceKey.findMany({
+        where: this.boundKeyWhere(workspaceId, userIds, new Date()),
+        select: { id: true, davisAppId: true },
+      }),
+    );
+    for (const key of keys) {
+      try {
+        await this.bridge.revokeKey(key.davisAppId);
+      } catch {
+        throw new BadGatewayException(
+          'The calendar device-key revoke could not be confirmed. Nothing was removed; retry.',
+        );
+      }
+    }
+    return keys.map((key) => key.id);
+  }
+
+  /** The person's other active memberships decide whether unbound tokens go. */
+  private async revokesUnbound(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    subject: string,
+  ): Promise<boolean> {
+    if (!tenancyEnabled((key) => this.config?.get<string>(key) ?? process.env[key])) return true;
+    const others = await tx.membership.count({
+      where: { userKey: subject, workspaceId: { not: workspaceId }, status: MembershipStatus.ACTIVE },
+    });
+    return others === 0;
+  }
+
+  /** Membership.userKey is User.keycloakId, or User.id for a local account. */
+  private async userIds(subject: string): Promise<string[]> {
+    const users = await this.prisma.user.findMany({
+      where: { OR: [{ keycloakId: subject }, { id: subject }] },
+      select: { id: true },
+    });
+    return users.map((user) => user.id);
+  }
+
+  private boundKeyWhere(
+    workspaceId: string,
+    userIds: string[],
+    now: Date,
+  ): Prisma.CalendarDeviceKeyWhereInput {
+    return { workspaceId, createdById: { in: userIds }, revokedAt: null, expiresAt: { gt: now } };
+  }
+
+  private boundSessionWhere(
+    workspaceId: string,
+    userIds: string[],
+  ): Prisma.ApprovalSessionWhereInput {
+    return { workspaceId, userId: { in: userIds }, revokedAt: null };
+  }
+
+  private patWhere(userIds: string[]): Prisma.PersonalAccessTokenWhereInput {
+    return { userId: { in: userIds }, revokedAt: null };
+  }
+}

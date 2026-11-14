@@ -26,6 +26,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   Invitation,
@@ -37,6 +38,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
+import { MemberRemovalService } from '../provisioning/member-removal.service';
 import { MyWorkspace } from '../common/workspace/list-my-workspaces';
 import { roleAtLeast, roleRank } from '../common/workspace/role-rank';
 import {
@@ -61,10 +63,15 @@ function sha256Hex(value: string): string {
 
 @Injectable()
 export class WorkspacesService {
+  private readonly removal: MemberRemovalService;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly membership: MembershipService,
-  ) {}
+    @Optional() removal?: MemberRemovalService,
+  ) {
+    this.removal = removal ?? new MemberRemovalService(prisma);
+  }
 
   // ── create / rename org ─────────────────────────────────────────────────
 
@@ -238,25 +245,12 @@ export class WorkspacesService {
       throw new ForbiddenException('Cannot remove a member with a higher role than yours.');
     }
 
-    // Last-owner protection — atomic check + delete under the active-owner lock.
-    return this.prisma.$transaction(async (tx) => {
-      await this.lockActiveOwners(tx, workspaceId);
-      const fresh = await tx.membership.findUnique({
-        where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
-      });
-      if (!fresh) return false;
-      if (
-        fresh.role === WorkspaceRole.OWNER &&
-        fresh.status === MembershipStatus.ACTIVE &&
-        (await this.activeOwnerCount(workspaceId, tx)) <= 1
-      ) {
-        throw new BadRequestException('An organization must keep at least one active owner.');
-      }
-      await tx.membership.delete({
-        where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
-      });
-      return true;
+    // The same removal the control plane calls: membership + the credentials
+    // bound to this workspace, in one transaction, last-owner protected.
+    const result = await this.removal.remove(workspaceId, targetUserKey, {
+      protectLastOwner: true,
     });
+    return result.removed;
   }
 
   // ── invitations (admin surface) ──────────────────────────────────────────

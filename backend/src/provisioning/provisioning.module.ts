@@ -3,8 +3,13 @@ import { AuthModule } from '../auth/auth.module';
 import { WorkspaceModule } from '../common/workspace/workspace.module';
 import { ProvisioningPolicyController } from './provisioning-policy.controller';
 import { ProvisioningPolicyService } from './provisioning-policy.service';
+import { MemberRemovalModule } from './member-removal.module';
 import { WorkspaceProvisioningController } from './workspace-provisioning.controller';
-import { OpsCenterServiceJwtGuard, ProvisioningEnabledGuard } from './workspace-provisioning.auth';
+import {
+  OpsCenterServiceJwtGuard,
+  ProvisioningEnabledGuard,
+  ProvisioningJtiStore,
+} from './workspace-provisioning.auth';
 import { WorkspaceProvisioningService } from './workspace-provisioning.service';
 
 /**
@@ -14,13 +19,14 @@ import { WorkspaceProvisioningService } from './workspace-provisioning.service';
  * PrismaService is global.
  */
 @Module({
-  imports: [AuthModule, WorkspaceModule],
+  imports: [AuthModule, WorkspaceModule, MemberRemovalModule],
   controllers: [ProvisioningPolicyController, WorkspaceProvisioningController],
   providers: [
     ProvisioningPolicyService,
     WorkspaceProvisioningService,
     ProvisioningEnabledGuard,
     OpsCenterServiceJwtGuard,
+    ProvisioningJtiStore,
   ],
   exports: [ProvisioningPolicyService],
 })
