@@ -149,8 +149,8 @@ export class SchedulingService {
     },
   ): Promise<{ scheduled: boolean; item: ScheduledSendView | null }> {
     const ucUid = ucUidOf(user);
-    // Reject an invalid sendAt before any write (REST validates via @IsISO8601;
-    // this covers the MCP + any other caller so a bad time can't crash the write).
+    // Reject an invalid or past sendAt before any write (REST validates via
+    // @IsISO8601; this covers the MCP + any other caller too).
     if (!Number.isFinite(input.sendAt.getTime()) || input.sendAt.getTime() <= Date.now()) {
       return { scheduled: false, item: null };
     }

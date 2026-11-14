@@ -23,6 +23,7 @@ import { externalImapSendEnabled, isHumanMailSession } from '../external-imap/sm
 
 import {
   Body,
+  BadRequestException,
   Controller,
   Get,
   NotFoundException,
@@ -111,6 +112,10 @@ class ApproveBodyDto extends ReviewBodyDto {
   @IsOptional()
   @IsBoolean()
   factual_correction?: boolean;
+
+  @IsOptional()
+  @IsISO8601()
+  send_at?: string;
 }
 
 /** The state filter for the queue list (defaults to pending in the service). */
@@ -549,6 +554,10 @@ export class AgentInboxController {
     if (!gate.allowed) {
       throw new ForbiddenException(gate.reason);
     }
+    const sendAt = body.send_at ? new Date(body.send_at) : undefined;
+    if (sendAt && (!Number.isFinite(sendAt.getTime()) || sendAt.getTime() <= Date.now())) {
+      throw new BadRequestException('send_at must be in the future.');
+    }
     const agentPrincipal = externalImapSendEnabled(workspaceId) && !isHumanMailSession(user);
     const res =
       body.body !== undefined
@@ -562,8 +571,9 @@ export class AgentInboxController {
             role,
             body.factual_correction,
             body.body,
+            ...(sendAt ? [sendAt] : []),
           )
-        : role === undefined && body.factual_correction === undefined && !agentPrincipal
+        : role === undefined && body.factual_correction === undefined && !agentPrincipal && !sendAt
           ? await this.email.approveAgentInboxItem(
               workspaceId,
               ucUidOf(user as WithWorkspaceClaim),
@@ -571,16 +581,29 @@ export class AgentInboxController {
               body.note ?? null,
               body.trustRecipients,
             )
-          : await this.email.approveAgentInboxItem(
-              workspaceId,
-              ucUidOf(user as WithWorkspaceClaim),
-              id,
-              body.note ?? null,
-              body.trustRecipients,
-              agentPrincipal,
-              role,
-              body.factual_correction,
-            );
+          : sendAt
+            ? await this.email.approveAgentInboxItem(
+                workspaceId,
+                ucUidOf(user as WithWorkspaceClaim),
+                id,
+                body.note ?? null,
+                body.trustRecipients,
+                agentPrincipal,
+                role,
+                body.factual_correction,
+                undefined,
+                sendAt,
+              )
+            : await this.email.approveAgentInboxItem(
+                workspaceId,
+                ucUidOf(user as WithWorkspaceClaim),
+                id,
+                body.note ?? null,
+                body.trustRecipients,
+                agentPrincipal,
+                role,
+                body.factual_correction,
+              );
     if (!res) {
       throw new NotFoundException('Agent-inbox item not found in this workspace.');
     }

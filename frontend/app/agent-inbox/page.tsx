@@ -348,6 +348,7 @@ export default function AgentInboxPage() {
                           ? { factualCorrection: options.factualCorrection }
                           : {}),
                         ...(options.body !== undefined ? { body: options.body } : {}),
+                        ...(options.sendAt !== undefined ? { sendAt: options.sendAt } : {}),
                       }
                     : undefined,
                 )

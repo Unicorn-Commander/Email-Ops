@@ -137,6 +137,31 @@ describe('agent-inbox approval evidence', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it('approves a future send without entering the send lane', async () => {
+    const { rows, service, tx, send } = harness();
+    const sendAt = new Date(Date.now() + 15 * 60_000);
+
+    const out = await service.approveAgentInboxItem(
+      WS,
+      UID,
+      rows[0].id,
+      'Schedule for review window',
+      false,
+      false,
+      WorkspaceRole.MEMBER,
+      false,
+      undefined,
+      sendAt,
+    );
+
+    expect(send).not.toHaveBeenCalled();
+    expect(rows[0].state).toBe(AgentInboxState.APPROVED);
+    expect(rows[0].message.sendAt).toEqual(sendAt);
+    expect((rows[0].payload as Record<string, unknown>).sends_at).toBe(sendAt.toISOString());
+    expect(out?.message?.status).toBe(EmailMessageStatus.PENDING_APPROVAL.toLowerCase());
+    expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ['unchanged', DRAFT, false],
     ['edited', DRAFT.replace('Tuesday', 'Wednesday'), true],

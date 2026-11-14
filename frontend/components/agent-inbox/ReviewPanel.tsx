@@ -29,6 +29,7 @@ import { useRouter } from 'next/navigation';
 import { Badge, Button, cn, useConfirm } from '@/components/ui';
 import { HtmlEmailBody } from '@/components/mail/HtmlEmailBody';
 import { AttachmentViewer, type ViewerAttachment } from '@/components/mail/AttachmentViewer';
+import { SchedulePicker } from '@/components/mail/SchedulePicker';
 import {
   AttachmentGlyph,
   MessageAttachments,
@@ -73,6 +74,7 @@ export interface ReviewApprovalOptions {
   trustRecipients?: boolean;
   factualCorrection?: boolean;
   body?: string;
+  sendAt?: Date;
 }
 
 const AUTONOMY_SHORT: Record<AutonomyLevel, string> = {
@@ -615,8 +617,12 @@ export function ReviewPanel({
   const approveVerb = isCleanup ? 'Run cleanup' : 'Approve & send';
   const sendsAt = queueItem?.sends_at ? Date.parse(queueItem.sends_at) : NaN;
   const deferred = Number.isFinite(sendsAt) && sendsAt > Date.now();
-  async function handleApprove() {
+  async function handleApprove(sendAt?: Date) {
     if (!onApprove || !queueItem) return;
+    if (sendAt && (!Number.isFinite(sendAt.getTime()) || sendAt.getTime() <= Date.now())) {
+      setActionError('Pick a time in the future.');
+      return;
+    }
     const targets = isCleanup ? deriveCleanupTargets(queueItem.payload) : null;
     const ok = await confirm({
       title: isCleanup ? 'Approve this cleanup batch?' : 'Send this email?',
@@ -649,6 +655,7 @@ export function ReviewPanel({
         ...(trustAddresses.length > 0 ? { trustRecipients: trustChoice } : {}),
         ...(factualCorrection ? { factualCorrection: true } : {}),
         ...(canEditBody ? { body: editedBody } : {}),
+        ...(sendAt ? { sendAt } : {}),
       },
     );
     if (!res.ok) {
@@ -1012,6 +1019,13 @@ export function ReviewPanel({
                       : 'Sending…'
                     : approveVerb}
                 </Button>
+              )}
+              {!isCleanup && onApprove && (
+                <SchedulePicker
+                  disabled={acting !== null}
+                  triggerLabel="Approve and send at..."
+                  onPick={(at) => void handleApprove(at)}
+                />
               )}
               {onReject && (
                 <Button

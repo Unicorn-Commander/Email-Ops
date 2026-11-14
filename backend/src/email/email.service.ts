@@ -3943,9 +3943,13 @@ export class EmailService {
     reviewerRole?: WorkspaceRole,
     factualCorrection?: boolean,
     approvedBody?: string,
+    sendAt?: Date,
   ): Promise<{ inbox: AgentInboxView; message: MessageComposeView | null } | null> {
     if (agentPrincipal === true && approvedBody !== undefined) {
       throw new ForbiddenException('only a human approver can edit the body');
+    }
+    if (sendAt && (!Number.isFinite(sendAt.getTime()) || sendAt.getTime() <= Date.now())) {
+      throw new BadRequestException('send_at must be in the future.');
     }
     // PHASE 1 — validate + authorize (a short tx). A CLEANUP item executes wholly
     // in-tx as before; an EMAIL item resolves its mailbox + returns the send plan,
@@ -3964,6 +3968,9 @@ export class EmailService {
           include: { message: true },
         });
         if (!item) return { kind: 'null' };
+        if (sendAt && (item.state !== AgentInboxState.PENDING || item.kind !== AgentInboxKind.EMAIL || !item.message)) {
+          throw new BadRequestException('Only a pending email can be approved for a future send.');
+        }
         const scheduledApproval = Boolean(
           item.state === AgentInboxState.APPROVED &&
           item.kind === AgentInboxKind.EMAIL &&
@@ -4061,6 +4068,72 @@ export class EmailService {
             });
             return { kind: 'suppressed', inbox: this.inboxView(updated, item.message) };
           }
+        }
+
+        if (sendAt) {
+          const claimed = await tx.agentInboxItem.updateMany({
+            where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+            data: { state: AgentInboxState.APPROVED },
+          });
+          if (claimed.count === 0) {
+            const current = await tx.agentInboxItem.findFirst({
+              where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+              include: { message: true },
+            });
+            return current
+              ? {
+                  kind: 'result',
+                  value: {
+                    inbox: this.inboxView(current, current.message),
+                    message: current.message ? this.composeView(current.message) : null,
+                  },
+                }
+              : { kind: 'null' };
+          }
+          const message = item.message!;
+          const sentBody = approvedBody ?? message.body ?? '';
+          const feedback = approvalFeedback(
+            item.bodySha256,
+            sentBody,
+            factualCorrection,
+            approvedBody === undefined ? null : message.body,
+          );
+          await tx.emailMessage.update({
+            where: { id: message.id },
+            data: {
+              sendAt,
+              ...(approvedBody !== undefined
+                ? { body: approvedBody, preview: this.snippet(approvedBody) }
+                : {}),
+            },
+          });
+          const payload =
+            item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
+              ? { ...(item.payload as Record<string, unknown>) }
+              : {};
+          payload.sends_at = sendAt.toISOString();
+          const updated = await tx.agentInboxItem.update({
+            where: { id: itemId },
+            data: {
+              reviewedByUcUid: ucUid,
+              reviewedAt: new Date(),
+              reviewNote: note ?? null,
+              ...feedback,
+              payload: payload as Prisma.InputJsonValue,
+            },
+            include: { message: true },
+          });
+          await this.recordAction(tx, workspaceId, {
+            kind: AgentActionKind.APPROVED,
+            agentKey: item.draftedBy,
+            messageId: message.id,
+            actorUcUid: ucUid,
+            detail: approvalAuditDetail(message.subject, item.bodySha256, feedback, note, sendAt),
+          });
+          return {
+            kind: 'result',
+            value: { inbox: this.inboxView(updated, updated.message), message: this.composeView(updated.message!) },
+          };
         }
 
         if (item.message?.sendAt && item.message.sendAt.getTime() > Date.now()) {

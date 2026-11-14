@@ -47,7 +47,7 @@ describe('SchedulingService', () => {
       workspaceId: WS,
       mailboxId: 'mb-1',
       payload: { toAddress: 'you@acme.test', subject: 'Later', body: 'Body' },
-      sendAt: new Date('2026-07-18T10:00:00.000Z'),
+      sendAt: new Date('2030-07-18T10:00:00.000Z'),
       state: ScheduledSendState.PENDING,
       createdBy: UC,
       createdAt: new Date('2026-07-17T10:00:00.000Z'),
@@ -228,7 +228,7 @@ describe('SchedulingService', () => {
     const out = await service.scheduleSend(user, {
       workspaceId: WS,
       mailboxId: 'mb-1',
-      sendAt: new Date('2026-07-18T10:00:00.000Z'),
+      sendAt: new Date('2030-07-18T10:00:00.000Z'),
       payload: { toAddress: 'you@acme.test', subject: 'Later', body: 'Body' },
     });
 
@@ -294,6 +294,18 @@ describe('SchedulingService', () => {
       workspaceId: WS,
       mailboxId: 'mb-1',
       sendAt: new Date('whenever'),
+      payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+    });
+    expect(out).toEqual({ scheduled: false, item: null });
+    expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses a past scheduled-send sendAt without writing', async () => {
+    const { service, tx } = make();
+    const out = await service.scheduleSend(user, {
+      workspaceId: WS,
+      mailboxId: 'mb-1',
+      sendAt: new Date('2020-01-01T09:00:00.000Z'),
       payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
     });
     expect(out).toEqual({ scheduled: false, item: null });

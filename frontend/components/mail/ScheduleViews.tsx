@@ -349,33 +349,48 @@ export function ScheduledDialog({ open, onClose, workspaceId, mailbox, onChanged
           hint="Use “Send later” in the composer to queue a message for a better time — it’ll wait here until it sends."
         />
       ) : (
-        <ul className="divide-y divide-subtle">
-          {items.map((row) => (
-            <li key={row.id} className="flex items-center gap-3 py-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-surface-overlay text-tertiary">
-                <SendClockIcon className="h-4 w-4" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-[13px] font-medium text-primary">
-                  {row.payload.subject?.trim() || '(no subject)'}
-                </p>
-                <p className="truncate text-[11px] text-tertiary">
-                  To {row.payload.toAddress || 'unknown'} · sends {formatScheduleAbsolute(row.send_at) ?? 'soon'}
-                </p>
-              </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={busyId === row.id}
-                onClick={() => void cancel(row)}
-              >
-                {busyId === row.id ? 'Cancelling…' : 'Cancel'}
-              </Button>
-            </li>
-          ))}
-        </ul>
+        <ScheduledSendList items={items} busyId={busyId} onCancel={(row) => void cancel(row)} />
       )}
       {load === 'ready' && error && <p className="px-1 pt-2 text-xs text-danger">{error}</p>}
     </ManageShell>
+  );
+}
+
+/** Presentational rows shared by the dialog and component tests. */
+export function ScheduledSendList({
+  items,
+  busyId,
+  onCancel,
+}: {
+  items: ScheduledSendView[];
+  busyId?: string | null;
+  onCancel: (row: ScheduledSendView) => void;
+}) {
+  return (
+    <ul className="divide-y divide-subtle">
+      {items.map((row) => (
+        <li key={row.id} className="flex items-center gap-3 py-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-surface-overlay text-tertiary">
+            <SendClockIcon className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[13px] font-medium text-primary">
+              {row.payload.subject?.trim() || '(no subject)'}
+            </p>
+            <p className="truncate text-[11px] text-tertiary">
+              To {row.payload.toAddress || 'unknown'} · sends {formatScheduleAbsolute(row.send_at) ?? 'soon'}
+            </p>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={busyId === row.id}
+            onClick={() => onCancel(row)}
+          >
+            {busyId === row.id ? 'Cancelling…' : 'Cancel'}
+          </Button>
+        </li>
+      ))}
+    </ul>
   );
 }
