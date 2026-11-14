@@ -1054,7 +1054,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     },
     {
       "name": "clean_delete",
-      "description": "Stage a permanent-delete cleanup batch into the agent inbox. Human approval later enforces the verified-backup gate.",
+      "description": "Stage a cleanup batch into the agent inbox. For Gmail, approval archives a verified backup and moves messages to Trash, which Gmail empties after 30 days; Microsoft 365 keeps permanent deletion behind the verified-backup gate.",
       "input_schema": {
         "type": "object",
         "properties": {

@@ -816,7 +816,7 @@ export class McpService {
       {
         title: 'Delete cleanup batch',
         description:
-          'Stage a permanent-delete cleanup batch into the agent inbox. Human approval later enforces the verified-backup gate.',
+          'Stage a cleanup batch into the agent inbox. For Gmail, approval archives a verified backup and moves messages to Trash, which Gmail empties after 30 days; Microsoft 365 keeps permanent deletion behind the verified-backup gate.',
         inputSchema: {
           workspace_id: z.string().optional(),
           provider: z.enum(['gmail', 'microsoft']),

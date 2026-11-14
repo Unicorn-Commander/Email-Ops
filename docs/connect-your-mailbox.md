@@ -30,7 +30,7 @@ The provider implementations describe the following access requirements:
 
 | Provider | Access reflected in this repository | Purpose |
 | --- | --- | --- |
-| Gmail | `https://mail.google.com/`, `gmail.readonly`, `gmail.send` (the latter two use the Google API scope prefix) | Read conversations and labels, send mail, and perform mailbox actions. The full-mail scope is explicitly required by the engine's permanent batch-delete operation; `gmail.modify` alone is insufficient for that operation. |
+| Gmail | `https://www.googleapis.com/auth/gmail.modify`, `https://www.googleapis.com/auth/gmail.send` | Read conversations and bodies, send mail, and perform mailbox actions. Cleanup archives a verified copy and moves Gmail messages to Trash; Gmail automatically empties Trash after 30 days. |
 | Microsoft 365 | `Mail.ReadWrite`, `Mail.Send`, `User.Read` | Read and organize messages, create drafts, send mail, and identify the linked account. |
 <!-- cleaner-engine/providers/gmail_provider.py:70; cleaner-engine/providers/microsoft_provider.py:41; cleaner-engine/providers/microsoft_provider.py:172 -->
 

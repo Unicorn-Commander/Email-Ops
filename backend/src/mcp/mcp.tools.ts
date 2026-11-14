@@ -1562,7 +1562,7 @@ export class ConnectedAccountsTools {
       user,
       args.provider,
       'delete',
-      'DELETE',
+      args.provider === 'gmail' ? 'TRASH' : 'DELETE',
       args.criteria ?? {},
     );
   }

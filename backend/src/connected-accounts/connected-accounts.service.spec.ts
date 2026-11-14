@@ -260,7 +260,7 @@ describe('ConnectedAccountsService', () => {
     expect(engine.batchTrash).toHaveBeenCalledWith('gmail', { token: 'broker-token' }, []);
   });
 
-  it('permanent delete requires a verified Garage archive before purge', async () => {
+  it('Gmail clean_delete archives first, then moves messages to Trash', async () => {
     (engine.listMessages as jest.Mock).mockResolvedValue({
       messages: [
         { id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100, is_starred: false },
@@ -283,34 +283,79 @@ describe('ConnectedAccountsService', () => {
       sha256: 'sha',
       message: 'ok',
     });
-    (engine.batchDelete as jest.Mock).mockResolvedValue({ count: 1 });
+    (engine.batchTrash as jest.Mock).mockResolvedValue({ count: 1 });
 
     const plan = await service().planCleanup(user, 'gmail', { query: 'category:promotions' });
-    const result = await service().executeCleanup(user, 'gmail', plan, 'delete', {
-      confirm: true,
-      confirmToken: 'ARCHIVE',
-    });
+    const result = await service().executeCleanup(user, 'gmail', plan, 'delete', { confirm: true });
     expect(engine.archiveCreate).toHaveBeenCalled();
     expect(engine.archiveVerify).toHaveBeenCalledWith(
       'archives',
       'workspaces/ws-1/archives/gmail/batch.eml.zip',
     );
-    expect(engine.batchDelete).toHaveBeenCalledWith('gmail', { token: 'broker-token' }, ['m-1']);
+    expect(engine.batchTrash).toHaveBeenCalledWith('gmail', { token: 'broker-token' }, ['m-1']);
+    expect(engine.batchDelete).not.toHaveBeenCalled();
+    expect(result.action).toBe('trash');
     expect(result.backup_ref?.verified).toBe(true);
   });
 
-  it('permanent delete with confirm but without ARCHIVE token is rejected', async () => {
+  it('Microsoft clean_delete remains permanent and requires ARCHIVE confirmation', async () => {
     (engine.listMessages as jest.Mock).mockResolvedValue({
       messages: [
         { id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100, is_starred: false },
       ],
       next_token: null,
     });
-    const plan = await service().planCleanup(user, 'gmail', { query: 'category:promotions' });
+    const plan = await service().planCleanup(user, 'microsoft', { query: 'category:promotions' });
     await expect(
-      service().executeCleanup(user, 'gmail', plan, 'delete', { confirm: true }),
+      service().executeCleanup(user, 'microsoft', plan, 'delete', { confirm: true }),
     ).rejects.toThrow(/ARCHIVE/);
     expect(engine.batchDelete).not.toHaveBeenCalled();
+  });
+
+  it('approval execution archives Gmail messages before moving them to Trash', async () => {
+    (tx.cleanupBatch.findFirst as jest.Mock).mockResolvedValue({
+      id: 'batch-1',
+      provider: 'gmail',
+      mode: 'delete',
+      action: CleanupActionKind.TRASH,
+      plan: {
+        provider: 'gmail',
+        criteria: { query: 'category:promotions' },
+        counts: { reviewed: 1, safe: 1, protected: 0 },
+        freesBytes: 100,
+        protected: [],
+        safe: [{ id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100 }],
+        backup_query: 'category:promotions',
+      },
+      state: CleanupBatchState.PENDING,
+      agentInboxItemId: 'item-1',
+      archiveRetained: false,
+    });
+    (engine.archiveCreate as jest.Mock).mockResolvedValue({
+      bucket: 'archives',
+      key: 'workspaces/ws-1/archives/gmail/batch.eml.zip',
+      format: 'eml_zip',
+      total_messages: 1,
+      bytes: 1234,
+      sha256: 'sha',
+      created_at: '2026-06-05T00:00:00.000Z',
+    });
+    (engine.archiveVerify as jest.Mock).mockResolvedValue({ success: true });
+    (engine.batchTrash as jest.Mock).mockResolvedValue({ count: 1 });
+
+    const result = await service().approveCleanupBatch('ws-1', user, 'batch-1');
+
+    expect((engine.archiveCreate as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
+      (engine.batchTrash as jest.Mock).mock.invocationCallOrder[0],
+    );
+    expect(engine.batchTrash).toHaveBeenCalledWith(
+      'gmail',
+      { token: 'broker-token' },
+      ['m-1'],
+    );
+    expect(engine.batchDelete).not.toHaveBeenCalled();
+    expect(result?.action).toBe('trash');
+    expect(result?.status).toBe('completed');
   });
 
   it('reports partial engine counts correctly (completed vs failed)', async () => {

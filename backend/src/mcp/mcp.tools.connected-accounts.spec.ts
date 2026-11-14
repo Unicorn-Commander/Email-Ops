@@ -137,4 +137,18 @@ describe('ConnectedAccountsTools', () => {
       {},
     );
   });
+
+  it('stages Gmail clean_delete as a trash action while retaining delete mode for archive safety', async () => {
+    const entitled = { ...user, __entitlements: ['email-ops'] } as User;
+    await expect(
+      tools().cleanDelete(entitled, { provider: 'gmail', criteria: {} }),
+    ).resolves.toEqual(expect.objectContaining({ status: 'pending', staged: true }));
+    expect(connectedAccounts.stageCleanupRequest).toHaveBeenCalledWith(
+      entitled,
+      'gmail',
+      'delete',
+      'TRASH',
+      {},
+    );
+  });
 });
