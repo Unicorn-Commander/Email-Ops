@@ -13,6 +13,19 @@ export interface SchedulePreset {
   at: Date;
 }
 
+/** Return a stable client-side validation message for a user-picked send time. */
+export function scheduleTimeError(at: Date, now: Date = new Date()): string | null {
+  if (!Number.isFinite(at.getTime()) || at.getTime() <= now.getTime()) {
+    return 'Pick a time in the future.';
+  }
+  return null;
+}
+
+/** The browser's local timezone is the wall-clock context for datetime-local. */
+export function userTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time';
+}
+
 export function schedulePresets(now: Date = new Date()): SchedulePreset[] {
   const atHour = (base: Date, h: number) => {
     const d = new Date(base);

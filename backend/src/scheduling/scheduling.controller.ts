@@ -38,6 +38,12 @@ function parseDate(raw: string, field: string): Date {
   return date;
 }
 
+function parseFutureDate(raw: string, field: string): Date {
+  const date = parseDate(raw, field);
+  if (date.getTime() <= Date.now()) throw new BadRequestException(`${field} must be in the future.`);
+  return date;
+}
+
 function schedulePayload(body: ScheduleSendDto): ScheduledSendPayload {
   const toAddress = body.to_address.trim();
   if (!toAddress) throw new BadRequestException('to_address is required.');
@@ -119,7 +125,7 @@ export class SchedulingController {
       workspaceId,
       mailboxId,
       payload: schedulePayload(body),
-      sendAt: parseDate(body.send_at, 'send_at'),
+      sendAt: parseFutureDate(body.send_at, 'send_at'),
     });
   }
 
