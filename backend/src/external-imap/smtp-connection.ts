@@ -93,7 +93,7 @@ class Replies {
     }
     const lines = await reply;
     if (!(Array.isArray(code) ? code : [code]).includes(Number(lines[0].slice(0, 3))))
-      throw failure(kind);
+      throw Object.assign(failure(kind), { smtpRejected: true });
     return lines.map((line) => line.slice(4));
   }
   detach() {
@@ -128,6 +128,7 @@ export class SmtpConnection {
     socket.on('error', () => {});
     let replies = new Replies(socket);
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let dataSubmitted = false;
     try {
       await Promise.race([
         (async () => {
@@ -175,6 +176,7 @@ export class SmtpConnection {
           for (const address of message.recipients)
             await replies.expect([250, 251], `RCPT TO:<${address}>`);
           await replies.expect(354, 'DATA');
+          dataSubmitted = true;
           await replies.expect(
             250,
             message.raw.toString('utf8').replace(/^\./gm, '..').replace(/\r\n$/, '') + '\r\n.',
@@ -187,6 +189,11 @@ export class SmtpConnection {
           }, 20000);
         }),
       ]);
+    } catch (error) {
+      if (dataSubmitted && error instanceof Error &&
+          !(error as Error & { smtpRejected?: boolean }).smtpRejected)
+        (error as Error & { unknownOutcome?: boolean }).unknownOutcome = true;
+      throw error;
     } finally {
       clearTimeout(timer);
       socket.destroy();

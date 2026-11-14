@@ -120,6 +120,7 @@ enum EmailMessageStatus {
   REJECTED
   FAILED
   BOUNCED
+  UNKNOWN_OUTCOME
 }
 
 // ── Message direction within a mailbox (Email-Ops OWNS this) ──
@@ -236,6 +237,7 @@ enum AgentAutonomyLevel {
 //   APPROVED / REJECTED — a human decided a staged draft.
 //   PAUSED / RESUMED    — the workspace kill switch was toggled.
 enum AgentActionKind {
+  SEND_RECOVERED
   AUTONOMOUS_SEND
   STAGED_FOR_APPROVAL
   APPROVED
@@ -883,6 +885,9 @@ model EmailMessage {
   // The resolve is a MINIMAL privileged (RLS-bypass) id→workspace lookup; the
   // actual status mutation then runs inside withWorkspace(resolvedWorkspaceId).
   providerMessageId String?
+  outboundMessageId String?
+  sendAttempts Int @default(0)
+  sendFailureReason String?
   // Attribution + provenance.
   actorUcUid        String?
   sentAt            DateTime?

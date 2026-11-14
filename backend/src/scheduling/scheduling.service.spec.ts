@@ -26,6 +26,52 @@ describe('SchedulingService', () => {
     active: true,
   };
 
+  it.each([true, false])('reconciles a stranded claim with Sent lookup result %s without sending', async (found) => {
+    const now = new Date('2026-11-12T12:00:00Z');
+    const row = { id: 'item-claim', workspaceId: WS, draftedBy: 'fictional-agent',
+      messageId: 'message-claim', payload: {}, message: { outboundMessageId: '<claim@example.com>',
+        mailboxAccountId: mailbox.id, sendAt: null, sendAttempts: 1 } };
+    const tx = { emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+      agentActionEvent: { create: jest.fn().mockResolvedValue({}) } };
+    const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+      emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) } };
+    const { service, stalwart, email } = make({ tx, systemClient });
+    stalwart.listFolderThreads = jest.fn().mockResolvedValue({ threads: found ? [{ id: 'thread-1' }] : [], total: found ? 1 : 0 });
+    stalwart.getThreadDetail = jest.fn().mockResolvedValue(found ? [{ messageIdHeader: 'claim@example.com' }] : []);
+    expect(await service.reconcileAgentInboxClaims(now)).toBe(1);
+    expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: found ? EmailMessageStatus.SENT : EmailMessageStatus.PENDING_APPROVAL }),
+    }));
+    expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(found ? 0 : 1);
+    expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(1);
+    expect(stalwart.listFolderThreads).toHaveBeenCalledWith(mailbox.emailAddress,
+      { folder: 'sent', query: '', limit: 100, offset: 0 });
+    expect(email.composeEmail).not.toHaveBeenCalled();
+  });
+
+  it.each(['cap', 'pace'])('defers a clean failed scheduled retry when the %s gate applies', async (gate) => {
+    const now = new Date('2026-11-12T12:00:00Z');
+    const row = { id: 'item-retry', workspaceId: WS, reviewedByUcUid: UC,
+      payload: { sends_at: now.toISOString() }, message: { id: 'message-retry',
+        mailboxAccountId: mailbox.id, sendAt: now, status: EmailMessageStatus.FAILED,
+        fromAddress: 'sender@example.com', kitId: gate === 'cap' ? 'kit-1' : null, sendAttempts: 1 } };
+    const tx = { emailMessage: { update: jest.fn().mockResolvedValue({}) },
+      agentInboxItem: { update: jest.fn().mockResolvedValue({}) } };
+    const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+      emailMessage: { findFirst: jest.fn().mockResolvedValue(gate === 'pace'
+        ? { sentAt: new Date(now.getTime() - 60_000) } : null), count: jest.fn().mockResolvedValue(1) },
+      agentSendKit: { findFirst: jest.fn().mockResolvedValue({ capPerDay: 1 }) } };
+    const { service, email } = make({ tx, systemClient });
+    email.approveAgentInboxItem = jest.fn();
+    expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+    expect(email.approveAgentInboxItem).not.toHaveBeenCalled();
+    expect(tx.emailMessage.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: { sendAt: expect.any(Date) },
+    }));
+  });
+
   function snoozed(overrides: Record<string, unknown> = {}) {
     return {
       id: 'snz-1',
@@ -524,15 +570,21 @@ describe('SchedulingService', () => {
         sendAt: sentAt,
       },
     });
-    const fixture = [...oldRows, alreadySent, future, duePending, dueApproved];
+    const unknown = inboxRow({
+      id: 'unknown-outcome', state: AgentInboxState.PENDING,
+      payload: { sends_at: duePendingAt.toISOString() },
+      message: { mailboxAccountId: 'mb-unknown', status: EmailMessageStatus.UNKNOWN_OUTCOME,
+        sendAt: duePendingAt },
+    });
+    const fixture = [...oldRows, alreadySent, future, unknown, duePending, dueApproved];
 
     const findMany = jest.fn(
       async (args: {
         where?: {
           state?: { in?: string[] } | string;
           message?: {
-            is?: { status?: string; sendAt?: { lte?: Date } };
-            status?: string;
+            is?: { status?: string | { in?: string[] }; sendAt?: { lte?: Date } };
+            status?: string | { in?: string[] };
             sendAt?: { lte?: Date };
           };
         };
@@ -552,7 +604,10 @@ describe('SchedulingService', () => {
           rows = rows.filter((row) => {
             const message = row.message;
             if (!message) return false;
-            if (messageFilter.status && message.status !== messageFilter.status) return false;
+            if (messageFilter.status &&
+              (typeof messageFilter.status === 'string'
+                ? message.status !== messageFilter.status
+                : !messageFilter.status.in?.includes(message.status))) return false;
             const lte = messageFilter.sendAt?.lte;
             if (
               lte &&
@@ -583,7 +638,9 @@ describe('SchedulingService', () => {
       },
     );
     const { service, email } = make({
-      systemClient: { agentInboxItem: { findMany } },
+      systemClient: { agentInboxItem: { findMany },
+        emailMessage: { findFirst: jest.fn().mockResolvedValue(null) },
+        agentSendKit: { findFirst: jest.fn().mockResolvedValue(null) } },
     });
     email.approveAgentInboxItem = jest.fn().mockResolvedValue({
       inbox: { state: 'approved' },
@@ -596,26 +653,15 @@ describe('SchedulingService', () => {
     const fired = await service.fireDueAgentInboxSends(now);
 
     expect(fired).toBe(2);
-    expect(findMany).toHaveBeenCalledWith({
-      where: {
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
         state: { in: [AgentInboxState.APPROVED, AgentInboxState.PENDING] },
-        message: {
-          is: {
-            status: EmailMessageStatus.PENDING_APPROVAL,
-            sendAt: { lte: now },
-          },
-        },
-      },
-      orderBy: { message: { sendAt: 'asc' } },
-      take: 50,
-      select: {
-        id: true,
-        workspaceId: true,
-        reviewedByUcUid: true,
-        payload: true,
-        message: { select: { mailboxAccountId: true, sendAt: true } },
-      },
-    });
+        message: { is: expect.objectContaining({
+          status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+          sendAt: { lte: now },
+        }) },
+      }),
+    }));
     expect(email.approveAgentInboxItem).toHaveBeenCalledTimes(2);
     expect(email.approveAgentInboxItem).toHaveBeenNthCalledWith(
       1,

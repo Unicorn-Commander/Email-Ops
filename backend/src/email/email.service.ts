@@ -259,6 +259,7 @@ interface EngineSendResult {
   threadId: string | null;
   lane: string | null;
   reason: string | null;
+  unknownOutcome?: boolean;
 }
 
 /**
@@ -336,7 +337,9 @@ type ApprovePrep =
       kitId: string | null;
       req: SendReq;
       scheduledApproval?: boolean;
+      scheduledSend: boolean;
       feedback: ApprovalFeedback;
+      payload: Record<string, unknown>;
       bodySha256: string | null;
     };
 
@@ -2298,6 +2301,7 @@ export class EmailService {
               externalRef: input.externalRef,
               mode: EmailMode.DRAFT,
               status: EmailMessageStatus.PENDING_APPROVAL,
+              outboundMessageId: `<${randomUUID()}@${(fromAddress ?? input.toAddress).split('@')[1] ?? 'example.com'}>`,
               direction: EmailDirection.DRAFT,
               fromAddress,
               toAddress: input.toAddress,
@@ -2438,6 +2442,7 @@ export class EmailService {
 
         // mode=send — record the SoR row QUEUED now; the external hand-off is
         // phase 2 (outside this tx). The row is durable the instant we commit.
+        const outboundMessageId = `<${randomUUID()}@${(fromAddress ?? input.toAddress).split('@')[1] ?? 'example.com'}>`;
         const msg = await tx.emailMessage.create({
           data: {
             workspaceId,
@@ -2449,6 +2454,8 @@ export class EmailService {
             externalRef: input.externalRef,
             mode: EmailMode.SEND,
             status: EmailMessageStatus.QUEUED,
+            outboundMessageId,
+            sendAttempts: 1,
             direction: EmailDirection.SENT,
             fromAddress,
             toAddress: input.toAddress,
@@ -2516,16 +2523,11 @@ export class EmailService {
               references: input.references?.length ? input.references : undefined,
               // Wave 7 loop protection: runtime auto-replies are stamped so a
               // receiving agent runtime never answers them back.
-              ...(input.agentAutoreply || kitHeaders.length
-                ? {
-                    headers: [
-                      ...(input.agentAutoreply
-                        ? [{ name: AGENT_AUTOREPLY_HEADER, value: '1' }]
-                        : []),
-                      ...kitHeaders,
-                    ],
-                  }
-                : {}),
+              headers: [
+                ...(input.agentAutoreply ? [{ name: AGENT_AUTOREPLY_HEADER, value: '1' }] : []),
+                ...kitHeaders,
+                { name: 'Message-ID', value: outboundMessageId },
+              ],
             },
           },
         };
@@ -2569,7 +2571,13 @@ export class EmailService {
     // so a slow or dead provider can't roll back the committed QUEUED row.
     if (prep.send.mailbox?.provider === 'external_imap' && humanSend)
       prep.send.req.sendAuthorization = 'human';
-    const result = await this.callEngine(prep.send.mailbox, prep.send.req);
+    let result: EngineSendResult;
+    try {
+      result = await this.callEngine(prep.send.mailbox, prep.send.req);
+    } catch {
+      result = { accepted: false, providerMessageId: null, threadId: null, lane: null,
+        reason: 'UNKNOWN_OUTCOME', unknownOutcome: true };
+    }
 
     if (result.accepted && input.draftId && prep.send.mailbox) {
       try {
@@ -3944,6 +3952,7 @@ export class EmailService {
     factualCorrection?: boolean,
     approvedBody?: string,
     sendAt?: Date,
+    confirmUnknownOutcome = false,
   ): Promise<{ inbox: AgentInboxView; message: MessageComposeView | null } | null> {
     if (agentPrincipal === true && approvedBody !== undefined) {
       throw new ForbiddenException('only a human approver can edit the body');
@@ -3971,15 +3980,20 @@ export class EmailService {
         if (sendAt && (item.state !== AgentInboxState.PENDING || item.kind !== AgentInboxKind.EMAIL || !item.message)) {
           throw new BadRequestException('Only a pending email can be approved for a future send.');
         }
+        if (item.message?.status === EmailMessageStatus.UNKNOWN_OUTCOME && !confirmUnknownOutcome) {
+          throw new BadRequestException('This message may have been sent. Check Sent before retrying, then explicitly confirm the retry.');
+        }
         const scheduledApproval = Boolean(
           item.state === AgentInboxState.APPROVED &&
           item.kind === AgentInboxKind.EMAIL &&
-          item.message?.status === EmailMessageStatus.PENDING_APPROVAL &&
+          (item.message?.status === EmailMessageStatus.PENDING_APPROVAL ||
+            (item.message?.status === EmailMessageStatus.FAILED && item.message.sendAttempts < 3)) &&
           item.message?.sendAt &&
           item.message.sendAt.getTime() <= Date.now() &&
           this.readSendAt(item.payload) !== null,
         );
-        if (item.state !== AgentInboxState.PENDING && !scheduledApproval) {
+        if (item.state !== AgentInboxState.PENDING && !scheduledApproval &&
+            !(confirmUnknownOutcome && item.message?.status === EmailMessageStatus.UNKNOWN_OUTCOME)) {
           return {
             kind: 'result',
             value: {
@@ -4333,14 +4347,15 @@ export class EmailService {
         // Claim before leaving the transaction: only the winner may call the
         // external send lane. Scheduled rows are already APPROVED, so their
         // message status is the conditional claim instead of the inbox state.
-        const claimed = scheduledApproval
+        const unknownRetry = confirmUnknownOutcome && item.message.status === EmailMessageStatus.UNKNOWN_OUTCOME;
+        const claimed = scheduledApproval || unknownRetry
           ? await tx.emailMessage.updateMany({
               where: {
                 id: item.message.id,
                 workspaceId,
-                status: EmailMessageStatus.PENDING_APPROVAL,
+                status: unknownRetry ? EmailMessageStatus.UNKNOWN_OUTCOME : item.message.status,
               },
-              data: { status: EmailMessageStatus.QUEUED },
+              data: { status: EmailMessageStatus.QUEUED, sendAttempts: { increment: 1 } },
             })
           : await tx.agentInboxItem.updateMany({
               where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
@@ -4361,11 +4376,19 @@ export class EmailService {
               }
             : { kind: 'null' };
         }
-        if (!scheduledApproval) {
+        if (unknownRetry) {
+          await tx.agentInboxItem.update({ where: { id: itemId }, data: { state: AgentInboxState.APPROVED } });
+        }
+        if (!scheduledApproval && !unknownRetry) {
           await tx.emailMessage.update({
             where: { id: item.message.id },
-            data: { status: EmailMessageStatus.QUEUED },
+            data: { status: EmailMessageStatus.QUEUED, sendAttempts: { increment: 1 } },
           });
+        }
+        const outboundMessageId = item.message.outboundMessageId ??
+          `<${randomUUID()}@${sendFromAddress.split('@')[1] ?? 'example.com'}>`;
+        if (!item.message.outboundMessageId) {
+          await tx.emailMessage.update({ where: { id: item.message.id }, data: { outboundMessageId } });
         }
 
         return {
@@ -4377,6 +4400,9 @@ export class EmailService {
           kitId: item.message.kitId ?? null,
           mailbox: mailbox ?? null,
           scheduledApproval,
+          scheduledSend: Boolean(item.message.sendAt && this.readSendAt(item.payload)),
+          payload: item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
+            ? item.payload as Record<string, unknown> : {},
           bodySha256: item.bodySha256 ?? null,
           feedback: approvalFeedback(
             item.bodySha256,
@@ -4402,9 +4428,7 @@ export class EmailService {
             transactional: mailbox?.postmarkLane ?? true,
             // Wave 7 loop protection and RFC 8058 kit headers are both added
             // here, after the exact staged body has been reconstructed.
-            ...(runtimeHeaders.length || kitHeaders.length
-              ? { headers: [...runtimeHeaders, ...kitHeaders] }
-              : {}),
+            headers: [...runtimeHeaders, ...kitHeaders, { name: 'Message-ID', value: outboundMessageId }],
           },
         };
       },
@@ -4527,6 +4551,7 @@ export class EmailService {
         threadId: null,
         lane: null,
         reason: error instanceof Error ? error.message : 'approval_failed',
+        unknownOutcome: true,
       };
     }
 
@@ -4551,20 +4576,35 @@ export class EmailService {
     if (!result.accepted) {
       await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
         await this.stampSendResult(tx, prep.messageId, result);
-        await tx.agentInboxItem.update({
-          where: { id: prep.itemId },
-          data: { state: AgentInboxState.PENDING },
-        });
+        if (result.unknownOutcome) {
+          await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
+        } else if (prep.scheduledSend) {
+          const attempts = await tx.emailMessage.findUnique({ where: { id: prep.messageId }, select: { sendAttempts: true } });
+          const delays = [5, 15];
+          if (attempts && attempts.sendAttempts < 3) {
+            const sendAt = new Date(Date.now() + delays[attempts.sendAttempts - 1] * 60_000);
+            await tx.emailMessage.update({ where: { id: prep.messageId }, data: { sendAt } });
+            await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: {
+              state: AgentInboxState.APPROVED,
+              payload: { ...prep.payload, sends_at: sendAt.toISOString() } as Prisma.InputJsonValue,
+            } });
+          } else {
+            // Expose the final FAILED reason in the normal review queue.
+            await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
+          }
+        } else {
+          await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
+        }
         if (prep.kitId && this.suppressions) {
           await this.suppressions.discardKitToken(tx, workspaceId, prep.messageId);
         }
       });
       this.logger.warn(
-        `agent-inbox item ${prep.itemId} NOT approved — send REJECTED for message ${prep.messageId}` +
-          `${result.reason ? ` (${result.reason})` : ''}; item stays PENDING for retry`,
+        `agent-inbox item ${prep.itemId} send not accepted for message ${prep.messageId}` +
+          `${result.reason ? ` (${result.reason})` : ''}; outcome=${result.unknownOutcome ? 'unknown' : 'failed'}`,
       );
       throw new BadRequestException(
-        result.reason ??
+        result.unknownOutcome ? 'This message may have been sent. Check Sent before retrying.' : result.reason ??
           'The message could not be sent — nothing was approved. Try again or reject.',
       );
     }
@@ -6360,13 +6400,15 @@ export class EmailService {
         bcc: req.bcc,
         inReplyToThreadId: req.inReplyToThreadId,
         attachments,
-      });
+        outboundMessageId: req.headers?.find((h) => h.name === 'Message-ID')?.value,
+      } as Parameters<MailProviderPort['send']>[1]);
       return {
         accepted: r.accepted,
         providerMessageId: r.providerMessageId,
         threadId: r.threadId,
         lane: r.accepted ? mailbox.provider : null,
         reason: r.reason,
+        unknownOutcome: r.reason === 'UNKNOWN_OUTCOME',
       };
     }
     const engine = this.stalwart as unknown as {
@@ -6446,6 +6488,11 @@ export class EmailService {
       threadId: r.threadId,
       lane: r.lane,
       reason: r.reason ?? null,
+      unknownOutcome: !r.accepted && (
+        r.reason?.includes('no response') === true ||
+        (r.lane === 'james' && r.reason === 'james submission returned no id') ||
+        (r.lane === 'postmark' && !/^HTTP \d+$/.test(r.reason ?? '') && !r.reason?.includes('not configured'))
+      ),
     };
   }
 
@@ -6460,10 +6507,11 @@ export class EmailService {
     messageId: string,
     result: EngineSendResult,
   ) {
-    const status = result.accepted ? EmailMessageStatus.SENT : EmailMessageStatus.FAILED;
+    const status = result.accepted ? EmailMessageStatus.SENT : result.unknownOutcome
+      ? EmailMessageStatus.UNKNOWN_OUTCOME : EmailMessageStatus.FAILED;
     if (!result.accepted) {
       this.logger.warn(
-        `message ${messageId} send NOT accepted by mail engine (lane=${result.lane ?? 'none'}): ${result.reason ?? 'unknown'} — recorded FAILED (degrade-clean)`,
+        `message ${messageId} send NOT accepted by mail engine (lane=${result.lane ?? 'none'}): ${result.reason ?? 'unknown'}; recorded ${status}`,
       );
     }
     return tx.emailMessage.update({
@@ -6473,6 +6521,7 @@ export class EmailService {
         providerMessageId: result.providerMessageId,
         threadId: result.threadId ?? undefined,
         sentAt: result.accepted ? new Date() : null,
+        sendFailureReason: result.accepted ? null : result.reason ?? (result.unknownOutcome ? 'UNKNOWN_OUTCOME' : 'Send was not accepted'),
       },
     });
   }
@@ -6712,6 +6761,8 @@ export class EmailService {
       inReplyToThreadId?: string | null;
       kitId?: string | null;
       standingApprovalId?: string | null;
+      status?: EmailMessageStatus;
+      sendFailureReason?: string | null;
     } | null,
     kit?: Pick<AgentSendKit, 'state' | 'expiresAt' | 'expiredFromState'> | null,
   ): AgentInboxView {
@@ -6731,6 +6782,8 @@ export class EmailService {
     return {
       id: it.id,
       message_id: it.messageId,
+      message_status: msg?.status?.toLowerCase() ?? null,
+      send_failure_reason: msg?.sendFailureReason ?? null,
       kind: it.kind ?? 'EMAIL',
       approval_tier: (it.approvalTier ?? AgentInboxApprovalTier.MAILBOX_OWNER).toLowerCase() as
         | 'owner_admin'

@@ -304,6 +304,7 @@ export class ExternalImapProvider extends MailProviderPort {
     if (req.sendAuthorization !== 'human' && req.sendAuthorization !== 'approval')
       return { ...refused, reason: 'A human send or approval is required.' };
     let accepted: MailProviderSendResult | undefined;
+    let unknownOutcome = false;
     try {
       const credentials = await this.accounts.credentials(mailbox);
       if (!credentials.smtp) return refused;
@@ -331,7 +332,12 @@ export class ExternalImapProvider extends MailProviderPort {
           return { sent, message: smtpMessage(mailbox.emailAddress, req, reply) };
         },
       );
-      await this.smtp.run(mailbox.workspaceId, credentials.smtp, prepared.message);
+      try {
+        await this.smtp.run(mailbox.workspaceId, credentials.smtp, prepared.message);
+      } catch (error) {
+        unknownOutcome = (error as { unknownOutcome?: boolean }).unknownOutcome === true;
+        throw error;
+      }
       accepted = {
         accepted: true,
         providerMessageId: prepared.message.id,
@@ -348,7 +354,22 @@ export class ExternalImapProvider extends MailProviderPort {
       // failed (and invite a duplicate send) when the Sent copy could not save.
       return accepted
         ? { ...accepted, reason: 'Message sent, but the Sent copy could not be saved.' }
-        : { ...refused, reason: 'The SMTP message could not be sent.' };
+        : { ...refused, reason: unknownOutcome ? 'UNKNOWN_OUTCOME' : 'The SMTP message could not be sent.' };
+    }
+  }
+  async findSentByMessageId(mailbox: MailboxAccount, messageId: string): Promise<boolean | null> {
+    if (!/^<[^<>\s]+>$/.test(messageId)) return null;
+    try {
+      return await this.run(mailbox, async (client) => {
+        const folders = await client.list();
+        const sent = folders.find((folder) => folder.specialUse === '\\Sent' || folder.flags.has('\\Sent'))?.path;
+        if (!sent) return null;
+        await client.mailboxOpen(sent);
+        const hits = await client.search({ header: { 'Message-ID': messageId } });
+        return Array.isArray(hits) && hits.length > 0;
+      });
+    } catch {
+      return null;
     }
   }
   async createDraft() {

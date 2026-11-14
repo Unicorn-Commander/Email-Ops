@@ -28,6 +28,8 @@ export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
       const now = new Date();
       const snoozes = await this.scheduling.surfaceDueSnoozes(now);
       const scheduledSends = await this.scheduling.fireDueScheduledSends(now);
+      if (typeof (this.scheduling as any).reconcileAgentInboxClaims === 'function')
+        await this.scheduling.reconcileAgentInboxClaims(now);
       const deferredAgentSends = typeof (this.scheduling as any).fireDueAgentInboxSends === 'function'
         ? await this.scheduling.fireDueAgentInboxSends(now) : 0;
       if (snoozes || scheduledSends || deferredAgentSends) {

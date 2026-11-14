@@ -1,6 +1,7 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import {
   AgentInboxState,
+  AgentActionKind,
   EmailMessageStatus,
   MailboxAccount,
   Prisma,
@@ -10,6 +11,8 @@ import {
   SnoozedThreadState,
 } from '@prisma/client';
 import { EmailService } from '../email/email.service';
+import { ExternalImapProvider } from '../external-imap/external-imap.provider';
+import { businessDayWindow } from '../common/business-time';
 import { ComposeInput } from '../email/email.types';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
@@ -40,7 +43,83 @@ export class SchedulingService {
     private readonly stalwart: StalwartPort,
     private readonly mailProvider: MailProviderPort,
     private readonly email: EmailService,
+    @Optional() private readonly externalImap?: ExternalImapProvider,
   ) {}
+
+  async reconcileAgentInboxClaims(now = new Date(), take = 50): Promise<number> {
+    const cutoff = new Date(now.getTime() - 10 * 60_000);
+    const rows = await this.prisma.systemClient.agentInboxItem.findMany({
+      where: { kind: 'EMAIL', state: AgentInboxState.APPROVED,
+        message: { is: { status: EmailMessageStatus.QUEUED, updatedAt: { lt: cutoff }, providerMessageId: null } } },
+      select: { id: true, workspaceId: true, draftedBy: true, messageId: true, payload: true,
+        message: { select: { outboundMessageId: true, mailboxAccountId: true, sendAt: true, sendAttempts: true } } },
+      take,
+    });
+    let recovered = 0;
+    for (const row of rows) {
+      if (!row.messageId || !row.message) continue;
+      const claimed = await this.prisma.systemClient.emailMessage.updateMany({
+        where: { id: row.messageId, status: EmailMessageStatus.QUEUED, updatedAt: { lt: cutoff }, providerMessageId: null },
+        data: { updatedAt: now },
+      });
+      if (!claimed.count) continue;
+      const mailbox = row.message.mailboxAccountId
+        ? await this.prisma.systemClient.mailboxAccount.findFirst({ where: { id: row.message.mailboxAccountId, workspaceId: row.workspaceId } })
+        : null;
+      let found: boolean | null = null;
+      try {
+        if (mailbox && row.message.outboundMessageId) {
+          if (mailbox.provider === 'external_imap') {
+            found = this.externalImap ? await this.externalImap.findSentByMessageId(mailbox, row.message.outboundMessageId) : null;
+          } else if (!this.mailProvider.handles(mailbox) && this.stalwart.isConfigured()) {
+            // The folder API searches free text, not the Message-ID header.
+            // Inspect an exhaustive Sent page and compare the actual header.
+            // A missing folder or a partial page cannot prove absence.
+            const listed = await this.stalwart.listFolderThreads(mailbox.emailAddress,
+              { folder: 'sent', query: '', limit: 100, offset: 0 });
+            if (listed.total !== undefined && listed.total <= listed.threads.length) {
+              found = false;
+              for (const thread of listed.threads) {
+                const detail = await this.stalwart.getThreadDetail(mailbox.emailAddress, thread.id);
+                if (detail.length === 0) { found = null; break; }
+                if (detail.some((message) => message.messageIdHeader?.replace(/^<|>$/g, '') === row.message?.outboundMessageId?.replace(/^<|>$/g, ''))) {
+                  found = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        found = null;
+      }
+      await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
+        const status = found === true ? EmailMessageStatus.SENT : found === false
+          ? (row.message!.sendAt ? EmailMessageStatus.FAILED : EmailMessageStatus.PENDING_APPROVAL)
+          : EmailMessageStatus.UNKNOWN_OUTCOME;
+        const retryAt = found === false && row.message!.sendAt && row.message!.sendAttempts < 3
+          ? new Date(now.getTime() + 5 * 60_000) : null;
+        const changed = await tx.emailMessage.updateMany({ where: { id: row.messageId!, status: EmailMessageStatus.QUEUED },
+          data: { status, sendFailureReason: found === true ? null : found === false ? 'Recovered claim: not found in Sent' : 'UNKNOWN_OUTCOME',
+            ...(found === true ? { sentAt: now } : {}), ...(retryAt ? { sendAt: retryAt } : {}) } });
+        if (!changed.count) return;
+        if (retryAt) {
+          const payload = row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload)
+            ? row.payload as Record<string, unknown> : {};
+          await tx.agentInboxItem.update({ where: { id: row.id }, data: {
+            payload: { ...payload, sends_at: retryAt.toISOString() } as Prisma.InputJsonValue,
+          } });
+        }
+        if (found === null || (found === false && (!retryAt || !row.message!.sendAt))) {
+          await tx.agentInboxItem.update({ where: { id: row.id }, data: { state: AgentInboxState.PENDING } });
+        }
+        await tx.agentActionEvent.create({ data: { workspaceId: row.workspaceId, kind: AgentActionKind.SEND_RECOVERED,
+          agentKey: row.draftedBy, messageId: row.messageId, detail: found === true ? 'Found in Sent' : found === false ? 'Not found in Sent; retryable' : 'Sent lookup unavailable; outcome unknown' } });
+      });
+      recovered++;
+    }
+    return recovered;
+  }
 
   async snoozeThread(
     user: SchedulingUser,
@@ -349,8 +428,10 @@ export class SchedulingService {
         state: { in: [AgentInboxState.APPROVED, AgentInboxState.PENDING] },
         message: {
           is: {
-            status: EmailMessageStatus.PENDING_APPROVAL,
+            status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
             sendAt: { lte: now },
+            OR: [{ status: EmailMessageStatus.PENDING_APPROVAL },
+              { status: EmailMessageStatus.FAILED, sendAttempts: { lt: 3 } }],
           },
         },
       },
@@ -361,7 +442,8 @@ export class SchedulingService {
         workspaceId: true,
         reviewedByUcUid: true,
         payload: true,
-        message: { select: { mailboxAccountId: true, sendAt: true } },
+        message: { select: { id: true, mailboxAccountId: true, sendAt: true, status: true,
+          fromAddress: true, kitId: true, sendAttempts: true } },
       },
     });
     let sent = 0;
@@ -378,6 +460,38 @@ export class SchedulingService {
         new Date(raw) > now
       ) {
         continue;
+      }
+      if (row.message?.status === EmailMessageStatus.FAILED && row.message.sendAttempts >= 3) continue;
+      const sender = row.message?.fromAddress;
+      if (sender) {
+        const prior = await this.prisma.systemClient.emailMessage.findFirst({
+          where: { workspaceId: row.workspaceId, fromAddress: sender,
+            sentAt: { gte: new Date(now.getTime() - 240_000), lte: now } },
+          orderBy: { sentAt: 'desc' }, select: { sentAt: true },
+        });
+        let next = prior?.sentAt ? new Date(prior.sentAt.getTime() + 240_000) : null;
+        if (row.message?.kitId) {
+          const kitId = row.message.kitId;
+          const kit = await this.prisma.systemClient.agentSendKit.findFirst({
+            where: { workspaceId: row.workspaceId, kitId }, select: { capPerDay: true },
+          });
+          if (kit?.capPerDay) {
+            const day = businessDayWindow(now);
+            const sentToday = await this.prisma.systemClient.emailMessage.count({
+              where: { workspaceId: row.workspaceId, fromAddress: sender, sentAt: { gte: day.start, lt: day.end } },
+            });
+            if (sentToday >= kit.capPerDay && (!next || day.end > next)) next = day.end;
+          }
+        }
+        if (next && next > now) {
+          await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
+            await tx.emailMessage.update({ where: { id: row.message!.id }, data: { sendAt: next } });
+            await tx.agentInboxItem.update({ where: { id: row.id }, data: {
+              payload: { ...payloadObject, sends_at: next.toISOString() } as Prisma.InputJsonValue,
+            } });
+          });
+          continue;
+        }
       }
       try {
         const result = await this.email.approveAgentInboxItem(

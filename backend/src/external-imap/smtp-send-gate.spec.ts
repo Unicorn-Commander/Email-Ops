@@ -87,6 +87,8 @@ describe('external mailbox SMTP send gate', () => {
         .fn()
         .mockResolvedValue([{ path: 'Sent', specialUse: '\\Sent', flags: new Set(['\\Sent']) }]),
       append: jest.fn().mockResolvedValue(true),
+      mailboxOpen: jest.fn().mockResolvedValue({}),
+      search: jest.fn().mockResolvedValue([1]),
     };
     const connection = {
       run: jest.fn(async (_workspaceId: string, _creds: unknown, operation: any) =>
@@ -171,6 +173,29 @@ describe('external mailbox SMTP send gate', () => {
     // Subjects travel as RFC 2047 encoded words.
     expect(raw).toContain(`Subject: =?UTF-8?B?${Buffer.from('Plans').toString('base64')}?=`);
     expect(client.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the same persisted Message-ID on SMTP retries', async () => {
+    process.env.EXTERNAL_IMAP_SEND_ENABLED = 'true';
+    const { provider, transport } = harness();
+    const req = { ...request('approval'), outboundMessageId: '<stable@example.com>' };
+    await provider.send(mailbox, req);
+    await provider.send(mailbox, req);
+    const messages = transport.run.mock.calls.map((call) => call[2].raw.toString());
+    expect(messages).toHaveLength(2);
+    expect(messages.every((raw) => raw.includes('Message-ID: <stable@example.com>\r\n'))).toBe(true);
+  });
+
+  it('marks a lost SMTP reply after DATA as unknown and can search Sent by Message-ID', async () => {
+    process.env.EXTERNAL_IMAP_SEND_ENABLED = 'true';
+    const { provider, transport, client } = harness();
+    transport.run.mockRejectedValueOnce(Object.assign(new Error('lost reply'), { unknownOutcome: true }));
+    const req = { ...request('approval'), outboundMessageId: '<stable@example.com>' };
+    expect(await provider.send(mailbox, req))
+      .toMatchObject({ accepted: false, reason: 'UNKNOWN_OUTCOME' });
+    expect(client.append).not.toHaveBeenCalled();
+    expect(await provider.findSentByMessageId(mailbox, '<stable@example.com>')).toBe(true);
+    expect(client.search).toHaveBeenCalledWith({ header: { 'Message-ID': '<stable@example.com>' } });
   });
 
   it.each([

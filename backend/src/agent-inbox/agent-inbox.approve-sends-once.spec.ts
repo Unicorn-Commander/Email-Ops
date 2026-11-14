@@ -95,6 +95,9 @@ function makeRow(
       attachments: null,
       inReplyToThreadId: null,
       providerMessageId: null,
+      outboundMessageId: '<stable@example.com>',
+      sendAttempts: 0,
+      sendFailureReason: null as string | null,
       sentAt: null,
       createdAt: new Date('2026-11-01T12:00:00.000Z'),
     },
@@ -123,16 +126,21 @@ function harness(rows: ReturnType<typeof makeRow>[]) {
           (r) => r.message.id === where.id && r.workspaceId === where.workspaceId,
         );
         if (!row || row.message.status !== where.status) return Promise.resolve({ count: 0 });
+        const previousAttempts = row.message.sendAttempts;
         Object.assign(row.message, data);
+        if (typeof data.sendAttempts === 'object') row.message.sendAttempts = previousAttempts + 1;
         return Promise.resolve({ count: 1 });
       }),
+      findUnique: jest.fn().mockImplementation(({ where }) => Promise.resolve(rows.find((r) => r.message.id === where.id)?.message ?? null)),
       update: jest
         .fn()
         .mockImplementation(
           ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
             const row = rows.find((r) => r.message.id === where.id);
             if (!row) return Promise.resolve(null);
+            const previousAttempts = row.message.sendAttempts;
             Object.assign(row.message, data);
+            if (typeof data.sendAttempts === 'object') row.message.sendAttempts = previousAttempts + 1;
             return Promise.resolve(row.message);
           },
         ),
@@ -326,14 +334,18 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
     expect(retry).toMatchObject({ message: expect.objectContaining({ status: 'sent' }) });
   });
 
-  it('a thrown engine error also restores the pending item', async () => {
+  it('a thrown engine error requires explicit confirmation before retry', async () => {
     const { rows, service, engine } = harness([makeRow('item-1', WS_A)]);
     engine.mockRejectedValueOnce(new Error('Fictional engine error'));
-    await expect(service.approveAgentInboxItem(WS_A, UID_A, 'item-1')).rejects.toThrow(
-      'Fictional engine error',
-    );
+    await expect(service.approveAgentInboxItem(WS_A, UID_A, 'item-1')).rejects.toThrow('may have been sent');
     expect(rows[0].state).toBe(AgentInboxState.PENDING);
-    expect(rows[0].message.status).toBe(EmailMessageStatus.FAILED);
+    expect(rows[0].message.status).toBe(EmailMessageStatus.UNKNOWN_OUTCOME);
+    await expect(service.approveAgentInboxItem(WS_A, UID_A, 'item-1')).rejects.toThrow('Check Sent');
+    expect(engine).toHaveBeenCalledTimes(1);
+    await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', null, false, false, undefined, undefined, undefined, undefined, true);
+    expect(engine).toHaveBeenCalledTimes(2);
+    expect(engine.mock.calls[0][1]).toMatchObject({ headers: expect.arrayContaining([{ name: 'Message-ID', value: '<stable@example.com>' }]) });
+    expect(engine.mock.calls[1][1]).toMatchObject({ headers: expect.arrayContaining([{ name: 'Message-ID', value: '<stable@example.com>' }]) });
   });
 
   it('two workers send a due scheduled approval only once', async () => {
@@ -369,6 +381,54 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
     await first;
     expect(engine).toHaveBeenCalledTimes(1);
     expect(row.message.status).toBe(EmailMessageStatus.SENT);
+  });
+
+  it('retries a clean scheduled failure at 5 and 15 minutes, then stops after three attempts', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-12T12:00:00Z'));
+    try {
+      const row = makeRow('scheduled', WS_A, { state: AgentInboxState.APPROVED });
+      row.message.sendAt = new Date('2026-11-12T11:59:00Z');
+      row.payload = { sends_at: row.message.sendAt.toISOString() };
+      const { service, engine } = harness([row]);
+      engine.mockResolvedValue({ accepted: false, providerMessageId: null, threadId: null,
+        lane: 'fictional', reason: 'Rejected before submission' });
+      for (const [attempt, delay] of [[1, 5], [2, 15], [3, 0]]) {
+        await expect(service.approveAgentInboxItem(WS_A, UID_A, row.id)).rejects.toThrow('Rejected before submission');
+        expect(row.message.sendAttempts).toBe(attempt);
+        expect(row.message.status).toBe(EmailMessageStatus.FAILED);
+        if (delay) {
+          expect(row.message.sendAt?.getTime()).toBe(Date.now() + delay * 60_000);
+          jest.advanceTimersByTime(delay * 60_000);
+        }
+      }
+      expect(row.state).toBe(AgentInboxState.PENDING);
+      expect(engine).toHaveBeenCalledTimes(3);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('backs off a deferred pending draft after a clean failure', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-12T12:00:00Z'));
+    try {
+      const row = makeRow('deferred', WS_A);
+      row.message.sendAt = new Date('2026-11-12T11:59:00Z');
+      row.payload = { sends_at: row.message.sendAt.toISOString() };
+      const { service, engine } = harness([row]);
+      engine.mockResolvedValue({ accepted: false, providerMessageId: null, threadId: null,
+        lane: 'fictional', reason: 'Rejected before submission' });
+
+      await expect(service.approveAgentInboxItem(WS_A, UID_A, row.id)).rejects.toThrow('Rejected before submission');
+      expect(row.state).toBe(AgentInboxState.APPROVED);
+      expect(row.message.status).toBe(EmailMessageStatus.FAILED);
+      expect(row.message.sendAttempts).toBe(1);
+      expect(row.message.sendAt?.getTime()).toBe(Date.now() + 5 * 60_000);
+      expect(row.payload).toMatchObject({ sends_at: row.message.sendAt?.toISOString() });
+      await service.approveAgentInboxItem(WS_A, UID_A, row.id);
+      expect(engine).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('rejecting an approved item does not unsend: refused as a no-op, message stays sent', async () => {
@@ -428,8 +488,41 @@ describe('agent-inbox approve: the REST front door (controller over the real ser
     const controller = new AgentInboxController(service, {
       assertCanReviewInbox: jest.fn().mockResolvedValue(WS_A),
     } as never);
-    return { controller, engine };
+    return { controller, service, engine };
   }
+
+  it('approves with send_at, then recovers the due send with the same Message-ID', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-12T12:00:00Z'));
+    try {
+      const row = makeRow('scheduled-recovery', WS_A);
+      const { controller, service, engine } = controllerFor([row]);
+      const sendAt = new Date(Date.now() + 60_000);
+
+      await controller.approve(WS_A, userA, row.id, { send_at: sendAt.toISOString() });
+      expect(engine).not.toHaveBeenCalled();
+      expect(row.state).toBe(AgentInboxState.APPROVED);
+      expect(row.message.sendAt).toEqual(sendAt);
+      expect(row.payload).toMatchObject({ sends_at: sendAt.toISOString() });
+
+      jest.advanceTimersByTime(60_000);
+      engine.mockRejectedValueOnce(new Error('Fictional timeout after submit'));
+      await expect(service.approveAgentInboxItem(WS_A, UID_A, row.id)).rejects.toThrow('may have been sent');
+      expect(row.message.status).toBe(EmailMessageStatus.UNKNOWN_OUTCOME);
+      await expect(service.approveAgentInboxItem(WS_A, UID_A, row.id)).rejects.toThrow('Check Sent');
+      expect(engine).toHaveBeenCalledTimes(1);
+
+      await controller.approve(WS_A, userA, row.id, { confirmUnknownOutcome: true });
+      expect(row.message.status).toBe(EmailMessageStatus.SENT);
+      expect(engine).toHaveBeenCalledTimes(2);
+      for (const [, request] of engine.mock.calls) {
+        expect(request).toMatchObject({
+          headers: [{ name: 'Message-ID', value: row.message.outboundMessageId }],
+        });
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it('approve: the controller 200s with the approved item and the message queued to the send lane once', async () => {
     const rows = [makeRow('item-1', WS_A)];

@@ -105,6 +105,9 @@ class ReviewBodyDto {
 /** Optional human feedback on an email approval. Omission remains unknown. */
 class ApproveBodyDto extends ReviewBodyDto {
   @IsOptional()
+  @IsBoolean()
+  confirmUnknownOutcome?: boolean;
+  @IsOptional()
   @IsString()
   @MaxLength(100000)
   body?: string;
@@ -559,6 +562,9 @@ export class AgentInboxController {
       throw new BadRequestException('send_at must be in the future.');
     }
     const agentPrincipal = externalImapSendEnabled(workspaceId) && !isHumanMailSession(user);
+    if (body.confirmUnknownOutcome && !isHumanMailSession(user)) {
+      throw new ForbiddenException('Only a human may confirm a retry after an unknown send outcome.');
+    }
     const res =
       body.body !== undefined
         ? await this.email.approveAgentInboxItem(
@@ -571,9 +577,10 @@ export class AgentInboxController {
             role,
             body.factual_correction,
             body.body,
-            ...(sendAt ? [sendAt] : []),
+            sendAt,
+            body.confirmUnknownOutcome === true,
           )
-        : role === undefined && body.factual_correction === undefined && !agentPrincipal && !sendAt
+        : role === undefined && body.factual_correction === undefined && !agentPrincipal && !sendAt && !body.confirmUnknownOutcome
           ? await this.email.approveAgentInboxItem(
               workspaceId,
               ucUidOf(user as WithWorkspaceClaim),
@@ -581,29 +588,19 @@ export class AgentInboxController {
               body.note ?? null,
               body.trustRecipients,
             )
-          : sendAt
-            ? await this.email.approveAgentInboxItem(
-                workspaceId,
-                ucUidOf(user as WithWorkspaceClaim),
-                id,
-                body.note ?? null,
-                body.trustRecipients,
-                agentPrincipal,
-                role,
-                body.factual_correction,
-                undefined,
-                sendAt,
-              )
-            : await this.email.approveAgentInboxItem(
-                workspaceId,
-                ucUidOf(user as WithWorkspaceClaim),
-                id,
-                body.note ?? null,
-                body.trustRecipients,
-                agentPrincipal,
-                role,
-                body.factual_correction,
-              );
+          : await this.email.approveAgentInboxItem(
+              workspaceId,
+              ucUidOf(user as WithWorkspaceClaim),
+              id,
+              body.note ?? null,
+              body.trustRecipients,
+              agentPrincipal,
+              role,
+              body.factual_correction,
+              undefined,
+              sendAt,
+              body.confirmUnknownOutcome === true,
+            );
     if (!res) {
       throw new NotFoundException('Agent-inbox item not found in this workspace.');
     }
