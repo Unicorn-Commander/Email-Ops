@@ -30,10 +30,13 @@ describe('iCalendar parsing and UTC normalization', () => {
 
     expect(events.filter((event) => event.uid === 'weekly-demo')).toHaveLength(3);
     expect(events.filter((event) => event.uid === 'daily-demo')).toHaveLength(3);
-    expect(events.find((event) => event.uid === 'weekly-demo')?.start).toBe('2026-03-01T14:00:00.000Z');
-    expect(events.find((event) => event.uid === 'weekly-demo' && event.start.startsWith('2026-03-15'))?.start).toBe(
-      '2026-03-15T13:00:00.000Z',
+    expect(events.find((event) => event.uid === 'weekly-demo')?.start).toBe(
+      '2026-03-01T14:00:00.000Z',
     );
+    expect(
+      events.find((event) => event.uid === 'weekly-demo' && event.start.startsWith('2026-03-15'))
+        ?.start,
+    ).toBe('2026-03-15T13:00:00.000Z');
     expect(events.find((event) => event.uid === 'weekly-demo')?.display_start).toContain('9:00');
   });
 
@@ -55,9 +58,92 @@ describe('iCalendar parsing and UTC normalization', () => {
       'America/New_York',
     );
     expect(event.all_day).toBe(true);
-    expect(event.start).toBe('2026-10-25T00:00:00.000Z');
-    expect(event.end).toBe('2026-10-27T00:00:00.000Z');
+    expect(event.start).toBe('2026-10-25');
+    expect(event.end).toBe('2026-10-27');
     expect(event.display_start).toContain('Oct 25');
+  });
+
+  it.each(['America/New_York', 'UTC', 'Asia/Tokyo'])(
+    'keeps an all-day date stable in %s',
+    (timezone) => {
+      const data = [
+        'BEGIN:VCALENDAR',
+        'BEGIN:VEVENT',
+        'UID:stable-date',
+        'DTSTART;VALUE=DATE:20271027',
+        'DTEND;VALUE=DATE:20271028',
+        'SUMMARY:Stable date',
+        'END:VEVENT',
+        'END:VCALENDAR',
+      ].join('\r\n');
+      const [event] = parseICalendarEvents(
+        data,
+        new Date('2027-10-26T00:00:00.000Z'),
+        new Date('2027-10-29T00:00:00.000Z'),
+        timezone,
+      );
+      expect(event).toMatchObject({
+        start: '2027-10-27',
+        end: '2027-10-28',
+        display_start: 'Oct 27, 2027',
+        display_end: 'Oct 28, 2027',
+        all_day: true,
+      });
+    },
+  );
+
+  it('keeps a multi-day all-day event as an exclusive date range', () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:multi-day',
+      'DTSTART;VALUE=DATE:20271027',
+      'DTEND;VALUE=DATE:20271030',
+      'SUMMARY:Multi-day window',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const [event] = parseICalendarEvents(
+      data,
+      new Date('2027-10-27T00:00:00.000Z'),
+      new Date('2027-10-31T00:00:00.000Z'),
+      'America/New_York',
+    );
+    expect(event.start).toBe('2027-10-27');
+    expect(event.end).toBe('2027-10-30');
+    expect(event.display_start).toBe('Oct 27, 2027');
+    expect(event.display_end).toBe('Oct 30, 2027');
+  });
+
+  it('does not shift all-day dates on either side of a DST change', () => {
+    const data = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:before-dst',
+      'DTSTART;VALUE=DATE:20270313',
+      'DTEND;VALUE=DATE:20270314',
+      'SUMMARY:Before DST',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:after-dst',
+      'DTSTART;VALUE=DATE:20270314',
+      'DTEND;VALUE=DATE:20270315',
+      'SUMMARY:After DST',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const events = parseICalendarEvents(
+      data,
+      new Date('2027-03-12T00:00:00.000Z'),
+      new Date('2027-03-16T00:00:00.000Z'),
+      'America/New_York',
+    );
+    expect(events.map((event) => [event.uid, event.start, event.end, event.display_start])).toEqual(
+      [
+        ['before-dst', '2027-03-13', '2027-03-14', 'Mar 13, 2027'],
+        ['after-dst', '2027-03-14', '2027-03-15', 'Mar 14, 2027'],
+      ],
+    );
   });
 
   it('serializes timed events in UTC and all-day events as DATE values', () => {
@@ -85,8 +171,11 @@ describe('iCalendar parsing and UTC normalization', () => {
   });
 
   it('converts a New York wall time through the DST boundary', () => {
-    expect(zonedWallToUtc({ year: 2026, month: 3, day: 15, hour: 9, minute: 0, second: 0 }, 'America/New_York').toISOString()).toBe(
-      '2026-03-15T13:00:00.000Z',
-    );
+    expect(
+      zonedWallToUtc(
+        { year: 2026, month: 3, day: 15, hour: 9, minute: 0, second: 0 },
+        'America/New_York',
+      ).toISOString(),
+    ).toBe('2026-03-15T13:00:00.000Z');
   });
 });

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Badge, Button, Card, Dialog, Input, Select } from "@/components/ui";
+import { Badge, Button, Card, Dialog, Input } from "@/components/ui";
 import { ApiError } from "@/lib/api";
 import {
   createCalendarDevice,
@@ -15,6 +15,7 @@ import type { MailboxView } from "@/lib/mailboxApi";
 interface CalendarDevicesPanelProps {
   workspaceId: string | null;
   mailboxes: MailboxView[];
+  mailboxId: string;
   unavailable?: boolean;
 }
 
@@ -42,9 +43,9 @@ function statusBadge(device: CalendarDevice) {
 export function CalendarDevicesPanel({
   workspaceId,
   mailboxes,
+  mailboxId,
   unavailable = false,
 }: CalendarDevicesPanelProps) {
-  const [mailboxId, setMailboxId] = useState("");
   const [label, setLabel] = useState("");
   const [devices, setDevices] = useState<CalendarDevice[]>([]);
   const [oneTime, setOneTime] = useState<CalendarDeviceSecret | null>(null);
@@ -52,14 +53,6 @@ export function CalendarDevicesPanel({
   const [saving, setSaving] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setMailboxId((current) =>
-      mailboxes.some((mailbox) => mailbox.id === current)
-        ? current
-        : (mailboxes[0]?.id ?? ""),
-    );
-  }, [mailboxes]);
 
   useEffect(() => {
     if (!workspaceId || !mailboxId || unavailable) {
@@ -187,23 +180,13 @@ export function CalendarDevicesPanel({
           ) : (
             <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] lg:items-end">
               <div>
-                <label
-                  htmlFor="calendar-device-mailbox"
-                  className="mb-1.5 block text-xs font-semibold text-tertiary"
-                >
+                <p className="mb-1.5 block text-xs font-semibold text-tertiary">
                   Mailbox
-                </label>
-                <Select
-                  id="calendar-device-mailbox"
-                  value={mailboxId}
-                  onChange={(event) => setMailboxId(event.target.value)}
-                >
-                  {mailboxes.map((mailbox) => (
-                    <option key={mailbox.id} value={mailbox.id}>
-                      {mailbox.email_address}
-                    </option>
-                  ))}
-                </Select>
+                </p>
+                <p className="truncate text-sm text-primary">
+                  {mailboxes.find((mailbox) => mailbox.id === mailboxId)?.email_address ?? "Choose a mailbox above"}
+                </p>
+                <p className="mt-1 text-xs text-muted">Uses the mailbox selected above.</p>
               </div>
               <div>
                 <label
