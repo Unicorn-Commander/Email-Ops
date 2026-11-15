@@ -282,12 +282,23 @@ const cases: Record<string, () => Promise<void>> = {
     expect(x.calls[0].url.search).toBe('');
   },
   async deviceStatus() {
-    const x = harness([page]);
-    await expect(x.client.deviceStatus(incoming, workspaceId)).resolves.toEqual({
+    const x = harness([{ data: page.data, cursor: 'fictional-next' }]);
+    await expect(
+      x.client.deviceStatus(incoming, workspaceId, { limit: 2, cursor: 'fictional-previous' }),
+    ).resolves.toEqual({
       data: page.data,
-      next_cursor: null,
+      next_cursor: 'fictional-next',
     });
     assertRoute(x.calls[0], 'GET', '/v1/device-passwords');
+    const parameters = api.paths['/v1/device-passwords'].get.parameters.map(resolve);
+    const queryNames = parameters
+      .filter((param: any) => param.in === 'query')
+      .map((param: any) => param.name);
+    expect([...x.calls[0].url.searchParams.keys()].sort()).toEqual(queryNames.sort());
+    expect(Object.fromEntries(x.calls[0].url.searchParams)).toEqual({
+      limit: '2',
+      cursor: 'fictional-previous',
+    });
   },
   async enrollDevice() {
     const issued = { id: eventId, credential: 'fictional-one-time-value' };
@@ -439,6 +450,14 @@ const cases: Record<string, () => Promise<void>> = {
 };
 
 afterEach(() => jest.restoreAllMocks());
+
+it('preserves an invalid core device cursor as HTTP 400', async () => {
+  const x = harness([{ status: 400, error: { code: 'invalid_cursor' } }]);
+  await expect(
+    x.client.deviceStatus(incoming, workspaceId, { cursor: 'invalid' }),
+  ).rejects.toMatchObject({ status: 400, code: 'invalid_cursor' });
+  assertRoute(x.calls[0], 'GET', '/v1/device-passwords');
+});
 
 it('covers every public CalendarCoreClient operation', () => {
   const exported = Object.getOwnPropertyNames(CalendarCoreClient.prototype)

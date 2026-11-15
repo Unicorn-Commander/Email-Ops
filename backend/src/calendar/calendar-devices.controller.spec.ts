@@ -14,17 +14,21 @@ function controller(backend: 'legacy' | 'core' = 'legacy') {
   };
   const calendar = {
     calendarBackend: jest.fn().mockResolvedValue(backend),
-    deviceStatus: jest.fn().mockResolvedValue({ devices: [] }),
     enrollDevice: jest.fn().mockResolvedValue({ id: 'core-device-1' }),
     revokeDevice: jest.fn().mockResolvedValue({ confirmed: true }),
+  };
+  const core = {
+    deviceStatus: jest.fn().mockResolvedValue({ data: [], next_cursor: null }),
   };
   return {
     controller: new CalendarDevicesController(
       devices as unknown as CalendarDevicesService,
       calendar as unknown as CalendarService,
+      core as never,
     ),
     devices,
     calendar,
+    core,
   };
 }
 
@@ -68,9 +72,16 @@ describe('CalendarDevicesController', () => {
   });
 
   it('core_devices_without_mailbox', async () => {
-    const { controller: c, devices, calendar } = controller('core');
+    const { controller: c, devices, calendar, core } = controller('core');
     const request = { user: human, headers: { cookie: 'access_token=fixture' } } as any;
-    await expect(c.list('workspace-1', human, request, {})).resolves.toEqual({ devices: [] });
+    await expect(c.list('workspace-1', human, request, {})).resolves.toEqual({
+      data: [],
+      next_cursor: null,
+    });
+    expect(core.deviceStatus).toHaveBeenCalledWith(request, 'workspace-1', {
+      limit: undefined,
+      cursor: undefined,
+    });
     await expect(
       c.create('workspace-1', human, request, { label: 'Phone' }, 'retry-key'),
     ).resolves.toEqual({ id: 'core-device-1' });
@@ -89,10 +100,42 @@ describe('CalendarDevicesController', () => {
     expect(devices.revoke).not.toHaveBeenCalled();
   });
 
+  it('forwards core paging and returns the continuation', async () => {
+    const { controller: c, core } = controller('core');
+    const request = { user: human } as any;
+    core.deviceStatus.mockResolvedValue({
+      data: [{ id: 'fictional-device' }],
+      next_cursor: 'next',
+    });
+    await expect(
+      c.list('workspace-1', human, request, { cursor: 'previous', limit: '2' }),
+    ).resolves.toEqual({ data: [{ id: 'fictional-device' }], next_cursor: 'next' });
+    expect(core.deviceStatus).toHaveBeenCalledWith(request, 'workspace-1', {
+      limit: 2,
+      cursor: 'previous',
+    });
+  });
+
+  it('rejects malformed core paging with 400', async () => {
+    const { controller: c, core } = controller('core');
+    const request = { user: human } as any;
+    await expect(c.list('workspace-1', human, request, { limit: '0' })).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(
+      c.list('workspace-1', human, request, { cursor: 'x'.repeat(2049) }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(core.deviceStatus).not.toHaveBeenCalled();
+  });
+
   it('legacy_devices_unchanged', async () => {
     const { controller: c, devices, calendar } = controller();
     const request = { user: human } as any;
-    await c.list('workspace-1', human, request, { mailboxId: 'mailbox-1' });
+    await c.list('workspace-1', human, request, {
+      mailboxId: 'mailbox-1',
+      cursor: 'ignored',
+      limit: 'invalid',
+    });
     await c.create('workspace-1', human, request, { mailboxId: 'mailbox-1', label: 'Phone' });
     await c.revoke('workspace-1', human, request, 'device-row-1');
     expect(devices.list).toHaveBeenCalledWith('workspace-1', expect.anything(), 'mailbox-1');
@@ -104,13 +147,12 @@ describe('CalendarDevicesController', () => {
       undefined,
     );
     expect(devices.revoke).toHaveBeenCalledWith('workspace-1', expect.anything(), 'device-row-1');
-    expect(calendar.deviceStatus).not.toHaveBeenCalled();
   });
 
   async function expectCoreDeviceRoutesForbidden(request: any) {
-    const { controller: c, calendar, devices } = controller('core');
+    const { controller: c, calendar, devices, core } = controller('core');
     const calls = [
-      () => c.list('workspace-1', human, request, {}),
+      () => c.list('workspace-1', human, request, { limit: 'invalid' }),
       () => c.create('workspace-1', human, request, { label: 'Phone' }),
       () => c.revoke('workspace-1', human, request, 'core-device-1'),
     ];
@@ -118,7 +160,7 @@ describe('CalendarDevicesController', () => {
       await expect(call()).rejects.toMatchObject({ status: 403 });
     }
     expect(calendar.calendarBackend).not.toHaveBeenCalled();
-    expect(calendar.deviceStatus).not.toHaveBeenCalled();
+    expect(core.deviceStatus).not.toHaveBeenCalled();
     expect(calendar.enrollDevice).not.toHaveBeenCalled();
     expect(calendar.revokeDevice).not.toHaveBeenCalled();
     expect(devices.list).not.toHaveBeenCalled();

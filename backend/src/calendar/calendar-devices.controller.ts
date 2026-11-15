@@ -14,7 +14,7 @@ import {
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { Allow, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { User } from '@prisma/client';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -24,6 +24,7 @@ import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membersh
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { CalendarDevicesService } from './calendar-devices.service';
 import { CalendarService } from './calendar.service';
+import { CalendarCoreClient } from './core.client';
 
 class CalendarDeviceCreateDto {
   @IsOptional() @IsString() @MinLength(1) @MaxLength(320) mailboxId?: string;
@@ -32,6 +33,23 @@ class CalendarDeviceCreateDto {
 
 class CalendarDeviceListQuery {
   @IsOptional() @IsString() @MinLength(1) @MaxLength(320) mailboxId?: string;
+  // Parsed only for core workspaces. Legacy device listings ignore paging.
+  @Allow() cursor?: unknown;
+  @Allow() limit?: unknown;
+}
+
+function corePage(query: CalendarDeviceListQuery): { limit?: number; cursor?: string } {
+  const { cursor, limit } = query;
+  if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length > 2048)) {
+    throw new BadRequestException('Invalid cursor.');
+  }
+  if (
+    limit !== undefined &&
+    (typeof limit !== 'string' || !/^[1-9]\d*$/.test(limit) || Number(limit) > 500)
+  ) {
+    throw new BadRequestException('Invalid limit.');
+  }
+  return { cursor, limit: limit === undefined ? undefined : Number(limit) };
 }
 
 function legacyMailboxId(value?: string): string {
@@ -56,6 +74,7 @@ export class CalendarDevicesController {
   constructor(
     private readonly devices: CalendarDevicesService,
     private readonly calendar: CalendarService,
+    private readonly core: CalendarCoreClient,
   ) {}
 
   @Get()
@@ -69,7 +88,7 @@ export class CalendarDevicesController {
     assertHumanRequest(request);
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if ((await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core') {
-      return this.calendar.deviceStatus(workspaceId, ucUid, request);
+      return this.core.deviceStatus(request, workspaceId, corePage(query));
     }
     const items = await this.devices.list(workspaceId, ucUid, legacyMailboxId(query.mailboxId));
     return { items, count: items.length };
