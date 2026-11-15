@@ -187,9 +187,19 @@ export async function listCalendarDevices(
   workspaceId: string,
   mailboxId?: string,
 ): Promise<{ items: CalendarDevice[]; count: number }> {
+  if (mailboxId === undefined) {
+    const rows = await allPages<CoreDevice>(`${base(workspaceId)}/devices`);
+    const items = rows.map(coreDevice);
+    return { items, count: items.length };
+  }
   const result = await apiGet<{ items?: CalendarDevice[]; devices?: CalendarDevice[]; count?: number }>(`${base(workspaceId)}/devices?${query({ mailboxId })}`);
   const items = result.items ?? result.devices ?? [];
   return { items, count: result.count ?? items.length };
+}
+
+type CoreDevice = { id: string; app_id: string; label: string; created_at?: string; expires_at: string; revoked_at: string | null; login?: string; secret?: string; dav_url?: string };
+function coreDevice(row: CoreDevice): CalendarDevice {
+  return { id: row.id, mailbox_id: '', label: row.label, davis_app_id: row.app_id, created_at: row.created_at ?? '', expires_at: row.expires_at, revoked_at: row.revoked_at, status: row.revoked_at ? 'revoked' : Date.parse(row.expires_at) <= Date.now() ? 'expired' : 'active' };
 }
 
 export async function createCalendarDevice(
@@ -197,13 +207,16 @@ export async function createCalendarDevice(
   body: { mailboxId?: string; label: string },
 ): Promise<CalendarDeviceSecret> {
   const idempotencyKey = `calendar-device-${randomId()}`;
-  return apiPost(`${base(workspaceId)}/devices`, body, undefined, { 'Idempotency-Key': idempotencyKey });
+  const created = await apiPost<CalendarDeviceSecret | CoreDevice>(`${base(workspaceId)}/devices`, body, undefined, { 'Idempotency-Key': idempotencyKey });
+  if (body.mailboxId !== undefined) return created as CalendarDeviceSecret;
+  const row = created as CoreDevice;
+  return { ...coreDevice(row), server_url: row.dav_url ?? '', username: row.login ?? '', secret: row.secret ?? '' };
 }
 
 export async function revokeCalendarDevice(
   workspaceId: string,
   id: string,
-): Promise<{ device: CalendarDevice; confirmed: boolean }> {
+): Promise<{ device?: CalendarDevice; confirmed: boolean }> {
   return apiDelete(`${base(workspaceId)}/devices/${encodeURIComponent(id)}`);
 }
 
