@@ -19,9 +19,7 @@ describe('ProvisioningPolicyService', () => {
       },
     };
     const prisma = {
-      withWorkspace: jest.fn((_w: string, _u: string | null, fn: (t: unknown) => unknown) =>
-        fn(tx),
-      ),
+      withWorkspace: jest.fn((_w: string, _u: string | null, fn: (t: unknown) => unknown) => fn(tx)),
     } as unknown as PrismaService;
     return new ProvisioningPolicyService(prisma);
   }
@@ -35,18 +33,14 @@ describe('ProvisioningPolicyService', () => {
   });
 
   it('authorize(agent.create) — MANAGER allowed, MEMBER denied (403) under the default', async () => {
-    await expect(svc().authorize(WS, UID, WorkspaceRole.MANAGER, 'agent.create')).resolves.toBe(
-      'allow',
+    await expect(svc().authorize(WS, UID, WorkspaceRole.MANAGER, 'agent.create')).resolves.toBe('allow');
+    await expect(svc().authorize(WS, UID, WorkspaceRole.MEMBER, 'agent.create')).rejects.toBeInstanceOf(
+      ForbiddenException,
     );
-    await expect(
-      svc().authorize(WS, UID, WorkspaceRole.MEMBER, 'agent.create'),
-    ).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('authorize(agentMailbox.edit) — the send identity is ADMIN_ONLY (MANAGER denied)', async () => {
-    await expect(svc().authorize(WS, UID, WorkspaceRole.ADMIN, 'agentMailbox.edit')).resolves.toBe(
-      'allow',
-    );
+    await expect(svc().authorize(WS, UID, WorkspaceRole.ADMIN, 'agentMailbox.edit')).resolves.toBe('allow');
     await expect(
       svc().authorize(WS, UID, WorkspaceRole.MANAGER, 'agentMailbox.edit'),
     ).rejects.toBeInstanceOf(ForbiddenException);
@@ -67,8 +61,6 @@ describe('ProvisioningPolicyService', () => {
     };
     const s = svc(row);
     expect((await s.getView(WS, UID)).is_default).toBe(false);
-    await expect(s.authorize(WS, UID, WorkspaceRole.MEMBER, 'humanMailbox.create')).resolves.toBe(
-      'allow',
-    );
+    await expect(s.authorize(WS, UID, WorkspaceRole.MEMBER, 'humanMailbox.create')).resolves.toBe('allow');
   });
 });

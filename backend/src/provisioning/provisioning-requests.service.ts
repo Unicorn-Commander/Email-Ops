@@ -80,8 +80,7 @@ export class ProvisioningRequestsService {
       const existing = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
         tx.mailboxProvisioningRequest.findFirst({ where: { id, workspaceId } }),
       );
-      if (!existing)
-        throw new NotFoundException('Provisioning request not found in this workspace.');
+      if (!existing) throw new NotFoundException('Provisioning request not found in this workspace.');
       throw new ConflictException(`Request is ${existing.state}, not PENDING.`);
     }
     const req = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
@@ -150,11 +149,8 @@ export class ProvisioningRequestsService {
         },
       });
       if (claim.count === 0) {
-        const existing = await tx.mailboxProvisioningRequest.findFirst({
-          where: { id, workspaceId },
-        });
-        if (!existing)
-          throw new NotFoundException('Provisioning request not found in this workspace.');
+        const existing = await tx.mailboxProvisioningRequest.findFirst({ where: { id, workspaceId } });
+        if (!existing) throw new NotFoundException('Provisioning request not found in this workspace.');
         throw new ConflictException(`Request is ${existing.state}, not PENDING.`);
       }
       const updated = await tx.mailboxProvisioningRequest.findFirstOrThrow({
