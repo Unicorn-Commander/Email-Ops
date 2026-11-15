@@ -256,6 +256,12 @@ async function credentials(w: ReturnType<typeof world>) {
   return { sessionA, sessionB, pat };
 }
 
+const NOTHING_REVOKED = {
+  calendar_device_keys: 0,
+  approval_sessions: 0,
+  personal_access_tokens: 0,
+};
+
 // ── the one removal function ────────────────────────────────────────────────
 
 describe('MemberRemovalService (the one removal function)', () => {
@@ -382,6 +388,115 @@ describe('MemberRemovalService (the one removal function)', () => {
     await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toMatchObject({
       member: false,
       calendar_device_keys: 0,
+    });
+  });
+
+  describe('a person without a membership row here (F1)', () => {
+    const dropRow = (w: ReturnType<typeof world>, workspaceId: string) => {
+      w.db.tables.membership = w.db.tables.membership.filter(
+        (m) => !(m.userKey === 'sub-ada' && m.workspaceId === workspaceId),
+      );
+    };
+
+    it('tenancy on, no other membership: revokes one credential of each kind, removed false', async () => {
+      const w = world();
+      const c = await credentials(w);
+      dropRow(w, WS_A);
+      dropRow(w, WS_B);
+      const expected = { calendar_device_keys: 1, approval_sessions: 1, personal_access_tokens: 1 };
+      await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toEqual({
+        member: false,
+        ...expected,
+      });
+
+      await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
+        removed: false,
+        revoked: expected,
+      });
+      expect(w.davis.authenticate('davis-app-a')).toBe(false);
+      await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
+      await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
+
+      // Another workspace: untouched.
+      expect(w.davis.authenticate('davis-app-b')).toBe(true);
+      await expect(w.sessions.resolve(c.sessionB)).resolves.toMatchObject({ id: 'user-ada' });
+
+      // The second call revokes nothing more.
+      const before = w.db.snapshot();
+      const davisCalls = w.davis.revoked.length;
+      await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
+        removed: false,
+        revoked: { ...NOTHING_REVOKED },
+      });
+      expect(w.db.snapshot()).toBe(before);
+      expect(w.davis.revoked.length).toBe(davisCalls);
+    });
+
+    it('tenancy on, another active membership: bound credentials go, the unbound token stays', async () => {
+      const w = world();
+      const c = await credentials(w);
+      dropRow(w, WS_A);
+      await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toEqual({
+        member: false,
+        calendar_device_keys: 1,
+        approval_sessions: 1,
+        personal_access_tokens: 0,
+      });
+      await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
+        removed: false,
+        revoked: { calendar_device_keys: 1, approval_sessions: 1, personal_access_tokens: 0 },
+      });
+      expect(w.davis.authenticate('davis-app-a')).toBe(false);
+      await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
+      await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+      expect(w.davis.authenticate('davis-app-b')).toBe(true);
+      await expect(w.sessions.resolve(c.sessionB)).resolves.toMatchObject({ id: 'user-ada' });
+      expect(
+        w.db.tables.membership.some((m) => m.workspaceId === WS_B && m.userKey === 'sub-ada'),
+      ).toBe(true);
+    });
+
+    it('tenancy off: the unbound token goes too, the other workspace stays untouched', async () => {
+      const w = world({ EMAIL_OPS_TENANCY_ENABLED: 'false' });
+      const c = await credentials(w);
+      dropRow(w, WS_A);
+      const expected = { calendar_device_keys: 1, approval_sessions: 1, personal_access_tokens: 1 };
+      await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toEqual({
+        member: false,
+        ...expected,
+      });
+      await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
+        removed: false,
+        revoked: expected,
+      });
+      expect(w.davis.authenticate('davis-app-a')).toBe(false);
+      await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
+      await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
+      expect(w.davis.authenticate('davis-app-b')).toBe(true);
+      await expect(w.sessions.resolve(c.sessionB)).resolves.toMatchObject({ id: 'user-ada' });
+
+      const before = w.db.snapshot();
+      await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
+        removed: false,
+        revoked: { ...NOTHING_REVOKED },
+      });
+      expect(w.db.snapshot()).toBe(before);
+    });
+
+    it('a retry after a failed Davis call finishes even when the row is already gone', async () => {
+      const w = world();
+      const c = await credentials(w);
+      dropRow(w, WS_A); // e.g. deleted by an earlier attempt
+      w.davis.failRevoke = true;
+      await expect(w.removal.remove(WS_A, 'sub-ada')).rejects.toBeInstanceOf(BadGatewayException);
+      await expect(w.sessions.resolve(c.sessionA)).resolves.toMatchObject({ id: 'user-ada' });
+      w.davis.failRevoke = false;
+      await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toMatchObject({
+        removed: false,
+        revoked: { calendar_device_keys: 1, approval_sessions: 1 },
+      });
+      expect(w.davis.authenticate('davis-app-a')).toBe(false);
+      await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
     });
   });
 

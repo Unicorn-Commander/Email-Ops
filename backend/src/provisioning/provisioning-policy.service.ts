@@ -193,7 +193,13 @@ export class ProvisioningPolicyService {
           detail: input.summary,
         },
       });
-      return { id: req.id, state: req.state, summary: req.summary, kind: req.kind, action: req.action };
+      return {
+        id: req.id,
+        state: req.state,
+        summary: req.summary,
+        kind: req.kind,
+        action: req.action,
+      };
     });
   }
 

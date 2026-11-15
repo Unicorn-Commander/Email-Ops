@@ -26,7 +26,10 @@ export interface RevocationPlan {
 }
 
 export interface MemberRemovalResult {
-  /** False when the subject had no membership here; nothing was changed. */
+  /**
+   * False when the subject had no membership row here. Their credentials in
+   * this workspace are still revoked when the person exists; `revoked` counts them.
+   */
   removed: boolean;
   revoked: RevocationPlan;
 }
@@ -76,13 +79,18 @@ export class MemberRemovalService {
     this.bridge = bridge ?? new CalendarBridgeClient(config ?? new ConfigService());
   }
 
-  /** What `remove` would revoke now. Read-only: shown before a removal is confirmed. */
+  /**
+   * What `remove` would revoke now. Read-only: shown before a removal is
+   * confirmed. `member` says whether a membership row exists here; the counts
+   * are the same with or without one (see `remove`).
+   */
   async plan(workspaceId: string, subject: string): Promise<RevocationPlan & { member: boolean }> {
     const membership = await this.prisma.membership.findUnique({
       where: { userKey_workspaceId: { userKey: subject, workspaceId } },
     });
-    if (!membership) return { member: false, ...NOTHING };
+    const member = membership !== null;
     const userIds = await this.userIds(subject);
+    if (userIds.length === 0) return { member, ...NOTHING };
     return this.prisma.withWorkspace(workspaceId, null, async (tx) => {
       const now = new Date();
       const [keys, sessions, revokesPats] = await Promise.all([
@@ -94,7 +102,7 @@ export class MemberRemovalService {
         ? await tx.personalAccessToken.count({ where: this.patWhere(userIds) })
         : 0;
       return {
-        member: true,
+        member,
         calendar_device_keys: keys,
         approval_sessions: sessions,
         personal_access_tokens: pats,
@@ -107,11 +115,10 @@ export class MemberRemovalService {
     subject: string,
     options: MemberRemovalOptions = {},
   ): Promise<MemberRemovalResult> {
-    const membership = await this.prisma.membership.findUnique({
-      where: { userKey_workspaceId: { userKey: subject, workspaceId } },
-    });
-    if (!membership) return { removed: false, revoked: { ...NOTHING } };
-
+    // No early return without a membership row: the row may be absent because
+    // this node does not enforce membership, or because an earlier attempt
+    // deleted it and then failed. The person's credentials in this workspace
+    // are revoked either way; only the delete and the last-owner check need it.
     const userIds = await this.userIds(subject);
     const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);
 
@@ -125,8 +132,9 @@ export class MemberRemovalService {
       const fresh = await tx.membership.findUnique({
         where: { userKey_workspaceId: { userKey: subject, workspaceId } },
       });
-      if (!fresh) return { removed: false, revoked: { ...NOTHING } };
+      if (!fresh && userIds.length === 0) return { removed: false, revoked: { ...NOTHING } };
       if (
+        fresh &&
         options.protectLastOwner &&
         fresh.role === WorkspaceRole.OWNER &&
         fresh.status === MembershipStatus.ACTIVE &&
@@ -168,12 +176,14 @@ export class MemberRemovalService {
           })
         : { count: 0 };
 
-      await tx.membership.delete({
-        where: { userKey_workspaceId: { userKey: subject, workspaceId } },
-      });
+      if (fresh) {
+        await tx.membership.delete({
+          where: { userKey_workspaceId: { userKey: subject, workspaceId } },
+        });
+      }
 
       return {
-        removed: true,
+        removed: fresh !== null,
         revoked: {
           calendar_device_keys: keys.count,
           approval_sessions: sessions.count,
