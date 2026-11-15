@@ -7,6 +7,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
@@ -22,6 +23,7 @@ import {
   Min,
 } from 'class-validator';
 import { User } from '@prisma/client';
+import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -30,7 +32,7 @@ import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util'
 import { CalendarService } from './calendar.service';
 
 class CalendarMailboxQuery {
-  @IsString() mailbox_id!: string;
+  @IsOptional() @IsString() mailbox_id?: string;
 }
 
 class CalendarRangeQuery extends CalendarMailboxQuery {
@@ -41,7 +43,7 @@ class CalendarRangeQuery extends CalendarMailboxQuery {
 }
 
 class CalendarEventDto {
-  @IsString() mailbox_id!: string;
+  @IsOptional() @IsString() mailbox_id?: string;
   @IsString() calendar_id!: string;
   @IsString() @MaxLength(500) summary!: string;
   @IsString() start!: string;
@@ -51,11 +53,16 @@ class CalendarEventDto {
   @IsOptional() @IsString() @MaxLength(100000) description?: string | null;
   @IsOptional() @IsString() @MaxLength(2000) location?: string | null;
   @IsOptional() @IsString() @MaxLength(1000) recurrence_rule?: string | null;
-  @IsOptional() @IsArray() @IsString({ each: true }) @MaxLength(320, { each: true }) attendees?: string[];
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @MaxLength(320, { each: true })
+  attendees?: string[];
   @IsOptional() @IsString() @MaxLength(320) organizer?: string | null;
   @IsOptional() @IsString() @MaxLength(40) status?: string | null;
   @IsOptional() @IsString() @MaxLength(2000) url?: string | null;
   @IsOptional() @IsString() uid?: string;
+  @IsOptional() @IsString() request_id?: string;
 }
 
 class CalendarUpdateDto extends CalendarEventDto {
@@ -65,6 +72,7 @@ class CalendarUpdateDto extends CalendarEventDto {
 class CalendarDeleteQuery extends CalendarMailboxQuery {
   @IsString() calendar_id!: string;
   @IsOptional() @IsString() etag?: string;
+  @IsOptional() @IsString() request_id?: string;
 }
 
 class FreeTimeQuery extends CalendarRangeQuery {
@@ -86,8 +94,14 @@ export class CalendarController {
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
     @Query() query: CalendarMailboxQuery,
+    @Req() request: Request,
   ) {
-    const items = await this.calendar.listCalendars(workspaceId, ucUidOf(user as WithWorkspaceClaim), query.mailbox_id);
+    const items = await this.calendar.listCalendars(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      query.mailbox_id ?? '',
+      request,
+    );
     return { items, count: items.length };
   }
 
@@ -96,8 +110,14 @@ export class CalendarController {
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
     @Query() query: CalendarRangeQuery,
+    @Req() request: Request,
   ) {
-    const items = await this.calendar.listEvents(workspaceId, ucUidOf(user as WithWorkspaceClaim), query);
+    const items = await this.calendar.listEvents(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      { ...query, mailbox_id: query.mailbox_id ?? '' },
+      request,
+    );
     return { items, count: items.length };
   }
 
@@ -106,8 +126,14 @@ export class CalendarController {
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
     @Query() query: CalendarRangeQuery,
+    @Req() request: Request,
   ) {
-    return this.calendar.freeBusy(workspaceId, ucUidOf(user as WithWorkspaceClaim), query);
+    return this.calendar.freeBusy(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      { ...query, mailbox_id: query.mailbox_id ?? '' },
+      request,
+    );
   }
 
   @Get('find-free-time')
@@ -115,8 +141,14 @@ export class CalendarController {
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
     @Query() query: FreeTimeQuery,
+    @Req() request: Request,
   ) {
-    return this.calendar.findFreeTime(workspaceId, ucUidOf(user as WithWorkspaceClaim), query);
+    return this.calendar.findFreeTime(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      { ...query, mailbox_id: query.mailbox_id ?? '' },
+      request,
+    );
   }
 
   @Post('events')
@@ -124,8 +156,14 @@ export class CalendarController {
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
     @Body() body: CalendarEventDto,
+    @Req() request: Request,
   ) {
-    return this.calendar.createEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), body);
+    return this.calendar.createEvent(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      { ...body, mailbox_id: body.mailbox_id ?? '' },
+      request,
+    );
   }
 
   @Patch('events/:eventId')
@@ -134,11 +172,18 @@ export class CalendarController {
     @CurrentUser() user: User,
     @Param('eventId') eventId: string,
     @Body() body: CalendarUpdateDto,
+    @Req() request: Request,
   ) {
-    return this.calendar.updateEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
-      ...body,
-      event_id: decodeURIComponent(eventId),
-    });
+    return this.calendar.updateEvent(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      {
+        ...body,
+        mailbox_id: body.mailbox_id ?? '',
+        event_id: decodeURIComponent(eventId),
+      },
+      request,
+    );
   }
 
   @Delete('events/:eventId')
@@ -147,12 +192,19 @@ export class CalendarController {
     @CurrentUser() user: User,
     @Param('eventId') eventId: string,
     @Query() query: CalendarDeleteQuery,
+    @Req() request: Request,
   ) {
-    return this.calendar.deleteEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
-      mailbox_id: query.mailbox_id,
-      calendar_id: query.calendar_id,
-      event_id: decodeURIComponent(eventId),
-      etag: query.etag,
-    });
+    return this.calendar.deleteEvent(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      {
+        mailbox_id: query.mailbox_id ?? '',
+        calendar_id: query.calendar_id,
+        event_id: decodeURIComponent(eventId),
+        etag: query.etag,
+        request_id: query.request_id,
+      },
+      request,
+    );
   }
 }

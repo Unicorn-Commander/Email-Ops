@@ -17,6 +17,8 @@ interface CalendarDevicesPanelProps {
   mailboxes: MailboxView[];
   mailboxId: string;
   unavailable?: boolean;
+  core?: boolean;
+  readOnly?: boolean;
 }
 
 function errorMessage(error: unknown): string {
@@ -45,6 +47,8 @@ export function CalendarDevicesPanel({
   mailboxes,
   mailboxId,
   unavailable = false,
+  core = false,
+  readOnly = false,
 }: CalendarDevicesPanelProps) {
   const [label, setLabel] = useState("");
   const [devices, setDevices] = useState<CalendarDevice[]>([]);
@@ -55,14 +59,14 @@ export function CalendarDevicesPanel({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!workspaceId || !mailboxId || unavailable) {
+    if (!workspaceId || (!core && !mailboxId) || unavailable) {
       setDevices([]);
       return;
     }
     let alive = true;
     setLoading(true);
     setError(null);
-    void listCalendarDevices(workspaceId, mailboxId)
+    void listCalendarDevices(workspaceId, core ? undefined : mailboxId)
       .then((result) => {
         if (alive) setDevices(result.items);
       })
@@ -75,15 +79,15 @@ export function CalendarDevicesPanel({
     return () => {
       alive = false;
     };
-  }, [workspaceId, mailboxId, unavailable]);
+  }, [workspaceId, mailboxId, unavailable, core]);
 
   const addDevice = async () => {
-    if (!workspaceId || !mailboxId || !label.trim()) return;
+    if (!workspaceId || (!core && !mailboxId) || !label.trim() || readOnly) return;
     setSaving(true);
     setError(null);
     try {
       const created = await createCalendarDevice(workspaceId, {
-        mailboxId,
+        ...(core ? {} : { mailboxId }),
         label: label.trim(),
       });
       const metadata: CalendarDevice = {
@@ -109,7 +113,7 @@ export function CalendarDevicesPanel({
   };
 
   const revoke = async (device: CalendarDevice) => {
-    if (!workspaceId || device.status === "revoked") return;
+    if (!workspaceId || device.status === "revoked" || readOnly) return;
     if (
       typeof window !== "undefined" &&
       !window.confirm(`Revoke the “${device.label}” calendar key?`)
@@ -173,13 +177,13 @@ export function CalendarDevicesPanel({
               Device keys are unavailable while the calendar is in fictional
               demo mode.
             </p>
-          ) : mailboxes.length === 0 ? (
+          ) : !core && mailboxes.length === 0 ? (
             <p className="text-sm text-tertiary">
               Add an active Davis-backed mailbox before creating a device key.
             </p>
           ) : (
             <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] lg:items-end">
-              <div>
+              {!core && <div>
                 <p className="mb-1.5 block text-xs font-semibold text-tertiary">
                   Mailbox
                 </p>
@@ -187,7 +191,7 @@ export function CalendarDevicesPanel({
                   {mailboxes.find((mailbox) => mailbox.id === mailboxId)?.email_address ?? "Choose a mailbox above"}
                 </p>
                 <p className="mt-1 text-xs text-muted">Uses the mailbox selected above.</p>
-              </div>
+              </div>}
               <div>
                 <label
                   htmlFor="calendar-device-label"
@@ -206,7 +210,7 @@ export function CalendarDevicesPanel({
               </div>
               <Button
                 onClick={() => void addDevice()}
-                disabled={saving || !mailboxId || !label.trim()}
+                disabled={saving || readOnly || (!core && !mailboxId) || !label.trim()}
               >
                 {saving ? "Creating…" : "Create key"}
               </Button>
@@ -214,14 +218,14 @@ export function CalendarDevicesPanel({
           )}
 
           {!unavailable &&
-            mailboxId &&
+            (core || mailboxId) &&
             (loading ? (
               <p className="text-sm text-muted" role="status">
                 Loading device keys…
               </p>
             ) : devices.length === 0 ? (
               <div className="rounded-token border border-dashed border-border p-5 text-center text-sm text-muted">
-                No device keys for this mailbox.
+                {core ? 'No device keys for this calendar account.' : 'No device keys for this mailbox.'}
               </div>
             ) : (
               <div className="divide-y divide-subtle rounded-token border border-border">
@@ -242,7 +246,7 @@ export function CalendarDevicesPanel({
                           {statusBadge(device)}
                         </div>
                         <p className="mt-1 truncate text-xs text-tertiary">
-                          {mailbox?.email_address ?? "Mailbox"} ·{" "}
+                          {core ? "Calendar account" : mailbox?.email_address ?? "Mailbox"} ·{" "}
                           {expiryLabel(device.expires_at)}
                         </p>
                       </div>
@@ -251,7 +255,7 @@ export function CalendarDevicesPanel({
                           variant="danger"
                           size="sm"
                           onClick={() => void revoke(device)}
-                          disabled={revokingId === device.id}
+                          disabled={readOnly || revokingId === device.id}
                         >
                           {revokingId === device.id ? "Revoking…" : "Revoke"}
                         </Button>

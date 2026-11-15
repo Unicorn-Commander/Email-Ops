@@ -1,4 +1,48 @@
-import { apiDelete, apiGet, apiPatch, apiPost } from '@/lib/api';
+import { API_BASE, apiDelete, apiGet, apiPatch, apiPost, getToken } from '@/lib/api';
+
+export type CalendarBackend = 'legacy' | 'core';
+export function calendarBackend(workspaceId: string): Promise<{ calendar_backend: CalendarBackend }> {
+  return apiGet(`/workspaces/${encodeURIComponent(workspaceId)}/settings`);
+}
+
+export class CalendarCoreError extends Error {
+  constructor(public readonly status: number, public readonly code: string, public readonly retryAfter: string | null) {
+    super(code);
+  }
+}
+
+async function coreRequest<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const bearer = getToken();
+  const response = await fetch(`${API_BASE}${path}`, {
+    method,
+    credentials: 'include',
+    headers: {
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    const code = typeof data?.error === 'string' ? data.error : typeof data?.code === 'string' ? data.code : 'calendar_unavailable';
+    throw new CalendarCoreError(response.status, code, response.headers.get('Retry-After'));
+  }
+  return response.json() as Promise<T>;
+}
+
+export function coreListCalendars(workspaceId: string): Promise<{ items: CalendarView[]; count: number }> {
+  return coreRequest(`${base(workspaceId)}/calendars`);
+}
+
+export function coreListEvents(workspaceId: string, calendarId: string, start: string, end: string): Promise<{ items: CalendarEvent[]; count: number }> {
+  return coreRequest(`${base(workspaceId)}/events?${query({ calendar_id: calendarId, start, end })}`);
+}
+
+export function coreWriteEvent(workspaceId: string, operation: 'create' | 'update' | 'delete', eventId: string | null, body: CalendarEventInput & { request_id: string; etag?: string | null }): Promise<CalendarEvent | { deleted: boolean }> {
+  const path = `${base(workspaceId)}/events${eventId ? `/${encodeURIComponent(eventId)}` : ''}`;
+  if (operation === 'delete') return coreRequest(`${path}?${query({ mailbox_id: body.mailbox_id, calendar_id: body.calendar_id, etag: body.etag, request_id: body.request_id })}`, 'DELETE');
+  return coreRequest(path, operation === 'create' ? 'POST' : 'PATCH', body);
+}
 
 export interface CalendarView {
   id: string;
@@ -137,14 +181,16 @@ export async function deleteEvent(
 
 export async function listCalendarDevices(
   workspaceId: string,
-  mailboxId: string,
+  mailboxId?: string,
 ): Promise<{ items: CalendarDevice[]; count: number }> {
-  return apiGet(`${base(workspaceId)}/devices?${query({ mailboxId })}`);
+  const result = await apiGet<{ items?: CalendarDevice[]; devices?: CalendarDevice[]; count?: number }>(`${base(workspaceId)}/devices?${query({ mailboxId })}`);
+  const items = result.items ?? result.devices ?? [];
+  return { items, count: result.count ?? items.length };
 }
 
 export async function createCalendarDevice(
   workspaceId: string,
-  body: { mailboxId: string; label: string },
+  body: { mailboxId?: string; label: string },
 ): Promise<CalendarDeviceSecret> {
   const idempotencyKey = `calendar-device-${randomId()}`;
   return apiPost(`${base(workspaceId)}/devices`, body, undefined, { 'Idempotency-Key': idempotencyKey });

@@ -16,6 +16,7 @@ import { ApiError } from '@/lib/api';
 import { listMailboxes, type MailboxView } from '@/lib/mailboxApi';
 import { useHydratedUser } from '@/components/account/useHydratedUser';
 import { CalendarDevicesPanel } from '@/components/calendar/CalendarDevicesPanel';
+import { CalendarCoreView } from '@/components/calendar/CalendarCoreView';
 import { CalendarMailboxPicker } from '@/components/calendar/CalendarMailboxPicker';
 import {
   createEvent,
@@ -23,6 +24,8 @@ import {
   listCalendars,
   listEvents,
   updateEvent,
+  calendarBackend,
+  type CalendarBackend,
   type CalendarEvent,
   type CalendarEventInput,
   type CalendarView,
@@ -272,6 +275,27 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 export default function CalendarPage() {
+  const { activeWorkspace, load } = useActiveWorkspace();
+  const workspaceId = activeWorkspace?.workspace_id ?? null;
+  const [backend, setBackend] = useState<CalendarBackend | null>(null);
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    if (!workspaceId) { setBackend(null); return; }
+    let alive = true;
+    setBackend(null);
+    setError(false);
+    void calendarBackend(workspaceId).then((result) => {
+      if (alive) setBackend(result.calendar_backend);
+    }).catch(() => { if (alive) setError(true); });
+    return () => { alive = false; };
+  }, [workspaceId]);
+  if (!workspaceId && load !== 'loading') return <Card padded>Choose or create a workspace before opening its calendar.</Card>;
+  if (error) return <Card padded role="alert">Calendar settings are unavailable. Reload this page to try again.</Card>;
+  if (!workspaceId || !backend) return <CalendarSkeleton />;
+  return backend === 'core' ? <CalendarCoreView workspaceId={workspaceId} /> : <LegacyCalendarPage />;
+}
+
+function LegacyCalendarPage() {
   const { activeWorkspace, load: workspaceLoad } = useActiveWorkspace();
   const user = useHydratedUser();
   const workspaceId = activeWorkspace?.workspace_id ?? null;
