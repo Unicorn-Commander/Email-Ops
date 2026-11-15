@@ -196,8 +196,12 @@ describe('calendar NOTICE approval persistence (integration)', () => {
   it('retry_rechecks_authorization', async () => {
     const { row } = await item();
     await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER)).rejects.toThrow('calendar_reauthentication_required');
+    await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'PENDING' });
     await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE);
-    expect(calendar.createEvent).toHaveBeenCalledTimes(1);
+    // The unauthenticated attempt reaches the core path and is refused there; only the cookie attempt applies.
+    expect(calendar.createEvent).toHaveBeenCalledTimes(2);
+    expect(calendar.createEvent.mock.calls[0][3]).toBeUndefined();
+    expect(calendar.createEvent.mock.calls[1][3]).toBe(COOKIE);
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'APPROVED' });
   });
 });
