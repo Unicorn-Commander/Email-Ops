@@ -37,10 +37,7 @@ export class CalendarCoreClient {
     private readonly membership: MembershipService,
   ) {}
 
-  async request<T>(
-    incoming: CalendarCoreIncomingRequest,
-    operation: CoreRequest,
-  ): Promise<T> {
+  async request<T>(incoming: CalendarCoreIncomingRequest, operation: CoreRequest): Promise<T> {
     const issuer = this.broker.calendarConfiguration()?.issuer;
     const base = this.config.get<string>('CALENDAR_CORE_URL');
     if (
@@ -195,7 +192,12 @@ export class CalendarCoreClient {
   async createEvent<T = unknown>(
     incoming: CalendarCoreIncomingRequest,
     workspaceId: string,
-    input: { accountId: string; calendarId: string; event: Record<string, unknown>; requestId?: string },
+    input: {
+      accountId: string;
+      calendarId: string;
+      event: Record<string, unknown>;
+      requestId?: string;
+    },
   ): Promise<T> {
     return this.request<T>(incoming, {
       method: 'POST',
@@ -249,6 +251,68 @@ export class CalendarCoreClient {
       operationKey: idempotencyKey('cancel', input.requestId ?? input.eventId, input),
       headers: input.etag ? { 'If-Match': input.etag } : undefined,
       body: { account_id: input.accountId, calendar_id: input.calendarId },
+    });
+  }
+
+  /** Human-session-only web-view surfaces. Responses are returned to the
+   * caller and are never cached or persisted by this client. */
+  async deviceStatus<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'GET',
+      path: '/v1/devices',
+      workspaceId,
+      scope: 'calendar:devices',
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  async enrollDevice<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    body: Record<string, unknown>,
+    requestId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'POST',
+      path: '/v1/devices',
+      workspaceId,
+      scope: 'calendar:devices',
+      operationKey: idempotencyKey('device', requestId, body),
+      headers: { 'Cache-Control': 'no-store' },
+      body,
+    });
+  }
+
+  async calendarFeed<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'GET',
+      path: '/v1/feed',
+      workspaceId,
+      scope: 'calendar:read',
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  async setDefaultCalendar<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    calendarId: string,
+    requestId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'POST',
+      path: '/v1/default-calendar',
+      workspaceId,
+      scope: 'calendar:write',
+      operationKey: idempotencyKey('default', requestId ?? calendarId, { calendarId }),
+      headers: { 'Cache-Control': 'no-store' },
+      body: { calendar_id: calendarId },
     });
   }
 

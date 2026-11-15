@@ -43,17 +43,32 @@ export class CalendarTools {
   async listCalendars(user: User, args: { workspace_id?: string; mailbox_id: string }) {
     const workspaceId = await this.resolve(user, args.workspace_id);
     await this.assertCoreReadAllowed(user, workspaceId, ucUidOf(user as WithWorkspaceClaim));
-    const items = await this.calendar.listCalendars(workspaceId, ucUidOf(user as WithWorkspaceClaim), args.mailbox_id);
+    const items = await this.calendar.listCalendars(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      args.mailbox_id,
+    );
     return { calendars: items, count: items.length };
   }
 
   async listEvents(
     user: User,
-    args: { workspace_id?: string; mailbox_id: string; calendar_id: string; start: string; end: string; timezone?: string },
+    args: {
+      workspace_id?: string;
+      mailbox_id: string;
+      calendar_id: string;
+      start: string;
+      end: string;
+      timezone?: string;
+    },
   ) {
     const workspaceId = await this.resolve(user, args.workspace_id);
     await this.assertCoreReadAllowed(user, workspaceId, ucUidOf(user as WithWorkspaceClaim));
-    const items = await this.calendar.listEvents(workspaceId, ucUidOf(user as WithWorkspaceClaim), args);
+    const items = await this.calendar.listEvents(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      args,
+    );
     return { events: items, count: items.length };
   }
 
@@ -80,7 +95,9 @@ export class CalendarTools {
   async createEvent(user: User, args: CalendarToolEventArgs) {
     const workspaceId = await this.resolve(user, args.workspace_id);
     this.requireApprovalScope(user, args.approved === true, 'create_event(approved=true)');
-    const core = await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim)) === 'core';
+    const core =
+      (await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim))) ===
+      'core';
     if (core && args.approved === true && isAgentPrincipal(user)) {
       throw new ForbiddenException({
         code: 'calendar_core_approval_required',
@@ -113,7 +130,9 @@ export class CalendarTools {
   async updateEvent(user: User, args: UpdateEventArgs) {
     const workspaceId = await this.resolve(user, args.workspace_id);
     this.requireApprovalScope(user, args.approved === true, 'update_event(approved=true)');
-    const core = await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim)) === 'core';
+    const core =
+      (await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim))) ===
+      'core';
     if (core && args.approved === true && isAgentPrincipal(user)) {
       throw new ForbiddenException({
         code: 'calendar_core_approval_required',
@@ -150,7 +169,9 @@ export class CalendarTools {
   async cancelEvent(user: User, args: CancelEventArgs) {
     const workspaceId = await this.resolve(user, args.workspace_id);
     this.requireApprovalScope(user, args.approved === true, 'cancel_event(approved=true)');
-    const core = await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim)) === 'core';
+    const core =
+      (await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim))) ===
+      'core';
     if (core && args.approved === true && isAgentPrincipal(user)) {
       throw new ForbiddenException({
         code: 'calendar_core_approval_required',
@@ -185,8 +206,15 @@ export class CalendarTools {
     return this.membership.resolveAndAuthorize(user, requested ?? null);
   }
 
-  private async assertCoreReadAllowed(user: User, workspaceId: string, ucUid: string): Promise<void> {
-    if ((await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core' && isAgentPrincipal(user)) {
+  private async assertCoreReadAllowed(
+    user: User,
+    workspaceId: string,
+    ucUid: string,
+  ): Promise<void> {
+    if (
+      (await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core' &&
+      isAgentPrincipal(user)
+    ) {
       throw new CalendarCorePersonOnlyError();
     }
   }

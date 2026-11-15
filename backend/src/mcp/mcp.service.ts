@@ -959,32 +959,57 @@ export class McpService {
         description:
           'Stage an immutable campaign request for a human to approve. An agent principal may create it as PENDING_HUMAN; that request grants nothing until a human approves it. Renewal or widening requires a new request. Approve and revoke stay human-only.',
         inputSchema: {
-          workspace_id: z.string().optional(), campaign_key: z.string().min(1).max(200),
-          mailbox_id: z.string().min(1).max(200), body_template: z.string().min(1).max(100000),
-          subject: z.string().min(1).max(500), placeholder_rules: z.record(z.string(), z.string()).optional(),
+          workspace_id: z.string().optional(),
+          campaign_key: z.string().min(1).max(200),
+          mailbox_id: z.string().min(1).max(200),
+          body_template: z.string().min(1).max(100000),
+          subject: z.string().min(1).max(500),
+          placeholder_rules: z.record(z.string(), z.string()).optional(),
           optional_lines: z.array(z.number().int().nonnegative()).max(100).optional(),
-          cap_per_day: z.number().int().min(1).max(100000), expires_at: z.string().datetime(),
-          recipient_rules: z.object({ blockedDomains: z.array(z.string()).max(200).optional(), allowedDomains: z.array(z.string()).max(200).optional() }).strict().optional(),
+          cap_per_day: z.number().int().min(1).max(100000),
+          expires_at: z.string().datetime(),
+          recipient_rules: z
+            .object({
+              blockedDomains: z.array(z.string()).max(200).optional(),
+              allowedDomains: z.array(z.string()).max(200).optional(),
+            })
+            .strict()
+            .optional(),
         },
       },
       async (args: any) => wrap(await tools.requestStandingApproval(user, args)),
     );
     registerTool(
       'list_standing_approvals',
-      { title: 'List standing campaign approvals', description: 'Human session only. Review campaign limits, expiry, reservations and approval links.',
-        inputSchema: { workspace_id: z.string().optional() } },
+      {
+        title: 'List standing campaign approvals',
+        description:
+          'Human session only. Review campaign limits, expiry, reservations and approval links.',
+        inputSchema: { workspace_id: z.string().optional() },
+      },
       async (args: any) => wrap(await tools.listStandingApprovals(user, args ?? {})),
     );
     registerTool(
       'approve_standing_approval',
-      { title: 'Approve a standing campaign request', description: 'Human session only. Bind the grant to the reviewed definition hash. PAT and federation callers are refused.',
-        inputSchema: { workspace_id: z.string().optional(), id: z.string(), definition_sha256: z.string().regex(/^[0-9a-f]{64}$/) } },
+      {
+        title: 'Approve a standing campaign request',
+        description:
+          'Human session only. Bind the grant to the reviewed definition hash. PAT and federation callers are refused.',
+        inputSchema: {
+          workspace_id: z.string().optional(),
+          id: z.string(),
+          definition_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+        },
+      },
       async (args: any) => wrap(await tools.approveStandingApproval(user, args)),
     );
     registerTool(
       'revoke_standing_approval',
-      { title: 'Revoke standing campaign approval', description: 'Human session only. Immediately stop subsequent campaign send reservations.',
-        inputSchema: { workspace_id: z.string().optional(), id: z.string() } },
+      {
+        title: 'Revoke standing campaign approval',
+        description: 'Human session only. Immediately stop subsequent campaign send reservations.',
+        inputSchema: { workspace_id: z.string().optional(), id: z.string() },
+      },
       async (args: any) => wrap(await tools.revokeStandingApproval(user, args)),
     );
 
@@ -1688,7 +1713,8 @@ export class McpService {
       'list_calendars',
       {
         title: 'List calendars',
-        description: 'List the Davis calendars visible through one mailbox. Read-only; mailbox ownership and workspace scope are enforced.',
+        description:
+          'List the Davis calendars visible through one mailbox. Read-only; mailbox ownership and workspace scope are enforced.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1701,7 +1727,8 @@ export class McpService {
       'list_events',
       {
         title: 'List calendar events',
-        description: 'List expanded VEVENTs in a UTC range. Daily/weekly recurrence, all-day events, and America/New_York display are normalized by Email-Ops.',
+        description:
+          'List expanded VEVENTs in a UTC range. Daily/weekly recurrence, all-day events, and America/New_York display are normalized by Email-Ops.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1761,7 +1788,8 @@ export class McpService {
       'create_event',
       {
         title: 'Create a calendar event',
-        description: 'Create an event in Davis. Agent calls are drafts by default and land in agent-inbox; approved=true requires agent-inbox:approve and applies the CalDAV write.',
+        description:
+          'Create an event in Davis. Agent calls are drafts by default and land in agent-inbox; approved=true requires agent-inbox:approve and applies the CalDAV write.',
         inputSchema: calendarEventFields,
       },
       async (args: any) => wrap(await calendarTools.createEvent(user, args)),
@@ -1771,8 +1799,13 @@ export class McpService {
       'update_event',
       {
         title: 'Update a calendar event',
-        description: 'Replace an event in Davis. Agent calls are drafts by default; approved=true requires agent-inbox:approve and honors the optional ETag.',
-        inputSchema: { ...calendarEventFields, event_id: z.string().min(1), etag: z.string().nullable().optional() },
+        description:
+          'Replace an event in Davis. Agent calls are drafts by default; approved=true requires agent-inbox:approve and honors the optional ETag.',
+        inputSchema: {
+          ...calendarEventFields,
+          event_id: z.string().min(1),
+          etag: z.string().nullable().optional(),
+        },
       },
       async (args: any) => wrap(await calendarTools.updateEvent(user, args)),
     );
@@ -1781,7 +1814,8 @@ export class McpService {
       'cancel_event',
       {
         title: 'Cancel a calendar event',
-        description: 'Cancel an event in Davis. Agent calls are drafts by default; approved=true requires agent-inbox:approve.',
+        description:
+          'Cancel an event in Davis. Agent calls are drafts by default; approved=true requires agent-inbox:approve.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),

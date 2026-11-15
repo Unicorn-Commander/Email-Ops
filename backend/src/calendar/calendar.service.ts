@@ -234,15 +234,12 @@ export class CalendarService {
     incoming?: CalendarCoreIncomingRequest,
   ): Promise<CalendarView[]> {
     if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
-      const raw = await this.coreRequest(
-        incoming,
-        {
-          method: 'GET',
-          path: `/v1/calendars?account_id=${encodeURIComponent(mailboxId)}`,
-          workspaceId,
-          scope: 'calendar:read',
-        },
-      );
+      const raw = await this.coreRequest(incoming, {
+        method: 'GET',
+        path: `/v1/calendars?account_id=${encodeURIComponent(mailboxId)}`,
+        workspaceId,
+        scope: 'calendar:read',
+      });
       return this.coreCalendars(raw, mailboxId);
     }
     const mailbox = await this.mailboxOrThrow(workspaceId, ucUid, mailboxId);
@@ -487,7 +484,13 @@ export class CalendarService {
   async deleteEvent(
     workspaceId: string,
     ucUid: string | null,
-    input: { mailbox_id: string; calendar_id: string; event_id: string; etag?: string | null; request_id?: string },
+    input: {
+      mailbox_id: string;
+      calendar_id: string;
+      event_id: string;
+      etag?: string | null;
+      request_id?: string;
+    },
     incoming?: CalendarCoreIncomingRequest,
   ): Promise<{ deleted: boolean }> {
     if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
@@ -572,32 +575,47 @@ export class CalendarService {
     if (parsed.operation === 'cancel') {
       if (!parsed.event_id)
         throw new BadRequestException('Calendar cancellation requires event_id.');
-      return this.deleteEvent(workspaceId, ucUid, {
+      return this.deleteEvent(
+        workspaceId,
+        ucUid,
+        {
+          mailbox_id: parsed.mailbox_id,
+          calendar_id: parsed.calendar_id,
+          event_id: parsed.event_id,
+          etag: parsed.etag,
+          request_id: parsed.request_id,
+        },
+        undefined,
+      );
+    }
+    if (!parsed.event) throw new BadRequestException('Calendar write requires event details.');
+    if (parsed.operation === 'create') {
+      return this.createEvent(
+        workspaceId,
+        ucUid,
+        {
+          ...parsed.event,
+          mailbox_id: parsed.mailbox_id,
+          calendar_id: parsed.calendar_id,
+          request_id: parsed.request_id,
+        },
+        undefined,
+      );
+    }
+    if (!parsed.event_id) throw new BadRequestException('Calendar update requires event_id.');
+    return this.updateEvent(
+      workspaceId,
+      ucUid,
+      {
+        ...parsed.event,
         mailbox_id: parsed.mailbox_id,
         calendar_id: parsed.calendar_id,
         event_id: parsed.event_id,
         etag: parsed.etag,
         request_id: parsed.request_id,
-      }, undefined);
-    }
-    if (!parsed.event) throw new BadRequestException('Calendar write requires event details.');
-    if (parsed.operation === 'create') {
-      return this.createEvent(workspaceId, ucUid, {
-        ...parsed.event,
-        mailbox_id: parsed.mailbox_id,
-        calendar_id: parsed.calendar_id,
-        request_id: parsed.request_id,
-      }, undefined);
-    }
-    if (!parsed.event_id) throw new BadRequestException('Calendar update requires event_id.');
-    return this.updateEvent(workspaceId, ucUid, {
-      ...parsed.event,
-      mailbox_id: parsed.mailbox_id,
-      calendar_id: parsed.calendar_id,
-      event_id: parsed.event_id,
-      etag: parsed.etag,
-      request_id: parsed.request_id,
-    }, undefined);
+      },
+      undefined,
+    );
   }
 
   private async coreRequest<T>(
@@ -646,14 +664,20 @@ export class CalendarService {
   ): CalendarEventView {
     const row = record(raw);
     const allDay = row.all_day === true || row.allDay === true;
-    const source = row.event && typeof row.event === 'object' && !Array.isArray(row.event)
-      ? (row.event as Record<string, unknown>)
-      : row;
-    const start = stringValue(source.start ?? source.start_at ?? source.startAt) ?? fallback?.start ?? '';
+    const source =
+      row.event && typeof row.event === 'object' && !Array.isArray(row.event)
+        ? (row.event as Record<string, unknown>)
+        : row;
+    const start =
+      stringValue(source.start ?? source.start_at ?? source.startAt) ?? fallback?.start ?? '';
     const end = stringValue(source.end ?? source.end_at ?? source.endAt) ?? fallback?.end ?? '';
-    const timezone = stringValue(source.timezone ?? source.time_zone) ?? fallback?.timezone ?? DEFAULT_CALENDAR_TIMEZONE;
+    const timezone =
+      stringValue(source.timezone ?? source.time_zone) ??
+      fallback?.timezone ??
+      DEFAULT_CALENDAR_TIMEZONE;
     const summary = stringValue(source.summary ?? source.title) ?? fallback?.summary ?? '';
-    const uid = stringValue(source.uid ?? source.event_id ?? source.id) ?? fallback?.uid ?? randomUUID();
+    const uid =
+      stringValue(source.uid ?? source.event_id ?? source.id) ?? fallback?.uid ?? randomUUID();
     const id = stringValue(row.id ?? row.event_id ?? source.id ?? source.uid) ?? uid;
     return {
       id,
@@ -667,8 +691,12 @@ export class CalendarService {
       location: stringValue(source.location),
       start,
       end,
-      display_start: stringValue(row.display_start ?? row.displayStart) ?? displayCalendarValue(start, timezone, allDay),
-      display_end: stringValue(row.display_end ?? row.displayEnd) ?? displayCalendarValue(end, timezone, allDay),
+      display_start:
+        stringValue(row.display_start ?? row.displayStart) ??
+        displayCalendarValue(start, timezone, allDay),
+      display_end:
+        stringValue(row.display_end ?? row.displayEnd) ??
+        displayCalendarValue(end, timezone, allDay),
       timezone,
       all_day: allDay,
       recurrence_rule: stringValue(source.recurrence_rule ?? source.recurrenceRule),
@@ -693,7 +721,10 @@ export class CalendarService {
     );
   }
 
-  private coreSlots(raw: unknown, timezone: string): {
+  private coreSlots(
+    raw: unknown,
+    timezone: string,
+  ): {
     slots: Array<{ start: string; end: string; display_start: string; display_end: string }>;
   } {
     return {
@@ -702,7 +733,18 @@ export class CalendarService {
         const start = stringValue(row.start ?? row.start_at ?? row.startAt);
         const end = stringValue(row.end ?? row.end_at ?? row.endAt);
         return start && end
-          ? [{ start, end, display_start: stringValue(row.display_start ?? row.displayStart) ?? displayCalendarValue(start, timezone), display_end: stringValue(row.display_end ?? row.displayEnd) ?? displayCalendarValue(end, timezone) }]
+          ? [
+              {
+                start,
+                end,
+                display_start:
+                  stringValue(row.display_start ?? row.displayStart) ??
+                  displayCalendarValue(start, timezone),
+                display_end:
+                  stringValue(row.display_end ?? row.displayEnd) ??
+                  displayCalendarValue(end, timezone),
+              },
+            ]
           : [];
       }),
     };
@@ -864,12 +906,14 @@ function attendeesOf(value: unknown): CalendarEventView['attendees'] {
     const row = record(item);
     const address = stringValue(row.address ?? row.email);
     return address
-      ? [{
-          address,
-          name: stringValue(row.name),
-          role: stringValue(row.role),
-          status: stringValue(row.status),
-        }]
+      ? [
+          {
+            address,
+            name: stringValue(row.name),
+            role: stringValue(row.role),
+            status: stringValue(row.status),
+          },
+        ]
       : [];
   });
 }
@@ -892,7 +936,11 @@ function coreEvent(input: CalendarEventInput): Record<string, unknown> {
   };
 }
 
-function coreIdempotencyKey(operation: string, requestId: string | undefined, input: unknown): string {
+function coreIdempotencyKey(
+  operation: string,
+  requestId: string | undefined,
+  input: unknown,
+): string {
   const stable = requestId?.trim() || JSON.stringify(input);
   return `calendar-${operation}-${createHash('sha256').update(stable).digest('hex')}`;
 }
