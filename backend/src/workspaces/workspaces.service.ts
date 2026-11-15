@@ -204,7 +204,10 @@ export class WorkspacesService {
     if (!target) return null;
 
     // An admin cannot act on someone who outranks them (e.g. demote an owner).
-    if (!this.callerKeys(user).includes(targetUserKey) && roleRank(target.role) > roleRank(callerRole)) {
+    if (
+      !this.callerKeys(user).includes(targetUserKey) &&
+      roleRank(target.role) > roleRank(callerRole)
+    ) {
       throw new ForbiddenException('Cannot modify a member with a higher role than yours.');
     }
     if (patch.role !== undefined && roleRank(patch.role) > roleRank(callerRole)) {
@@ -473,22 +476,34 @@ export class WorkspacesService {
       });
       // An outstanding invite is never a suspension/revocation override.
       if (existing && existing.status !== MembershipStatus.ACTIVE) {
-        throw new ForbiddenException('Membership is suspended or revoked; contact the organization owner.');
+        throw new ForbiddenException(
+          'Membership is suspended or revoked; contact the organization owner.',
+        );
       }
       const prior = await tx.membership.count({
         where: { userKey: { in: this.callerKeys(user) }, status: MembershipStatus.ACTIVE },
       });
-      const mine = existing ?? await tx.membership.create({
-        data: { userKey, workspaceId: invite.workspaceId, role: invite.role,
-          status: MembershipStatus.ACTIVE, isDefault: prior === 0 },
-      });
+      const mine =
+        existing ??
+        (await tx.membership.create({
+          data: {
+            userKey,
+            workspaceId: invite.workspaceId,
+            role: invite.role,
+            status: MembershipStatus.ACTIVE,
+            isDefault: prior === 0,
+          },
+        }));
       await tx.invitation.update({
         where: { id: invite.id },
         data: { status: InvitationStatus.ACCEPTED, acceptedByKey: userKey, acceptedAt: new Date() },
       });
       return {
-        workspace_id: invite.workspaceId, slug: ws.slug, display_name: ws.displayName,
-        role: roleToWire(mine.role), is_default: mine.isDefault,
+        workspace_id: invite.workspaceId,
+        slug: ws.slug,
+        display_name: ws.displayName,
+        role: roleToWire(mine.role),
+        is_default: mine.isDefault,
       };
     });
   }
@@ -497,13 +512,21 @@ export class WorkspacesService {
 
   /** Every id this caller may be keyed by (keycloakId ?? id, plus both raw). */
   private callerKeys(user: User): string[] {
-    return [...new Set([MembershipService.membershipKey(user), user.id, user.keycloakId ?? ''].filter(Boolean))];
+    return [
+      ...new Set(
+        [MembershipService.membershipKey(user), user.id, user.keycloakId ?? ''].filter(Boolean),
+      ),
+    ];
   }
 
   /** The caller's ACTIVE membership in the org (resolved across the id ambiguity). */
   private async callerMembership(workspaceId: string, user: User) {
     return this.prisma.membership.findFirst({
-      where: { workspaceId, userKey: { in: this.callerKeys(user) }, status: MembershipStatus.ACTIVE },
+      where: {
+        workspaceId,
+        userKey: { in: this.callerKeys(user) },
+        status: MembershipStatus.ACTIVE,
+      },
     });
   }
 
@@ -522,7 +545,10 @@ export class WorkspacesService {
   }
 
   private assertCalendarBackend(value: unknown): CalendarBackend {
-    if (typeof value === 'string' && (CALENDAR_BACKEND_VALUES as readonly string[]).includes(value)) {
+    if (
+      typeof value === 'string' &&
+      (CALENDAR_BACKEND_VALUES as readonly string[]).includes(value)
+    ) {
       return value as CalendarBackend;
     }
     throw new InternalServerErrorException('Workspace calendar backend setting is invalid.');
@@ -536,10 +562,16 @@ export class WorkspacesService {
   }
 
   /** Assert the caller is at least `min`; returns their role. 403 otherwise. */
-  private async requireRole(workspaceId: string, user: User, min: WorkspaceRole): Promise<WorkspaceRole> {
+  private async requireRole(
+    workspaceId: string,
+    user: User,
+    min: WorkspaceRole,
+  ): Promise<WorkspaceRole> {
     const role = await this.requireMember(workspaceId, user);
     if (!roleAtLeast(role, min)) {
-      throw new ForbiddenException(`This action requires the ${String(min).toLowerCase()} role or higher.`);
+      throw new ForbiddenException(
+        `This action requires the ${String(min).toLowerCase()} role or higher.`,
+      );
     }
     return role;
   }
