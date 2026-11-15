@@ -66,7 +66,7 @@ function fixture(options: { calendars?: unknown[]; events?: unknown[]; eventErro
     if (url.includes('/calendars/') && init.method === 'PATCH') return response({ ...calendar, display_name: 'Renamed', etag: 'new-etag' });
     if (url.endsWith('/calendars') && init.method === 'POST') return response({ ...calendar, id: 'calendar-2', display_name: 'New calendar' });
     if (url.includes('/calendars')) return response({ items: options.calendars ?? [calendar], count: (options.calendars ?? [calendar]).length });
-    if (url.includes('/devices')) return response({ items: [], count: 0 });
+    if (url.includes('/devices')) return response({ data: [], next_cursor: null });
     if (url.includes('/events') && (!init.method || init.method === 'GET')) {
       eventReads++;
       if (options.eventError && eventReads > 1) return response({ error: options.eventError.code }, options.eventError.status, options.eventError.retryAfter);
@@ -94,7 +94,7 @@ describe('CalendarCoreView', () => {
     const server = fixture();
     await renderReady();
     assert.ok(server.calls.some((call) => call.url.endsWith('/calendars')));
-    assert.ok(server.calls.some((call) => call.url.includes('/devices?')));
+    assert.ok(server.calls.some((call) => call.url.includes('/devices')));
     assert.ok(server.calls.some((call) => call.url.endsWith('/account')));
     assert.ok(server.calls.filter((call) => call.url.includes('/calendars') || call.url.includes('/devices')).every((call) => !call.url.includes('mailbox_id=') && !call.url.includes('mailboxId=')));
     assert.equal(testing.screen.queryByText('Choose a mailbox above'), null);
