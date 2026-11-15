@@ -49,6 +49,18 @@ describe('CalendarCoreClient upstream errors', () => {
     expect(setHeader).toHaveBeenCalledWith('Retry-After', '120');
   });
 
+  it('passes through an HTTP-date retry time for maintenance', async () => {
+    const retryAfter = 'Sun, 06 Nov 1994 08:49:37 GMT';
+    const { client, incoming, setHeader } = harness(
+      new Response(JSON.stringify({ code: 'maintenance' }), {
+        status: 503,
+        headers: { 'Retry-After': retryAfter },
+      }),
+    );
+    await expect(client.request(incoming, operation)).rejects.toMatchObject({ retryAfter });
+    expect(setHeader).toHaveBeenCalledWith('Retry-After', retryAfter);
+  });
+
   it('core_request_in_progress_is_409', async () => {
     const { client, incoming } = harness(
       new Response(JSON.stringify({ error: { code: 'request_in_progress' } }), { status: 409 }),

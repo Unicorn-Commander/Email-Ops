@@ -471,7 +471,15 @@ function upstreamCode(raw: string): string | null {
 
 function safeRetryAfter(value: string | null): string | undefined {
   if (!value) return undefined;
-  return /^\d{1,8}$/.test(value) ? value : undefined;
+  if (/^\d{1,8}$/.test(value)) return value;
+  if (
+    /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(
+      value,
+    ) &&
+    Number.isFinite(Date.parse(value))
+  )
+    return value;
+  return undefined;
 }
 
 function withQuery(path: string, values: Record<string, string | number | undefined>): string {
