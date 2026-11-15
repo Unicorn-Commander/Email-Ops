@@ -205,7 +205,7 @@ export class CalendarCoreClient {
       path: '/v1/events',
       workspaceId,
       scope: 'calendar:write',
-      operationKey: idempotencyKey('create', input.requestId, input.event),
+      operationKey: idempotencyKey('create', workspaceId, input.requestId, undefined, input.event),
       body: { account_id: input.accountId, calendar_id: input.calendarId, ...input.event },
     });
   }
@@ -227,7 +227,10 @@ export class CalendarCoreClient {
       path: `/v1/events/${encodeURIComponent(input.eventId)}`,
       workspaceId,
       scope: 'calendar:write',
-      operationKey: idempotencyKey('update', input.requestId ?? input.eventId, input.event),
+      operationKey: idempotencyKey('update', workspaceId, input.requestId, input.eventId, {
+        event: input.event,
+        etag: input.etag ?? null,
+      }),
       headers: input.etag ? { 'If-Match': input.etag } : undefined,
       body: { account_id: input.accountId, calendar_id: input.calendarId, ...input.event },
     });
@@ -249,7 +252,11 @@ export class CalendarCoreClient {
       path: `/v1/events/${encodeURIComponent(input.eventId)}`,
       workspaceId,
       scope: 'calendar:write',
-      operationKey: idempotencyKey('cancel', input.requestId ?? input.eventId, input),
+      operationKey: idempotencyKey('cancel', workspaceId, input.requestId, input.eventId, {
+        accountId: input.accountId,
+        calendarId: input.calendarId,
+        etag: input.etag ?? null,
+      }),
       headers: input.etag ? { 'If-Match': input.etag } : undefined,
       body: { account_id: input.accountId, calendar_id: input.calendarId },
     });
@@ -281,7 +288,7 @@ export class CalendarCoreClient {
       path: '/v1/devices',
       workspaceId,
       scope: 'calendar:devices',
-      operationKey: idempotencyKey('device', requestId, body),
+      operationKey: idempotencyKey('device', workspaceId, requestId, undefined, body),
       headers: { 'Cache-Control': 'no-store' },
       body,
     });
@@ -311,7 +318,7 @@ export class CalendarCoreClient {
       path: '/v1/default-calendar',
       workspaceId,
       scope: 'calendar:write',
-      operationKey: idempotencyKey('default', requestId ?? calendarId, { calendarId }),
+      operationKey: idempotencyKey('default', workspaceId, requestId, calendarId, { calendarId }),
       headers: { 'Cache-Control': 'no-store' },
       body: { calendar_id: calendarId },
     });
@@ -423,7 +430,16 @@ function withQuery(path: string, values: Record<string, string | number | undefi
   return query ? `${path}?${query}` : path;
 }
 
-function idempotencyKey(operation: string, requestId: string | undefined, value: unknown): string {
-  const stable = requestId?.trim() || JSON.stringify(value);
-  return `calendar-${operation}-${createHash('sha256').update(stable).digest('hex')}`;
+function idempotencyKey(
+  operation: string,
+  workspaceId: string,
+  requestId: string | undefined,
+  eventId: string | undefined,
+  value: unknown,
+): string {
+  const normalizedRequestId = requestId?.trim();
+  const stable = normalizedRequestId
+    ? [operation, workspaceId, normalizedRequestId]
+    : [operation, workspaceId, eventId ?? null, value];
+  return `calendar-${operation}-${createHash('sha256').update(JSON.stringify(stable)).digest('hex')}`;
 }

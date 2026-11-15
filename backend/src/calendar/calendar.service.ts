@@ -413,7 +413,7 @@ export class CalendarService {
         path: '/v1/events',
         workspaceId,
         scope: 'calendar:write',
-        operationKey: coreIdempotencyKey('create', input.request_id, {
+        operationKey: coreIdempotencyKey('create', workspaceId, input.request_id, undefined, {
           ...normalized,
           uid: input.uid ?? null,
         }),
@@ -459,7 +459,10 @@ export class CalendarService {
         path: `/v1/events/${encodeURIComponent(input.event_id)}`,
         workspaceId,
         scope: 'calendar:write',
-        operationKey: coreIdempotencyKey('update', input.request_id ?? input.event_id, normalized),
+        operationKey: coreIdempotencyKey('update', workspaceId, input.request_id, input.event_id, {
+          event: normalized,
+          etag: input.etag ?? null,
+        }),
         headers: input.etag ? { 'If-Match': input.etag } : undefined,
         body: {
           account_id: input.mailbox_id,
@@ -504,7 +507,11 @@ export class CalendarService {
         path: `/v1/events/${encodeURIComponent(input.event_id)}`,
         workspaceId,
         scope: 'calendar:write',
-        operationKey: coreIdempotencyKey('cancel', input.request_id ?? input.event_id, input),
+        operationKey: coreIdempotencyKey('cancel', workspaceId, input.request_id, input.event_id, {
+          mailbox_id: input.mailbox_id,
+          calendar_id: input.calendar_id,
+          etag: input.etag ?? null,
+        }),
         headers: input.etag ? { 'If-Match': input.etag } : undefined,
         body: { account_id: input.mailbox_id, calendar_id: input.calendar_id },
       });
@@ -943,9 +950,14 @@ function coreEvent(input: CalendarEventInput): Record<string, unknown> {
 
 function coreIdempotencyKey(
   operation: string,
+  workspaceId: string,
   requestId: string | undefined,
-  input: unknown,
+  eventId: string | undefined,
+  payload: unknown,
 ): string {
-  const stable = requestId?.trim() || JSON.stringify(input);
-  return `calendar-${operation}-${createHash('sha256').update(stable).digest('hex')}`;
+  const normalizedRequestId = requestId?.trim();
+  const stable = normalizedRequestId
+    ? [operation, workspaceId, normalizedRequestId]
+    : [operation, workspaceId, eventId ?? null, payload];
+  return `calendar-${operation}-${createHash('sha256').update(JSON.stringify(stable)).digest('hex')}`;
 }
