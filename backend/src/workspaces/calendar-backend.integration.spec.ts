@@ -54,7 +54,7 @@ describe('WorkspacesService calendar backend settings (integration)', () => {
     connected = true;
     config = new ConfigService({ CALENDAR_BACKEND_OPERATOR_SWITCH: 'enabled' });
     membership = new MembershipService(prisma, config);
-    service = new WorkspacesService(prisma, membership, config);
+    service = new WorkspacesService(prisma, membership, undefined, config);
   });
 
   afterAll(async () => {
@@ -87,7 +87,7 @@ describe('WorkspacesService calendar backend settings (integration)', () => {
     await restartedPrisma.$connect();
     try {
       const restartedMembership = new MembershipService(restartedPrisma, config);
-      const restartedService = new WorkspacesService(restartedPrisma, restartedMembership, config);
+      const restartedService = new WorkspacesService(restartedPrisma, restartedMembership, undefined, config);
       await expect(restartedService.getWorkspaceSettings(workspace.id, user)).resolves.toEqual({
         calendar_backend: 'core',
       });

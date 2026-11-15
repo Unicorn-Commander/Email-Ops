@@ -70,6 +70,44 @@ describe('WorkspaceProvisioningService', () => {
     }
   });
 
+  it('replays POST for a suspended workspace without writing (never an error)', async () => {
+    const { prisma } = makePrisma([
+      {
+        id: 'workspace-1',
+        opsCenterOrgId: org,
+        slug: 'lantern-harbor',
+        displayName: 'Lantern Harbor',
+        status: 'suspended',
+      },
+    ]);
+    const service = new WorkspaceProvisioningService(prisma);
+    await expect(
+      service.createOrGet({ orgId: org, displayName: 'Changed' }),
+    ).resolves.toMatchObject({
+      workspace_id: 'workspace-1',
+      status: 'suspended',
+      display_name: 'Lantern Harbor',
+    });
+    expect(prisma.workspace.create).not.toHaveBeenCalled();
+    expect(prisma.workspace.update).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a derived slug when the control plane slug does not fit', async () => {
+    const { prisma } = makePrisma();
+    const view = await new WorkspaceProvisioningService(prisma).createOrGet({
+      orgId: org,
+      slug: 'Harbor_Lights!',
+    });
+    expect(view.slug).toBe('org-0190a000');
+  });
+
+  it('refuses a workspace_id outside the contract shape', async () => {
+    const { prisma } = makePrisma();
+    await expect(
+      new WorkspaceProvisioningService(prisma).createOrGet({ orgId: org, workspaceId: '-bad id' }),
+    ).rejects.toThrow(/workspace_id/);
+  });
+
   it('returns 404 for an unknown organization', async () => {
     const { prisma } = makePrisma();
     await expect(new WorkspaceProvisioningService(prisma).get(org)).rejects.toBeInstanceOf(

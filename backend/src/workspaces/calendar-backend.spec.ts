@@ -48,6 +48,7 @@ function makeService(
   const service = new WorkspacesService(
     prisma as never,
     membership as never,
+    undefined,
     new ConfigService({ CALENDAR_BACKEND_OPERATOR_SWITCH: operatorSwitch }),
   );
   jest.spyOn((service as any).logger, 'log').mockImplementation();

@@ -28,6 +28,7 @@ import {
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -40,6 +41,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
+import { MemberRemovalService, RevocationPlan } from '../provisioning/member-removal.service';
 import { MyWorkspace } from '../common/workspace/list-my-workspaces';
 import { roleAtLeast, roleRank } from '../common/workspace/role-rank';
 import {
@@ -66,11 +68,16 @@ function sha256Hex(value: string): string {
 
 @Injectable()
 export class WorkspacesService {
+  private readonly removal: MemberRemovalService;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly membership: MembershipService,
-    private readonly config: ConfigService = new ConfigService(),
-  ) {}
+    @Optional() removal?: MemberRemovalService,
+    @Optional() private readonly config: ConfigService = new ConfigService(),
+  ) {
+    this.removal = removal ?? new MemberRemovalService(prisma);
+  }
 
   private readonly logger = new Logger(WorkspacesService.name);
 
@@ -288,25 +295,27 @@ export class WorkspacesService {
       throw new ForbiddenException('Cannot remove a member with a higher role than yours.');
     }
 
-    // Last-owner protection — atomic check + delete under the active-owner lock.
-    return this.prisma.$transaction(async (tx) => {
-      await this.lockActiveOwners(tx, workspaceId);
-      const fresh = await tx.membership.findUnique({
-        where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
-      });
-      if (!fresh) return false;
-      if (
-        fresh.role === WorkspaceRole.OWNER &&
-        fresh.status === MembershipStatus.ACTIVE &&
-        (await this.activeOwnerCount(workspaceId, tx)) <= 1
-      ) {
-        throw new BadRequestException('An organization must keep at least one active owner.');
-      }
-      await tx.membership.delete({
-        where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
-      });
-      return true;
+    // The same removal the control plane calls: membership + the credentials
+    // bound to this workspace, in one transaction, last-owner protected.
+    const result = await this.removal.remove(workspaceId, targetUserKey, {
+      protectLastOwner: true,
     });
+    return result.removed;
+  }
+
+  /** What removing this member would revoke, shown before the removal is
+   * confirmed. OWNER only. Null → 404 (no such member, as the DELETE answers). */
+  async removalPlan(
+    workspaceId: string,
+    user: User,
+    targetUserKey: string,
+  ): Promise<(RevocationPlan & { member: boolean }) | null> {
+    await this.requireRole(workspaceId, user, WorkspaceRole.OWNER);
+    const target = await this.prisma.membership.findUnique({
+      where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
+    });
+    if (!target) return null;
+    return this.removal.plan(workspaceId, targetUserKey);
   }
 
   // ── invitations (admin surface) ──────────────────────────────────────────

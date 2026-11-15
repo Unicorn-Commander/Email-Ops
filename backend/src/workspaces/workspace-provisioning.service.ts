@@ -134,7 +134,11 @@ export class WorkspaceProvisioningService {
           : fields.desiredRole;
       const update: Prisma.MembershipUpdateInput = {};
       if (role !== existingMembership.role) update.role = role;
-      if (existingMembership.status !== MembershipStatus.ACTIVE) {
+      // A SUSPENDED (paused) membership stays suspended until an owner changes
+      // it: sign-in never changes it. A REVOKED membership may return to ACTIVE
+      // here only because this function runs on the control plane's fresh
+      // entitlement answer listing the person for this organization again.
+      if (existingMembership.status === MembershipStatus.REVOKED) {
         update.status = MembershipStatus.ACTIVE;
       }
       membership = Object.keys(update).length
