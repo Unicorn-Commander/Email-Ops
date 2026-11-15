@@ -32,7 +32,7 @@ before(async () => {
 });
 afterEach(() => { testing.cleanup(); dom.window.localStorage.clear(); dom.window.sessionStorage.clear(); });
 
-const calendar = { id: 'calendar-1', mailbox_id: 'account-1', display_name: 'Personal', timezone: 'America/New_York' };
+const calendar = { id: 'calendar-1', mailbox_id: 'account-1', display_name: 'Personal', timezone: 'America/New_York', ctag: 'calendar-etag' };
 const event = {
   id: 'event-1', uid: 'uid-1', mailbox_id: 'account-1', calendar_id: 'calendar-1',
   summary: 'Focus', start: '2026-10-29', end: '2026-10-30', all_day: true,
@@ -203,6 +203,13 @@ describe('CalendarCoreView', () => {
     await testing.waitFor(() => assert.ok(testing.screen.getByText('https://calendar.example.com/feeds/fictional')));
     const call = server.calls.find((item) => item.url.endsWith('/feed-links') && item.init.method === 'POST');
     assert.deepEqual(JSON.parse(String(call?.init.body)), { label: 'Family', calendar_ids: ['calendar-1'], mode: 'full' });
+    testing.fireEvent.click(testing.screen.getByText('Done'));
+    testing.fireEvent.change(testing.screen.getByLabelText('Feed label'), { target: { value: 'Availability' } });
+    testing.fireEvent.change(testing.screen.getByLabelText('Feed mode'), { target: { value: 'busy' } });
+    testing.fireEvent.click(testing.screen.getByText('Create feed'));
+    await testing.waitFor(() => assert.equal(server.calls.filter((item) => item.url.endsWith('/feed-links') && item.init.method === 'POST').length, 2));
+    const busy = server.calls.filter((item) => item.url.endsWith('/feed-links') && item.init.method === 'POST')[1];
+    assert.equal(JSON.parse(String(busy.init.body)).mode, 'busy');
   });
 
   it('feed_rotate_revoke', async () => {
@@ -213,6 +220,9 @@ describe('CalendarCoreView', () => {
     await testing.waitFor(() => assert.ok(server.calls.some((call) => call.url.endsWith('/feed-links/feed-1/rotate'))));
     const call = server.calls.find((item) => item.url.endsWith('/feed-links/feed-1/rotate'))!;
     assert.equal((call.init.headers as Record<string, string>)['If-Match'], 'feed-etag');
+    testing.fireEvent.click(testing.screen.getByText('Done'));
+    testing.fireEvent.click(testing.screen.getByText('Revoke', { selector: 'button' }));
+    await testing.waitFor(() => assert.ok(server.calls.some((item) => item.url.endsWith('/feed-links/feed-1') && item.init.method === 'DELETE')));
   });
 
   it('calendar_crud_default_delete', async () => {
@@ -223,6 +233,13 @@ describe('CalendarCoreView', () => {
     testing.fireEvent.change(testing.screen.getByLabelText('Calendar name'), { target: { value: 'New calendar' } });
     testing.fireEvent.click(testing.screen.getByText('Create calendar'));
     await testing.waitFor(() => assert.ok(server.calls.some((call) => call.url.endsWith('/calendars') && call.init.method === 'POST')));
+    testing.fireEvent.change(testing.screen.getByLabelText('Calendar name'), { target: { value: 'Renamed' } });
+    testing.fireEvent.click(testing.screen.getByText('Rename selected'));
+    await testing.waitFor(() => assert.ok(server.calls.some((call) => call.url.endsWith('/calendars/calendar-1') && call.init.method === 'PATCH')));
+    assert.equal((server.calls.find((call) => call.url.endsWith('/calendars/calendar-1') && call.init.method === 'PATCH')?.init.headers as Record<string, string>)['If-Match'], 'calendar-etag');
+    dom.window.confirm = () => true;
+    testing.fireEvent.click(testing.screen.getByText('Delete selected'));
+    await testing.waitFor(() => assert.ok(server.calls.some((call) => call.url.endsWith('/calendars/calendar-1') && call.init.method === 'DELETE')));
   });
 
   it('person_context_and_no_secret_storage', async () => {
