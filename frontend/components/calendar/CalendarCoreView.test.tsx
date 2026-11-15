@@ -40,7 +40,7 @@ const event = {
 };
 
 type Call = { url: string; init: RequestInit };
-function fixture(options: { calendars?: unknown[]; events?: unknown[]; eventError?: { code: string; status: number; retryAfter?: string }; writeErrors?: string[] } = {}) {
+function fixture(options: { calendars?: unknown[]; events?: unknown[]; eventError?: { code: string; status: number; retryAfter?: string }; writeErrors?: string[]; sessions?: unknown[]; feeds?: unknown[]; accountDefault?: string | null } = {}) {
   const calls: Call[] = [];
   let eventReads = 0;
   let writes = 0;
@@ -50,12 +50,12 @@ function fixture(options: { calendars?: unknown[]; events?: unknown[]; eventErro
   globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
     calls.push({ url, init });
-    if (url.endsWith('/account')) return response({ id: 'account-1', etag: 'account-etag', default_calendar_id: 'calendar-1' });
+    if (url.endsWith('/account')) return response({ id: 'account-1', etag: 'account-etag', default_calendar_id: options.accountDefault === undefined ? 'calendar-1' : options.accountDefault });
     if (url.includes('/account/default-calendar')) return response({ id: 'account-1', etag: 'account-etag-2', default_calendar_id: 'calendar-1' });
     if (url.includes('/enrollment-sessions')) {
       if (init.method === 'POST') return response({ id: 'session-1', label: 'Phone', platform: 'apple', status: 'active', expires_at: '2099-01-01T00:00:00Z', etag: 'session-etag', url: 'https://calendar.example.com/enroll/fictional', qr: 'data:image/png;base64,ZmljdGlvbmFs' });
       if (init.method === 'DELETE') return new Response(null, { status: 204 });
-      return response({ data: [], next_cursor: null });
+      return response({ data: options.sessions ?? [], next_cursor: null });
     }
     if (url.includes('/feed-links')) {
       if (init.method === 'POST') return response({ id: 'feed-1', label: 'Family', mode: 'full', calendar_ids: ['calendar-1'], status: 'active', etag: 'feed-etag', url: 'https://calendar.example.com/feeds/fictional' });
@@ -179,9 +179,13 @@ describe('CalendarCoreView', () => {
   });
 
   it('agent_request_human_approval', async () => {
-    fixture();
+    const server = fixture({ sessions: [{ id: 'session-1', label: 'Agent phone', platform: 'android', status: 'pending', expires_at: '2099-01-01T00:00:00Z', etag: 'session-etag' }] });
     await renderReady();
-    assert.ok(testing.screen.getByText(/approval request from an agent stays pending/));
+    await testing.waitFor(() => assert.ok(testing.screen.getByText('Approve request')));
+    testing.fireEvent.click(testing.screen.getByText('Approve request'));
+    await testing.waitFor(() => assert.ok(server.calls.some((call) => call.url.endsWith('/enrollment-sessions/session-1/approve'))));
+    const call = server.calls.find((item) => item.url.endsWith('/enrollment-sessions/session-1/approve'))!;
+    assert.equal((call.init.headers as Record<string, string>)['If-Match'], 'session-etag');
   });
 
   it('manual_fallback', async () => {
@@ -202,14 +206,20 @@ describe('CalendarCoreView', () => {
   });
 
   it('feed_rotate_revoke', async () => {
-    fixture();
+    const server = fixture({ feeds: [{ id: 'feed-1', label: 'Family', mode: 'busy', status: 'active', calendar_ids: ['calendar-1'], expires_at: null, etag: 'feed-etag' }] });
     await renderReady();
-    assert.ok(testing.screen.getByText('No feed links.'));
+    await testing.waitFor(() => assert.ok(testing.screen.getByText('Rotate URL')));
+    testing.fireEvent.click(testing.screen.getByText('Rotate URL'));
+    await testing.waitFor(() => assert.ok(server.calls.some((call) => call.url.endsWith('/feed-links/feed-1/rotate'))));
+    const call = server.calls.find((item) => item.url.endsWith('/feed-links/feed-1/rotate'))!;
+    assert.equal((call.init.headers as Record<string, string>)['If-Match'], 'feed-etag');
   });
 
   it('calendar_crud_default_delete', async () => {
-    const server = fixture();
+    const server = fixture({ accountDefault: null });
     await renderReady();
+    testing.fireEvent.click(testing.screen.getByText('Make default'));
+    await testing.waitFor(() => assert.ok(server.calls.some((call) => call.url.endsWith('/account/default-calendar'))));
     testing.fireEvent.change(testing.screen.getByLabelText('Calendar name'), { target: { value: 'New calendar' } });
     testing.fireEvent.click(testing.screen.getByText('Create calendar'));
     await testing.waitFor(() => assert.ok(server.calls.some((call) => call.url.endsWith('/calendars') && call.init.method === 'POST')));
