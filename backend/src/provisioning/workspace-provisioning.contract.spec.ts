@@ -634,9 +634,9 @@ describe('member removal Keycloak refresh-token revocation', () => {
     return { ...w, user };
   }
 
-  function expectNoSecrets(result: unknown, encrypted: string) {
+  function expectNoSecrets(result: unknown, ...secrets: string[]) {
     const output = JSON.stringify([result, ...logs.map((log) => log.mock.calls)]);
-    for (const secret of [fixtureToken, fixtureClientSecret, encrypted]) {
+    for (const secret of [fixtureToken, fixtureClientSecret, ...secrets]) {
       // Boolean assertions prevent even a failing test from printing credentials.
       expect(output.includes(secret)).toBe(false);
     }
@@ -743,29 +743,74 @@ describe('member removal Keycloak refresh-token revocation', () => {
     expectNoSecrets(result, encrypted);
   });
 
-  it('preserves a newer token and timestamp written after the transactional read', async () => {
+  it('re-reads a rotated token once inside the transaction and clears and revokes it', async () => {
     const w = storedWorld();
-    const newer = encrypt({ refresh_token: randomUUID() });
+    const encrypted = w.user.kcRefreshTokenEnc;
+    const newerToken = randomUUID();
+    const newer = encrypt({ refresh_token: newerToken });
     const newerStamp = new Date(previousStamp.getTime() + 1000);
+    const findUnique = w.prisma.user.findUnique.bind(w.prisma.user);
+    const reread = jest.spyOn(w.prisma.user, 'findUnique').mockImplementation((args: any) => {
+      expect(w.db.activeTransactions).toBe(1);
+      return findUnique(args);
+    });
     const updateMany = w.prisma.user.updateMany.bind(w.prisma.user);
-    jest.spyOn(w.prisma.user, 'updateMany').mockImplementationOnce((args: any) => {
+    const clear = jest.spyOn(w.prisma.user, 'updateMany').mockImplementationOnce((args: any) => {
       expect(w.db.activeTransactions).toBe(1);
       w.user.kcRefreshTokenEnc = newer;
       w.user.kcRefreshUpdatedAt = newerStamp;
       return updateMany(args);
     });
+    fetchStub.mockImplementation(async (_url: string, init: RequestInit) => {
+      expect(w.db.activeTransactions).toBe(0);
+      expect(w.user.kcRefreshTokenEnc === null).toBe(true);
+      expect((init.body as URLSearchParams).get('token') === newerToken).toBe(true);
+      return new Response(null, { status: 204 });
+    });
     const result = await w.removal.remove(WS_A, 'sub-ada');
-    expect(w.user.kcRefreshTokenEnc === newer).toBe(true);
-    expect(w.user.kcRefreshUpdatedAt).toEqual(newerStamp);
+    expect(w.user.kcRefreshTokenEnc === null).toBe(true);
+    expect(w.user.kcRefreshUpdatedAt > newerStamp).toBe(true);
     expect(result).toMatchObject({
       removed: true,
-      revoked: { refresh_token: 0, revocation_pending: 0 },
+      revoked: { refresh_token: 1, revocation_pending: 0 },
     });
+    expect(reread.mock.calls.length).toBe(1);
+    expect(clear.mock.calls.length).toBe(2);
     expect(fetchStub.mock.calls.length).toBe(1);
-    expect((fetchStub.mock.calls[0][1].body as URLSearchParams).get('token') === fixtureToken).toBe(
-      true,
-    );
-    expectNoSecrets(result, newer);
+    expect(logs[0].mock.calls.length).toBe(0);
+    expectNoSecrets(result, encrypted, newer, newerToken);
+  });
+
+  it('reports pending after two lost clear races without revoking either stale token', async () => {
+    const w = storedWorld();
+    const encrypted = w.user.kcRefreshTokenEnc;
+    const rotatedTokens = [randomUUID(), randomUUID()];
+    const rotated = rotatedTokens.map((token) => encrypt({ refresh_token: token }));
+    const reread = jest.spyOn(w.prisma.user, 'findUnique');
+    const updateMany = w.prisma.user.updateMany.bind(w.prisma.user);
+    let rotations = 0;
+    const clear = jest.spyOn(w.prisma.user, 'updateMany').mockImplementation((args: any) => {
+      expect(w.db.activeTransactions).toBe(1);
+      w.user.kcRefreshTokenEnc = rotated[rotations];
+      rotations += 1;
+      w.user.kcRefreshUpdatedAt = new Date(previousStamp.getTime() + rotations * 1000);
+      return updateMany(args);
+    });
+    const result = await w.removal.remove(WS_A, 'sub-ada');
+    expect(result).toMatchObject({
+      removed: true,
+      revoked: { refresh_token: 0, revocation_pending: 1 },
+    });
+    expect(w.user.kcRefreshTokenEnc === rotated[1]).toBe(true);
+    expect(w.user.kcRefreshUpdatedAt).toEqual(new Date(previousStamp.getTime() + 2000));
+    expect(
+      w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_A),
+    ).toBe(false);
+    expect(reread.mock.calls.length).toBe(1);
+    expect(clear.mock.calls.length).toBe(2);
+    expect(fetchStub.mock.calls.length).toBe(0);
+    expect(logs[0].mock.calls).toEqual([['Keycloak revocation pending: user=user-ada status=0']]);
+    expectNoSecrets(result, encrypted, ...rotated, ...rotatedTokens);
   });
 
   it('makes no revoke call when there is no stored token', async () => {
