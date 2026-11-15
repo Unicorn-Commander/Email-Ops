@@ -42,6 +42,7 @@ import {
   NotFoundException,
   Optional,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import {
   AgentActionKind,
@@ -156,7 +157,12 @@ import {
   resolveNativeUnsubscribeTargets,
 } from './native-unsubscribe';
 import { NativeUnsubscribeHttpPort } from './native-unsubscribe-http';
-import { CalendarService, getCalendarDraftPayload } from '../calendar/calendar.service';
+import {
+  CalendarService,
+  getCalendarDraftPayload,
+  CalendarDraftRequestPayload,
+} from '../calendar/calendar.service';
+import { CalendarCoreIncomingRequest } from '../calendar/core.client';
 import { CalendarDraftPayload } from '../calendar/calendar.types';
 import {
   DEFAULT_KIT_APPROVAL_SECONDS_BETWEEN,
@@ -3953,6 +3959,7 @@ export class EmailService {
     approvedBody?: string,
     sendAt?: Date,
     confirmUnknownOutcome = false,
+    calendarIncoming?: CalendarCoreIncomingRequest,
   ): Promise<{ inbox: AgentInboxView; message: MessageComposeView | null } | null> {
     if (agentPrincipal === true && approvedBody !== undefined) {
       throw new ForbiddenException('only a human approver can edit the body');
@@ -4509,12 +4516,22 @@ export class EmailService {
     }
 
     if (prep.kind === 'calendar') {
+      if (agentPrincipal) {
+        throw new ForbiddenException(
+          'Only a fresh verified human session may approve a calendar notice.',
+        );
+      }
       if (!this.calendar) {
         throw new ServiceUnavailableException(
           'Calendar approval is not configured; the calendar draft remains pending.',
         );
       }
-      const result = await this.calendar.applyCalendarDraft(workspaceId, ucUid, prep.payload);
+      const result = await this.applyCalendarApproval(
+        workspaceId,
+        ucUid,
+        prep.payload,
+        calendarIncoming,
+      );
       return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
         const updated = await tx.agentInboxItem.update({
           where: { id: prep.itemId },
@@ -4645,6 +4662,67 @@ export class EmailService {
       }
       return { inbox: this.inboxView(updated, sent), message: this.composeView(sent) };
     });
+  }
+
+  private async applyCalendarApproval(
+    workspaceId: string,
+    ucUid: string | null,
+    payload: CalendarDraftRequestPayload,
+    incoming?: CalendarCoreIncomingRequest,
+  ) {
+    const calendar = this.calendar;
+    if (!calendar) throw new ServiceUnavailableException('Calendar approval is not configured.');
+    if (
+      typeof incoming?.headers?.cookie !== 'string' ||
+      !/(?:^|;)\s*access_token=/.test(incoming.headers.cookie)
+    ) {
+      throw new UnauthorizedException('A fresh human calendar session is required.');
+    }
+    const parsed = getCalendarDraftPayload(payload);
+    if (!parsed) throw new BadRequestException('Invalid calendar draft.');
+    if (parsed.operation === 'cancel') {
+      if (!parsed.event_id) throw new BadRequestException('Calendar cancellation requires event_id.');
+      return calendar.deleteEvent(
+        workspaceId,
+        ucUid,
+        {
+          mailbox_id: parsed.mailbox_id,
+          calendar_id: parsed.calendar_id,
+          event_id: parsed.event_id,
+          etag: parsed.etag,
+          request_id: parsed.request_id,
+        },
+        incoming,
+      );
+    }
+    if (!parsed.event) throw new BadRequestException('Calendar write requires event details.');
+    if (parsed.operation === 'create') {
+      return calendar.createEvent(
+        workspaceId,
+        ucUid,
+        {
+          ...parsed.event,
+          mailbox_id: parsed.mailbox_id,
+          calendar_id: parsed.calendar_id,
+          request_id: parsed.request_id,
+        },
+        incoming,
+      );
+    }
+    if (!parsed.event_id) throw new BadRequestException('Calendar update requires event_id.');
+    return calendar.updateEvent(
+      workspaceId,
+      ucUid,
+      {
+        ...parsed.event,
+        mailbox_id: parsed.mailbox_id,
+        calendar_id: parsed.calendar_id,
+        event_id: parsed.event_id,
+        etag: parsed.etag,
+        request_id: parsed.request_id,
+      },
+      incoming,
+    );
   }
 
   /**
