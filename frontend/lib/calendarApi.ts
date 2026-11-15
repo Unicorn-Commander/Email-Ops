@@ -16,6 +16,7 @@ export async function coreRequest<T>(path: string, method = 'GET', body?: unknow
   const response = await fetch(`${API_BASE}${path}`, {
     method,
     credentials: 'include',
+    cache: 'no-store',
     headers: {
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
