@@ -1,29 +1,31 @@
-# Task 0ff202c6 report
+# Task ac016cdb report
+
+Preflight
+- Base: `2b862a09` (`git log -1 --oneline`).
+- The 15a, 15b, and 15c calendar core client, backend switch, service, and
+  MCP wrapper changes are present on this base.
+- `backend/jest.config.js` uses `*.spec.ts`; integration paths are relative to
+  `backend/src` and are explicitly enumerated.
+- `.forgejo/workflows/ci.yml` uses TCP `TEST_DATABASE_URL`, runs `npx prisma
+  migrate deploy`, then the integration project against PostgreSQL.
+- The current NOTICE approval called `applyCalendarDraft` without the incoming
+  request, so the core cookie exchange could not receive the human session.
+
+Preflight commands
+- `git status --short --branch`
+- `git log -1 --oneline`
+- `sed -n '1,240p' backend/jest.config.js`
+- `sed -n '1,280p' .forgejo/workflows/ci.yml`
+- `rg -n "stageCalendarAction|applyCalendarDraft|approveAgentInboxItem" backend/src`
 
 What changed
-- `1197c72 docs: design vendor pitch notice auto-acknowledge`
-- `5cecdac docs: make customer guard global`
-- Added `docs/design/2026-11-12-mail-rule-auto-acknowledge.md` only.
-- The proposal is opt-in and off by default, with explicit `vendor_pitch`
-  classification, trusted-sender, reply-thread, Customer-Ops, content, cap, and
-  idempotency guards.
-- Specified AUTO_ACKNOWLEDGED state, Auto-acknowledged filter, reason snapshot,
-  append-only audit, human undo to PENDING, data/API/UI changes, tests, and
-  dogfood rollout for `support@majiks.studio`.
+- Pending.
 
 Verification
-- `git diff --check`: passed.
-- Unicode em-dash scan on the design doc: no matches.
-- Citation scan confirmed every cited source path exists in the repository.
-- Read `.forgejo/workflows/ci.yml`: this is documentation-only, so backend,
-  frontend, and cleaner-engine CI lanes do not apply; no code tests were run.
+- Pending.
 
 Left and why
-- No implementation, migration, API, UI, or tests were changed by design.
-- Customer-Ops customer-status contract and provider reply evidence remain
-  implementation dependencies for a future task.
+- Pending.
 
 Aaron must decide
-- Confirm the first mailbox and Customer-Ops guard semantics.
-- Confirm the recommended 10-per-rule-per-day cap, hard maximum 50.
-- Confirm whether undo is for all inbox reviewers or owners/admins only.
+- Pending.
