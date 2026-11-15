@@ -78,7 +78,7 @@ function setup(options: { exchanged?: string; source?: string; user?: Partial<Us
     scope: 'calendar:read' as const,
     operationKey: 'fictional-operation',
   };
-  global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '{}' });
+  global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200, headers: { get: () => null }, text: async () => '{"data":{},"request_id":"fictional-request"}' });
   return { client, auth, broker, membership, request, operation, user };
 }
 
@@ -316,7 +316,7 @@ describe('calendar person exchange', () => {
     const x = setup();
     (global.fetch as jest.Mock)
       .mockResolvedValueOnce({ status: 401, ok: false })
-      .mockResolvedValueOnce({ status: 200, ok: true, text: async () => '{}' });
+      .mockResolvedValueOnce({ status: 200, ok: true, headers: { get: () => null }, text: async () => '{"data":{},"request_id":"fictional-request"}' });
     await x.client.request(x.request, x.operation);
     expect(x.broker.refreshCalendarPerson).toHaveBeenCalledTimes(2);
     expect(
@@ -329,7 +329,7 @@ describe('calendar person exchange', () => {
     const x = setup();
     (global.fetch as jest.Mock)
       .mockResolvedValueOnce({ status: 401, ok: false })
-      .mockResolvedValueOnce({ status: 200, ok: true, text: async () => '{}' });
+      .mockResolvedValueOnce({ status: 200, ok: true, headers: { get: () => null }, text: async () => '{"data":{},"request_id":"fictional-request"}' });
     await x.client.request(x.request, x.operation);
     expect(x.broker.exchangeCalendarPerson).toHaveBeenCalledTimes(2);
   });
