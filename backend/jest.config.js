@@ -25,6 +25,7 @@ const INTEGRATION_SPECS = [
   'spaces/spaces.cross-tenant.spec.ts',
   'agents/agents.bindings.spec.ts',
   'workspaces/workspaces.cross-tenant.spec.ts',
+  'workspaces/calendar-backend.integration.spec.ts',
   'mail-triage/disposition.service.spec.ts',
   'mail-triage/sender-policy.service.spec.ts',
   'ui-commands/ui-commands.spec.ts',
