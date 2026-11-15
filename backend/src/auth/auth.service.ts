@@ -635,35 +635,6 @@ export class AuthService implements OnModuleInit {
     }
   }
 
-  async clearKcRefreshTokenForSession(token: string, issuer: string): Promise<void> {
-    let user = await this.calendarSessionUser(token, issuer);
-    if (!user) {
-      // Sessions issued before the calendar binding still sign out the same
-      // local user. They cannot be used to enter the calendar exchange path.
-      try {
-        const payload = this.jwtService.verify<JwtPayload & { act?: unknown }>(token, {
-          algorithms: ['HS256'],
-        });
-        if (payload.sub && payload.uc_uid && payload.act === undefined) {
-          const found = await this.prisma.user.findUnique({ where: { id: payload.sub } });
-          if (found?.isActive && found.keycloakId === payload.uc_uid) user = found;
-        }
-      } catch {
-        /* Missing and invalid cookies still sign out locally. */
-      }
-    }
-    if (!user) return;
-    await this.prisma.user.updateMany({
-      where: { id: user.id, keycloakId: user.keycloakId },
-      data: {
-        kcRefreshTokenEnc: null,
-        kcRefreshUpdatedAt: new Date(
-          Math.max(Date.now(), (user.kcRefreshUpdatedAt?.getTime() ?? 0) + 1),
-        ),
-      },
-    });
-  }
-
   private static bootstrapAdminConfig(): BootstrapAdminConfig | null {
     const email = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
     const password = process.env.BOOTSTRAP_ADMIN_PASSWORD;

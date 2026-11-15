@@ -350,72 +350,47 @@ describe('calendar person exchange', () => {
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
 
-  it('logout_clears_token_for_all_sessions', async () => {
+  it('logout_keeps_stored_refresh_token', () => {
     const x = setup();
-    const jwtService = new JwtService({ secret: 'fictional-local-signing-key' });
+    const storedCiphertext = x.user.kcRefreshTokenEnc;
+    const storedUpdatedAt = x.user.kcRefreshUpdatedAt;
     const prisma = {
       user: {
-        findUnique: jest.fn().mockImplementation(async () => x.user),
-        updateMany: jest.fn().mockImplementation(async ({ data }) => {
-          x.user.kcRefreshTokenEnc = data.kcRefreshTokenEnc;
-          x.user.kcRefreshUpdatedAt = data.kcRefreshUpdatedAt;
-          return { count: 1 };
-        }),
+        updateMany: jest.fn(),
       },
     } as any;
-    const auth = new AuthService(jwtService, prisma);
-    const sessionA = jwtService.sign({
-      sub: x.user.id,
-      uc_uid: subject,
-      login_sub: subject,
-      login_iss: issuer,
-    });
-    const sessionB = jwtService.sign({
-      sub: x.user.id,
-      uc_uid: subject,
-      login_sub: subject,
-      login_iss: issuer,
-    });
     const controller = new AuthController(
-      auth,
-      {
-        get: (name: string) =>
-          (
-            ({
-              KEYCLOAK_URL: 'https://auth.example.com',
-              KEYCLOAK_REALM: 'test',
-            }) as Record<string, string>
-          )[name],
-      } as any,
+      {} as any,
+      {} as any,
       {} as any,
       {} as any,
       prisma,
     );
     const res = { clearCookie: jest.fn(), json: jest.fn((body) => body) };
-    await expect(
-      controller.logout({ headers: { cookie: `access_token=${sessionA}` } }, res),
-    ).resolves.toEqual({ ok: true });
-    expect(prisma.user.updateMany).toHaveBeenCalledTimes(1);
-    expect(x.user.kcRefreshTokenEnc).toBeNull();
+    expect(controller.logout(res)).toEqual({ ok: true });
     expect(res.clearCookie).toHaveBeenCalledWith('access_token', { path: '/' });
-    expect(await auth.calendarSessionUser(sessionB, issuer)).not.toBeNull();
-    expect(x.user.kcRefreshTokenEnc).toBeNull();
+    expect(res.clearCookie).toHaveBeenCalledWith('eo_approval_session', {
+      path: '/api/v1/approvals',
+      httpOnly: true,
+      secure: true,
+      sameSite: 'strict',
+    });
+    expect(prisma.user.updateMany).not.toHaveBeenCalled();
+    expect(x.user.kcRefreshTokenEnc).toBe(storedCiphertext);
+    expect(x.user.kcRefreshUpdatedAt).toBe(storedUpdatedAt);
     expect(JSON.stringify(res.json.mock.calls)).not.toContain('fictional-refresh');
   });
 
-  it('invalid logout cookie still clears cookies and answers ok', async () => {
-    const auth = { clearKcRefreshTokenForSession: jest.fn().mockResolvedValue(undefined) } as any;
+  it('logout clears cookies and answers ok without session context', () => {
     const controller = new AuthController(
-      auth,
+      {} as any,
       { get: () => undefined } as any,
       {} as any,
       {} as any,
       {} as any,
     );
     const res = { clearCookie: jest.fn(), json: jest.fn((body) => body) };
-    await expect(
-      controller.logout({ headers: { cookie: 'access_token=invalid' } }, res),
-    ).resolves.toEqual({ ok: true });
+    expect(controller.logout(res)).toEqual({ ok: true });
     expect(res.clearCookie).toHaveBeenCalledTimes(2);
   });
 

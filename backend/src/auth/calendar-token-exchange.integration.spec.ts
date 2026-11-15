@@ -152,29 +152,6 @@ describe('calendar refresh rotation against application PostgreSQL role', () => 
     expect(decrypt<{ refresh_token: string }>(after.kcRefreshTokenEnc!).refresh_token).toBe('competing-2');
   });
 
-  it('logout_during_refresh_no_restore', async () => {
-    let started!: () => void;
-    let finish!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      started = resolve;
-    });
-    const pending = new Promise<void>((resolve) => {
-      finish = resolve;
-    });
-    global.fetch = jest.fn(async () => {
-      started();
-      await pending;
-      return response(200, { access_token: 'source', refresh_token: 'rotated-after-logout' });
-    }) as any;
-    const refresh = brokerA.refreshCalendarPerson(userId, revalidate);
-    await entered;
-    await auth.clearKcRefreshTokenForSession(session, issuer);
-    finish();
-    await expect(refresh).rejects.toMatchObject({ status: 401 });
-    const stored = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
-    expect(stored.kcRefreshTokenEnc).toBeNull();
-  });
-
   it('rotated_token_persisted_before_exchange', async () => {
     global.fetch = jest.fn(async (_url, init) => {
       const body = new URLSearchParams(init.body as string);
