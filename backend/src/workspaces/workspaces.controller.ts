@@ -136,7 +136,7 @@ export class WorkspacesController {
   @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({ summary: 'Rename an organization.' })
   @ApiResponse({ status: 200, description: 'The updated organization.' })
-  @ApiResponse({ status: 403, description: 'Operator switch disabled or caller is not the workspace owner.' })
+  @ApiResponse({ status: 403, description: 'Requires the admin role or higher.' })
   async rename(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -159,7 +159,7 @@ export class WorkspacesController {
   @ApiOperation({ summary: 'Update workspace settings.' })
   @ApiResponse({ status: 200, description: 'The updated workspace settings.' })
   @ApiResponse({ status: 400, description: 'The setting is invalid.' })
-  @ApiResponse({ status: 403, description: 'Requires the admin role or higher.' })
+  @ApiResponse({ status: 403, description: 'Operator switch disabled or caller is not the workspace owner.' })
   async updateSettings(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
