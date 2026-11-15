@@ -5,6 +5,9 @@ import { Badge, Button, Card, Dialog, Input } from "@/components/ui";
 import { ApiError } from "@/lib/api";
 import {
   createCalendarDevice,
+  coreEnrollmentSessions, coreCreateEnrollment, coreApproveEnrollment, coreRevokeEnrollment,
+  coreFeedLinks, coreIssueFeed, coreRotateFeed, coreRevokeFeed,
+  type EnrollmentSession, type EnrollmentOneTime, type FeedLink, type FeedOneTime, type CalendarView,
   listCalendarDevices,
   revokeCalendarDevice,
   type CalendarDevice,
@@ -19,6 +22,7 @@ interface CalendarDevicesPanelProps {
   unavailable?: boolean;
   core?: boolean;
   readOnly?: boolean;
+  calendars?: CalendarView[];
 }
 
 function errorMessage(error: unknown): string {
@@ -49,6 +53,7 @@ export function CalendarDevicesPanel({
   unavailable = false,
   core = false,
   readOnly = false,
+  calendars = [],
 }: CalendarDevicesPanelProps) {
   const [label, setLabel] = useState("");
   const [devices, setDevices] = useState<CalendarDevice[]>([]);
@@ -140,6 +145,7 @@ export function CalendarDevicesPanel({
 
   return (
     <>
+      {core && workspaceId && <CoreConnections workspaceId={workspaceId} calendars={calendars} readOnly={readOnly} />}
       <Card className="overflow-hidden">
         <div className="border-b border-subtle p-4 sm:p-5">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -340,4 +346,92 @@ function CredentialField({
       </code>
     </div>
   );
+}
+
+
+function CoreConnections({ workspaceId, calendars, readOnly }: { workspaceId: string; calendars: CalendarView[]; readOnly: boolean }) {
+  const [sessions, setSessions] = useState<EnrollmentSession[]>([]);
+  const [feeds, setFeeds] = useState<FeedLink[]>([]);
+  const [oneTime, setOneTime] = useState<{ kind: 'enrollment' | 'feed'; value: EnrollmentOneTime | FeedOneTime } | null>(null);
+  const [label, setLabel] = useState('');
+  const [platform, setPlatform] = useState<EnrollmentSession['platform']>('apple');
+  const [feedLabel, setFeedLabel] = useState('');
+  const [mode, setMode] = useState<FeedLink['mode']>('full');
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = async () => {
+    try {
+      const [nextSessions, nextFeeds] = await Promise.all([coreEnrollmentSessions(workspaceId), coreFeedLinks(workspaceId)]);
+      setSessions(nextSessions);
+      setFeeds(nextFeeds);
+      setError(null);
+    } catch (failure) { setError(errorMessage(failure)); }
+  };
+  useEffect(() => { void refresh(); }, [workspaceId]);
+  useEffect(() => {
+    if (!oneTime || oneTime.kind !== 'enrollment') return;
+    const expiry = Date.parse((oneTime.value as EnrollmentOneTime).expires_at);
+    const delay = expiry - Date.now();
+    if (!Number.isFinite(delay) || delay <= 0) { setOneTime(null); return; }
+    const timer = setTimeout(() => setOneTime(null), delay);
+    return () => clearTimeout(timer);
+  }, [oneTime]);
+  useEffect(() => () => setOneTime(null), [workspaceId]);
+
+  const action = async (run: () => Promise<void>) => {
+    if (busy || readOnly) return;
+    setBusy(true); setError(null);
+    try { await run(); await refresh(); }
+    catch (failure) { setError(errorMessage(failure)); }
+    finally { setBusy(false); }
+  };
+  const createSession = () => void action(async () => {
+    const result = await coreCreateEnrollment(workspaceId, label.trim(), platform);
+    setLabel('');
+    if (result.url && result.status === 'active') setOneTime({ kind: 'enrollment', value: result });
+  });
+  const approve = (session: EnrollmentSession) => void action(async () => {
+    const result = await coreApproveEnrollment(workspaceId, session);
+    if (result.url) setOneTime({ kind: 'enrollment', value: result });
+  });
+  const issue = () => void action(async () => {
+    const result = await coreIssueFeed(workspaceId, { label: feedLabel.trim(), calendar_ids: chosen, mode });
+    setFeedLabel('');
+    if (result.url) setOneTime({ kind: 'feed', value: result });
+  });
+  const rotate = (feed: FeedLink) => void action(async () => {
+    const result = await coreRotateFeed(workspaceId, feed);
+    if (result.url) setOneTime({ kind: 'feed', value: result });
+  });
+  return <div className="space-y-5">
+    {error && <p role="alert" className="text-sm text-danger">{error}</p>}
+    <Card className="space-y-4 p-4">
+      <h2 className="text-lg font-semibold">Enroll a device</h2>
+      <p className="text-sm text-tertiary">Choose a platform. An approval request from an agent stays pending until you approve it.</p>
+      <div className="flex flex-wrap gap-2"><Input aria-label="Enrollment label" value={label} onChange={(event) => setLabel(event.target.value)} placeholder="My phone" /><select aria-label="Platform" value={platform} onChange={(event) => setPlatform(event.target.value as EnrollmentSession['platform'])}><option value="apple">Apple</option><option value="android">Android</option><option value="other">Other</option></select><Button disabled={busy || readOnly || !label.trim()} onClick={createSession}>Create enrollment</Button></div>
+      {sessions.length === 0 && <p className="text-sm">No enrollment sessions.</p>}
+      {sessions.map((session) => <div key={session.id} className="flex flex-wrap items-center gap-2 border-t border-subtle py-2"><span>{session.label} · {session.platform} · {session.status} · {expiryLabel(session.expires_at)}</span>{session.status === 'pending' && <Button disabled={busy || readOnly} onClick={() => approve(session)}>Approve request</Button>}{session.status !== 'revoked' && <Button variant="danger" disabled={busy || readOnly} onClick={() => void action(async () => { await coreRevokeEnrollment(workspaceId, session); })}>Revoke</Button>}</div>)}
+      <p className="text-xs text-tertiary">If setup fails or the link expires, create a new session. Manual setup is available from the one-time enrollment page.</p>
+    </Card>
+    <Card className="space-y-4 p-4">
+      <h2 className="text-lg font-semibold">Calendar feeds</h2>
+      <p className="text-sm text-tertiary">Subscriptions are read-only. Full includes event details; busy shares availability only.</p>
+      <div className="flex flex-wrap gap-2"><Input aria-label="Feed label" value={feedLabel} onChange={(event) => setFeedLabel(event.target.value)} placeholder="Family calendar" /><select aria-label="Feed mode" value={mode} onChange={(event) => setMode(event.target.value as FeedLink['mode'])}><option value="full">Full details</option><option value="busy">Busy only</option></select></div>
+      <fieldset><legend className="text-sm">Calendars to include</legend>{calendars.map((calendar) => <label key={calendar.id} className="mr-4 inline-flex items-center gap-1 text-sm"><input type="checkbox" checked={chosen.includes(calendar.id)} onChange={(event) => setChosen((current) => event.target.checked ? [...current, calendar.id] : current.filter((id) => id !== calendar.id))} />{calendar.display_name}</label>)}</fieldset>
+      <Button disabled={busy || readOnly || !feedLabel.trim() || chosen.length === 0} onClick={issue}>Create feed</Button>
+      {feeds.length === 0 && <p className="text-sm">No feed links.</p>}
+      {feeds.map((feed) => <div key={feed.id} className="flex flex-wrap items-center gap-2 border-t border-subtle py-2"><span>{feed.label} · {feed.mode === 'full' ? 'Full details' : 'Busy only'} · {feed.status}</span><Button disabled={busy || readOnly} onClick={() => rotate(feed)}>Rotate URL</Button><Button variant="danger" disabled={busy || readOnly} onClick={() => void action(async () => { await coreRevokeFeed(workspaceId, feed); })}>Revoke</Button></div>)}
+    </Card>
+    <Dialog open={oneTime !== null} onOpenChange={(open) => { if (!open) setOneTime(null); }} title={oneTime?.kind === 'feed' ? 'Save this feed URL now' : 'Enroll your device now'}>
+      {oneTime && <div className="space-y-3">
+        <p className="text-sm">This link is shown once. It disappears when you close this dialog{oneTime.kind === 'enrollment' ? ' or when the session expires' : ''}.</p>
+        {oneTime.kind === 'enrollment' && (oneTime.value as EnrollmentOneTime).qr?.startsWith('data:image/png;base64,') && <img alt="Enrollment QR code" src={(oneTime.value as EnrollmentOneTime).qr} className="h-48 w-48" />}
+        <code aria-label="One-time URL" className="block break-all select-all text-xs">{oneTime.value.url}</code>
+        {oneTime.kind === 'enrollment' && <p className="text-sm">Scan the QR code or open the link on your device. If scanning is unavailable, copy the URL into that device’s browser for manual setup.</p>}
+        <Button onClick={() => setOneTime(null)}>Done</Button>
+      </div>}
+    </Dialog>
+  </div>;
 }
