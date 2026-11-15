@@ -427,6 +427,9 @@ model Workspace {
   // Optional workspace override for the deterministic agent-inbox approval
   // classifier. NULL uses the built-in conservative keyword list.
   approvalKeywords  Json?
+  // Calendar backend selection. Legacy remains the safe default until the
+  // reviewed cutover sequence changes a workspace explicitly.
+  calendarBackend   String                 @default("legacy")
   entitlementCache  Json? // offline/dedicated only; null on shared SaaS
   syncedAt          DateTime               @default(now())
   createdAt         DateTime               @default(now())
