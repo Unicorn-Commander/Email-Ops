@@ -8,6 +8,8 @@ import {
   coreListCalendars,
   coreListEvents,
   coreWriteEvent,
+  coreAccount, coreDefaultCalendar, coreCreateCalendar, coreUpdateCalendar, coreDeleteCalendar,
+  type CalendarAccount,
   type CalendarEvent,
   type CalendarEventInput,
   type CalendarView,
@@ -22,6 +24,7 @@ type Draft = {
   all_day: boolean;
 };
 
+type ViewMode = 'month' | 'week' | 'day' | 'agenda';
 type Notice = { kind: 'maintenance' | 'feed_busy' | 'unavailable'; retryAfter?: string | null };
 
 function dateInput(value: string, allDay: boolean): string {
@@ -75,15 +78,20 @@ export function CalendarCoreView({ workspaceId }: { workspaceId: string }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
   const [writeError, setWriteError] = useState<string | null>(null);
+  const [account, setAccount] = useState<CalendarAccount | null>(null);
+  const [mode, setMode] = useState<ViewMode>('month');
+  const [name, setName] = useState('');
+  const [calendarBusy, setCalendarBusy] = useState(false);
 
   const selected = calendars.find((item) => item.id === calendarId) ?? null;
-  const monthStart = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
-  const monthEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1);
+  const rangeStart = mode === 'day' ? new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate()) : mode === 'week' ? new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() - ((cursor.getDay() + 6) % 7)) : new Date(cursor.getFullYear(), cursor.getMonth(), 1);
+  const rangeEnd = mode === 'day' ? new Date(rangeStart.getFullYear(), rangeStart.getMonth(), rangeStart.getDate() + 1) : mode === 'week' ? new Date(rangeStart.getFullYear(), rangeStart.getMonth(), rangeStart.getDate() + 7) : new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1);
 
   const reloadCalendars = useCallback(async () => {
     setLoading(true);
     try {
-      const response = await coreListCalendars(workspaceId);
+      const [response, currentAccount] = await Promise.all([coreListCalendars(workspaceId), coreAccount(workspaceId)]);
+      setAccount(currentAccount);
       setCalendars(response.items);
       setCalendarId((current) => response.items.some((item) => item.id === current) ? current : response.items[0]?.id ?? '');
       setNotice(null);
@@ -100,7 +108,7 @@ export function CalendarCoreView({ workspaceId }: { workspaceId: string }) {
     if (!calendarId) return;
     setLoading(true);
     try {
-      const response = await coreListEvents(workspaceId, calendarId, monthStart.toISOString(), monthEnd.toISOString());
+      const response = await coreListEvents(workspaceId, calendarId, rangeStart.toISOString(), rangeEnd.toISOString());
       setEvents(response.items);
       setNotice(null);
     } catch (error) {
@@ -108,7 +116,7 @@ export function CalendarCoreView({ workspaceId }: { workspaceId: string }) {
     } finally {
       setLoading(false);
     }
-  }, [workspaceId, calendarId, cursor.getFullYear(), cursor.getMonth()]);
+  }, [workspaceId, calendarId, cursor.getFullYear(), cursor.getMonth(), cursor.getDate(), mode]);
 
   useEffect(() => { void reloadEvents(); }, [reloadEvents]);
 
@@ -185,8 +193,15 @@ export function CalendarCoreView({ workspaceId }: { workspaceId: string }) {
     } finally { setSaving(false); }
   };
 
+  const manage = async (work: () => Promise<void>) => {
+    if (calendarBusy || notice?.kind === 'maintenance') return;
+    setCalendarBusy(true); setWriteError(null);
+    try { await work(); await reloadCalendars(); }
+    catch (error) { setWriteError(error instanceof CalendarCoreError && error.status === 412 ? 'Calendar changed elsewhere. Refresh and try again.' : 'Calendar change could not be saved.'); }
+    finally { setCalendarBusy(false); }
+  };
   const readOnly = notice?.kind === 'maintenance';
-  const month = cursor.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  const month = mode === 'day' ? cursor.toLocaleDateString('en-US', { dateStyle: 'full' }) : mode === 'week' ? `Week of ${rangeStart.toLocaleDateString('en-US', { dateStyle: 'medium' })}` : cursor.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
   return <div className="space-y-5 pb-8">
     <header className="flex flex-wrap items-center justify-between gap-3">
       <div><Badge variant="accent" dot>Calendar</Badge><h1 className="mt-2 text-3xl font-semibold text-primary">Your calendar</h1><p className="text-sm text-tertiary">Your signed-in calendar account</p></div>
@@ -197,17 +212,24 @@ export function CalendarCoreView({ workspaceId }: { workspaceId: string }) {
     </p>}
     <Card className="overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle p-4">
-        <div className="flex items-center gap-2"><Button variant="secondary" size="sm" onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1))}>Previous</Button><h2 className="font-semibold">{month}</h2><Button variant="secondary" size="sm" onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1))}>Next</Button></div>
+        <div className="flex items-center gap-2"><Button variant="secondary" size="sm" onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - (mode === 'month' || mode === 'agenda' ? 1 : 0), cursor.getDate() - (mode === 'week' ? 7 : mode === 'day' ? 1 : 0)))}>Previous</Button><h2 className="font-semibold">{month}</h2><Button variant="secondary" size="sm" onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + (mode === 'month' || mode === 'agenda' ? 1 : 0), cursor.getDate() + (mode === 'week' ? 7 : mode === 'day' ? 1 : 0)))}>Next</Button></div>
+        <div role="group" aria-label="Calendar view" className="flex gap-1">{(['month', 'week', 'day', 'agenda'] as ViewMode[]).map((view) => <Button key={view} variant={mode === view ? 'primary' : 'secondary'} size="sm" aria-pressed={mode === view} onClick={() => setMode(view)}>{view[0].toUpperCase() + view.slice(1)}</Button>)}</div>
         {calendars.length > 1 && <Select aria-label="Calendar" value={calendarId} onChange={(event) => { setCalendarId(event.target.value); setEvents([]); }}>{calendars.map((item) => <option key={item.id} value={item.id}>{item.display_name}</option>)}</Select>}
       </div>
       <div className="p-4">
         {loading && events.length === 0 && <p role="status">Loading calendar…</p>}
         {!loading && !notice && calendars.length === 0 && <p role="status">No calendars are connected to this account.</p>}
         {!loading && !notice && selected && events.length === 0 && <p role="status">No events in this range.</p>}
-        <div className="divide-y divide-subtle">{events.map((event) => <button key={event.id} type="button" onClick={() => setDraft(toDraft(event))} className="block w-full py-3 text-left"><span className="font-medium">{event.summary}</span><span className="ml-3 text-sm text-tertiary">{event.all_day ? `${event.start.slice(0, 10)} · All day` : new Date(event.start).toLocaleString()}</span></button>)}</div>
+        <div className={mode === 'agenda' ? 'divide-y divide-subtle' : 'grid grid-cols-1 gap-2 sm:grid-cols-7'}>{events.map((event) => <button key={`${event.id}-${event.start}`} type="button" onClick={() => setDraft(toDraft(event))} className="block w-full py-3 text-left"><span className="font-medium">{event.summary}</span><span className="ml-3 text-sm text-tertiary">{event.all_day ? `${event.start.slice(0, 10)} · All day` : new Date(event.start).toLocaleString()}</span></button>)}</div>
       </div>
     </Card>
-    <CalendarDevicesPanel workspaceId={workspaceId} mailboxes={[]} mailboxId="" core readOnly={readOnly} />
+    <Card className="space-y-3 p-4"><h2 className="font-semibold">Manage calendars</h2>
+      <p className="text-sm">Default: {calendars.find((item) => item.id === account?.default_calendar_id)?.display_name ?? 'None'}</p>
+      <div className="flex flex-wrap gap-2"><Input aria-label="Calendar name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Calendar name" /><Button disabled={readOnly || calendarBusy || !name.trim()} onClick={() => void manage(async () => { await coreCreateCalendar(workspaceId, { display_name: name.trim(), timezone: selected?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone }); setName(''); })}>Create calendar</Button></div>
+      {selected && <div className="flex flex-wrap gap-2"><Button disabled={readOnly || calendarBusy || account?.default_calendar_id === selected.id} onClick={() => void manage(async () => { setAccount(await coreDefaultCalendar(workspaceId, selected.id)); })}>Make default</Button><Button disabled={readOnly || calendarBusy || !name.trim()} onClick={() => void manage(async () => { await coreUpdateCalendar(workspaceId, selected, name.trim()); setName(''); })}>Rename selected</Button><Button variant="danger" disabled={readOnly || calendarBusy} onClick={() => { if (window.confirm(`Delete ${selected.display_name}?`)) void manage(async () => { await coreDeleteCalendar(workspaceId, selected); setEvents([]); }); }}>Delete selected</Button></div>}
+      {writeError && <p role="alert">{writeError}</p>}
+    </Card>
+    <CalendarDevicesPanel workspaceId={workspaceId} mailboxes={[]} mailboxId="" core readOnly={readOnly} calendars={calendars} />
     <Dialog open={draft !== null} onOpenChange={(open) => { if (!open && !saving) setDraft(null); }} title={draft?.id ? 'Edit event' : 'Create event'}>
       {draft && <form onSubmit={(event) => void save(event)} className="space-y-3">
         {writeError && <p role="alert">{writeError}</p>}
