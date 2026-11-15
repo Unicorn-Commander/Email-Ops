@@ -153,9 +153,10 @@ export class CalendarCoreClient {
             (response.status === 503 && (code === 'maintenance' || code === 'feed_busy')) ||
             (response.status === 409 && code === 'request_in_progress')
           ) {
-            const retryAfter = code === 'maintenance'
-              ? safeRetryAfter(response.headers.get('retry-after'))
-              : undefined;
+            const retryAfter =
+              code === 'maintenance'
+                ? safeRetryAfter(response.headers.get('retry-after'))
+                : undefined;
             if (retryAfter) incoming.res?.setHeader?.('Retry-After', retryAfter);
             throw new CalendarCoreUpstreamError(code, retryAfter);
           }
@@ -457,9 +458,11 @@ function upstreamCode(raw: string): string | null {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
     const row = body as Record<string, unknown>;
     const error = row.error;
-    const code = row.code ?? (typeof error === 'object' && error !== null
-      ? (error as Record<string, unknown>).code
-      : error);
+    const code =
+      row.code ??
+      (typeof error === 'object' && error !== null
+        ? (error as Record<string, unknown>).code
+        : error);
     return typeof code === 'string' ? code : null;
   } catch {
     return null;
