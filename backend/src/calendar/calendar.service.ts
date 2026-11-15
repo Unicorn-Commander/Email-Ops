@@ -96,7 +96,9 @@ function calendarEventPayload(input: CalendarEventInput): CalendarEventInput {
   };
 }
 
-export function getCalendarDraftPayload(value: unknown): CalendarDraftPayload | null {
+export type CalendarDraftRequestPayload = CalendarDraftPayload & { request_id?: string };
+
+export function getCalendarDraftPayload(value: unknown): CalendarDraftRequestPayload | null {
   if (!isRecord(value) || value.type !== 'calendar_event_draft') return null;
   if (
     (value.operation !== 'create' &&
@@ -526,7 +528,7 @@ export class CalendarService {
   async stageCalendarAction(
     workspaceId: string,
     ucUid: string | null,
-    payload: CalendarDraftPayload,
+    payload: CalendarDraftRequestPayload,
     draftedBy: string,
   ): Promise<{
     status: 'pending_approval';
@@ -571,7 +573,7 @@ export class CalendarService {
   async applyCalendarDraft(
     workspaceId: string,
     ucUid: string | null,
-    payload: CalendarDraftPayload,
+    payload: CalendarDraftRequestPayload,
   ): Promise<CalendarEventView | { deleted: boolean }> {
     const parsed = getCalendarDraftPayload(payload);
     if (!parsed) throw new BadRequestException('Invalid calendar draft.');

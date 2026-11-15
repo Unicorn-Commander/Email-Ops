@@ -4,8 +4,12 @@ import { MembershipService } from '../common/workspace/membership.service';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { enforceExtraScope, PatTaggedIdentity } from '../mcp/mcp-scopes';
 import { isAgentPrincipal } from '../approvals/human-approval';
-import { CalendarCorePersonOnlyError, CalendarService } from './calendar.service';
-import { CalendarDraftPayload, CalendarEventInput } from './calendar.types';
+import {
+  CalendarCorePersonOnlyError,
+  CalendarDraftRequestPayload,
+  CalendarService,
+} from './calendar.service';
+import { CalendarEventInput } from './calendar.types';
 
 interface CalendarToolEventArgs extends CalendarEventInput {
   workspace_id?: string;
@@ -104,7 +108,7 @@ export class CalendarTools {
         message: 'A verified human approval session is required for calendar writes.',
       });
     }
-    const payload: CalendarDraftPayload = {
+    const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'create',
       mailbox_id: args.mailbox_id,
@@ -139,7 +143,7 @@ export class CalendarTools {
         message: 'A verified human approval session is required for calendar writes.',
       });
     }
-    const payload: CalendarDraftPayload = {
+    const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'update',
       mailbox_id: args.mailbox_id,
@@ -178,7 +182,7 @@ export class CalendarTools {
         message: 'A verified human approval session is required for calendar writes.',
       });
     }
-    const payload: CalendarDraftPayload = {
+    const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'cancel',
       mailbox_id: args.mailbox_id,

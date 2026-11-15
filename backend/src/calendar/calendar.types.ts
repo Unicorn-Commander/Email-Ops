@@ -97,6 +97,5 @@ export interface CalendarDraftPayload {
   calendar_id: string;
   event_id?: string;
   etag?: string | null;
-  request_id?: string;
   event?: CalendarEventInput;
 }
