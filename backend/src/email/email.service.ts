@@ -42,7 +42,6 @@ import {
   NotFoundException,
   Optional,
   ServiceUnavailableException,
-  UnauthorizedException,
 } from '@nestjs/common';
 import {
   AgentActionKind,
@@ -4672,11 +4671,8 @@ export class EmailService {
   ) {
     const calendar = this.calendar;
     if (!calendar) throw new ServiceUnavailableException('Calendar approval is not configured.');
-    if (
-      typeof incoming?.headers?.cookie !== 'string' ||
-      !/(?:^|;)\s*access_token=/.test(incoming.headers.cookie)
-    ) {
-      throw new UnauthorizedException('A fresh human calendar session is required.');
+    if ((await calendar.calendarBackend(workspaceId, ucUid)) === 'legacy') {
+      return calendar.applyCalendarDraft(workspaceId, ucUid, payload);
     }
     const parsed = getCalendarDraftPayload(payload);
     if (!parsed) throw new BadRequestException('Invalid calendar draft.');

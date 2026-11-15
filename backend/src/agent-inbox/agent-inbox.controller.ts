@@ -210,7 +210,6 @@ class BulkApproveDto extends ApproveBodyDto {
   @IsString({ each: true })
   @MaxLength(200, { each: true })
   item_ids!: string[];
-
 }
 
 @ApiTags('agent-inbox')
@@ -567,15 +566,16 @@ export class AgentInboxController {
     const agentPrincipal = externalImapSendEnabled(workspaceId) && !isHumanMailSession(user);
     const approvalAgentPrincipal =
       kind === AgentInboxKind.NOTICE && isAgentPrincipal(user) ? true : agentPrincipal;
-    const calendarIncoming = req
-      ? { headers: { cookie: typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined } }
-      : undefined;
+    const calendarIncoming =
+      kind === AgentInboxKind.NOTICE && isHumanMailSession(user) && req ? req : undefined;
     if (body.confirmUnknownOutcome && !isHumanMailSession(user)) {
-      throw new ForbiddenException('Only a human may confirm a retry after an unknown send outcome.');
+      throw new ForbiddenException(
+        'Only a human may confirm a retry after an unknown send outcome.',
+      );
     }
-    const res =
+    const approvalArgs: unknown[] =
       body.body !== undefined
-        ? await this.email.approveAgentInboxItem(
+        ? [
             workspaceId,
             ucUidOf(user as WithWorkspaceClaim),
             id,
@@ -587,32 +587,20 @@ export class AgentInboxController {
             body.body,
             sendAt,
             body.confirmUnknownOutcome === true,
-            ...(calendarIncoming ? [calendarIncoming] : []),
-          )
-        : role === undefined && body.factual_correction === undefined && !approvalAgentPrincipal && !sendAt && !body.confirmUnknownOutcome
-          ? calendarIncoming
-            ? await this.email.approveAgentInboxItem(
-                workspaceId,
-                ucUidOf(user as WithWorkspaceClaim),
-                id,
-                body.note ?? null,
-                body.trustRecipients,
-                false,
-                undefined,
-                undefined,
-                undefined,
-                undefined,
-                false,
-                calendarIncoming,
-              )
-            : await this.email.approveAgentInboxItem(
-                workspaceId,
-                ucUidOf(user as WithWorkspaceClaim),
-                id,
-                body.note ?? null,
-                body.trustRecipients,
-              )
-          : await this.email.approveAgentInboxItem(
+          ]
+        : role === undefined &&
+            body.factual_correction === undefined &&
+            !approvalAgentPrincipal &&
+            !sendAt &&
+            !body.confirmUnknownOutcome
+          ? [
+              workspaceId,
+              ucUidOf(user as WithWorkspaceClaim),
+              id,
+              body.note ?? null,
+              body.trustRecipients,
+            ]
+          : [
               workspaceId,
               ucUidOf(user as WithWorkspaceClaim),
               id,
@@ -624,8 +612,16 @@ export class AgentInboxController {
               undefined,
               sendAt,
               body.confirmUnknownOutcome === true,
-              ...(calendarIncoming ? [calendarIncoming] : []),
-            );
+            ];
+    if (calendarIncoming) {
+      if (approvalArgs.length === 5) {
+        approvalArgs.push(false, undefined, undefined, undefined, undefined, false);
+      }
+      approvalArgs.push(calendarIncoming);
+    }
+    const res = await this.email.approveAgentInboxItem(
+      ...(approvalArgs as Parameters<EmailService['approveAgentInboxItem']>),
+    );
     if (!res) {
       throw new NotFoundException('Agent-inbox item not found in this workspace.');
     }
