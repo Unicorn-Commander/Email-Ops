@@ -136,6 +136,7 @@ export class MemberRemovalService {
     const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);
 
     const captured: { id: string; encrypted: string }[] = [];
+    const pendingClears: string[] = [];
     const result = await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
       if (options.protectLastOwner) {
         await tx.$executeRaw`
@@ -198,22 +199,38 @@ export class MemberRemovalService {
       });
       let cleared = 0;
       for (const user of users) {
-        if (user.kcRefreshTokenEnc === null) continue;
-        captured.push({ id: user.id, encrypted: user.kcRefreshTokenEnc });
-        const updated = await tx.user.updateMany({
-          where: {
-            id: user.id,
-            kcRefreshTokenEnc: user.kcRefreshTokenEnc,
-            kcRefreshUpdatedAt: user.kcRefreshUpdatedAt,
-          },
-          data: {
-            kcRefreshTokenEnc: null,
-            kcRefreshUpdatedAt: new Date(
-              Math.max(Date.now(), (user.kcRefreshUpdatedAt?.getTime() ?? 0) + 1),
-            ),
-          },
-        });
-        cleared += updated.count;
+        let current: (typeof users)[number] | null = user;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!current || current.kcRefreshTokenEnc === null) break;
+          const updated = await tx.user.updateMany({
+            where: {
+              id: current.id,
+              kcRefreshTokenEnc: current.kcRefreshTokenEnc,
+              kcRefreshUpdatedAt: current.kcRefreshUpdatedAt,
+            },
+            data: {
+              kcRefreshTokenEnc: null,
+              kcRefreshUpdatedAt: new Date(
+                Math.max(Date.now(), (current.kcRefreshUpdatedAt?.getTime() ?? 0) + 1),
+              ),
+            },
+          });
+          if (updated.count === 1) {
+            captured.push({ id: current.id, encrypted: current.kcRefreshTokenEnc });
+            cleared += 1;
+            break;
+          }
+          // A refresh rotated the token. Retry once with the current value,
+          // and never revoke a token whose conditional clear did not succeed.
+          if (attempt === 0) {
+            current = await tx.user.findUnique({
+              where: { id: user.id },
+              select: { id: true, kcRefreshTokenEnc: true, kcRefreshUpdatedAt: true },
+            });
+          } else {
+            pendingClears.push(user.id);
+          }
+        }
       }
 
       if (fresh) {
@@ -229,12 +246,13 @@ export class MemberRemovalService {
           approval_sessions: sessions.count,
           personal_access_tokens: pats.count,
           refresh_token: cleared > 0 ? 1 : 0,
-          revocation_pending: 0,
+          revocation_pending: pendingClears.length > 0 ? 1 : 0,
         },
       };
     });
 
     // The transaction has committed. A realm failure must not undo removal.
+    for (const userId of pendingClears) this.logRevocationPending(userId, null);
     for (const token of captured) {
       const revoked = await this.broker?.revokeRefreshToken(token.encrypted).catch(() => ({
         ok: false,
