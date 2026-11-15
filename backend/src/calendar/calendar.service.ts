@@ -1,10 +1,13 @@
 import {
   BadRequestException,
+  ForbiddenException,
+  InternalServerErrorException,
   Injectable,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { AgentActionKind, AgentInboxApprovalTier, AgentInboxKind } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { assertMailboxVisible } from '../common/mailbox/mailbox-scope';
@@ -22,6 +25,7 @@ import {
   DEFAULT_CALENDAR_TIMEZONE,
 } from './calendar.types';
 import { formatCalendarDate, parseICalendarEvents, serializeICalendarEvent } from './icalendar';
+import { CalendarCoreClient, CalendarCoreIncomingRequest } from './core.client';
 
 interface VisibleMailbox extends CalendarCredentialMailbox {
   workspaceId: string;
@@ -92,7 +96,9 @@ function calendarEventPayload(input: CalendarEventInput): CalendarEventInput {
   };
 }
 
-export function getCalendarDraftPayload(value: unknown): CalendarDraftPayload | null {
+export type CalendarDraftRequestPayload = CalendarDraftPayload & { request_id?: string };
+
+export function getCalendarDraftPayload(value: unknown): CalendarDraftRequestPayload | null {
   if (!isRecord(value) || value.type !== 'calendar_event_draft') return null;
   if (
     (value.operation !== 'create' &&
@@ -111,8 +117,31 @@ export function getCalendarDraftPayload(value: unknown): CalendarDraftPayload | 
     calendar_id: value.calendar_id,
     event_id: typeof value.event_id === 'string' ? value.event_id : undefined,
     etag: typeof value.etag === 'string' ? value.etag : null,
+    request_id: typeof value.request_id === 'string' ? value.request_id : undefined,
     event: value.event as unknown as CalendarEventInput | undefined,
   };
+}
+
+export class CalendarCorePersonOnlyError extends ForbiddenException {
+  readonly code = 'calendar_core_person_only';
+
+  constructor() {
+    super({
+      code: 'calendar_core_person_only',
+      message: 'Calendar reads for agents are not available on this workspace yet.',
+    });
+  }
+}
+
+export class CalendarCoreSetupError extends ServiceUnavailableException {
+  readonly code = 'calendar_core_setup_required';
+
+  constructor() {
+    super({
+      code: 'calendar_core_setup_required',
+      message: 'Calendar core account mapping is not configured for this workspace.',
+    });
+  }
 }
 
 @Injectable()
@@ -121,7 +150,24 @@ export class CalendarService {
     private readonly prisma: PrismaService,
     private readonly caldav: CalDavPort,
     private readonly credentials: CalendarCredentialsPort,
+    private readonly core?: CalendarCoreClient,
   ) {}
+
+  async calendarBackend(workspaceId: string, ucUid: string | null): Promise<'legacy' | 'core'> {
+    const setting = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) =>
+      tx.workspace?.findUnique
+        ? tx.workspace.findUnique({ where: { id: workspaceId }, select: { calendarBackend: true } })
+        : undefined,
+    );
+    // Older isolated unit fixtures construct only the calendar-related Prisma
+    // delegates. Production Prisma always has this delegate, so undefined is
+    // only a compatibility accommodation for those fixtures.
+    if (setting === undefined) return 'legacy';
+    if (!setting || (setting.calendarBackend !== 'legacy' && setting.calendarBackend !== 'core')) {
+      throw new InternalServerErrorException('Workspace calendar backend setting is invalid.');
+    }
+    return setting.calendarBackend;
+  }
 
   private async visibleMailbox(
     workspaceId: string,
@@ -187,7 +233,17 @@ export class CalendarService {
     workspaceId: string,
     ucUid: string | null,
     mailboxId: string,
+    incoming?: CalendarCoreIncomingRequest,
   ): Promise<CalendarView[]> {
+    if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
+      const raw = await this.coreRequest(incoming, {
+        method: 'GET',
+        path: '/v1/calendars',
+        workspaceId,
+        scope: 'calendar:read',
+      });
+      return this.coreCalendars(raw, mailboxId);
+    }
     const mailbox = await this.mailboxOrThrow(workspaceId, ucUid, mailboxId);
     const credential = await this.credentialFor(mailbox);
     return this.caldav.listCalendars(credential, mailbox.emailAddress, mailbox.id);
@@ -197,8 +253,18 @@ export class CalendarService {
     workspaceId: string,
     ucUid: string | null,
     input: CalendarRange & { mailbox_id: string; calendar_id: string; timezone?: string | null },
+    incoming?: CalendarCoreIncomingRequest,
   ): Promise<CalendarEventView[]> {
     const { start, end } = rangeDates(input);
+    if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
+      const raw = await this.coreRequest(incoming, {
+        method: 'GET',
+        path: `/v1/events?calendar_id=${encodeURIComponent(input.calendar_id)}&start=${encodeURIComponent(input.start)}&end=${encodeURIComponent(input.end)}`,
+        workspaceId,
+        scope: 'calendar:read',
+      });
+      return this.coreEvents(raw, input);
+    }
     const { mailbox, calendar } = await this.calendarFor(
       workspaceId,
       ucUid,
@@ -224,8 +290,18 @@ export class CalendarService {
     workspaceId: string,
     ucUid: string | null,
     input: CalendarRange & { mailbox_id: string; calendar_id: string },
+    incoming?: CalendarCoreIncomingRequest,
   ): Promise<{ busy: CalendarBusyInterval[] }> {
     const { start, end } = rangeDates(input);
+    if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
+      const raw = await this.coreRequest(incoming, {
+        method: 'GET',
+        path: `/v1/free-busy?calendar_id=${encodeURIComponent(input.calendar_id)}&start=${encodeURIComponent(input.start)}&end=${encodeURIComponent(input.end)}`,
+        workspaceId,
+        scope: 'calendar:read',
+      });
+      return { busy: this.coreBusy(raw, start, end) };
+    }
     const { mailbox, calendar } = await this.calendarFor(
       workspaceId,
       ucUid,
@@ -251,6 +327,7 @@ export class CalendarService {
     workspaceId: string,
     ucUid: string | null,
     input: CalendarFindFreeTimeInput,
+    incoming?: CalendarCoreIncomingRequest,
   ): Promise<{
     slots: Array<{ start: string; end: string; display_start: string; display_end: string }>;
   }> {
@@ -266,6 +343,15 @@ export class CalendarService {
     const workdayStart = timeParts(input.workday_start ?? '09:00');
     const workdayEnd = timeParts(input.workday_end ?? '17:00');
     const durationMs = input.duration_minutes * 60_000;
+    if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
+      const raw = await this.coreRequest(incoming, {
+        method: 'GET',
+        path: this.coreFreeTimePath(input),
+        workspaceId,
+        scope: 'calendar:read',
+      });
+      return this.coreSlots(raw, input.timezone || DEFAULT_CALENDAR_TIMEZONE);
+    }
     const busy = (await this.freeBusy(workspaceId, ucUid, input)).busy;
     const limit = Math.min(20, Math.max(1, input.limit ?? 10));
     const slots: Array<{ start: string; end: string; display_start: string; display_end: string }> =
@@ -316,8 +402,29 @@ export class CalendarService {
   async createEvent(
     workspaceId: string,
     ucUid: string | null,
-    input: CalendarEventInput & { mailbox_id: string; calendar_id: string },
+    input: CalendarEventInput & { mailbox_id: string; calendar_id: string; request_id?: string },
+    incoming?: CalendarCoreIncomingRequest,
   ): Promise<CalendarEventView> {
+    const backend = await this.calendarBackend(workspaceId, ucUid);
+    const normalized = calendarEventPayload({ ...input, uid: input.uid ?? randomUUID() });
+    if (backend === 'core') {
+      const raw = await this.coreRequest(incoming, {
+        method: 'POST',
+        path: '/v1/events',
+        workspaceId,
+        scope: 'calendar:write',
+        operationKey: coreIdempotencyKey('create', workspaceId, input.request_id, undefined, {
+          ...normalized,
+          uid: input.uid ?? null,
+        }),
+        body: {
+          account_id: input.mailbox_id,
+          calendar_id: input.calendar_id,
+          ...coreEvent(normalized),
+        },
+      });
+      return this.coreEventView(raw, input.mailbox_id, input.calendar_id, normalized);
+    }
     const { mailbox, calendar } = await this.calendarFor(
       workspaceId,
       ucUid,
@@ -325,7 +432,6 @@ export class CalendarService {
       input.calendar_id,
     );
     const credential = await this.credentialFor(mailbox);
-    const normalized = calendarEventPayload({ ...input, uid: input.uid ?? randomUUID() });
     const data = serializeICalendarEvent(normalized);
     const written = await this.caldav.createEvent(credential, calendar.href, normalized.uid!, data);
     return this.localEvent(normalized, written.href, written.etag, mailbox.id, calendar.id);
@@ -339,8 +445,33 @@ export class CalendarService {
       calendar_id: string;
       event_id: string;
       etag?: string | null;
+      request_id?: string;
     },
+    incoming?: CalendarCoreIncomingRequest,
   ): Promise<CalendarEventView> {
+    const backend = await this.calendarBackend(workspaceId, ucUid);
+    const eventHref = input.event_id;
+    const uid = input.uid ?? uidFromHref(eventHref);
+    const normalized = calendarEventPayload({ ...input, uid });
+    if (backend === 'core') {
+      const raw = await this.coreRequest(incoming, {
+        method: 'PATCH',
+        path: `/v1/events/${encodeURIComponent(input.event_id)}`,
+        workspaceId,
+        scope: 'calendar:write',
+        operationKey: coreIdempotencyKey('update', workspaceId, input.request_id, input.event_id, {
+          event: normalized,
+          etag: input.etag ?? null,
+        }),
+        headers: input.etag ? { 'If-Match': input.etag } : undefined,
+        body: {
+          account_id: input.mailbox_id,
+          calendar_id: input.calendar_id,
+          ...coreEvent(normalized),
+        },
+      });
+      return this.coreEventView(raw, input.mailbox_id, input.calendar_id, normalized);
+    }
     const { mailbox, calendar } = await this.calendarFor(
       workspaceId,
       ucUid,
@@ -348,12 +479,10 @@ export class CalendarService {
       input.calendar_id,
     );
     const credential = await this.credentialFor(mailbox);
-    const eventHref = eventHrefFor(calendar.href, input.event_id);
-    const uid = input.uid ?? uidFromHref(eventHref);
-    const normalized = calendarEventPayload({ ...input, uid });
+    const legacyEventHref = eventHrefFor(calendar.href, input.event_id);
     const written = await this.caldav.updateEvent(
       credential,
-      eventHref,
+      legacyEventHref,
       serializeICalendarEvent(normalized),
       input.etag,
     );
@@ -363,8 +492,31 @@ export class CalendarService {
   async deleteEvent(
     workspaceId: string,
     ucUid: string | null,
-    input: { mailbox_id: string; calendar_id: string; event_id: string; etag?: string | null },
+    input: {
+      mailbox_id: string;
+      calendar_id: string;
+      event_id: string;
+      etag?: string | null;
+      request_id?: string;
+    },
+    incoming?: CalendarCoreIncomingRequest,
   ): Promise<{ deleted: boolean }> {
+    if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
+      await this.coreRequest(incoming, {
+        method: 'DELETE',
+        path: `/v1/events/${encodeURIComponent(input.event_id)}`,
+        workspaceId,
+        scope: 'calendar:write',
+        operationKey: coreIdempotencyKey('cancel', workspaceId, input.request_id, input.event_id, {
+          mailbox_id: input.mailbox_id,
+          calendar_id: input.calendar_id,
+          etag: input.etag ?? null,
+        }),
+        headers: input.etag ? { 'If-Match': input.etag } : undefined,
+        body: { account_id: input.mailbox_id, calendar_id: input.calendar_id },
+      });
+      return { deleted: true };
+    }
     const { mailbox, calendar } = await this.calendarFor(
       workspaceId,
       ucUid,
@@ -383,7 +535,7 @@ export class CalendarService {
   async stageCalendarAction(
     workspaceId: string,
     ucUid: string | null,
-    payload: CalendarDraftPayload,
+    payload: CalendarDraftRequestPayload,
     draftedBy: string,
   ): Promise<{
     status: 'pending_approval';
@@ -391,7 +543,8 @@ export class CalendarService {
   }> {
     const parsed = getCalendarDraftPayload(payload);
     if (!parsed) throw new BadRequestException('Invalid calendar draft.');
-    await this.mailboxOrThrow(workspaceId, ucUid, parsed.mailbox_id);
+    const backend = await this.calendarBackend(workspaceId, ucUid);
+    if (backend === 'legacy') await this.mailboxOrThrow(workspaceId, ucUid, parsed.mailbox_id);
     const summary =
       parsed.operation === 'cancel'
         ? `Cancel calendar event ${parsed.event_id ?? ''}`
@@ -427,36 +580,205 @@ export class CalendarService {
   async applyCalendarDraft(
     workspaceId: string,
     ucUid: string | null,
-    payload: CalendarDraftPayload,
+    payload: CalendarDraftRequestPayload,
   ): Promise<CalendarEventView | { deleted: boolean }> {
     const parsed = getCalendarDraftPayload(payload);
     if (!parsed) throw new BadRequestException('Invalid calendar draft.');
     if (parsed.operation === 'cancel') {
       if (!parsed.event_id)
         throw new BadRequestException('Calendar cancellation requires event_id.');
-      return this.deleteEvent(workspaceId, ucUid, {
+      return this.deleteEvent(
+        workspaceId,
+        ucUid,
+        {
+          mailbox_id: parsed.mailbox_id,
+          calendar_id: parsed.calendar_id,
+          event_id: parsed.event_id,
+          etag: parsed.etag,
+          request_id: parsed.request_id,
+        },
+        undefined,
+      );
+    }
+    if (!parsed.event) throw new BadRequestException('Calendar write requires event details.');
+    if (parsed.operation === 'create') {
+      return this.createEvent(
+        workspaceId,
+        ucUid,
+        {
+          ...parsed.event,
+          mailbox_id: parsed.mailbox_id,
+          calendar_id: parsed.calendar_id,
+          request_id: parsed.request_id,
+        },
+        undefined,
+      );
+    }
+    if (!parsed.event_id) throw new BadRequestException('Calendar update requires event_id.');
+    return this.updateEvent(
+      workspaceId,
+      ucUid,
+      {
+        ...parsed.event,
         mailbox_id: parsed.mailbox_id,
         calendar_id: parsed.calendar_id,
         event_id: parsed.event_id,
         etag: parsed.etag,
-      });
-    }
-    if (!parsed.event) throw new BadRequestException('Calendar write requires event details.');
-    if (parsed.operation === 'create') {
-      return this.createEvent(workspaceId, ucUid, {
-        ...parsed.event,
-        mailbox_id: parsed.mailbox_id,
-        calendar_id: parsed.calendar_id,
-      });
-    }
-    if (!parsed.event_id) throw new BadRequestException('Calendar update requires event_id.');
-    return this.updateEvent(workspaceId, ucUid, {
-      ...parsed.event,
-      mailbox_id: parsed.mailbox_id,
-      calendar_id: parsed.calendar_id,
-      event_id: parsed.event_id,
-      etag: parsed.etag,
+        request_id: parsed.request_id,
+      },
+      undefined,
+    );
+  }
+
+  private async coreRequest<T>(
+    incoming: CalendarCoreIncomingRequest | undefined,
+    operation: Parameters<CalendarCoreClient['request']>[1],
+  ): Promise<T> {
+    if (!this.core) throw new ServiceUnavailableException('Calendar core is unavailable.');
+    // The client owns all identity exchange and error redaction. In particular,
+    // this method never catches a core error to retry through CalDAV.
+    return this.core.request<T>(incoming ?? {}, operation);
+  }
+
+  private coreCalendars(raw: unknown, fallbackAccountId: string): CalendarView[] {
+    const values = arrayFrom(raw, ['calendars', 'items', 'accounts']);
+    return values.map((value) => {
+      const row = record(value);
+      const id = stringValue(row.id ?? row.calendar_id ?? row.account_id);
+      if (!id) throw new CalendarCoreSetupError();
+      const accountId = stringValue(row.account_id ?? row.accountId) ?? fallbackAccountId;
+      return {
+        id,
+        mailbox_id: accountId,
+        href: stringValue(row.href ?? row.url) ?? `core://calendar/${encodeURIComponent(id)}`,
+        display_name: stringValue(row.display_name ?? row.name) ?? id,
+        color: stringValue(row.color),
+        timezone: stringValue(row.timezone ?? row.time_zone) ?? DEFAULT_CALENDAR_TIMEZONE,
+        ctag: stringValue(row.ctag ?? row.etag),
+      };
     });
+  }
+
+  private coreEvents(
+    raw: unknown,
+    input: CalendarRange & { mailbox_id: string; calendar_id: string; timezone?: string | null },
+  ): CalendarEventView[] {
+    return arrayFrom(raw, ['events', 'items', 'results']).map((value) =>
+      this.coreEventView(value, input.mailbox_id, input.calendar_id),
+    );
+  }
+
+  private coreEventView(
+    raw: unknown,
+    mailboxId: string,
+    calendarId: string,
+    fallback?: CalendarEventInput,
+  ): CalendarEventView {
+    const row = record(raw);
+    const allDay = row.all_day === true || row.allDay === true;
+    const source =
+      row.event && typeof row.event === 'object' && !Array.isArray(row.event)
+        ? (row.event as Record<string, unknown>)
+        : row;
+    const start =
+      stringValue(source.start ?? source.start_at ?? source.startAt) ?? fallback?.start ?? '';
+    const end = stringValue(source.end ?? source.end_at ?? source.endAt) ?? fallback?.end ?? '';
+    const timezone =
+      stringValue(source.timezone ?? source.time_zone) ??
+      fallback?.timezone ??
+      DEFAULT_CALENDAR_TIMEZONE;
+    const summary = stringValue(source.summary ?? source.title) ?? fallback?.summary ?? '';
+    const uid =
+      stringValue(source.uid ?? source.event_id ?? source.id) ?? fallback?.uid ?? randomUUID();
+    const id = stringValue(row.id ?? row.event_id ?? source.id ?? source.uid) ?? uid;
+    return {
+      id,
+      uid,
+      href: stringValue(row.href ?? row.url) ?? undefined,
+      etag: stringValue(row.etag ?? row.e_tag),
+      mailbox_id: stringValue(row.account_id ?? row.accountId) ?? mailboxId,
+      calendar_id: stringValue(row.calendar_id ?? row.calendarId) ?? calendarId,
+      summary,
+      description: stringValue(source.description),
+      location: stringValue(source.location),
+      start,
+      end,
+      display_start:
+        stringValue(row.display_start ?? row.displayStart) ??
+        displayCalendarValue(start, timezone, allDay),
+      display_end:
+        stringValue(row.display_end ?? row.displayEnd) ??
+        displayCalendarValue(end, timezone, allDay),
+      timezone,
+      all_day: allDay,
+      recurrence_rule: stringValue(source.recurrence_rule ?? source.recurrenceRule),
+      attendees: attendeesOf(source.attendees),
+      organizer: stringValue(source.organizer),
+      status: stringValue(source.status),
+      url: stringValue(source.url),
+    };
+  }
+
+  private coreBusy(raw: unknown, start: Date, end: Date): CalendarBusyInterval[] {
+    const values = arrayFrom(raw, ['busy', 'intervals', 'items']);
+    return mergeBusy(
+      values.flatMap((value) => {
+        const row = record(value);
+        const begin = stringValue(row.start ?? row.start_at ?? row.startAt);
+        const finish = stringValue(row.end ?? row.end_at ?? row.endAt);
+        return begin && finish ? [{ start: begin, end: finish, type: stringValue(row.type) }] : [];
+      }),
+      start,
+      end,
+    );
+  }
+
+  private coreSlots(
+    raw: unknown,
+    timezone: string,
+  ): {
+    slots: Array<{ start: string; end: string; display_start: string; display_end: string }>;
+  } {
+    return {
+      slots: arrayFrom(raw, ['slots', 'items']).flatMap((value) => {
+        const row = record(value);
+        const start = stringValue(row.start ?? row.start_at ?? row.startAt);
+        const end = stringValue(row.end ?? row.end_at ?? row.endAt);
+        return start && end
+          ? [
+              {
+                start,
+                end,
+                display_start:
+                  stringValue(row.display_start ?? row.displayStart) ??
+                  displayCalendarValue(start, timezone),
+                display_end:
+                  stringValue(row.display_end ?? row.displayEnd) ??
+                  displayCalendarValue(end, timezone),
+              },
+            ]
+          : [];
+      }),
+    };
+  }
+
+  private coreFreeTimePath(input: CalendarFindFreeTimeInput): string {
+    const values: Record<string, string | number | undefined> = {
+      account_id: input.mailbox_id,
+      calendar_id: input.calendar_id,
+      start: input.start,
+      end: input.end,
+      duration_minutes: input.duration_minutes,
+      timezone: input.timezone ?? undefined,
+      workday_start: input.workday_start,
+      workday_end: input.workday_end,
+      limit: input.limit,
+    };
+    const query = Object.entries(values)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
+      .join('&');
+    return `/v1/free-time?${query}`;
   }
 
   private localEvent(
@@ -567,4 +889,75 @@ function displayDate(date: string | Date, timezone: string, allDay = false): str
     dateStyle: 'medium',
     timeStyle: 'short',
   }).format(date as Date);
+}
+
+function displayCalendarValue(value: string, timezone: string, allDay = false): string {
+  return allDay ? formatCalendarDate(value) : displayDate(new Date(value), timezone);
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function arrayFrom(value: unknown, keys: string[]): unknown[] {
+  if (Array.isArray(value)) return value;
+  const row = record(value);
+  for (const key of keys) if (Array.isArray(row[key])) return row[key] as unknown[];
+  return [];
+}
+
+function stringValue(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function attendeesOf(value: unknown): CalendarEventView['attendees'] {
+  return (Array.isArray(value) ? value : []).flatMap((item) => {
+    if (typeof item === 'string') return [{ address: item, name: null, role: null, status: null }];
+    const row = record(item);
+    const address = stringValue(row.address ?? row.email);
+    return address
+      ? [
+          {
+            address,
+            name: stringValue(row.name),
+            role: stringValue(row.role),
+            status: stringValue(row.status),
+          },
+        ]
+      : [];
+  });
+}
+
+function coreEvent(input: CalendarEventInput): Record<string, unknown> {
+  return {
+    uid: input.uid,
+    summary: input.summary,
+    description: input.description ?? null,
+    location: input.location ?? null,
+    start: input.start,
+    end: input.end,
+    all_day: input.all_day === true,
+    timezone: input.timezone ?? DEFAULT_CALENDAR_TIMEZONE,
+    recurrence_rule: input.recurrence_rule ?? null,
+    attendees: input.attendees ?? [],
+    organizer: input.organizer ?? null,
+    status: input.status ?? null,
+    url: input.url ?? null,
+  };
+}
+
+function coreIdempotencyKey(
+  operation: string,
+  workspaceId: string,
+  requestId: string | undefined,
+  eventId: string | undefined,
+  payload: unknown,
+): string {
+  const normalizedRequestId = requestId?.trim();
+  const stable = normalizedRequestId
+    ? [operation, workspaceId, normalizedRequestId]
+    : [operation, workspaceId, eventId ?? null, payload];
+  return `calendar-${operation}-${createHash('sha256').update(JSON.stringify(stable)).digest('hex')}`;
 }

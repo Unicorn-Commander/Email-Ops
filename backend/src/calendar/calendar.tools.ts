@@ -1,20 +1,31 @@
+import { ForbiddenException } from '@nestjs/common';
 import { User } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
 import { MembershipService } from '../common/workspace/membership.service';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { enforceExtraScope, PatTaggedIdentity } from '../mcp/mcp-scopes';
-import { CalendarService } from './calendar.service';
-import { CalendarDraftPayload, CalendarEventInput } from './calendar.types';
+import { isAgentPrincipal } from '../approvals/human-approval';
+import {
+  CalendarCorePersonOnlyError,
+  CalendarDraftRequestPayload,
+  CalendarService,
+} from './calendar.service';
+import { CalendarEventInput } from './calendar.types';
 
 interface CalendarToolEventArgs extends CalendarEventInput {
   workspace_id?: string;
   mailbox_id: string;
   calendar_id: string;
   approved?: boolean;
+  request_id?: string;
+  draft_id?: string;
 }
 
 interface UpdateEventArgs extends CalendarToolEventArgs {
   event_id: string;
   etag?: string | null;
+  request_id?: string;
+  draft_id?: string;
 }
 
 interface CancelEventArgs {
@@ -24,6 +35,8 @@ interface CancelEventArgs {
   event_id: string;
   etag?: string | null;
   approved?: boolean;
+  request_id?: string;
+  draft_id?: string;
 }
 
 export class CalendarTools {
@@ -34,16 +47,33 @@ export class CalendarTools {
 
   async listCalendars(user: User, args: { workspace_id?: string; mailbox_id: string }) {
     const workspaceId = await this.resolve(user, args.workspace_id);
-    const items = await this.calendar.listCalendars(workspaceId, ucUidOf(user as WithWorkspaceClaim), args.mailbox_id);
+    await this.assertCoreReadAllowed(user, workspaceId, ucUidOf(user as WithWorkspaceClaim));
+    const items = await this.calendar.listCalendars(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      args.mailbox_id,
+    );
     return { calendars: items, count: items.length };
   }
 
   async listEvents(
     user: User,
-    args: { workspace_id?: string; mailbox_id: string; calendar_id: string; start: string; end: string; timezone?: string },
+    args: {
+      workspace_id?: string;
+      mailbox_id: string;
+      calendar_id: string;
+      start: string;
+      end: string;
+      timezone?: string;
+    },
   ) {
     const workspaceId = await this.resolve(user, args.workspace_id);
-    const items = await this.calendar.listEvents(workspaceId, ucUidOf(user as WithWorkspaceClaim), args);
+    await this.assertCoreReadAllowed(user, workspaceId, ucUidOf(user as WithWorkspaceClaim));
+    const items = await this.calendar.listEvents(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      args,
+    );
     return { events: items, count: items.length };
   }
 
@@ -63,20 +93,32 @@ export class CalendarTools {
     },
   ) {
     const workspaceId = await this.resolve(user, args.workspace_id);
+    await this.assertCoreReadAllowed(user, workspaceId, ucUidOf(user as WithWorkspaceClaim));
     return this.calendar.findFreeTime(workspaceId, ucUidOf(user as WithWorkspaceClaim), args);
   }
 
   async createEvent(user: User, args: CalendarToolEventArgs) {
     const workspaceId = await this.resolve(user, args.workspace_id);
     this.requireApprovalScope(user, args.approved === true, 'create_event(approved=true)');
-    const payload: CalendarDraftPayload = {
+    const core =
+      (await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim))) ===
+      'core';
+    if (core && args.approved === true && isAgentPrincipal(user)) {
+      throw new ForbiddenException({
+        code: 'calendar_core_approval_required',
+        message: 'A verified human approval session is required for calendar writes.',
+      });
+    }
+    const requestId = args.request_id ?? randomUUID();
+    const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'create',
       mailbox_id: args.mailbox_id,
       calendar_id: args.calendar_id,
+      request_id: requestId,
       event: eventInput(args),
     };
-    if (args.approved === true) {
+    if (args.approved === true && !core) {
       return this.calendar.createEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
         ...eventInput(args),
         mailbox_id: args.mailbox_id,
@@ -94,16 +136,27 @@ export class CalendarTools {
   async updateEvent(user: User, args: UpdateEventArgs) {
     const workspaceId = await this.resolve(user, args.workspace_id);
     this.requireApprovalScope(user, args.approved === true, 'update_event(approved=true)');
-    const payload: CalendarDraftPayload = {
+    const core =
+      (await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim))) ===
+      'core';
+    if (core && args.approved === true && isAgentPrincipal(user)) {
+      throw new ForbiddenException({
+        code: 'calendar_core_approval_required',
+        message: 'A verified human approval session is required for calendar writes.',
+      });
+    }
+    const requestId = args.request_id ?? randomUUID();
+    const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'update',
       mailbox_id: args.mailbox_id,
       calendar_id: args.calendar_id,
       event_id: args.event_id,
       etag: args.etag ?? null,
+      request_id: requestId,
       event: eventInput(args),
     };
-    if (args.approved === true) {
+    if (args.approved === true && !core) {
       return this.calendar.updateEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
         ...eventInput(args),
         mailbox_id: args.mailbox_id,
@@ -123,15 +176,26 @@ export class CalendarTools {
   async cancelEvent(user: User, args: CancelEventArgs) {
     const workspaceId = await this.resolve(user, args.workspace_id);
     this.requireApprovalScope(user, args.approved === true, 'cancel_event(approved=true)');
-    const payload: CalendarDraftPayload = {
+    const core =
+      (await this.calendar.calendarBackend(workspaceId, ucUidOf(user as WithWorkspaceClaim))) ===
+      'core';
+    if (core && args.approved === true && isAgentPrincipal(user)) {
+      throw new ForbiddenException({
+        code: 'calendar_core_approval_required',
+        message: 'A verified human approval session is required for calendar writes.',
+      });
+    }
+    const requestId = args.request_id ?? randomUUID();
+    const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'cancel',
       mailbox_id: args.mailbox_id,
       calendar_id: args.calendar_id,
       event_id: args.event_id,
       etag: args.etag ?? null,
+      request_id: requestId,
     };
-    if (args.approved === true) {
+    if (args.approved === true && !core) {
       return this.calendar.deleteEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), args);
     }
     return this.calendar.stageCalendarAction(
@@ -148,6 +212,19 @@ export class CalendarTools {
 
   private async resolve(user: User, requested?: string): Promise<string> {
     return this.membership.resolveAndAuthorize(user, requested ?? null);
+  }
+
+  private async assertCoreReadAllowed(
+    user: User,
+    workspaceId: string,
+    ucUid: string,
+  ): Promise<void> {
+    if (
+      (await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core' &&
+      isAgentPrincipal(user)
+    ) {
+      throw new CalendarCorePersonOnlyError();
+    }
   }
 }
 

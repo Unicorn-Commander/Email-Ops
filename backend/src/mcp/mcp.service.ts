@@ -1688,7 +1688,8 @@ export class McpService {
       'list_calendars',
       {
         title: 'List calendars',
-        description: 'List the Davis calendars visible through one mailbox. Read-only; mailbox ownership and workspace scope are enforced.',
+        description:
+          'List the Davis calendars visible through one mailbox. Read-only; mailbox ownership and workspace scope are enforced.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1701,7 +1702,8 @@ export class McpService {
       'list_events',
       {
         title: 'List calendar events',
-        description: 'List expanded VEVENTs in a UTC range. Daily/weekly recurrence, all-day events, and America/New_York display are normalized by Email-Ops.',
+        description:
+          'List expanded VEVENTs in a UTC range. Daily/weekly recurrence, all-day events, and America/New_York display are normalized by Email-Ops.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1753,13 +1755,16 @@ export class McpService {
       status: z.string().max(40).nullable().optional(),
       url: z.string().max(2000).nullable().optional(),
       approved: z.boolean().optional(),
+      request_id: z.string().min(1).max(200).optional(),
+      draft_id: z.string().min(1).max(200).optional(),
     };
 
     registerTool(
       'create_event',
       {
         title: 'Create a calendar event',
-        description: 'Create an event in Davis. Agent calls are drafts by default and land in agent-inbox; approved=true requires agent-inbox:approve and applies the CalDAV write.',
+        description:
+          'Create an event through the selected calendar backend. MCP writes remain pending NOTICE drafts; legacy approved=true requires agent-inbox:approve.',
         inputSchema: calendarEventFields,
       },
       async (args: any) => wrap(await calendarTools.createEvent(user, args)),
@@ -1769,8 +1774,13 @@ export class McpService {
       'update_event',
       {
         title: 'Update a calendar event',
-        description: 'Replace an event in Davis. Agent calls are drafts by default; approved=true requires agent-inbox:approve and honors the optional ETag.',
-        inputSchema: { ...calendarEventFields, event_id: z.string().min(1), etag: z.string().nullable().optional() },
+        description:
+          'Replace an event through the selected calendar backend. MCP writes remain pending NOTICE drafts; legacy approved=true honors the optional ETag.',
+        inputSchema: {
+          ...calendarEventFields,
+          event_id: z.string().min(1),
+          etag: z.string().nullable().optional(),
+        },
       },
       async (args: any) => wrap(await calendarTools.updateEvent(user, args)),
     );
@@ -1779,7 +1789,8 @@ export class McpService {
       'cancel_event',
       {
         title: 'Cancel a calendar event',
-        description: 'Cancel an event in Davis. Agent calls are drafts by default; approved=true requires agent-inbox:approve.',
+        description:
+          'Cancel an event through the selected calendar backend. MCP writes remain pending NOTICE drafts; legacy approved=true requires agent-inbox:approve.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1787,6 +1798,8 @@ export class McpService {
           event_id: z.string().min(1),
           etag: z.string().nullable().optional(),
           approved: z.boolean().optional(),
+          request_id: z.string().min(1).max(200).optional(),
+          draft_id: z.string().min(1).max(200).optional(),
         },
       },
       async (args: any) => wrap(await calendarTools.cancelEvent(user, args)),
