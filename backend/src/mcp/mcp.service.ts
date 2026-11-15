@@ -1753,6 +1753,8 @@ export class McpService {
       status: z.string().max(40).nullable().optional(),
       url: z.string().max(2000).nullable().optional(),
       approved: z.boolean().optional(),
+      request_id: z.string().min(1).max(200).optional(),
+      draft_id: z.string().min(1).max(200).optional(),
     };
 
     registerTool(
@@ -1787,6 +1789,8 @@ export class McpService {
           event_id: z.string().min(1),
           etag: z.string().nullable().optional(),
           approved: z.boolean().optional(),
+          request_id: z.string().min(1).max(200).optional(),
+          draft_id: z.string().min(1).max(200).optional(),
         },
       },
       async (args: any) => wrap(await calendarTools.cancelEvent(user, args)),
