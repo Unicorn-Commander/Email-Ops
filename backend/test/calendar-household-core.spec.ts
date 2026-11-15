@@ -273,7 +273,7 @@ it('broker refuses unapproved calendar scope strings', async () => {
       clientId: 'fictional',
       clientSecret: 'fictional',
     } as never);
-  const fetch = jest.spyOn(global, 'fetch');
+  const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('network disabled'));
   for (const scope of ['calendar:admin', 'calendar:*', 'calendar:manage calendar:busy']) {
     await expect(broker.exchangeCalendarPerson('fictional-source', scope)).rejects.toMatchObject({
       status: 503,
