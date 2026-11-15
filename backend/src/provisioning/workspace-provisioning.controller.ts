@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -12,7 +13,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { plainToInstance, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
@@ -23,6 +24,7 @@ import {
   MaxLength,
   MinLength,
   ValidateNested,
+  validateSync,
 } from 'class-validator';
 import { OpsCenterServiceJwtGuard, ProvisioningEnabledGuard } from './workspace-provisioning.auth';
 import { MemberRemovalService } from './member-removal.service';
@@ -193,6 +195,30 @@ class SetWorkspaceStateDto {
   state!: WorkspaceState;
 }
 
+/**
+ * The create body is read raw (an `Object` metatype, which the global
+ * ValidationPipe passes through untouched) and validated here: the known
+ * fields are checked exactly as before, and fields this app does not know are
+ * dropped instead of refused, so a field the control plane adds later (for
+ * example `template_set_version`) never turns a provisioning call into a 400.
+ */
+function parseProvisionBody(raw: unknown): ProvisionWorkspaceDto {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new BadRequestException('The request body must be a JSON object.');
+  }
+  const dto = plainToInstance(ProvisionWorkspaceDto, raw);
+  const errors = validateSync(dto, { whitelist: true, forbidNonWhitelisted: false });
+  if (errors.length > 0) {
+    const flatten = (list: typeof errors): string[] =>
+      list.flatMap((error) => [
+        ...Object.values(error.constraints ?? {}),
+        ...flatten(error.children ?? []),
+      ]);
+    throw new BadRequestException(flatten(errors));
+  }
+  return dto;
+}
+
 @ApiTags('provisioning')
 @ApiBearerAuth()
 @Controller('provisioning/workspaces')
@@ -207,7 +233,8 @@ export class WorkspaceProvisioningController {
   @ApiOperation({ summary: 'Provision or retrieve the Email-Ops workspace for an Ops-Center org.' })
   @ApiResponse({ status: 201, description: 'The idempotent workspace mirror.' })
   @ApiResponse({ status: 401, description: 'Invalid, expired, or wrongly-audienced service JWT.' })
-  async create(@Body() body: ProvisionWorkspaceDto) {
+  async create(@Body() raw: Record<string, unknown>) {
+    const body = parseProvisionBody(raw);
     const input: ProvisionWorkspaceInput = {
       orgId: body.org_id,
       workspaceId: body.workspace_id,
