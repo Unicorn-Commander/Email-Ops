@@ -6,8 +6,8 @@ import { KeycloakBrokerService } from './keycloak-broker.service';
 import { decrypt, encrypt } from '../connected-accounts/crypto';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
-if (!databaseUrl || !databaseUrl.includes('host=')) {
-  throw new Error('calendar integration requires scratch PostgreSQL over a Unix socket');
+if (!databaseUrl) {
+  throw new Error('calendar integration requires TEST_DATABASE_URL (scratch PostgreSQL)');
 }
 process.env.DATABASE_URL = databaseUrl;
 process.env.ADMIN_DATABASE_URL = databaseUrl;
