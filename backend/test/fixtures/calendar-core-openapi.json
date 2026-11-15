@@ -1,0 +1,789 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Calendar-Ops core",
+    "version": "0.1.0",
+    "description": "Public REST contract of design section 4 (lane 8) plus the control plane's workspace routes (lane CR-2). Public responses use {data,request_id}; lists add next_cursor; errors use {error:{code,message,request_id,retryable,details}}. Timestamps carry explicit offsets; dates never do. Unknown fields are rejected with 400. Request bodies are limited to 100 KiB (413). A person's own token that carries no workspace_id claim names its workspace with the X-Workspace-Id header (design 4.1 amendment 6); the header is a request, never an authority, membership is still decided through the control plane, and it can never supply the workspace for a delegated token."
+  },
+  "paths": {
+    "/v1/changes": {
+      "get": {
+        "operationId": "readChanges",
+        "summary": "Ordered change feed with fresh read authorization on every page",
+        "description": "Omit cursor to receive reset_required and a high-water cursor BEFORE listing current resources. Replay from that cursor after listing. Delta pages fix a high-water mark and always return a next_cursor, including empty pages. Cursors expire after 30 days. Policy, restore epoch or retention floor invalidation returns 410 sync_reset.",
+        "security": [
+          {
+            "personBearer": [
+              "calendar:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "calendar_ids",
+            "in": "query",
+            "style": "form",
+            "explode": true,
+            "description": "Repeated UUID parameters, sorted before cursor binding. Omitted selects all readable calendars.",
+            "schema": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/components/schemas/Uuid"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Change page without event content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/CursorExpired"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/provisioning/workspaces": {
+      "post": {
+        "operationId": "provisionWorkspace",
+        "security": [{ "serviceBearer": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ProvisioningIdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WorkspaceRequest" } } } },
+        "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WorkspaceResponse" } } } }, "400": { "$ref": "#/components/responses/ProvisioningBadRequest" }, "401": { "$ref": "#/components/responses/ProvisioningUnauthorized" } }
+      }
+    },
+    "/api/v1/provisioning/workspaces/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/WorkspaceId" }],
+      "get": { "operationId": "getWorkspace", "security": [{ "serviceBearer": [] }], "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WorkspaceResponse" } } } }, "404": { "$ref": "#/components/responses/ProvisioningNotFound" } } },
+      "patch": { "operationId": "setWorkspaceState", "security": [{ "serviceBearer": [] }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WorkspaceStateRequest" } } } }, "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WorkspaceResponse" } } } }, "400": { "$ref": "#/components/responses/ProvisioningBadRequest" }, "404": { "$ref": "#/components/responses/ProvisioningNotFound" } } }
+    },
+    "/api/v1/provisioning/workspaces/{id}/members/{subject}": {
+      "parameters": [{ "$ref": "#/components/parameters/WorkspaceId" }, { "$ref": "#/components/parameters/Subject" }],
+      "delete": { "operationId": "removeWorkspaceMember", "security": [{ "serviceBearer": [] }], "responses": { "204": { "description": "Member credentials revoked" }, "401": { "$ref": "#/components/responses/ProvisioningUnauthorized" }, "404": { "$ref": "#/components/responses/ProvisioningNotFound" } } }
+    },
+    "/v1/me": {
+      "get": {
+        "operationId": "getMe",
+        "summary": "The signed-in account with its default calendar and phase-one capabilities",
+        "security": [{ "personBearer": ["calendar:read"] }],
+        "responses": {
+          "200": { "description": "Account", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/SelfAccount" } } }] } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/me/default-calendar": {
+      "put": {
+        "operationId": "setDefaultCalendar",
+        "summary": "Select an active owned calendar as the account default (design 5.6); direct human only",
+        "security": [{ "personBearer": ["calendar:manage"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "additionalProperties": false, "required": ["calendar_id"], "properties": { "calendar_id": { "$ref": "#/components/schemas/Uuid" } } } } } },
+        "responses": {
+          "200": { "description": "Account with the default", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/SelfAccount" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/accounts/{account_id}": {
+      "parameters": [{ "$ref": "#/components/parameters/AccountId" }],
+      "get": {
+        "operationId": "getAccount",
+        "summary": "One account: self, a group the caller manages, or a provisioner",
+        "security": [{ "personBearer": ["calendar:read"] }],
+        "responses": {
+          "200": { "description": "Account", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Account" } } }] } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars": {
+      "get": {
+        "operationId": "listCalendars",
+        "summary": "Visible calendars, redacted at busy level",
+        "security": [{ "personBearer": ["calendar:busy"] }],
+        "parameters": [{ "name": "owner_account_id", "in": "query", "schema": { "$ref": "#/components/schemas/Uuid" } }, { "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": {
+          "200": { "description": "Calendar page", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/ListEnvelope" }, { "type": "object", "properties": { "data": { "type": "array", "items": { "$ref": "#/components/schemas/Calendar" } } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/ListChanged" }, "410": { "$ref": "#/components/responses/CursorExpired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "post": {
+        "operationId": "createCalendar",
+        "summary": "Create a calendar for the caller or a group the caller manages",
+        "security": [{ "personBearer": ["calendar:manage"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CalendarCreate" } } } },
+        "responses": {
+          "201": { "description": "Calendar", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Calendar" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars/{calendar_id}": {
+      "parameters": [{ "$ref": "#/components/parameters/CalendarId" }],
+      "get": {
+        "operationId": "getCalendar",
+        "security": [{ "personBearer": ["calendar:busy"] }],
+        "responses": {
+          "200": { "description": "Calendar, redacted at busy level", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Calendar" } } }] } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "patch": {
+        "operationId": "updateCalendar",
+        "security": [{ "personBearer": ["calendar:manage"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CalendarPatch" } } } },
+        "responses": {
+          "200": { "description": "Calendar", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Calendar" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteCalendar",
+        "summary": "Tombstone the calendar and its events atomically; the default moves to the oldest remaining owned calendar",
+        "security": [{ "personBearer": ["calendar:manage"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "responses": {
+          "204": { "description": "Deleted" },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars/{calendar_id}/events": {
+      "parameters": [{ "$ref": "#/components/parameters/CalendarId" }],
+      "get": {
+        "operationId": "listEvents",
+        "summary": "Event masters intersecting the date range, once per UID, in stable id order",
+        "security": [{ "personBearer": ["calendar:read"] }],
+        "parameters": [{ "$ref": "#/components/parameters/FromDate" }, { "$ref": "#/components/parameters/UntilDate" }, { "$ref": "#/components/parameters/TimeZone" }, { "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": {
+          "200": { "description": "Event page", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/ListEnvelope" }, { "type": "object", "properties": { "data": { "type": "array", "items": { "$ref": "#/components/schemas/Event" } } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/ListChanged" }, "410": { "$ref": "#/components/responses/CursorExpired" }, "422": { "$ref": "#/components/responses/Unsupported" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "post": {
+        "operationId": "createEvent",
+        "security": [{ "personBearer": ["calendar:write"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EventCreate" } } } },
+        "responses": {
+          "201": { "description": "Event", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Event" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "413": { "$ref": "#/components/responses/TooLarge" }, "422": { "$ref": "#/components/responses/Unsupported" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars/{calendar_id}/occurrences": {
+      "parameters": [{ "$ref": "#/components/parameters/CalendarId" }],
+      "get": {
+        "operationId": "listOccurrences",
+        "summary": "Occurrences in the range ordered by local date or start, then event id and recurrence key; dates stay dates",
+        "security": [{ "personBearer": ["calendar:read"] }],
+        "parameters": [{ "$ref": "#/components/parameters/FromDate" }, { "$ref": "#/components/parameters/UntilDate" }, { "$ref": "#/components/parameters/TimeZone" }, { "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": {
+          "200": { "description": "Occurrence page", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/ListEnvelope" }, { "type": "object", "properties": { "data": { "type": "array", "items": { "$ref": "#/components/schemas/Occurrence" } } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/ListChanged" }, "410": { "$ref": "#/components/responses/CursorExpired" }, "422": { "$ref": "#/components/responses/Unsupported" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars/{calendar_id}/events/{event_id}": {
+      "parameters": [{ "$ref": "#/components/parameters/CalendarId" }, { "$ref": "#/components/parameters/EventId" }],
+      "get": {
+        "operationId": "getEvent",
+        "security": [{ "personBearer": ["calendar:read"] }],
+        "responses": {
+          "200": { "description": "Event", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Event" } } }] } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "patch": {
+        "operationId": "updateEvent",
+        "summary": "Patch allowed profile paths on the master, or one occurrence when recurrence_key is given",
+        "security": [{ "personBearer": ["calendar:write"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EventPatch" } } } },
+        "responses": {
+          "200": { "description": "Event", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Event" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "413": { "$ref": "#/components/responses/TooLarge" }, "422": { "$ref": "#/components/responses/Unsupported" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteEvent",
+        "summary": "Tombstone the series, or exclude one instance when recurrence_key is given",
+        "security": [{ "personBearer": ["calendar:write"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }, { "name": "recurrence_key", "in": "query", "schema": { "$ref": "#/components/schemas/LocalDateTime" } }],
+        "responses": {
+          "204": { "description": "Deleted" },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars/{calendar_id}/events/{event_id}/ical": {
+      "parameters": [{ "$ref": "#/components/parameters/CalendarId" }, { "$ref": "#/components/parameters/EventId" }],
+      "get": {
+        "operationId": "getEventIcal",
+        "summary": "The current iCalendar bytes of the event",
+        "security": [{ "personBearer": ["calendar:read"] }],
+        "responses": {
+          "200": { "description": "text/calendar", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "text/calendar": { "schema": { "type": "string" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars/{calendar_id}/events/{event_id}/move": {
+      "parameters": [{ "$ref": "#/components/parameters/CalendarId" }, { "$ref": "#/components/parameters/EventId" }],
+      "post": {
+        "operationId": "moveEvent",
+        "summary": "Move the event to another calendar keeping id and UID; write on both calendars",
+        "security": [{ "personBearer": ["calendar:write"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "additionalProperties": false, "required": ["destination_calendar_id"], "properties": { "destination_calendar_id": { "$ref": "#/components/schemas/Uuid" } } } } } },
+        "responses": {
+          "200": { "description": "Event in its new calendar", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Event" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/busy-query": {
+      "post": {
+        "operationId": "busyQuery",
+        "summary": "Busy intervals per calendar; every target needs busy level and an invisible one fails the query",
+        "security": [{ "personBearer": ["calendar:busy"] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BusyQuery" } } } },
+        "responses": {
+          "200": { "description": "Busy projection", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/BusyResult" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "422": { "$ref": "#/components/responses/Unsupported" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/free-slots": {
+      "post": {
+        "operationId": "freeSlots",
+        "summary": "Free intervals of at least duration_minutes inside the working windows; capacity one, nothing reserved",
+        "security": [{ "personBearer": ["calendar:busy"] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FreeSlotsQuery" } } } },
+        "responses": {
+          "200": { "description": "Slots", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/FreeSlotsResult" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "422": { "$ref": "#/components/responses/Unsupported" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars/{calendar_id}/grants": {
+      "parameters": [{ "$ref": "#/components/parameters/CalendarId" }],
+      "get": {
+        "operationId": "listGrants",
+        "summary": "Current grants on a calendar the direct human caller owns",
+        "security": [{ "personBearer": ["calendar:manage"] }],
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": {
+          "200": { "description": "Grant page", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/ListEnvelope" }, { "type": "object", "properties": { "data": { "type": "array", "items": { "$ref": "#/components/schemas/Grant" } } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/ListChanged" }, "410": { "$ref": "#/components/responses/CursorExpired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/calendars/{calendar_id}/grants/{account_id}": {
+      "parameters": [{ "$ref": "#/components/parameters/CalendarId" }, { "$ref": "#/components/parameters/AccountId" }],
+      "put": {
+        "operationId": "setGrant",
+        "summary": "Create (If-None-Match: *) or replace (If-Match) the grant for an active same-organization account: a person, a team, a resource or an agent",
+        "security": [{ "personBearer": ["calendar:manage"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatch" }, { "$ref": "#/components/parameters/IfNoneMatch" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GrantInput" } } } },
+        "responses": {
+          "200": { "description": "Replaced grant", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Grant" } } }] } } } },
+          "201": { "description": "Created grant", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/Grant" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "422": { "$ref": "#/components/responses/Unsupported" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "delete": {
+        "operationId": "revokeGrant",
+        "summary": "Revoke the grant; the revoked row is retained",
+        "security": [{ "personBearer": ["calendar:manage"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "responses": {
+          "204": { "description": "Revoked" },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/device-passwords": {
+      "get": {
+        "operationId": "listDevicePasswords",
+        "summary": "The direct human caller's own device credentials, without secrets (design 4.2, 5.3)",
+        "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": {
+          "200": { "description": "Device page", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/ListEnvelope" }, { "type": "object", "properties": { "data": { "type": "array", "items": { "$ref": "#/components/schemas/Device" } } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/ListChanged" }, "410": { "$ref": "#/components/responses/CursorExpired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "post": {
+        "operationId": "issueDevicePassword",
+        "summary": "Manual issue: the device plus login, secret and dav_url exactly once; a replay answers 409 secret_already_issued with the device id",
+        "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeviceIssue" } } } },
+        "responses": {
+          "201": { "description": "Device with its one-time credential; Cache-Control: no-store", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/IssuedDevice" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/SecretAlreadyIssued" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/device-passwords/{device_id}": {
+      "parameters": [{ "$ref": "#/components/parameters/DeviceId" }],
+      "delete": {
+        "operationId": "revokeDevicePassword",
+        "summary": "Revoke the credential; its next DAV request fails. If-Match is honored when sent; the row is retained",
+        "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatch" }],
+        "responses": {
+          "204": { "description": "Revoked" },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/enrollment-sessions": {
+      "get": {
+        "operationId": "listEnrollmentSessions",
+        "summary": "The direct human caller's own sessions: metadata and status, never a token or link (design 5.5)",
+        "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": {
+          "200": { "description": "Session page", "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/ListEnvelope" }, { "type": "object", "properties": { "data": { "type": "array", "items": { "$ref": "#/components/schemas/EnrollmentSession" } } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/ListChanged" }, "410": { "$ref": "#/components/responses/CursorExpired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "post": {
+        "operationId": "createEnrollmentSession",
+        "summary": "Direct human: an active session plus its one-time token and link. Delegated person-with-agent: a pending request with metadata only (enrollment.request). 5 per account per minute",
+        "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EnrollmentCreate" } } } },
+        "responses": {
+          "201": { "description": "Session; the token and link appear once and only for a direct human", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/ActivatedEnrollmentSession" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/SecretAlreadyIssued" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/enrollment-sessions/{session_id}/approve": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }],
+      "post": {
+        "operationId": "approveEnrollmentSession",
+        "summary": "The direct human owner approves the exact pending revision; activation starts the token's own ten minutes",
+        "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "responses": {
+          "200": { "description": "Active session plus its one-time token and link", "headers": { "ETag": { "$ref": "#/components/headers/ETag" } }, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "type": "object", "properties": { "data": { "$ref": "#/components/schemas/ActivatedEnrollmentSession" } } }] } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/SessionConflict" }, "410": { "$ref": "#/components/responses/SessionExpired" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/enrollment-sessions/{session_id}": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }],
+      "delete": {
+        "operationId": "revokeEnrollmentSession",
+        "summary": "Revoke a pending or active session under its ETag; the row is retained",
+        "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "responses": {
+          "204": { "description": "Revoked" },
+          "400": { "$ref": "#/components/responses/BadRequest" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" }, "412": { "$ref": "#/components/responses/EtagMismatch" }, "428": { "$ref": "#/components/responses/PreconditionRequired" }, "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/enroll/{session_id}/{platform}": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }, { "$ref": "#/components/parameters/EnrollmentPlatform" }],
+      "get": {
+        "operationId": "enrollmentLanding",
+        "summary": "Lane 10b (design 5.5): the fragment landing page behind the link and QR code. Not a public REST route: no bearer header, no envelope. The single-use token travels only in the URL fragment and never reaches this request, so GET and HEAD, including link previews, never redeem. First-party script removes the fragment from history at once, keeps it in memory, and submits it to POST /enroll/redeem without an extra tap (Continue is the fallback); for Android it builds the davx5://setup login link instead. The view clears at expiry and on navigation; nothing is stored or fetched from a third party",
+        "security": [],
+        "responses": {
+          "200": { "description": "Landing page", "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStorePrivate" }, "Referrer-Policy": { "$ref": "#/components/headers/NoReferrer" }, "Content-Security-Policy": { "$ref": "#/components/headers/HandoffCsp" } }, "content": { "text/html": { "schema": { "type": "string" } } } },
+          "404": { "$ref": "#/components/responses/HandoffNotFound" }
+        }
+      }
+    },
+    "/enroll/redeem": {
+      "post": {
+        "operationId": "redeemEnrollment",
+        "summary": "Lane 10b (design 5.5): the browser's one-time redemption, submitted by the landing page's script. The token, session id and platform travel in the form body only. The session is redeemed, the device credential minted and the delivery prepared in one transaction: apple returns the signed .mobileconfig (attached DER CMS SignedData, SHA-256, with the intermediate chain) wrapping exactly one com.apple.caldav.account payload; android (fallback for an incompatible DAVx5) and other return the one-time manual view. A signer that is absent, expired, mismatched or failing answers 503 before any credential is minted; a replay or any later use is a uniform 410. Limits: 10 attempts per session, 100 per source per minute, keyed on the canonical address and hashed",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/x-www-form-urlencoded": { "schema": { "$ref": "#/components/schemas/EnrollmentRedeemForm" } } } },
+        "responses": {
+          "200": { "description": "The delivery, once", "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStorePrivate" }, "Referrer-Policy": { "$ref": "#/components/headers/NoReferrer" }, "Content-Disposition": { "description": "apple only: attachment; filename=\"calendar-<label>.mobileconfig\"", "schema": { "type": "string" } } }, "content": { "application/x-apple-aspen-config": { "schema": { "type": "string", "format": "binary", "description": "Signed configuration profile; CalDAVHostName, CalDAVPort 443, CalDAVUseSSL, CalDAVUsername <dav_login>*<app_id>, CalDAVPassword (the device secret, shown nowhere else) and CalDAVAccountDescription (the label)" } }, "text/html": { "schema": { "type": "string", "description": "Manual view: server address, login, discovery login and secret, shown once and cleared at expiry and on navigation" } } } },
+          "400": { "$ref": "#/components/responses/HandoffBadRequest" },
+          "410": { "$ref": "#/components/responses/HandoffUnavailable" },
+          "429": { "$ref": "#/components/responses/HandoffRateLimited" },
+          "503": { "$ref": "#/components/responses/HandoffServiceUnavailable" }
+        }
+      }
+    },
+    "/enroll/android/{session_id}/config": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }, { "$ref": "#/components/parameters/EnrollmentToken" }],
+      "get": {
+        "operationId": "androidEnrollmentConfig",
+        "summary": "Lane 10b (design 5.5): the DAVx5 (4.5.22 or newer) connection profile. The Android landing page's Open DAVx5 button launches davx5://setup?config=<percent-encoded URL of this route>; DAVx5's single GET is the redemption and the documented method exception. HEAD never redeems. The token binds Android, expires within ten minutes and works once; a repeat is 410 and a failed setup needs a new session",
+        "security": [],
+        "responses": {
+          "200": { "description": "DAVx5 connection profile (the bare object DAVx5 documents, not the API envelope)", "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStorePrivate" }, "Referrer-Policy": { "$ref": "#/components/headers/NoReferrer" } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Davx5ConnectionProfile" } } } },
+          "410": { "description": "enrollment_unavailable: unknown, expired, revoked, mismatched or already redeemed; no account detail", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/feed-links": {
+      "get": { "operationId": "listFeedLinks", "summary": "List own feed metadata without URLs", "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "description": "Feed metadata page" }, "403": { "$ref": "#/components/responses/Forbidden" } } },
+      "post": { "operationId": "issueFeedLink", "summary": "Issue a fixed-selection feed URL once", "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FeedIssue" } } } },
+        "responses": { "201": { "description": "Metadata and one-time URL" }, "409": { "$ref": "#/components/responses/SecretAlreadyIssued" } } }
+    },
+    "/v1/feed-links/{feed_id}/rotate": {
+      "parameters": [{ "$ref": "#/components/parameters/FeedId" }],
+      "post": { "operationId": "rotateFeedLink", "summary": "Replace the bearer with no overlap", "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "responses": { "200": { "description": "Metadata and one-time replacement URL" }, "409": { "$ref": "#/components/responses/SecretAlreadyIssued" } } }
+    },
+    "/v1/feed-links/{feed_id}": {
+      "parameters": [{ "$ref": "#/components/parameters/FeedId" }],
+      "delete": { "operationId": "revokeFeedLink", "summary": "Revoke the feed immediately", "security": [{ "personBearer": ["calendar:devices"] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }, { "$ref": "#/components/parameters/IfMatchRequired" }],
+        "responses": { "204": { "description": "Revoked" }, "404": { "$ref": "#/components/responses/NotFound" } } }
+    },
+    "/feeds/{feed_id}/{token}.ics": {
+      "parameters": [{ "$ref": "#/components/parameters/FeedId" }, { "name": "token", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" } }],
+      "get": { "operationId": "readFeed", "summary": "Read-only iCalendar subscription; bearer in exact path", "security": [],
+        "responses": { "200": { "description": "Private iCalendar document", "content": { "text/calendar": { "schema": { "type": "string" } } } }, "304": { "description": "Unchanged after fresh authorization" }, "404": { "$ref": "#/components/responses/NotFound" } } },
+      "head": { "operationId": "headFeed", "summary": "Authorized feed headers without a body", "security": [],
+        "responses": { "200": { "description": "Authorized feed headers" }, "304": { "description": "Unchanged after fresh authorization" }, "404": { "$ref": "#/components/responses/NotFound" } } }
+    },
+    "/health/live": {
+      "get": { "operationId": "healthLive", "summary": "Liveness: the process event loop answers", "security": [],
+        "responses": { "200": { "description": "Alive", "content": { "application/json": { "schema": { "type": "object", "required": ["status"], "properties": { "status": { "type": "string", "enum": ["ok"] } }, "additionalProperties": false } } } } } }
+    },
+    "/health/ready": {
+      "get": { "operationId": "healthReady", "summary": "Readiness: ready or unavailable, nothing else (design 8.2)", "security": [],
+        "responses": { "200": { "description": "Ready", "content": { "application/json": { "schema": { "type": "object", "required": ["status"], "properties": { "status": { "type": "string", "enum": ["ready"] } }, "additionalProperties": false } } } },
+          "503": { "description": "Unavailable; Retry-After is set. The failing checks are named on the internal detail route only.", "content": { "application/json": { "schema": { "type": "object", "required": ["status"], "properties": { "status": { "type": "string", "enum": ["unavailable"] } }, "additionalProperties": false } } } } } }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "serviceBearer": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT", "description": "The control plane's HS256 per-app service token (design 2.4)." },
+      "personBearer": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT", "description": "A person's RS256 access token, or the person-with-agent-actor profile, bound to a workspace_id claim (design 2.2, 2.3). Scopes listed per operation must be present in the token's scopes array; no inheritance." }
+    },
+    "headers": {
+      "ETag": { "description": "Quoted revision ETag of the returned resource", "schema": { "type": "string" } },
+      "NoStorePrivate": { "description": "Lane 10b: every enrollment page, error and delivery is `no-store, private`, with Pragma no-cache", "schema": { "type": "string", "enum": ["no-store, private"] } },
+      "NoReferrer": { "description": "Lane 10b: `no-referrer` on every enrollment response", "schema": { "type": "string", "enum": ["no-referrer"] } },
+      "HandoffCsp": { "description": "Lane 10b: default-src 'none'; the inline first-party script and style by hash only; form-action 'self'; base-uri 'none'; frame-ancestors 'none'", "schema": { "type": "string" } }
+    },
+    "parameters": {
+      "WorkspaceIdHeader": { "name": "X-Workspace-Id", "in": "header", "required": false, "description": "Names the workspace for a person's own access token that carries no workspace_id claim (design 4.1 amendment 6). Ignored as a source for delegated tokens; a value that differs from a token's claim is 401 workspace_mismatch; a malformed or repeated value is 401 invalid_header; a person token with neither claim nor header is 401 workspace_required.", "schema": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$" } },
+      "ProvisioningIdempotencyKey": { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "maxLength": 512 } },
+      "WorkspaceId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$" } },
+      "Subject": { "name": "subject", "in": "path", "required": true, "schema": { "type": "string", "maxLength": 256 } },
+      "IdempotencyKey": { "name": "Idempotency-Key", "in": "header", "required": true, "description": "Opaque ASCII identifier of 16 to 128 characters; required for every public mutation (design 4.1)", "schema": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[\\x21-\\x7e]{16,128}$" } },
+      "IfMatchRequired": { "name": "If-Match", "in": "header", "required": true, "description": "Current quoted revision ETag; absent is 428, mismatch is 412", "schema": { "type": "string" } },
+      "IfMatch": { "name": "If-Match", "in": "header", "required": false, "description": "Current grant ETag when replacing a live grant", "schema": { "type": "string" } },
+      "IfNoneMatch": { "name": "If-None-Match", "in": "header", "required": false, "description": "`*` for a first grant insertion", "schema": { "type": "string", "enum": ["*"] } },
+      "AccountId": { "name": "account_id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+      "CalendarId": { "name": "calendar_id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+      "EventId": { "name": "event_id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+      "Limit": { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } },
+      "Cursor": { "name": "cursor", "in": "query", "description": "Opaque continuation from next_cursor; bound to the query, the principal and the policy version; expires after 15 minutes", "schema": { "type": "string", "maxLength": 2048 } },
+      "FromDate": { "name": "from_date", "in": "query", "required": true, "schema": { "$ref": "#/components/schemas/Date" } },
+      "UntilDate": { "name": "until_date", "in": "query", "required": true, "description": "Exclusive; at most 366 days after from_date", "schema": { "$ref": "#/components/schemas/Date" } },
+      "TimeZone": { "name": "time_zone", "in": "query", "required": true, "description": "IANA zone that anchors the date range for timed events", "schema": { "type": "string", "maxLength": 128 } },
+      "DeviceId": { "name": "device_id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+      "SessionId": { "name": "session_id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } },
+      "EnrollmentPlatform": { "name": "platform", "in": "path", "required": true, "description": "Lane 10b: the platform the session is bound to; another value is a uniform 404 page", "schema": { "type": "string", "enum": ["apple", "android", "other"] } },
+      "EnrollmentToken": { "name": "token", "in": "query", "required": true, "description": "Lane 10b: the single-use bearer, carried in the query only for DAVx5's documented configuration GET; never logged", "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" } },
+      "FeedId": { "name": "feed_id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Uuid" } }
+    },
+    "schemas": {
+      "Change": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "seq",
+          "kind",
+          "resource_type",
+          "resource_id",
+          "calendar_id",
+          "operation",
+          "revision",
+          "etag"
+        ],
+        "properties": {
+          "seq": {
+            "type": "string",
+            "pattern": "^[0-9]+$",
+            "description": "Decimal bigint, ordered by commit sequence."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "resource_type": {
+            "type": "string",
+            "enum": [
+              "event",
+              "calendar"
+            ]
+          },
+          "resource_id": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "calendar_id": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "create",
+              "update",
+              "delete",
+              "invalidate"
+            ]
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9]+$"
+          },
+          "etag": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ChangePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "data",
+          "request_id",
+          "next_cursor",
+          "has_more",
+          "reset_required"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Change"
+            }
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "next_cursor": {
+            "type": "string"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "reset_required": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Uuid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+      "Date": { "type": "string", "format": "date", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "A calendar date; never an instant" },
+      "LocalDateTime": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$" },
+      "Instant": { "type": "string", "format": "date-time", "description": "Timestamp with an explicit offset" },
+      "Revision": { "type": "string", "pattern": "^[0-9]+$" },
+      "Envelope": { "type": "object", "required": ["data", "request_id"], "properties": { "data": {}, "request_id": { "$ref": "#/components/schemas/Uuid" } } },
+      "ListEnvelope": { "type": "object", "required": ["data", "next_cursor", "request_id"], "properties": { "data": { "type": "array", "items": {} }, "next_cursor": { "type": "string", "nullable": true }, "request_id": { "$ref": "#/components/schemas/Uuid" } } },
+      "Error": {
+        "type": "object", "required": ["error"],
+        "properties": { "error": { "type": "object", "additionalProperties": false, "required": ["code", "message", "request_id", "retryable", "details"], "properties": {
+          "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" }, "message": { "type": "string" }, "request_id": { "$ref": "#/components/schemas/Uuid" }, "retryable": { "type": "boolean" },
+          "details": { "type": "object", "description": "Safe field paths, limit names or a current ETag; never input values or upstream bodies", "additionalProperties": { "type": "string" } } } } }
+      },
+      "Account": {
+        "type": "object", "required": ["id", "kind", "display_name", "status", "default_timezone", "default_calendar_id", "revision", "etag"],
+        "properties": { "id": { "$ref": "#/components/schemas/Uuid" }, "kind": { "type": "string", "enum": ["person", "agent", "team", "resource"] }, "display_name": { "type": "string" }, "status": { "type": "string", "enum": ["active", "disabled", "paused"] }, "default_timezone": { "type": "string" }, "default_calendar_id": { "type": "string", "nullable": true }, "revision": { "$ref": "#/components/schemas/Revision" }, "etag": { "type": "string" } }
+      },
+      "SelfAccount": {
+        "allOf": [{ "$ref": "#/components/schemas/Account" }, { "type": "object", "properties": { "dav_login": { "type": "string", "nullable": true }, "capabilities": { "type": "object", "description": "Phase-one feature flags", "additionalProperties": { "type": "boolean" } } } }]
+      },
+      "Calendar": {
+        "type": "object", "required": ["id", "owner_account_id", "display_name", "effective_level"],
+        "description": "At busy level only id, owner_account_id, display_name and effective_level are returned",
+        "properties": { "id": { "$ref": "#/components/schemas/Uuid" }, "owner_account_id": { "$ref": "#/components/schemas/Uuid" }, "display_name": { "type": "string" }, "description": { "type": "string" }, "color": { "type": "string", "nullable": true, "pattern": "^#[0-9A-F]{8}$" }, "timezone": { "type": "string" }, "effective_level": { "type": "string", "enum": ["busy", "read", "propose", "write", "manage"] }, "revision": { "$ref": "#/components/schemas/Revision" }, "etag": { "type": "string" } }
+      },
+      "CalendarCreate": {
+        "type": "object", "additionalProperties": false, "required": ["display_name", "timezone"],
+        "properties": { "owner_account_id": { "$ref": "#/components/schemas/Uuid" }, "display_name": { "type": "string", "minLength": 1, "maxLength": 256 }, "description": { "type": "string", "maxLength": 4096 }, "color": { "type": "string", "nullable": true, "pattern": "^#[0-9a-fA-F]{8}$" }, "timezone": { "type": "string", "maxLength": 128 } }
+      },
+      "CalendarPatch": {
+        "type": "object", "additionalProperties": false, "minProperties": 1,
+        "properties": { "display_name": { "type": "string", "minLength": 1, "maxLength": 256 }, "description": { "type": "string", "maxLength": 4096 }, "color": { "type": "string", "nullable": true, "pattern": "^#[0-9a-fA-F]{8}$" }, "timezone": { "type": "string", "maxLength": 128 } }
+      },
+      "DateRange": { "type": "object", "additionalProperties": false, "required": ["start", "end_exclusive"], "properties": { "start": { "$ref": "#/components/schemas/Date" }, "end_exclusive": { "$ref": "#/components/schemas/Date" } } },
+      "Timing": { "type": "object", "additionalProperties": false, "required": ["start_local", "time_zone", "duration"], "properties": { "start_local": { "$ref": "#/components/schemas/LocalDateTime" }, "time_zone": { "type": "string", "nullable": true }, "duration": { "type": "string" } } },
+      "Event": {
+        "type": "object", "required": ["id", "calendar_id", "uid", "revision", "etag", "jscalendar", "time_kind"],
+        "description": "Exactly one of dates or timing is present, matching time_kind",
+        "properties": { "id": { "$ref": "#/components/schemas/Uuid" }, "calendar_id": { "$ref": "#/components/schemas/Uuid" }, "uid": { "type": "string" }, "revision": { "$ref": "#/components/schemas/Revision" }, "etag": { "type": "string" }, "time_kind": { "type": "string", "enum": ["date", "zoned", "floating"] }, "jscalendar": { "type": "object", "description": "The JSCalendar Event profile of design 1.3" }, "dates": { "$ref": "#/components/schemas/DateRange" }, "timing": { "$ref": "#/components/schemas/Timing" } }
+      },
+      "EventCreate": {
+        "type": "object", "additionalProperties": false, "required": ["jscalendar"],
+        "description": "Exactly one of dates or timing; uid defaults to a server UUID",
+        "properties": { "uid": { "type": "string", "minLength": 1, "maxLength": 1024 }, "jscalendar": { "type": "object" }, "dates": { "$ref": "#/components/schemas/DateRange" }, "timing": { "$ref": "#/components/schemas/Timing" } }
+      },
+      "EventPatch": {
+        "type": "object", "additionalProperties": false, "required": ["patch"],
+        "properties": {
+          "patch": { "type": "object", "minProperties": 1, "description": "Allowed path roots: title, description, locations, status, freeBusyStatus, start, timeZone, duration, showWithoutTime, recurrenceRules, excludedRecurrenceRules, recurrenceOverrides. An instance patch may not touch rule fields or the UID." },
+          "recurrence_key": { "$ref": "#/components/schemas/LocalDateTime" },
+          "dates": { "$ref": "#/components/schemas/DateRange" },
+          "timing": { "$ref": "#/components/schemas/Timing" }
+        }
+      },
+      "Occurrence": {
+        "type": "object", "required": ["event_id", "recurrence_key", "busy", "event_etag"],
+        "properties": { "event_id": { "$ref": "#/components/schemas/Uuid" }, "recurrence_key": { "type": "string" }, "busy": { "type": "boolean" }, "event_etag": { "type": "string" }, "dates": { "$ref": "#/components/schemas/DateRange" },
+          "timing": { "type": "object", "description": "Zoned: start_at, end_at, time_zone. Floating: start_local, end_local, time_zone null.", "properties": { "start_at": { "$ref": "#/components/schemas/Instant" }, "end_at": { "$ref": "#/components/schemas/Instant" }, "start_local": { "$ref": "#/components/schemas/LocalDateTime" }, "end_local": { "$ref": "#/components/schemas/LocalDateTime" }, "time_zone": { "type": "string", "nullable": true } } } }
+      },
+      "BusyQuery": {
+        "type": "object", "additionalProperties": false, "required": ["calendar_ids", "from_date", "until_date", "time_zone"],
+        "properties": { "calendar_ids": { "type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true, "items": { "$ref": "#/components/schemas/Uuid" } }, "from_date": { "$ref": "#/components/schemas/Date" }, "until_date": { "$ref": "#/components/schemas/Date" }, "time_zone": { "type": "string", "maxLength": 128 } }
+      },
+      "BusyResult": {
+        "type": "object", "required": ["calendars"],
+        "properties": { "calendars": { "type": "array", "items": { "type": "object", "required": ["calendar_id", "timed_intervals", "date_ranges", "floating_intervals"], "properties": {
+          "calendar_id": { "$ref": "#/components/schemas/Uuid" },
+          "timed_intervals": { "type": "array", "items": { "type": "object", "required": ["start_at", "end_at"], "properties": { "start_at": { "$ref": "#/components/schemas/Instant" }, "end_at": { "$ref": "#/components/schemas/Instant" } } } },
+          "date_ranges": { "type": "array", "items": { "$ref": "#/components/schemas/DateRange" } },
+          "floating_intervals": { "type": "array", "items": { "type": "object", "required": ["start_local", "end_local"], "properties": { "start_local": { "$ref": "#/components/schemas/LocalDateTime" }, "end_local": { "$ref": "#/components/schemas/LocalDateTime" } } } } } } } }
+      },
+      "FreeSlotsQuery": {
+        "type": "object", "additionalProperties": false, "required": ["calendar_ids", "from_date", "until_date", "time_zone", "duration_minutes", "limit"],
+        "properties": { "calendar_ids": { "type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true, "items": { "$ref": "#/components/schemas/Uuid" } }, "from_date": { "$ref": "#/components/schemas/Date" }, "until_date": { "$ref": "#/components/schemas/Date" }, "time_zone": { "type": "string", "maxLength": 128 },
+          "duration_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+          "working_windows": { "type": "array", "maxItems": 100, "items": { "type": "object", "additionalProperties": false, "required": ["date", "start", "end"], "properties": { "date": { "$ref": "#/components/schemas/Date" }, "start": { "type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$" }, "end": { "type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$" } } } },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 } }
+      },
+      "FreeSlotsResult": {
+        "type": "object", "required": ["slots", "capacity", "reserved"],
+        "properties": { "slots": { "type": "array", "items": { "type": "object", "required": ["start_at", "end_at", "time_zone"], "properties": { "start_at": { "$ref": "#/components/schemas/Instant" }, "end_at": { "$ref": "#/components/schemas/Instant" }, "time_zone": { "type": "string" } } } }, "capacity": { "type": "integer", "enum": [1] }, "reserved": { "type": "boolean", "enum": [false] } }
+      },
+      "Grant": {
+        "type": "object", "required": ["id", "calendar_id", "grantee_account_id", "level", "expires_at", "revoked_at", "revision", "etag"],
+        "properties": { "id": { "$ref": "#/components/schemas/Uuid" }, "calendar_id": { "$ref": "#/components/schemas/Uuid" }, "grantee_account_id": { "$ref": "#/components/schemas/Uuid" }, "level": { "type": "string", "enum": ["busy", "read", "propose", "write", "manage"], "description": "Every stored level; `propose` is storable but never taken on input in phase one" }, "write_mode": { "type": "string", "enum": ["direct"], "description": "Present for a manage grant" }, "expires_at": { "type": "string", "format": "date-time", "nullable": true }, "revoked_at": { "type": "string", "format": "date-time", "nullable": true }, "revision": { "$ref": "#/components/schemas/Revision" }, "etag": { "type": "string" } }
+      },
+      "GrantInput": {
+        "type": "object", "additionalProperties": false, "required": ["level"],
+        "properties": { "level": { "type": "string", "enum": ["busy", "read", "write", "manage"], "description": "`write` for a person, a team or a resource; an agent on a person's calendar takes busy, read or manage only (422 invalid_agent_grant_level)" }, "expires_at": { "type": "string", "format": "date-time" } }
+      },
+      "Device": {
+        "type": "object", "required": ["id", "app_id", "label", "expires_at", "revoked_at", "last_used_at", "revision", "etag"],
+        "description": "Design 4.1 Device: never the secret and never its verifier; last_used_at is coarsened to the hour",
+        "properties": { "id": { "$ref": "#/components/schemas/Uuid" }, "app_id": { "$ref": "#/components/schemas/Uuid" }, "label": { "type": "string", "minLength": 1, "maxLength": 80 }, "expires_at": { "$ref": "#/components/schemas/Instant" }, "revoked_at": { "type": "string", "format": "date-time", "nullable": true }, "last_used_at": { "type": "string", "format": "date-time", "nullable": true }, "revision": { "$ref": "#/components/schemas/Revision" }, "etag": { "type": "string" } }
+      },
+      "DeviceIssue": {
+        "type": "object", "additionalProperties": false, "required": ["label"],
+        "properties": { "label": { "type": "string", "minLength": 1, "maxLength": 80, "description": "1 to 80 printable characters; control characters are refused" }, "expires_at": { "type": "string", "format": "date-time", "description": "Default and maximum 365 days from issue" } }
+      },
+      "IssuedDevice": {
+        "allOf": [{ "$ref": "#/components/schemas/Device" }, { "type": "object", "required": ["login", "secret", "dav_url"], "properties": {
+          "login": { "type": "string", "description": "Exactly <dav_login>*<app_id> (design 5.3)" },
+          "secret": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "32 random bytes, canonical base64url; shown once and never retrievable again" },
+          "dav_url": { "type": "string", "format": "uri" } } }]
+      },
+      "EnrollmentSession": {
+        "type": "object", "required": ["id", "label", "platform", "status", "expires_at", "requested_by_actor_id", "approved_at", "redeemed_at", "revoked_at", "device_id", "revision", "etag"],
+        "description": "Design 5.5 session metadata; the token appears only in the activation response and is never stored",
+        "properties": { "id": { "$ref": "#/components/schemas/Uuid" }, "label": { "type": "string" }, "platform": { "type": "string", "enum": ["apple", "android", "other"] }, "status": { "type": "string", "enum": ["pending", "active", "redeemed", "revoked", "expired"] }, "expires_at": { "$ref": "#/components/schemas/Instant" }, "requested_by_actor_id": { "type": "string", "nullable": true, "description": "The agent account that requested the session, when delegated" }, "approved_at": { "type": "string", "format": "date-time", "nullable": true }, "redeemed_at": { "type": "string", "format": "date-time", "nullable": true }, "revoked_at": { "type": "string", "format": "date-time", "nullable": true }, "device_id": { "type": "string", "nullable": true }, "revision": { "$ref": "#/components/schemas/Revision" }, "etag": { "type": "string" } }
+      },
+      "EnrollmentCreate": {
+        "type": "object", "additionalProperties": false, "required": ["label", "platform"],
+        "properties": { "label": { "type": "string", "minLength": 1, "maxLength": 80 }, "platform": { "type": "string", "enum": ["apple", "android", "other"] } }
+      },
+      "ActivatedEnrollmentSession": {
+        "allOf": [{ "$ref": "#/components/schemas/EnrollmentSession" }, { "type": "object", "properties": {
+          "token": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "The single-use bearer (256 bits, canonical base64url), present once for an activated session" },
+          "link": { "type": "string", "description": "/enroll/{session_id}/{platform}#{token}; the bearer travels only in the fragment" },
+          "url": { "type": "string", "format": "uri", "description": "Lane 10b: the link made absolute with the configured public origin (PUBLIC_API_BASE_URL); what the QR encodes" },
+          "qr": { "type": "string", "description": "Lane 10b: a transient PNG of `url` as a data URI, rendered in process, for the signed-in view to show on screen. It carries the enrollment bearer, never a device secret; hide it at expiry and on navigation and never offer it as a download" } } }]
+      },
+      "WorkspaceRequest": { "type": "object", "required": ["org_id", "display_name"], "description": "Design 4.5, amendment 15: the control plane sends one body to every app and adds to it. Only org_id and display_name are required; a field this app does not use (plan_tier, entitlements, owner.email, anything else) is accepted in any shape and ignored, and is never a reason for 400.", "properties": { "org_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$" }, "display_name": { "type": "string", "minLength": 1, "description": "Blank is refused; cut to 256 characters" }, "slug": { "description": "A plain identifier is stored; missing or anything else, org_id is stored instead" }, "timezone": { "description": "An IANA name is the owner's first calendar's zone; missing or anything else is UTC" }, "owner": { "description": "Missing, null or of another type is the same as an empty subject", "type": ["object", "null", "string"], "properties": { "subject": { "type": "string", "maxLength": 256, "description": "Empty (an organization with no owner row): the workspace is made with no person" }, "email": { "description": "Ignored: never stored, logged or used for a lookup" } } }, "plan_tier": { "description": "Ignored" }, "entitlements": { "description": "Ignored" } } },
+      "WorkspaceStateRequest": { "type": "object", "additionalProperties": false, "required": ["state"], "properties": { "state": { "type": "string", "enum": ["active", "suspended", "archived"] } } },
+      "WorkspaceResponse": { "type": "object", "additionalProperties": false, "required": ["workspace_id", "status"], "properties": { "workspace_id": { "type": "string" }, "status": { "type": "string", "enum": ["active", "suspended", "archived"] } } },
+      "EnrollmentRedeemForm": { "type": "object", "required": ["session_id", "platform", "token"], "description": "Lane 10b: the landing page's form. The server treats every mismatch (session, platform, malformed token) as the uniform 410", "properties": { "session_id": { "$ref": "#/components/schemas/Uuid" }, "platform": { "type": "string", "enum": ["apple", "android", "other"] }, "token": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" } } },
+      "Davx5ConnectionProfile": { "type": "object", "required": ["baseRoot", "basicAuth"], "description": "DAVx5's documented connection profile: server root and the one-time credential; unknown fields are ignored by DAVx5 and none are sent", "properties": { "baseRoot": { "type": "string", "format": "uri", "description": "The configured public DAV base URL" }, "basicAuth": { "type": "object", "required": ["username", "password"], "properties": { "username": { "type": "string", "description": "Exactly <dav_login>*<app_id>" }, "password": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "The device secret, minted at this redemption and shown nowhere else" } } } } },
+      "FeedIssue": { "type": "object", "additionalProperties": false, "required": ["label", "calendar_ids", "mode"], "properties": {
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "calendar_ids": { "type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true, "items": { "$ref": "#/components/schemas/Uuid" } },
+        "mode": { "type": "string", "enum": ["full", "busy"] }, "expires_at": { "type": "string", "format": "date-time" } } },
+      "FeedLink": { "type": "object", "required": ["id", "label", "mode", "calendar_ids", "expires_at", "status", "revision", "etag"], "properties": {
+        "id": { "$ref": "#/components/schemas/Uuid" }, "label": { "type": "string" }, "mode": { "type": "string", "enum": ["full", "busy"] },
+        "calendar_ids": { "type": "array", "items": { "$ref": "#/components/schemas/Uuid" } }, "expires_at": { "$ref": "#/components/schemas/Instant" },
+        "status": { "type": "string", "enum": ["active", "expired", "revoked"] }, "revision": { "$ref": "#/components/schemas/Revision" }, "etag": { "type": "string" } } }
+    },
+    "responses": {
+      "ProvisioningBadRequest": { "description": "Invalid request" },
+      "ProvisioningUnauthorized": { "description": "Authentication rejected" },
+      "ProvisioningNotFound": { "description": "Workspace not found" },
+      "BadRequest": { "description": "Malformed input, unknown field, invalid cursor or missing Idempotency-Key", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Unauthorized": { "description": "Invalid or missing credential; WWW-Authenticate: Bearer", "headers": { "WWW-Authenticate": { "schema": { "type": "string" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Forbidden": { "description": "Missing scope, read-only or archived organization, or a policy denial on a visible target", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "NotFound": { "description": "Missing or invisible target", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Conflict": { "description": "idempotency_conflict, request_in_progress (Retry-After), uid_conflict or conflict", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "ListChanged": { "description": "list_changed: a concurrent mutation invalidated the cursor; restart the list", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "CursorExpired": { "description": "cursor_expired", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "EtagMismatch": { "description": "etag_mismatch", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "TooLarge": { "description": "body_too_large or resource_too_large", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Unsupported": { "description": "Unsupported representation, recurrence, range or agent grant level", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "PreconditionRequired": { "description": "precondition_required", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "RateLimited": { "description": "rate_limited with bounded Retry-After", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Unavailable": { "description": "Dependency, membership service, audit or index unavailable; bounded Retry-After", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "SecretAlreadyIssued": { "description": "secret_already_issued: a replay of a credential-minting request; details carry the device_id or session_id and never a second secret. Also idempotency_conflict and request_in_progress", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "SessionConflict": { "description": "session_not_pending: the session is already active, redeemed or revoked. Also idempotency_conflict and request_in_progress", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "SessionExpired": { "description": "session_expired: a pending request older than ten minutes cannot be approved", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "HandoffNotFound": { "description": "Lane 10b: unknown session id or platform; a uniform page with the handoff headers", "content": { "text/html": { "schema": { "type": "string" } } } },
+      "HandoffBadRequest": { "description": "Lane 10b: malformed_input, the form could not be read; a uniform page", "content": { "text/html": { "schema": { "type": "string" } } } },
+      "HandoffUnavailable": { "description": "Lane 10b: enrollment_unavailable, the uniform refusal for an unknown, expired, revoked, mismatched or already redeemed token; no account detail, nothing minted", "content": { "text/html": { "schema": { "type": "string" } } } },
+      "HandoffRateLimited": { "description": "Lane 10b: rate_limited after 10 attempts on one session or 100 per source per minute", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "text/html": { "schema": { "type": "string" } } } },
+      "HandoffServiceUnavailable": { "description": "Lane 10b: profile_signer_unavailable (Apple: the signer is absent, expired, not yet valid, mismatched, failing or slow; refused before any credential is minted, the session stays active) or dependency_unavailable (the transaction rolled back)", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "text/html": { "schema": { "type": "string" } } } }
+    }
+  }
+}
