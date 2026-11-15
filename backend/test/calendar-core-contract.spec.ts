@@ -182,13 +182,11 @@ const cases: Record<string, () => Promise<void>> = {
       end: '2026-11-02T05:00:00Z',
       timeZone: 'America/New_York',
     };
-    await expect(x.client.listEvents(incoming, workspaceId, input)).resolves.toEqual({
-      data: [event],
-      next_cursor: null,
-    });
+    const masters = await x.client.listEvents(incoming, workspaceId, input);
     await x.client.listEvents(incoming, workspaceId, { ...input, occurrences: true });
     assertRoute(x.calls[0], 'GET', '/v1/calendars/{calendar_id}/events');
     assertRoute(x.calls[1], 'GET', '/v1/calendars/{calendar_id}/occurrences');
+    expect(masters).toEqual({ data: [event], next_cursor: null });
     expect(Object.fromEntries(x.calls[0].url.searchParams)).toEqual({
       from_date: '2026-11-01',
       until_date: '2026-11-02',
