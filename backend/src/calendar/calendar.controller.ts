@@ -53,7 +53,11 @@ class CalendarEventDto {
   @IsOptional() @IsString() @MaxLength(100000) description?: string | null;
   @IsOptional() @IsString() @MaxLength(2000) location?: string | null;
   @IsOptional() @IsString() @MaxLength(1000) recurrence_rule?: string | null;
-  @IsOptional() @IsArray() @IsString({ each: true }) @MaxLength(320, { each: true }) attendees?: string[];
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @MaxLength(320, { each: true })
+  attendees?: string[];
   @IsOptional() @IsString() @MaxLength(320) organizer?: string | null;
   @IsOptional() @IsString() @MaxLength(40) status?: string | null;
   @IsOptional() @IsString() @MaxLength(2000) url?: string | null;
@@ -92,7 +96,12 @@ export class CalendarController {
     @Query() query: CalendarMailboxQuery,
     @Req() request: Request,
   ) {
-    const items = await this.calendar.listCalendars(workspaceId, ucUidOf(user as WithWorkspaceClaim), query.mailbox_id ?? '', request);
+    const items = await this.calendar.listCalendars(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      query.mailbox_id ?? '',
+      request,
+    );
     return { items, count: items.length };
   }
 
@@ -103,7 +112,12 @@ export class CalendarController {
     @Query() query: CalendarRangeQuery,
     @Req() request: Request,
   ) {
-    const items = await this.calendar.listEvents(workspaceId, ucUidOf(user as WithWorkspaceClaim), { ...query, mailbox_id: query.mailbox_id ?? '' }, request);
+    const items = await this.calendar.listEvents(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      { ...query, mailbox_id: query.mailbox_id ?? '' },
+      request,
+    );
     return { items, count: items.length };
   }
 
@@ -114,7 +128,12 @@ export class CalendarController {
     @Query() query: CalendarRangeQuery,
     @Req() request: Request,
   ) {
-    return this.calendar.freeBusy(workspaceId, ucUidOf(user as WithWorkspaceClaim), { ...query, mailbox_id: query.mailbox_id ?? '' }, request);
+    return this.calendar.freeBusy(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      { ...query, mailbox_id: query.mailbox_id ?? '' },
+      request,
+    );
   }
 
   @Get('find-free-time')
@@ -124,7 +143,12 @@ export class CalendarController {
     @Query() query: FreeTimeQuery,
     @Req() request: Request,
   ) {
-    return this.calendar.findFreeTime(workspaceId, ucUidOf(user as WithWorkspaceClaim), { ...query, mailbox_id: query.mailbox_id ?? '' }, request);
+    return this.calendar.findFreeTime(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      { ...query, mailbox_id: query.mailbox_id ?? '' },
+      request,
+    );
   }
 
   @Post('events')
@@ -134,7 +158,12 @@ export class CalendarController {
     @Body() body: CalendarEventDto,
     @Req() request: Request,
   ) {
-    return this.calendar.createEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), { ...body, mailbox_id: body.mailbox_id ?? '' }, request);
+    return this.calendar.createEvent(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      { ...body, mailbox_id: body.mailbox_id ?? '' },
+      request,
+    );
   }
 
   @Patch('events/:eventId')
@@ -145,11 +174,16 @@ export class CalendarController {
     @Body() body: CalendarUpdateDto,
     @Req() request: Request,
   ) {
-    return this.calendar.updateEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
-      ...body,
-      mailbox_id: body.mailbox_id ?? '',
-      event_id: decodeURIComponent(eventId),
-    }, request);
+    return this.calendar.updateEvent(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      {
+        ...body,
+        mailbox_id: body.mailbox_id ?? '',
+        event_id: decodeURIComponent(eventId),
+      },
+      request,
+    );
   }
 
   @Delete('events/:eventId')
@@ -160,12 +194,17 @@ export class CalendarController {
     @Query() query: CalendarDeleteQuery,
     @Req() request: Request,
   ) {
-    return this.calendar.deleteEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
-      mailbox_id: query.mailbox_id ?? '',
-      calendar_id: query.calendar_id,
-      event_id: decodeURIComponent(eventId),
-      etag: query.etag,
-      request_id: query.request_id,
-    }, request);
+    return this.calendar.deleteEvent(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      {
+        mailbox_id: query.mailbox_id ?? '',
+        calendar_id: query.calendar_id,
+        event_id: decodeURIComponent(eventId),
+        etag: query.etag,
+        request_id: query.request_id,
+      },
+      request,
+    );
   }
 }
