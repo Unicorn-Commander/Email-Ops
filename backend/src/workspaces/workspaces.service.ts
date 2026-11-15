@@ -25,6 +25,7 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
 import {
@@ -54,6 +55,8 @@ import {
 
 /** Invitations live for two weeks unless re-issued. */
 const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+export const CALENDAR_BACKEND_VALUES = ['legacy', 'core'] as const;
+export type CalendarBackend = (typeof CALENDAR_BACKEND_VALUES)[number];
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -123,6 +126,36 @@ export class WorkspacesService {
       role: roleToWire(role),
       is_default: mine?.isDefault ?? false,
     };
+  }
+
+  /** Read workspace settings for any active member. */
+  async getWorkspaceSettings(
+    workspaceId: string,
+    user: User,
+  ): Promise<{ calendar_backend: CalendarBackend }> {
+    await this.requireMember(workspaceId, user);
+    const workspace = await this.prisma.workspace.findUnique({
+      where: { id: workspaceId },
+      select: { calendarBackend: true },
+    });
+    if (!workspace) throw new NotFoundException('Workspace not found.');
+    return { calendar_backend: this.assertCalendarBackend(workspace.calendarBackend) };
+  }
+
+  /** Update workspace settings. Changes are restricted to ADMIN+ members. */
+  async updateWorkspaceSettings(
+    workspaceId: string,
+    user: User,
+    input: { calendarBackend: string },
+  ): Promise<{ calendar_backend: CalendarBackend }> {
+    await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
+    const calendarBackend = this.parseCalendarBackend(input.calendarBackend);
+    const workspace = await this.prisma.workspace.update({
+      where: { id: workspaceId },
+      data: { calendarBackend },
+      select: { calendarBackend: true },
+    });
+    return { calendar_backend: this.assertCalendarBackend(workspace.calendarBackend) };
   }
 
   // ── members ─────────────────────────────────────────────────────────────
@@ -479,6 +512,20 @@ export class WorkspacesService {
   private async resolveCallerRole(workspaceId: string, user: User): Promise<WorkspaceRole | null> {
     const m = await this.callerMembership(workspaceId, user);
     return m?.role ?? null;
+  }
+
+  private parseCalendarBackend(value: string): CalendarBackend {
+    if ((CALENDAR_BACKEND_VALUES as readonly string[]).includes(value)) {
+      return value as CalendarBackend;
+    }
+    throw new BadRequestException('calendar_backend must be legacy or core.');
+  }
+
+  private assertCalendarBackend(value: unknown): CalendarBackend {
+    if (typeof value === 'string' && (CALENDAR_BACKEND_VALUES as readonly string[]).includes(value)) {
+      return value as CalendarBackend;
+    }
+    throw new InternalServerErrorException('Workspace calendar backend setting is invalid.');
   }
 
   /** Assert the caller is an active member; returns their role. 403 otherwise. */

@@ -39,7 +39,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { MembershipService } from '../common/workspace/membership.service';
 import { listMyWorkspaces } from '../common/workspace/list-my-workspaces';
-import { WorkspacesService } from './workspaces.service';
+import { CALENDAR_BACKEND_VALUES, CalendarBackend, WorkspacesService } from './workspaces.service';
 import {
   MembershipStatusWire,
   MailboxScopeWire,
@@ -74,6 +74,12 @@ class RenameOrgDto {
   @MinLength(1)
   @MaxLength(120)
   display_name!: string;
+}
+
+/** Body for PATCH workspaces/:id/settings. */
+class UpdateWorkspaceSettingsDto {
+  @IsIn(CALENDAR_BACKEND_VALUES)
+  calendar_backend!: CalendarBackend;
 }
 
 /** Body for PATCH a member (role and/or status). */
@@ -137,6 +143,31 @@ export class WorkspacesController {
     @Body() body: RenameOrgDto,
   ) {
     return this.workspaces.renameOrg(workspaceId, user, body.display_name);
+  }
+
+  @Get(':workspaceId/settings')
+  @UseGuards(WorkspaceMembershipGuard)
+  @ApiOperation({ summary: 'Read workspace settings.' })
+  @ApiResponse({ status: 200, description: 'The workspace settings.' })
+  @ApiResponse({ status: 403, description: 'Not a member of this organization.' })
+  async settings(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
+    return this.workspaces.getWorkspaceSettings(workspaceId, user);
+  }
+
+  @Patch(':workspaceId/settings')
+  @UseGuards(WorkspaceMembershipGuard)
+  @ApiOperation({ summary: 'Update workspace settings.' })
+  @ApiResponse({ status: 200, description: 'The updated workspace settings.' })
+  @ApiResponse({ status: 400, description: 'The setting is invalid.' })
+  @ApiResponse({ status: 403, description: 'Requires the admin role or higher.' })
+  async updateSettings(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Body() body: UpdateWorkspaceSettingsDto,
+  ) {
+    return this.workspaces.updateWorkspaceSettings(workspaceId, user, {
+      calendarBackend: body.calendar_backend,
+    });
   }
 
   @Get(':workspaceId/members')
