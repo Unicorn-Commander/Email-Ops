@@ -29,7 +29,11 @@ function draft(operation: 'create' | 'update' | 'cancel' = 'create') {
 
 function approvalHarness(result: unknown = { id: 'event-1' }) {
   const calendar = {
-    createEvent: jest.fn().mockResolvedValue(result),
+    calendarBackend: jest.fn().mockResolvedValue('core'),
+    applyCalendarDraft: jest.fn().mockResolvedValue(result),
+    createEvent: jest.fn().mockImplementation((_workspace, _uid, _input, incoming) =>
+      incoming ? Promise.resolve(result) : Promise.reject(new UnauthorizedException('calendar_reauthentication_required')),
+    ),
     updateEvent: jest.fn().mockResolvedValue(result),
     deleteEvent: jest.fn().mockResolvedValue({ deleted: true }),
   };
@@ -39,12 +43,26 @@ function approvalHarness(result: unknown = { id: 'event-1' }) {
 }
 
 describe('calendar NOTICE human approval front door', () => {
+  it('legacy_notice_approval_unchanged', async () => {
+    const { service, calendar } = approvalHarness();
+    calendar.calendarBackend.mockResolvedValue('legacy');
+
+    await expect(service.applyCalendarApproval(WORKSPACE, HUMAN, draft())).resolves.toEqual({ id: 'event-1' });
+    expect(calendar.applyCalendarDraft).toHaveBeenCalledWith(WORKSPACE, HUMAN, draft());
+    expect(calendar.createEvent).not.toHaveBeenCalled();
+  });
+
   it('fresh_owner_and_verified_core_token_required', async () => {
     const { service, calendar } = approvalHarness();
     await expect(
       service.applyCalendarApproval(WORKSPACE, HUMAN, draft(), undefined),
     ).rejects.toBeInstanceOf(UnauthorizedException);
-    expect(calendar.createEvent).not.toHaveBeenCalled();
+    expect(calendar.createEvent).toHaveBeenCalledWith(
+      WORKSPACE,
+      HUMAN,
+      expect.objectContaining({ request_id: 'draft-request-1' }),
+      undefined,
+    );
   });
 
   it('agent_approved_true_denied', async () => {
@@ -140,6 +158,6 @@ describe('calendar NOTICE human approval front door', () => {
       service.applyCalendarApproval(WORKSPACE, HUMAN, draft()),
     ).rejects.toBeInstanceOf(UnauthorizedException);
     await service.applyCalendarApproval(WORKSPACE, HUMAN, draft(), COOKIE);
-    expect(calendar.createEvent).toHaveBeenCalledTimes(1);
+    expect(calendar.createEvent).toHaveBeenCalledTimes(2);
   });
 });
