@@ -89,6 +89,8 @@ interface EnsureBootstrapAdminOptions {
 export interface JwtPayload {
   sub: string;
   uc_uid?: string;
+  login_iss?: string;
+  login_sub?: string;
   email: string;
   role: string;
   username: string;
@@ -539,10 +541,13 @@ export class AuthService implements OnModuleInit {
   }
 
   /** Mint a local HS256 session token for a resolved user (post OIDC callback). */
-  async generateTokenForUser(user: User) {
+  async generateTokenForUser(user: User, providerIssuer?: string) {
     const payload: JwtPayload = {
       sub: user.id,
       ...(user.keycloakId ? { uc_uid: user.keycloakId } : {}),
+      ...(providerIssuer && user.keycloakId
+        ? { login_iss: providerIssuer, login_sub: user.keycloakId }
+        : {}),
       email: user.email,
       role: 'MEMBER',
       username: user.username,
@@ -585,6 +590,49 @@ export class AuthService implements OnModuleInit {
         kcRefreshUpdatedAt: new Date(),
       },
     });
+  }
+
+  /** A rotation may replace only the exact credential read before the provider call. */
+  async rotateKcRefreshToken(
+    userId: string,
+    observedCiphertext: string,
+    observedAt: Date | null,
+    refreshToken: string,
+  ): Promise<boolean> {
+    if (!refreshToken.trim() || !isEncryptionConfigured()) return false;
+    const encrypted = encrypt({ refresh_token: refreshToken.trim() });
+    const nextAt = new Date(Math.max(Date.now(), (observedAt?.getTime() ?? 0) + 1));
+    const result = await this.prisma.user.updateMany({
+      where: { id: userId, kcRefreshTokenEnc: observedCiphertext, kcRefreshUpdatedAt: observedAt },
+      data: { kcRefreshTokenEnc: encrypted, kcRefreshUpdatedAt: nextAt },
+    });
+    return result.count === 1;
+  }
+
+  async readKcRefreshState(userId: string): Promise<User | null> {
+    return this.prisma.user.findUnique({ where: { id: userId } });
+  }
+
+  /** Only a browser session minted after the Keycloak callback can enter this path. */
+  async calendarSessionUser(token: string, issuer: string): Promise<User | null> {
+    try {
+      const payload = this.jwtService.verify<JwtPayload & { act?: unknown }>(token, {
+        algorithms: ['HS256'],
+      });
+      if (
+        payload.act !== undefined ||
+        payload.login_iss !== issuer ||
+        !payload.login_sub ||
+        payload.login_sub !== payload.uc_uid ||
+        !payload.sub ||
+        payload.sub.startsWith('agent:')
+      )
+        return null;
+      const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+      return user?.isActive && user.keycloakId === payload.login_sub ? user : null;
+    } catch {
+      return null;
+    }
   }
 
   private static bootstrapAdminConfig(): BootstrapAdminConfig | null {
