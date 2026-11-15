@@ -1,29 +1,37 @@
-# Task 0ff202c6 report
+# Task ac016cdb report
+
+Preflight
+- Base `2b862a09`; 15a-15c calendar core changes are present.
+- Jest uses `*.spec.ts`; integration paths are relative to `backend/src`.
+- CI uses TCP `TEST_DATABASE_URL`, migrates, then runs PostgreSQL integration.
+- NOTICE approval called `applyCalendarDraft` without the incoming request.
+
+Preflight commands
+- `git status --short --branch`; `git log -1 --oneline`
+- `sed -n '1,240p' backend/jest.config.js`
+- `sed -n '1,280p' .forgejo/workflows/ci.yml`
+- `rg -n "stageCalendarAction|applyCalendarDraft|approveAgentInboxItem" backend/src`
 
 What changed
-- `1197c72 docs: design vendor pitch notice auto-acknowledge`
-- `5cecdac docs: make customer guard global`
-- Added `docs/design/2026-11-12-mail-rule-auto-acknowledge.md` only.
-- The proposal is opt-in and off by default, with explicit `vendor_pitch`
-  classification, trusted-sender, reply-thread, Customer-Ops, content, cap, and
-  idempotency guards.
-- Specified AUTO_ACKNOWLEDGED state, Auto-acknowledged filter, reason snapshot,
-  append-only audit, human undo to PENDING, data/API/UI changes, tests, and
-  dogfood rollout for `support@majiks.studio`.
+- `c56a4b6` preflight report; `a38c711` implementation and tests.
+- Approval forwards the current `access_token` cookie to core; agent NOTICE
+  approval is denied; application precedes APPROVED persistence.
+- Create, update, and cancel preserve draft `request_id`, target, grant, and ETag.
+  Existing email and cleanup approval contracts remain unchanged.
 
 Verification
+- `npm ci`; Prisma generate; typecheck: passed.
+- `npm run lint`: nonblocking failure, 44 pre-existing errors; unrelated fixes reverted.
+- Unit aggregate: passed, 145 suites / 1,669 tests. New unit: 9/9.
+- Targeted regressions: 65/65. Integration path discovery: passed.
 - `git diff --check`: passed.
-- Unicode em-dash scan on the design doc: no matches.
-- Citation scan confirmed every cited source path exists in the repository.
-- Read `.forgejo/workflows/ci.yml`: this is documentation-only, so backend,
-  frontend, and cleaner-engine CI lanes do not apply; no code tests were run.
+- `bash scripts/check-calendar-core.sh --offline`: unit/calendar checks passed,
+  then exited 2 because scratch URLs are unset and its guard requires Unix-socket
+  `host=` URLs, contrary to the lane TCP `TEST_DATABASE_URL` contract.
 
 Left and why
-- No implementation, migration, API, UI, or tests were changed by design.
-- Customer-Ops customer-status contract and provider reply evidence remain
-  implementation dependencies for a future task.
+- PostgreSQL migration/integration was not run. No explicit scratch URL exists;
+  no live or fallback database was inherited.
 
 Aaron must decide
-- Confirm the first mailbox and Customer-Ops guard semantics.
-- Confirm the recommended 10-per-rule-per-day cap, hard maximum 50.
-- Confirm whether undo is for all inbox reviewers or owners/admins only.
+- Provide the scratch TCP DB URL, or amend the stale offline guard for CI TCP URLs.
