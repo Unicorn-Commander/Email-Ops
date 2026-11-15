@@ -663,24 +663,16 @@ describe('SchedulingService', () => {
       }),
     }));
     expect(email.approveAgentInboxItem).toHaveBeenCalledTimes(2);
-    expect(email.approveAgentInboxItem).toHaveBeenNthCalledWith(
-      1,
-      WS,
-      UC,
-      'due-approved',
-      'scheduled send',
-      false,
-      false,
-    );
-    expect(email.approveAgentInboxItem).toHaveBeenNthCalledWith(
-      2,
-      WS,
-      null,
-      'due-pending',
-      'scheduled send',
-      false,
-      true,
-    );
+    expect(email.approveAgentInboxItem).toHaveBeenNthCalledWith(1, WS, UC, 'due-approved', {
+      note: 'scheduled send',
+      trustRecipients: false,
+      agentPrincipal: false,
+    });
+    expect(email.approveAgentInboxItem).toHaveBeenNthCalledWith(2, WS, null, 'due-pending', {
+      note: 'scheduled send',
+      trustRecipients: false,
+      agentPrincipal: true,
+    });
     expect((email.approveAgentInboxItem as jest.Mock).mock.calls.map((call) => call[2])).toEqual([
       'due-approved',
       'due-pending',

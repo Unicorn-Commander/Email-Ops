@@ -706,15 +706,12 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         where: { messageId: routine.id },
       });
       expect(routineItem.approvalTier).toBe('MAILBOX_OWNER');
-      const routineApproved = await service.approveAgentInboxItem(
-        WS,
-        UC_UID,
-        routineItem.id,
-        null,
-        false,
-        false,
-        WorkspaceRole.MEMBER,
-      );
+      const routineApproved = await service.approveAgentInboxItem(WS, UC_UID, routineItem.id, {
+        note: null,
+        trustRecipients: false,
+        agentPrincipal: false,
+        reviewerRole: WorkspaceRole.MEMBER,
+      });
       expect(routineApproved?.inbox.state).toBe('approved');
 
       const draft = await service.composeEmail(WS, UC_UID, {
@@ -731,29 +728,23 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       });
 
       await expect(
-        service.approveAgentInboxItem(
-          WS,
-          'uc-mailbox-member',
-          item.id,
-          null,
-          false,
-          false,
-          WorkspaceRole.MEMBER,
-        ),
+        service.approveAgentInboxItem(WS, 'uc-mailbox-member', item.id, {
+          note: null,
+          trustRecipients: false,
+          agentPrincipal: false,
+          reviewerRole: WorkspaceRole.MEMBER,
+        }),
       ).rejects.toThrow('This draft requires a workspace OWNER or ADMIN to approve.');
       expect((await prisma.agentInboxItem.findUnique({ where: { id: item.id } }))?.state).toBe(
         'PENDING',
       );
 
-      const approved = await service.approveAgentInboxItem(
-        WS,
-        UC_UID,
-        item.id,
-        null,
-        false,
-        false,
-        WorkspaceRole.ADMIN,
-      );
+      const approved = await service.approveAgentInboxItem(WS, UC_UID, item.id, {
+        note: null,
+        trustRecipients: false,
+        agentPrincipal: false,
+        reviewerRole: WorkspaceRole.ADMIN,
+      });
       expect(approved?.inbox.state).toBe('approved');
     });
 
@@ -773,7 +764,7 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       });
       expect(stalwart.sendCalls).toHaveLength(0); // not sent yet.
 
-      const res = await service.approveAgentInboxItem(WS, 'uc-approver', item.id, 'lgtm');
+      const res = await service.approveAgentInboxItem(WS, 'uc-approver', item.id, { note: 'lgtm' });
       expect(res).toBeTruthy();
       expect(res!.inbox.state).toBe('approved');
       expect(res!.inbox.reviewed_by_uc_uid).toBe('uc-approver');
@@ -807,7 +798,7 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         where: { messageId: draft.id },
       });
 
-      await service.approveAgentInboxItem(WS, 'uc-approver', item.id, 'ship it');
+      await service.approveAgentInboxItem(WS, 'uc-approver', item.id, { note: 'ship it' });
       expect(stalwart.sendCalls).toHaveLength(1);
       const sent = stalwart.sendCalls[0].req;
       // The approved send carries the FULL payload the approver reviewed — not a
@@ -875,7 +866,7 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         payload: expect.objectContaining({ type: 'mail_rule_notice', ruleId: 'notice-rule' }),
       });
 
-      const result = await service.approveAgentInboxItem(WS, UC_UID, item.id, 'seen');
+      const result = await service.approveAgentInboxItem(WS, UC_UID, item.id, { note: 'seen' });
       expect(result).toMatchObject({ inbox: { kind: 'NOTICE', state: 'approved' }, message: null });
       expect(stalwart.sendCalls).toHaveLength(0);
       expect((await prisma.agentInboxItem.findUnique({ where: { id: item.id } }))?.state).toBe(
@@ -1365,7 +1356,7 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       const item = await prisma.agentInboxItem.findUniqueOrThrow({
         where: { messageId: draft.id },
       });
-      await service.approveAgentInboxItem(WS, 'uc-approver', item.id, 'ok');
+      await service.approveAgentInboxItem(WS, 'uc-approver', item.id, { note: 'ok' });
       expect(stalwart.sendCalls).toHaveLength(1);
       expect(stalwart.sendCalls[0].req.toAddresses).toEqual(['a@acme.test', 'b@acme.test']);
       expect(stalwart.sendCalls[0].req.cc).toEqual(['c@acme.test']);

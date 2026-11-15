@@ -381,7 +381,7 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
     });
     expect(res.status).toBe('pending_approval');
     const { item } = await policyOf(res.id);
-    const approved = await service.approveAgentInboxItem(WS, UC_UID, item!.id, null);
+    const approved = await service.approveAgentInboxItem(WS, UC_UID, item!.id, { note: null });
     expect(approved?.message?.status).toBe('sent');
     const sent = stalwart.sendCalls[0].req;
     expect(sent.body).not.toContain('FOOTER');
@@ -398,7 +398,7 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
     const { item } = await policyOf(res.id);
 
     stalwart.acceptSend = false;
-    await expect(service.approveAgentInboxItem(WS, UC_UID, item!.id, null)).rejects.toThrow(
+    await expect(service.approveAgentInboxItem(WS, UC_UID, item!.id, { note: null })).rejects.toThrow(
       /rejected|could not be sent/i,
     );
 
@@ -504,7 +504,7 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
         cc: ['also-learn@ext.test', `internal@${INTERNAL_DOMAIN}`],
       });
       const { item } = await policyOf(stage.id);
-      await service.approveAgentInboxItem(WS, 'uc-approver', item!.id, 'lgtm', true);
+      await service.approveAgentInboxItem(WS, 'uc-approver', item!.id, { note: 'lgtm', trustRecipients: true });
 
       const rows = await prisma.trustedCorrespondent.findMany({
         where: { workspaceId: WS },
@@ -518,7 +518,7 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
       // A second approval to the same address INCREMENTS, never duplicates.
       const again = await compose(L1_KEY, { toAddress: 'learn-me@ext.test' });
       const { item: item2 } = await policyOf(again.id);
-      await service.approveAgentInboxItem(WS, 'uc-approver', item2!.id, null, true);
+      await service.approveAgentInboxItem(WS, 'uc-approver', item2!.id, { note: null, trustRecipients: true });
       const row = await prisma.trustedCorrespondent.findUnique({
         where: {
           workspaceId_scope_address: {
@@ -534,7 +534,7 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
     it('trustRecipients:false approves + sends WITHOUT learning', async () => {
       const stage = await compose(L1_KEY, { toAddress: 'never-learn@ext.test' });
       const { item } = await policyOf(stage.id);
-      const res = await service.approveAgentInboxItem(WS, 'uc-approver', item!.id, null, false);
+      const res = await service.approveAgentInboxItem(WS, 'uc-approver', item!.id, { note: null, trustRecipients: false });
       expect(res?.message?.status).toBe('sent');
       const rows = await prisma.trustedCorrespondent.findMany({ where: { workspaceId: WS } });
       expect(rows).toHaveLength(0);
@@ -543,7 +543,7 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
     it('an OMITTED trust flag approves + sends WITHOUT learning (trust is an explicit choice)', async () => {
       const stage = await compose(L1_KEY, { toAddress: 'omitted-flag@ext.test' });
       const { item } = await policyOf(stage.id);
-      const res = await service.approveAgentInboxItem(WS, 'uc-approver', item!.id, null);
+      const res = await service.approveAgentInboxItem(WS, 'uc-approver', item!.id, { note: null });
       expect(res?.message?.status).toBe('sent');
       const rows = await prisma.trustedCorrespondent.findMany({ where: { workspaceId: WS } });
       expect(rows).toHaveLength(0);
@@ -568,7 +568,7 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
       expect(first.status).toBe('pending_approval');
       // A human approves once and explicitly chooses to trust the recipient.
       const { item } = await policyOf(first.id);
-      await service.approveAgentInboxItem(WS, 'uc-approver', item!.id, null, true);
+      await service.approveAgentInboxItem(WS, 'uc-approver', item!.id, { note: null, trustRecipients: true });
       // The NEXT in-thread reply flows autonomously.
       const second = await compose(L2_KEY, {
         toAddress: 'loop@ext.test',

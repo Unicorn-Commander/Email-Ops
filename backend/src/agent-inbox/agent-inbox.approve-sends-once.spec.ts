@@ -209,7 +209,7 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
   it('approving a pending draft queues delivery exactly once and marks it approved + sent', async () => {
     const { rows, tx, service, engine } = harness([makeRow('item-1', WS_A)]);
 
-    const out = await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', 'lgtm', false);
+    const out = await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', { note: 'lgtm', trustRecipients: false });
 
     expect(engine).toHaveBeenCalledTimes(1);
     expect(engine).toHaveBeenCalledWith(
@@ -242,16 +242,13 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
   it('approving the same approved item again is a no-op: no second send, current state returned', async () => {
     const { rows, service, engine } = harness([makeRow('item-1', WS_A)]);
 
-    const first = await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', 'lgtm', false);
+    const first = await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', { note: 'lgtm', trustRecipients: false });
     expect(engine).toHaveBeenCalledTimes(1);
 
-    const second = await service.approveAgentInboxItem(
-      WS_A,
-      UID_A,
-      'item-1',
-      'double click',
-      false,
-    );
+    const second = await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', {
+      note: 'double click',
+      trustRecipients: false,
+    });
     expect(engine).toHaveBeenCalledTimes(1);
     expect(second).toEqual(first);
     expect(second).toMatchObject({
@@ -342,7 +339,12 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
     expect(rows[0].message.status).toBe(EmailMessageStatus.UNKNOWN_OUTCOME);
     await expect(service.approveAgentInboxItem(WS_A, UID_A, 'item-1')).rejects.toThrow('Check Sent');
     expect(engine).toHaveBeenCalledTimes(1);
-    await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', null, false, false, undefined, undefined, undefined, undefined, true);
+    await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', {
+      note: null,
+      trustRecipients: false,
+      agentPrincipal: false,
+      confirmUnknownOutcome: true,
+    });
     expect(engine).toHaveBeenCalledTimes(2);
     expect(engine.mock.calls[0][1]).toMatchObject({ headers: expect.arrayContaining([{ name: 'Message-ID', value: '<stable@example.com>' }]) });
     expect(engine.mock.calls[1][1]).toMatchObject({ headers: expect.arrayContaining([{ name: 'Message-ID', value: '<stable@example.com>' }]) });
@@ -434,7 +436,7 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
   it('rejecting an approved item does not unsend: refused as a no-op, message stays sent', async () => {
     const { rows, service, engine } = harness([makeRow('item-1', WS_A)]);
 
-    await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', 'lgtm', false);
+    await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', { note: 'lgtm', trustRecipients: false });
     expect(engine).toHaveBeenCalledTimes(1);
     expect(rows[0].message).toMatchObject({ status: EmailMessageStatus.SENT });
 

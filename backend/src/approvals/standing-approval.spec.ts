@@ -190,14 +190,11 @@ describe('standing cap reservations and existing kit fallback', () => {
 
   it('a matching send passes and records the standing approval before delivery', async () => {
     const h = harness();
-    await h.service.approveAgentInboxItem(
-      'workspace-1',
-      'demo-agent',
-      'inbox-1',
-      null,
-      false,
-      true,
-    );
+    await h.service.approveAgentInboxItem('workspace-1', 'demo-agent', 'inbox-1', {
+      note: null,
+      trustRecipients: false,
+      agentPrincipal: true,
+    });
     expect(h.engine).toHaveBeenCalledTimes(1);
     expect(h.tx.agentSendKit.findFirst).not.toHaveBeenCalled();
     expect(h.tx.emailMessage.update).toHaveBeenCalledWith({
@@ -224,14 +221,11 @@ describe('standing cap reservations and existing kit fallback', () => {
     async (_name, row, mail, used) => {
       const h = harness(approval(row), message(mail), used as number);
       try {
-        await h.service.approveAgentInboxItem(
-          'workspace-1',
-          'demo-agent',
-          'inbox-1',
-          null,
-          false,
-          true,
-        );
+        await h.service.approveAgentInboxItem('workspace-1', 'demo-agent', 'inbox-1', {
+          note: null,
+          trustRecipients: false,
+          agentPrincipal: true,
+        });
         throw new Error('expected refusal');
       } catch (error) {
         expect(error).toBeInstanceOf(ForbiddenException);
@@ -256,14 +250,11 @@ describe('standing cap reservations and existing kit fallback', () => {
       expiresAt: new Date(NOW.getTime() + DAY_MS),
     };
     const h = harness(approval(), message({ kitId: 'kit-1' }), 2, kit);
-    await h.service.approveAgentInboxItem(
-      'workspace-1',
-      'demo-agent',
-      'inbox-1',
-      null,
-      false,
-      true,
-    );
+    await h.service.approveAgentInboxItem('workspace-1', 'demo-agent', 'inbox-1', {
+      note: null,
+      trustRecipients: false,
+      agentPrincipal: true,
+    });
     expect(h.tx.agentSendKit.findFirst).toHaveBeenCalled();
     expect(h.engine).toHaveBeenCalledTimes(1);
   });

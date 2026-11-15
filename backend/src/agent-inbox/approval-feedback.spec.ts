@@ -141,18 +141,14 @@ describe('agent-inbox approval evidence', () => {
     const { rows, service, tx, send } = harness();
     const sendAt = new Date(Date.now() + 15 * 60_000);
 
-    const out = await service.approveAgentInboxItem(
-      WS,
-      UID,
-      rows[0].id,
-      'Schedule for review window',
-      false,
-      false,
-      WorkspaceRole.MEMBER,
-      false,
-      undefined,
+    const out = await service.approveAgentInboxItem(WS, UID, rows[0].id, {
+      note: 'Schedule for review window',
+      trustRecipients: false,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.MEMBER,
+      factualCorrection: false,
       sendAt,
-    );
+    });
 
     expect(send).not.toHaveBeenCalled();
     expect(rows[0].state).toBe(AgentInboxState.APPROVED);
@@ -170,17 +166,14 @@ describe('agent-inbox approval evidence', () => {
     ['empty body', '', true],
   ])('approves %s text and audits both hashes', async (_label, body, edited) => {
     const { rows, service, tx, send } = harness();
-    const out = await service.approveAgentInboxItem(
-      WS,
-      UID,
-      rows[0].id,
-      'Checked date',
-      false,
-      false,
-      WorkspaceRole.MEMBER,
-      true,
-      body as string,
-    );
+    const out = await service.approveAgentInboxItem(WS, UID, rows[0].id, {
+      note: 'Checked date',
+      trustRecipients: false,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.MEMBER,
+      factualCorrection: true,
+      approvedBody: body as string,
+    });
     const evidence = {
       body_sha256: hash(DRAFT),
       sent_body_sha256: hash(body as string),
@@ -198,16 +191,13 @@ describe('agent-inbox approval evidence', () => {
     ]);
     expect(await service.getAgentInboxItemDetail(WS, UID, rows[0].id)).toMatchObject(evidence);
     // A retry must preserve the original decision and reviewer feedback.
-    await service.approveAgentInboxItem(
-      WS,
-      UID,
-      rows[0].id,
-      'retry',
-      false,
-      false,
-      WorkspaceRole.MEMBER,
-      false,
-    );
+    await service.approveAgentInboxItem(WS, UID, rows[0].id, {
+      note: 'retry',
+      trustRecipients: false,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.MEMBER,
+      factualCorrection: false,
+    });
     expect(rows[0].factualCorrection).toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
     expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(1);
@@ -228,17 +218,14 @@ describe('agent-inbox approval evidence', () => {
   it('sends an edited body supplied by an approval front door', async () => {
     const { rows, service, send } = harness();
     const edited = 'Hello Zoë, your appointment moved to Wednesday.';
-    const out = await service.approveAgentInboxItem(
-      WS,
-      UID,
-      rows[0].id,
-      null,
-      false,
-      false,
-      WorkspaceRole.MEMBER,
-      false,
-      edited,
-    );
+    const out = await service.approveAgentInboxItem(WS, UID, rows[0].id, {
+      note: null,
+      trustRecipients: false,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.MEMBER,
+      factualCorrection: false,
+      approvedBody: edited,
+    });
     expect(send).toHaveBeenCalledWith(null, expect.objectContaining({ body: edited }));
     expect(out?.inbox).toMatchObject({
       sent_body_sha256: hash(edited),
@@ -249,17 +236,13 @@ describe('agent-inbox approval evidence', () => {
   it('refuses an edited body from an agent principal before phase 1', async () => {
     const { service, send, prisma } = harness();
     await expect(
-      service.approveAgentInboxItem(
-        WS,
-        UID,
-        'item-1',
-        null,
-        false,
-        true,
-        WorkspaceRole.MEMBER,
-        undefined,
-        'agent-edited body',
-      ),
+      service.approveAgentInboxItem(WS, UID, 'item-1', {
+        note: null,
+        trustRecipients: false,
+        agentPrincipal: true,
+        reviewerRole: WorkspaceRole.MEMBER,
+        approvedBody: 'agent-edited body',
+      }),
     ).rejects.toThrow('only a human approver can edit the body');
     expect(prisma.withWorkspace).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
@@ -425,31 +408,22 @@ describe('approval feedback REST and MCP contracts', () => {
         factual_correction: value,
       });
       expect(single).toHaveBeenCalledTimes(2);
-      expect(single).toHaveBeenNthCalledWith(
-        1,
-        WS,
-        UID,
-        'item-1',
-        'Checked',
-        undefined,
-        false,
-        WorkspaceRole.MEMBER,
-        value,
-        undefined,
-        undefined,
-        false,
-      );
-      expect(single).toHaveBeenNthCalledWith(
-        2,
-        WS,
-        UID,
-        'item-1',
-        'Checked',
-        undefined,
-        false,
-        WorkspaceRole.MEMBER,
-        value,
-      );
+      expect(single).toHaveBeenNthCalledWith(1, WS, UID, 'item-1', {
+        note: 'Checked',
+        trustRecipients: undefined,
+        agentPrincipal: false,
+        reviewerRole: WorkspaceRole.MEMBER,
+        factualCorrection: value,
+        sendAt: undefined,
+        confirmUnknownOutcome: false,
+      });
+      expect(single).toHaveBeenNthCalledWith(2, WS, UID, 'item-1', {
+        note: 'Checked',
+        trustRecipients: undefined,
+        agentPrincipal: false,
+        reviewerRole: WorkspaceRole.MEMBER,
+        factualCorrection: value,
+      });
       await controller.bulkApprove(
         WS,
         user,
@@ -496,32 +470,23 @@ describe('approval feedback REST and MCP contracts', () => {
     await controller.approve(WS, user, 'item-1', { body: edited }, WorkspaceRole.MEMBER);
     await tools.approveAgentInboxItem(user, { item_id: 'item-1', body: edited });
 
-    expect(single).toHaveBeenNthCalledWith(
-      1,
-      WS,
-      UID,
-      'item-1',
-      null,
-      undefined,
-      false,
-      WorkspaceRole.MEMBER,
-      undefined,
-      edited,
-      undefined,
-      false,
-    );
-    expect(single).toHaveBeenNthCalledWith(
-      2,
-      WS,
-      UID,
-      'item-1',
-      null,
-      undefined,
-      false,
-      WorkspaceRole.MEMBER,
-      undefined,
-      edited,
-    );
+    expect(single).toHaveBeenNthCalledWith(1, WS, UID, 'item-1', {
+      note: null,
+      trustRecipients: undefined,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.MEMBER,
+      factualCorrection: undefined,
+      approvedBody: edited,
+      sendAt: undefined,
+      confirmUnknownOutcome: false,
+    });
+    expect(single).toHaveBeenNthCalledWith(2, WS, UID, 'item-1', {
+      note: null,
+      trustRecipients: undefined,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.MEMBER,
+      approvedBody: edited,
+    });
   });
 
   it('refuses an edited body from an MCP agent principal without calling approval service', async () => {
@@ -537,16 +502,13 @@ describe('approval feedback REST and MCP contracts', () => {
 
   it('REST detail/list and MCP list expose the same persisted evidence', async () => {
     const { service, controller, tools } = fronts();
-    await service.approveAgentInboxItem(
-      WS,
-      UID,
-      'item-1',
-      null,
-      false,
-      false,
-      WorkspaceRole.MEMBER,
-      false,
-    );
+    await service.approveAgentInboxItem(WS, UID, 'item-1', {
+      note: null,
+      trustRecipients: false,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.MEMBER,
+      factualCorrection: false,
+    });
     const evidence = {
       body_sha256: hash(DRAFT),
       sent_body_sha256: hash(DRAFT),

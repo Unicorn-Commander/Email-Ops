@@ -355,7 +355,7 @@ describe('agent-inbox approve: an already-rejected item never sends (no-op contr
       }),
     ]);
 
-    const out = await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', 'second thoughts');
+    const out = await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', { note: 'second thoughts' });
 
     expect(engine).not.toHaveBeenCalled();
     expect(rows[0]).toMatchObject({

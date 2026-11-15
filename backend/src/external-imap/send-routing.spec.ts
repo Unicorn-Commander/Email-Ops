@@ -110,12 +110,16 @@ describe('external IMAP existing send routing authorization', () => {
         ...identity,
       } as unknown as User;
       await controller.approve('workspace-one', user, 'item-one', {});
-      expect(approveAgentInboxItem.mock.calls[0][5]).toBe(true);
+      expect(approveAgentInboxItem.mock.calls[0][3]).toEqual(
+        expect.objectContaining({ agentPrincipal: true }),
+      );
       await controller.bulkApprove('workspace-one', user, { item_ids: ['item-one'] });
       expect(bulkApproveAgentInboxItems.mock.calls[0][5]).toBe(true);
       delete process.env.EXTERNAL_IMAP_SEND_ENABLED;
       await controller.approve('workspace-one', user, 'item-one', {});
-      expect(approveAgentInboxItem.mock.calls[1]).toHaveLength(5);
+      expect(approveAgentInboxItem.mock.calls[1][3]).toEqual(
+        expect.objectContaining({ agentPrincipal: false }),
+      );
     },
   );
 
@@ -326,7 +330,11 @@ describe('external IMAP existing send routing authorization', () => {
     const refused = new ExternalImapProvider({} as any, {} as any);
     send.mockImplementation((box, req) => refused.send(box, req));
     await expect(
-      service.approveAgentInboxItem('workspace-one', 'owner-one', 'item-one', null, false, true),
+      service.approveAgentInboxItem('workspace-one', 'owner-one', 'item-one', {
+        note: null,
+        trustRecipients: false,
+        agentPrincipal: true,
+      }),
     ).rejects.toThrow('human send or approval');
     expect(send.mock.calls[0][1].sendAuthorization).toBeUndefined();
     expect(tx.agentInboxItem.update).toHaveBeenCalledWith({
