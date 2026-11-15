@@ -136,6 +136,7 @@ export class CalendarCoreClient {
         const raw = await response.text();
         if (Buffer.byteLength(raw) > 65536 || raw.includes(bearer))
           throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        if (!raw.trim()) return undefined as T;
         return JSON.parse(raw) as T;
       } catch {
         throw new CalendarIdentityError(503, 'calendar_identity_unavailable');

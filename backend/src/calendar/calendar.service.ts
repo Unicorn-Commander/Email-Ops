@@ -236,7 +236,7 @@ export class CalendarService {
     if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
       const raw = await this.coreRequest(incoming, {
         method: 'GET',
-        path: `/v1/calendars?account_id=${encodeURIComponent(mailboxId)}`,
+        path: '/v1/calendars',
         workspaceId,
         scope: 'calendar:read',
       });
@@ -411,7 +411,10 @@ export class CalendarService {
         path: '/v1/events',
         workspaceId,
         scope: 'calendar:write',
-        operationKey: coreIdempotencyKey('create', input.request_id, normalized),
+        operationKey: coreIdempotencyKey('create', input.request_id, {
+          ...normalized,
+          uid: input.uid ?? null,
+        }),
         body: {
           account_id: input.mailbox_id,
           calendar_id: input.calendar_id,
