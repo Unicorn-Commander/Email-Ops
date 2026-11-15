@@ -61,7 +61,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator';
 import { entitlementsOf, ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
-import { EmailService } from '../email/email.service';
+import { EmailService, type ApproveAgentInboxItemOptions } from '../email/email.service';
 import { checkComposeEntitlement } from '../email/entitlement';
 import { checkCleanerEntitlement } from '../connected-accounts/entitlement';
 import { resolveEffectiveEntitlements } from '../connected-accounts/entitlement-resolver';
@@ -573,54 +573,22 @@ export class AgentInboxController {
         'Only a human may confirm a retry after an unknown send outcome.',
       );
     }
-    const approvalArgs: unknown[] =
-      body.body !== undefined
-        ? [
-            workspaceId,
-            ucUidOf(user as WithWorkspaceClaim),
-            id,
-            body.note ?? null,
-            body.trustRecipients,
-            approvalAgentPrincipal,
-            role,
-            body.factual_correction,
-            body.body,
-            sendAt,
-            body.confirmUnknownOutcome === true,
-          ]
-        : role === undefined &&
-            body.factual_correction === undefined &&
-            !approvalAgentPrincipal &&
-            !sendAt &&
-            !body.confirmUnknownOutcome
-          ? [
-              workspaceId,
-              ucUidOf(user as WithWorkspaceClaim),
-              id,
-              body.note ?? null,
-              body.trustRecipients,
-            ]
-          : [
-              workspaceId,
-              ucUidOf(user as WithWorkspaceClaim),
-              id,
-              body.note ?? null,
-              body.trustRecipients,
-              approvalAgentPrincipal,
-              role,
-              body.factual_correction,
-              undefined,
-              sendAt,
-              body.confirmUnknownOutcome === true,
-            ];
-    if (calendarIncoming) {
-      if (approvalArgs.length === 5) {
-        approvalArgs.push(false, undefined, undefined, undefined, undefined, false);
-      }
-      approvalArgs.push(calendarIncoming);
-    }
+    const options: ApproveAgentInboxItemOptions = {
+      note: body.note ?? null,
+      trustRecipients: body.trustRecipients,
+      agentPrincipal: approvalAgentPrincipal,
+      reviewerRole: role,
+      factualCorrection: body.factual_correction,
+      sendAt,
+      confirmUnknownOutcome: body.confirmUnknownOutcome === true,
+    };
+    if (body.body !== undefined) options.approvedBody = body.body;
+    if (calendarIncoming) options.calendarIncoming = calendarIncoming;
     const res = await this.email.approveAgentInboxItem(
-      ...(approvalArgs as Parameters<EmailService['approveAgentInboxItem']>),
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      id,
+      options,
     );
     if (!res) {
       throw new NotFoundException('Agent-inbox item not found in this workspace.');

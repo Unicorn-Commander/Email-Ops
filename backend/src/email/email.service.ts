@@ -453,6 +453,19 @@ export interface BulkApproveAgentInboxResult {
   refused_count: number;
 }
 
+/** Trailing inputs for approveAgentInboxItem. Names match the old parameters. */
+export interface ApproveAgentInboxItemOptions {
+  note?: string | null;
+  trustRecipients?: boolean;
+  agentPrincipal?: boolean;
+  reviewerRole?: WorkspaceRole;
+  factualCorrection?: boolean;
+  approvedBody?: string;
+  sendAt?: Date;
+  confirmUnknownOutcome?: boolean;
+  calendarIncoming?: CalendarCoreIncomingRequest;
+}
+
 function sameInstant(a: Date, b: Date): boolean {
   return (
     Number.isFinite(a.getTime()) && Number.isFinite(b.getTime()) && a.getTime() === b.getTime()
@@ -3864,16 +3877,13 @@ export class EmailService {
 
     for (const id of immediateIds) {
       try {
-        const result = await this.approveAgentInboxItem(
-          workspaceId,
-          ucUid,
-          id,
-          note ?? null,
+        const result = await this.approveAgentInboxItem(workspaceId, ucUid, id, {
+          note: note ?? null,
           trustRecipients,
           agentPrincipal,
           reviewerRole,
           factualCorrection,
-        );
+        });
         resultById.set(id, {
           item_id: id,
           status: result ? 'approved' : 'refused',
@@ -3940,26 +3950,31 @@ export class EmailService {
    * the updated message view. Idempotent-ish: approving a non-pending item is a
    * no-op that returns the current message view.
    *
-   * Wave 7 learning: approving an EMAIL item TEACHES the trusted-correspondent
-   * table — every external recipient of the approved send is upserted (source
-   * APPROVAL, approvalCount++), so the NEXT in-thread reply to them can flow
+   * Wave 7 learning: approving an EMAIL item teaches the trusted-correspondent
+   * table. Every external recipient of the approved send is upserted (source
+   * APPROVAL, approvalCount++), so the next in-thread reply to them can flow
    * autonomously ("approve once to trust this correspondent"). Pass
    * `trustRecipients: false` to approve without learning; rejection never learns.
+   * Optional inputs travel in one options object. `agentPrincipal` defaults to
+   * false and `confirmUnknownOutcome` defaults to false when omitted.
    */
   async approveAgentInboxItem(
     workspaceId: string,
     ucUid: string | null,
     itemId: string,
-    note?: string | null,
-    trustRecipients?: boolean,
-    agentPrincipal = false,
-    reviewerRole?: WorkspaceRole,
-    factualCorrection?: boolean,
-    approvedBody?: string,
-    sendAt?: Date,
-    confirmUnknownOutcome = false,
-    calendarIncoming?: CalendarCoreIncomingRequest,
+    options: ApproveAgentInboxItemOptions = {},
   ): Promise<{ inbox: AgentInboxView; message: MessageComposeView | null } | null> {
+    const {
+      note,
+      trustRecipients,
+      agentPrincipal = false,
+      reviewerRole,
+      factualCorrection,
+      approvedBody,
+      sendAt,
+      confirmUnknownOutcome = false,
+      calendarIncoming,
+    } = options;
     if (agentPrincipal === true && approvedBody !== undefined) {
       throw new ForbiddenException('only a human approver can edit the body');
     }

@@ -498,9 +498,11 @@ export class SchedulingService {
           row.workspaceId,
           row.reviewedByUcUid,
           row.id,
-          'scheduled send',
-          false,
-          payloadObject.agent_principal !== false,
+          {
+            note: 'scheduled send',
+            trustRecipients: false,
+            agentPrincipal: payloadObject.agent_principal !== false,
+          },
         );
         if (result) {
           sent += 1;
