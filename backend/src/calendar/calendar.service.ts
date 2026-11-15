@@ -200,9 +200,153 @@ export class CalendarService {
     workspaceId: string,
     ucUid: string | null,
     incoming: CalendarCoreIncomingRequest,
+    page?: { limit?: number; cursor?: string },
   ): Promise<T> {
     await this.requireCore(workspaceId, ucUid);
-    return this.core!.calendarFeed<T>(incoming, workspaceId);
+    return page
+      ? this.core!.calendarFeed<T>(incoming, workspaceId, page)
+      : this.core!.calendarFeed<T>(incoming, workspaceId);
+  }
+
+  async listEnrollmentSessions(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    page?: { limit?: number; cursor?: string },
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.listEnrollmentSessions(incoming, workspaceId, page);
+  }
+
+  async createEnrollmentSession(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    body: { label: string; platform: 'apple' | 'android' | 'other' },
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.createEnrollmentSession(incoming, workspaceId, body, requestId);
+  }
+
+  async approveEnrollmentSession(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    sessionId: string,
+    etag: string,
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.approveEnrollmentSession(incoming, workspaceId, sessionId, etag, requestId);
+  }
+
+  async revokeEnrollmentSession(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    sessionId: string,
+    etag: string,
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.revokeEnrollmentSession(incoming, workspaceId, sessionId, etag, requestId);
+  }
+
+  async issueFeedLink(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    body: { label: string; calendar_ids: string[]; mode: 'full' | 'busy'; expires_at?: string },
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.issueFeedLink(incoming, workspaceId, body, requestId);
+  }
+
+  async rotateFeedLink(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    feedId: string,
+    etag: string,
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.rotateFeedLink(incoming, workspaceId, feedId, etag, requestId);
+  }
+
+  async revokeFeedLink(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    feedId: string,
+    etag: string,
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.revokeFeedLink(incoming, workspaceId, feedId, etag, requestId);
+  }
+
+  async createCalendar(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    body: {
+      display_name: string;
+      timezone: string;
+      description?: string;
+      color?: string | null;
+      owner_account_id?: string;
+    },
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.createCalendar(incoming, workspaceId, body, requestId);
+  }
+
+  async getCalendar(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    calendarId: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.getCalendar(incoming, workspaceId, calendarId);
+  }
+
+  async updateCalendar(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    calendarId: string,
+    body: { display_name?: string; timezone?: string; description?: string; color?: string | null },
+    etag: string,
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.updateCalendar(incoming, workspaceId, calendarId, body, etag, requestId);
+  }
+
+  async deleteCalendar(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+    calendarId: string,
+    etag: string,
+    requestId?: string,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.deleteCalendar(incoming, workspaceId, calendarId, etag, requestId);
+  }
+
+  async getAccount(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+  ) {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.getAccount(incoming, workspaceId);
   }
 
   async setDefaultCalendar<T = unknown>(
@@ -307,7 +451,7 @@ export class CalendarService {
     incoming?: CalendarCoreIncomingRequest,
   ): Promise<CalendarView[]> {
     if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
-      const values = await this.corePages(incoming, '/v1/calendars', workspaceId);
+      const values = await this.corePages(incoming, '/v1/calendars', workspaceId, 'calendar:busy');
       return this.coreCalendars(values, mailboxId);
     }
     const mailbox = await this.mailboxOrThrow(workspaceId, ucUid, mailboxId);
@@ -395,7 +539,7 @@ export class CalendarService {
         method: 'POST',
         path: '/v1/busy-query',
         workspaceId,
-        scope: 'calendar:read',
+        scope: 'calendar:busy',
         operationKey: coreIdempotencyKey('busy', workspaceId, undefined, undefined, input),
         body: {
           calendar_ids: [input.calendar_id],
@@ -450,7 +594,7 @@ export class CalendarService {
         method: 'POST',
         path: '/v1/free-slots',
         workspaceId,
-        scope: 'calendar:read',
+        scope: 'calendar:busy',
         operationKey: coreIdempotencyKey('slots', workspaceId, undefined, undefined, input),
         body: {
           calendar_ids: [input.calendar_id],
@@ -747,6 +891,7 @@ export class CalendarService {
     incoming: CalendarCoreIncomingRequest | undefined,
     path: string,
     workspaceId: string,
+    scope: 'calendar:read' | 'calendar:busy' = 'calendar:read',
   ): Promise<unknown[]> {
     const values: unknown[] = [];
     const seen = new Set<string>();
@@ -759,7 +904,7 @@ export class CalendarService {
         method: 'GET',
         path: current,
         workspaceId,
-        scope: 'calendar:read',
+        scope,
       });
       if (
         !isRecord(page) ||

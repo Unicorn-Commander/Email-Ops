@@ -325,7 +325,16 @@ export class KeycloakBrokerService {
     expiresIn: number;
   }> {
     const config = this.calendarConfiguration();
-    if (!config || !['calendar:read', 'calendar:write', 'calendar:devices'].includes(scope)) {
+    if (
+      !config ||
+      ![
+        'calendar:read',
+        'calendar:write',
+        'calendar:devices',
+        'calendar:manage',
+        'calendar:busy',
+      ].includes(scope)
+    ) {
       throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
     }
     const authorization = Buffer.from(`${config.clientId}:${config.clientSecret}`).toString(
