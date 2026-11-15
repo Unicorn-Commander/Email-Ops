@@ -215,7 +215,7 @@ function randomId(): string {
 
 export type CalendarAccount = { id: string; etag: string; default_calendar_id: string | null };
 export type EnrollmentSession = { id: string; label: string; platform: 'apple' | 'android' | 'other'; status: string; expires_at: string; etag: string };
-export type EnrollmentOneTime = EnrollmentSession & { url?: string; qr_code?: string; profile_url?: string };
+export type EnrollmentOneTime = EnrollmentSession & { url?: string; qr?: string; profile_url?: string };
 export type FeedLink = { id: string; label: string; calendar_ids: string[]; mode: 'full' | 'busy'; status: string; expires_at: string | null; etag: string };
 export type FeedOneTime = FeedLink & { url?: string };
 type CorePage<T> = { data: T[]; next_cursor: string | null };
