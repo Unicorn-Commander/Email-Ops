@@ -23,7 +23,7 @@ import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decora
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { CalendarDevicesService } from './calendar-devices.service';
-import { CalendarCorePersonOnlyError, CalendarService } from './calendar.service';
+import { CalendarService } from './calendar.service';
 
 class CalendarDeviceCreateDto {
   @IsOptional() @IsString() @MinLength(1) @MaxLength(320) mailboxId?: string;
@@ -37,11 +37,6 @@ class CalendarDeviceListQuery {
 function legacyMailboxId(value?: string): string {
   if (!value) throw new BadRequestException('mailboxId is required.');
   return value;
-}
-
-function assertCorePersonRequest(request: Request): void {
-  const user = request.user as (User & { __isFederationActor?: boolean }) | undefined;
-  if (user?.__isFederationActor) throw new CalendarCorePersonOnlyError();
 }
 
 function assertHumanRequest(request: Request): void {
@@ -71,12 +66,11 @@ export class CalendarDevicesController {
     @Req() request: Request,
     @Query() query: CalendarDeviceListQuery,
   ) {
+    assertHumanRequest(request);
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if ((await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core') {
-      assertCorePersonRequest(request);
       return this.calendar.deviceStatus(workspaceId, ucUid, request);
     }
-    assertHumanRequest(request);
     const items = await this.devices.list(workspaceId, ucUid, legacyMailboxId(query.mailboxId));
     return { items, count: items.length };
   }
@@ -90,9 +84,9 @@ export class CalendarDevicesController {
     @Body() body: CalendarDeviceCreateDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    assertHumanRequest(request);
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if ((await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core') {
-      assertCorePersonRequest(request);
       return this.calendar.enrollDevice(
         workspaceId,
         ucUid,
@@ -101,7 +95,6 @@ export class CalendarDevicesController {
         idempotencyKey,
       );
     }
-    assertHumanRequest(request);
     return this.devices.create(
       workspaceId,
       ucUid,
@@ -119,12 +112,11 @@ export class CalendarDevicesController {
     @Req() request: Request,
     @Param('id') id: string,
   ) {
+    assertHumanRequest(request);
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if ((await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core') {
-      assertCorePersonRequest(request);
       return this.calendar.revokeDevice(workspaceId, ucUid, decodeURIComponent(id), request);
     }
-    assertHumanRequest(request);
     return this.devices.revoke(workspaceId, ucUid, decodeURIComponent(id));
   }
 }

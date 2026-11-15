@@ -3,7 +3,6 @@ import { User } from '@prisma/client';
 import { CalendarDevicesController } from './calendar-devices.controller';
 import { CalendarDevicesService } from './calendar-devices.service';
 import { CalendarService } from './calendar.service';
-import { CalendarIdentityError } from '../auth/keycloak-broker.service';
 
 const human = { id: 'human-1', keycloakId: 'human-key' } as User;
 
@@ -108,15 +107,36 @@ describe('CalendarDevicesController', () => {
     expect(calendar.deviceStatus).not.toHaveBeenCalled();
   });
 
-  it('pat_on_core_devices_still_401', async () => {
+  async function expectCoreDeviceRoutesForbidden(request: any) {
     const { controller: c, calendar, devices } = controller('core');
-    calendar.deviceStatus.mockRejectedValue(
-      new CalendarIdentityError(401, 'calendar_reauthentication_required'),
-    );
-    const request = { user: { ...human, __patAuth: { scopes: [] } }, headers: {} } as any;
-    await expect(c.list('workspace-1', human, request, {})).rejects.toMatchObject({
-      code: 'calendar_reauthentication_required',
-    });
+    const calls = [
+      () => c.list('workspace-1', human, request, {}),
+      () => c.create('workspace-1', human, request, { label: 'Phone' }),
+      () => c.revoke('workspace-1', human, request, 'core-device-1'),
+    ];
+    for (const call of calls) {
+      await expect(call()).rejects.toMatchObject({ status: 403 });
+    }
+    expect(calendar.calendarBackend).not.toHaveBeenCalled();
+    expect(calendar.deviceStatus).not.toHaveBeenCalled();
+    expect(calendar.enrollDevice).not.toHaveBeenCalled();
+    expect(calendar.revokeDevice).not.toHaveBeenCalled();
     expect(devices.list).not.toHaveBeenCalled();
+    expect(devices.create).not.toHaveBeenCalled();
+    expect(devices.revoke).not.toHaveBeenCalled();
+  }
+
+  it('pat_on_core_devices_403', async () => {
+    await expectCoreDeviceRoutesForbidden({
+      user: { ...human, __patAuth: { scopes: [] } },
+      headers: { cookie: 'access_token=fixture' },
+    });
+  });
+
+  it('federation_on_core_devices_403', async () => {
+    await expectCoreDeviceRoutesForbidden({
+      user: { ...human, __isFederationActor: true },
+      headers: { cookie: 'access_token=fixture' },
+    });
   });
 });
