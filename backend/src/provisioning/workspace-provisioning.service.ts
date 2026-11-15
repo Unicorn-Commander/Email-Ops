@@ -8,6 +8,11 @@ import { Prisma, Workspace } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 export type WorkspaceStatus = 'active' | 'suspended' | 'archived' | 'deleting';
+/** The lifecycle states the control plane sends as `state`. */
+export type WorkspaceState = 'active' | 'suspended' | 'archived';
+export const WORKSPACE_STATES: WorkspaceState[] = ['active', 'suspended', 'archived'];
+/** The contract's workspace_id shape. */
+export const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$/;
 
 export interface ProvisionWorkspaceInput {
   orgId: string;
@@ -40,39 +45,41 @@ export class WorkspaceProvisioningService {
   async createOrGet(input: ProvisionWorkspaceInput): Promise<ProvisionedWorkspaceView> {
     const orgId = this.required(input.orgId, 'org_id');
     const existing = await this.findByOrgId(orgId);
-    if (existing && existing.status !== 'active') {
-      throw this.lifecycleProblem(existing, 'Workspace provisioning writes are disabled.');
-    }
+    // The same org_id again returns the same workspace, whatever its state and
+    // whatever changed in the body: a replay writes nothing and is never an error.
+    if (existing) return this.view(existing, orgId);
 
     const displayName =
-      this.cleanDisplayName(input.displayName) || `Organization ${orgId.slice(0, 8)}`;
+      this.cleanDisplayName(input.displayName)?.slice(0, 120) ||
+      `Organization ${orgId.slice(0, 8)}`;
     const status = input.status ?? 'active';
-    if (!existing) {
-      const workspaceId = this.required(input.workspaceId || orgId, 'workspace_id');
-      const slug = await this.uniqueSlug(
-        this.cleanSlug(input.slug) || `org-${orgId.slice(0, 8).toLowerCase()}`,
-      );
-      try {
-        const workspace = await this.prisma.workspace.create({
-          data: {
-            id: workspaceId,
-            slug,
-            displayName,
-            opsCenterOrgId: orgId,
-            status,
-          },
-        });
-        return this.view(workspace, orgId);
-      } catch (error) {
-        if (this.isUniqueViolation(error)) {
-          const winner = await this.findByOrgId(orgId);
-          if (winner) return this.view(winner, orgId);
-        }
-        throw error;
-      }
+    const workspaceId = this.required(input.workspaceId || orgId, 'workspace_id');
+    if (!WORKSPACE_ID_PATTERN.test(workspaceId)) {
+      throw new ConflictException('workspace_id has an unsupported shape.');
     }
-
-    return this.view(existing, orgId);
+    // A slug that does not fit this app's shape is cosmetic: fall back to the
+    // derived one rather than fail the control plane's provisioning call.
+    const slug = await this.uniqueSlug(
+      this.safeSlug(input.slug) || `org-${orgId.slice(0, 8).toLowerCase()}`,
+    );
+    try {
+      const workspace = await this.prisma.workspace.create({
+        data: {
+          id: workspaceId,
+          slug,
+          displayName,
+          opsCenterOrgId: orgId,
+          status,
+        },
+      });
+      return this.view(workspace, orgId);
+    } catch (error) {
+      if (this.isUniqueViolation(error)) {
+        const winner = await this.findByOrgId(orgId);
+        if (winner) return this.view(winner, orgId);
+      }
+      throw error;
+    }
   }
 
   async get(orgId: string): Promise<ProvisionedWorkspaceView> {
@@ -83,14 +90,32 @@ export class WorkspaceProvisioningService {
     return this.view(workspace, normalized);
   }
 
-  async list(): Promise<{ workspaces: ProvisionedWorkspaceView[] }> {
-    const workspaces = await this.prisma.workspace.findMany({
-      where: { opsCenterOrgId: { not: null } },
-      orderBy: { createdAt: 'asc' },
-    });
-    return {
-      workspaces: workspaces.map((workspace) => this.view(workspace, workspace.opsCenterOrgId!)),
-    };
+  /** GET by the workspace id in the path. Only control-plane mapped workspaces. */
+  async getById(workspaceId: string): Promise<ProvisionedWorkspaceView> {
+    const workspace = await this.findMappedById(workspaceId);
+    return this.view(workspace, workspace.opsCenterOrgId!);
+  }
+
+  /** PATCH by the workspace id in the path with the contract's `state`. */
+  async setStateById(
+    workspaceId: string,
+    state: WorkspaceState,
+  ): Promise<ProvisionedWorkspaceView> {
+    const workspace = await this.findMappedById(workspaceId);
+    return this.patch({ orgId: workspace.opsCenterOrgId!, status: state });
+  }
+
+  /** 404 unless the id names a workspace the control plane provisioned. */
+  async findMappedById(workspaceId: string): Promise<Workspace> {
+    const id = workspaceId?.trim();
+    const workspace =
+      id && WORKSPACE_ID_PATTERN.test(id)
+        ? await this.prisma.workspace.findUnique({ where: { id } })
+        : null;
+    if (!workspace?.opsCenterOrgId) {
+      throw new NotFoundException('No provisioned workspace exists with this id.');
+    }
+    return workspace;
   }
 
   async patch(input: PatchProvisionedWorkspaceInput): Promise<ProvisionedWorkspaceView> {
@@ -180,6 +205,11 @@ export class WorkspaceProvisioningService {
       throw new ConflictException('slug may contain only lowercase letters, digits, and hyphens.');
     }
     return cleaned || undefined;
+  }
+
+  private safeSlug(value?: string): string | undefined {
+    const cleaned = value?.trim().toLowerCase();
+    return cleaned && /^[a-z0-9][a-z0-9-]{0,47}$/.test(cleaned) ? cleaned : undefined;
   }
 
   private cleanDisplayName(value?: string): string | undefined {

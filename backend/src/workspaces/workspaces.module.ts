@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { WorkspaceModule } from '../common/workspace/workspace.module';
+import { MemberRemovalModule } from '../provisioning/member-removal.module';
 import { WorkspacesController } from './workspaces.controller';
 import { InvitesController } from './invites.controller';
 import { WorkspacesService } from './workspaces.service';
@@ -15,9 +16,10 @@ import { WorkspacesService } from './workspaces.service';
  * Imports:
  *   - AuthModule      → JwtAuthGuard / passport JWT strategy.
  *   - WorkspaceModule → MembershipService + WorkspaceMembershipGuard.
+ *   - MemberRemovalModule → the one member-removal function (shared with provisioning).
  */
 @Module({
-  imports: [AuthModule, WorkspaceModule],
+  imports: [AuthModule, WorkspaceModule, MemberRemovalModule],
   controllers: [WorkspacesController, InvitesController],
   providers: [WorkspacesService],
   exports: [WorkspacesService],

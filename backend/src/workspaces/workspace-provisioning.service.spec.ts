@@ -1,5 +1,7 @@
 import { MembershipStatus, User, WorkspaceRole } from '@prisma/client';
+import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
+import { MembershipService } from '../common/workspace/membership.service';
 import { WorkspaceProvisioningService } from './workspace-provisioning.service';
 
 function makePrisma(seed: { workspaces?: any[]; memberships?: any[] } = {}) {
@@ -187,5 +189,82 @@ describe('WorkspaceProvisioningService.ensureEntitledWorkspace', () => {
 
     expect(workspaces.get(orgId)?.slug).toBe('org-6e40af62-2');
     expect(workspaces.get('other-org')?.slug).toBe('org-6e40af62');
+  });
+
+  describe('an existing membership at sign-in', () => {
+    const existing = (status: MembershipStatus, role: WorkspaceRole = WorkspaceRole.MEMBER) =>
+      makePrisma({
+        workspaces: [{ id: orgId, slug: 'org-6e40af62', opsCenterOrgId: orgId, status: 'active' }],
+        memberships: [
+          { userKey: 'fixture-member-sub', workspaceId: orgId, role, status, isDefault: true },
+        ],
+      });
+    const member = user('fixture-member', 'fixture-member-sub');
+
+    it('keeps a SUSPENDED membership suspended, and the request-time check refuses it', async () => {
+      const { prisma, tx, memberships } = existing(MembershipStatus.SUSPENDED);
+      const service = new WorkspaceProvisioningService(prisma);
+
+      const result = await service.ensureEntitledWorkspace({
+        user: member,
+        entitlement: { orgId, role: 'member' },
+      });
+
+      expect(result.membership.status).toBe(MembershipStatus.SUSPENDED);
+      expect(memberships.get(`fixture-member-sub:${orgId}`)?.status).toBe(
+        MembershipStatus.SUSPENDED,
+      );
+      expect(tx.membership.update).not.toHaveBeenCalled();
+
+      const requestTime = new MembershipService(
+        { membership: tx.membership } as unknown as PrismaService,
+        new ConfigService({ EMAIL_OPS_TENANCY_ENABLED: 'true' }),
+      );
+      await expect(requestTime.isActiveMember(member, orgId)).resolves.toBe(false);
+    });
+
+    it('a SUSPENDED member promoted by the entitlement moves up in role but stays suspended', async () => {
+      const { prisma, memberships } = existing(MembershipStatus.SUSPENDED);
+      const service = new WorkspaceProvisioningService(prisma);
+
+      await service.ensureEntitledWorkspace({
+        user: member,
+        entitlement: { orgId, role: 'owner' },
+      });
+
+      expect(memberships.get(`fixture-member-sub:${orgId}`)).toMatchObject({
+        role: WorkspaceRole.OWNER,
+        status: MembershipStatus.SUSPENDED,
+      });
+    });
+
+    it('returns a REVOKED membership to ACTIVE on a positive control-plane answer', async () => {
+      const { prisma, memberships } = existing(MembershipStatus.REVOKED);
+      const service = new WorkspaceProvisioningService(prisma);
+
+      const result = await service.ensureEntitledWorkspace({
+        user: member,
+        entitlement: { orgId, role: 'member' },
+      });
+
+      expect(result.membership.status).toBe(MembershipStatus.ACTIVE);
+      expect(memberships.get(`fixture-member-sub:${orgId}`)?.status).toBe(MembershipStatus.ACTIVE);
+    });
+
+    it('never moves a role down, whatever the status', async () => {
+      for (const status of [
+        MembershipStatus.ACTIVE,
+        MembershipStatus.SUSPENDED,
+        MembershipStatus.REVOKED,
+      ]) {
+        const { prisma, memberships } = existing(status, WorkspaceRole.ADMIN);
+        const service = new WorkspaceProvisioningService(prisma);
+        await service.ensureEntitledWorkspace({
+          user: member,
+          entitlement: { orgId, role: 'member' },
+        });
+        expect(memberships.get(`fixture-member-sub:${orgId}`)?.role).toBe(WorkspaceRole.ADMIN);
+      }
+    });
   });
 });
