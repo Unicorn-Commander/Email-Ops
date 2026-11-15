@@ -60,7 +60,7 @@ function fixture(options: { calendars?: unknown[]; events?: unknown[]; eventErro
     if (url.includes('/feed-links')) {
       if (init.method === 'POST') return response({ id: 'feed-1', label: 'Family', mode: 'full', calendar_ids: ['calendar-1'], status: 'active', etag: 'feed-etag', url: 'https://calendar.example.com/feeds/fictional' });
       if (init.method === 'DELETE') return new Response(null, { status: 204 });
-      return response({ data: [], next_cursor: null });
+      return response({ data: options.feeds ?? [], next_cursor: null });
     }
     if (url.includes('/calendars/') && init.method === 'DELETE') return new Response(null, { status: 204 });
     if (url.includes('/calendars/') && init.method === 'PATCH') return response({ ...calendar, display_name: 'Renamed', etag: 'new-etag' });
