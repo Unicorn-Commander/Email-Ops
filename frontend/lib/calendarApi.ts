@@ -237,11 +237,14 @@ type CorePage<T> = { data: T[]; next_cursor: string | null };
 async function allPages<T>(path: string): Promise<T[]> {
   const items: T[] = [];
   let cursor: string | null = null;
+  const seen = new Set<string>();
   do {
     const page: CorePage<T> = await coreRequest(`${path}${cursor ? `?${query({ cursor })}` : ''}`);
     if (!Array.isArray(page?.data) || (page.next_cursor !== null && typeof page.next_cursor !== 'string')) throw new CalendarCoreError(503, 'calendar_unavailable', null);
     items.push(...page.data);
     cursor = page.next_cursor;
+    if (cursor && seen.has(cursor)) throw new CalendarCoreError(503, 'calendar_unavailable', null);
+    if (cursor) seen.add(cursor);
   } while (cursor);
   return items;
 }
