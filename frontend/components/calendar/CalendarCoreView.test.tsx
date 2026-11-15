@@ -172,9 +172,9 @@ describe('CalendarCoreView', () => {
     testing.fireEvent.change(testing.screen.getByLabelText('Enrollment label'), { target: { value: 'Phone' } });
     testing.fireEvent.click(testing.screen.getByText('Create enrollment'));
     await testing.waitFor(() => assert.ok(testing.screen.getByAltText('Enrollment QR code')));
-    assert.ok(testing.screen.getByLabelText('One-time URL'));
+    assert.ok(testing.screen.getByText('https://calendar.example.com/enroll/fictional'));
     testing.fireEvent.click(testing.screen.getByText('Done'));
-    assert.equal(testing.screen.queryByLabelText('One-time URL'), null);
+    assert.equal(testing.screen.queryByText('https://calendar.example.com/enroll/fictional'), null);
     assert.ok(server.calls.some((call) => call.url.includes('/enrollment-sessions') && call.init.method === 'POST'));
   });
 
@@ -194,9 +194,9 @@ describe('CalendarCoreView', () => {
     const server = fixture();
     await renderReady();
     testing.fireEvent.change(testing.screen.getByLabelText('Feed label'), { target: { value: 'Family' } });
-    testing.fireEvent.click(testing.screen.getByLabelText('Calendars to include').querySelector('input')!);
+    testing.fireEvent.click(testing.screen.getByRole('group', { name: 'Calendars to include' }).querySelector('input')!);
     testing.fireEvent.click(testing.screen.getByText('Create feed'));
-    await testing.waitFor(() => assert.ok(testing.screen.getByLabelText('One-time URL')));
+    await testing.waitFor(() => assert.ok(testing.screen.getByText('https://calendar.example.com/feeds/fictional')));
     const call = server.calls.find((item) => item.url.endsWith('/feed-links') && item.init.method === 'POST');
     assert.deepEqual(JSON.parse(String(call?.init.body)), { label: 'Family', calendar_ids: ['calendar-1'], mode: 'full' });
   });

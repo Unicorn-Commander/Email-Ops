@@ -375,8 +375,8 @@ function CoreConnections({ workspaceId, calendars, readOnly }: { workspaceId: st
     const expiry = Date.parse((oneTime.value as EnrollmentOneTime).expires_at);
     const delay = expiry - Date.now();
     if (!Number.isFinite(delay) || delay <= 0) { setOneTime(null); return; }
-    const timer = setTimeout(() => setOneTime(null), delay);
-    return () => clearTimeout(timer);
+    const timer = setInterval(() => { if (Date.now() >= expiry) setOneTime(null); }, 1000);
+    return () => clearInterval(timer);
   }, [oneTime]);
   useEffect(() => () => setOneTime(null), [workspaceId]);
 
