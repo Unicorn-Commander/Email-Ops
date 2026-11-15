@@ -127,10 +127,8 @@ export function CalendarDevicesPanel({
     setRevokingId(device.id);
     setError(null);
     try {
-      await revokeCalendarDevice(workspaceId, device.id);
-      setDevices((current) =>
-        current.filter((item) => item.id !== device.id).map((item) => item),
-      );
+      const result = await revokeCalendarDevice(workspaceId, device.id);
+      setDevices((current) => result.device ? current.map((item) => item.id === device.id ? result.device! : item) : current.filter((item) => item.id !== device.id));
     } catch (revokeError) {
       // Keep the row unchanged and visible when Davis did not confirm.
       setError(errorMessage(revokeError));
