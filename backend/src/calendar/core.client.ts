@@ -315,7 +315,7 @@ export class CalendarCoreClient {
   ): Promise<T> {
     return this.request<T>(incoming, {
       method: 'PATCH',
-      path: `/v1/calendars/${encodeURIComponent(input.calendarId)}/events/${encodeURIComponent(input.eventId)}`,
+      path: coreEventPath(input.calendarId, input.eventId),
       workspaceId,
       scope: 'calendar:write',
       operationKey: idempotencyKey('update', workspaceId, input.requestId, input.eventId, {
@@ -340,7 +340,7 @@ export class CalendarCoreClient {
   ): Promise<T> {
     return this.request<T>(incoming, {
       method: 'DELETE',
-      path: `/v1/calendars/${encodeURIComponent(input.calendarId)}/events/${encodeURIComponent(input.eventId)}`,
+      path: coreEventPath(input.calendarId, input.eventId),
       workspaceId,
       scope: 'calendar:write',
       operationKey: idempotencyKey('cancel', workspaceId, input.requestId, input.eventId, {
@@ -574,6 +574,15 @@ function withQuery(path: string, values: Record<string, string | number | undefi
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
     .join('&');
   return query ? `${path}?${query}` : path;
+}
+
+export function coreEventPath(calendarId: string, eventId: string): string {
+  const split = eventId.indexOf('#');
+  const id = split < 0 ? eventId : eventId.slice(0, split);
+  const recurrence = split < 0 ? null : eventId.slice(split + 1);
+  if (!id || (split >= 0 && !recurrence)) throw new BadRequestException('Invalid event id.');
+  const path = `/v1/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(id)}`;
+  return recurrence ? withQuery(path, { recurrence_key: recurrence }) : path;
 }
 
 function idempotencyKey(

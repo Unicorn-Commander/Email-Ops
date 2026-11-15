@@ -231,6 +231,20 @@ describe('Calendar core HTTP mapping', () => {
       headers: { 'If-Match': '"old"' },
     });
     expect(x.core.request.mock.calls[0][1]).not.toHaveProperty('body');
+    await x.service.deleteEvent(
+      'workspace-1',
+      'person-1',
+      {
+        mailbox_id: 'account-1',
+        calendar_id: 'calendar-1',
+        event_id: 'event-1#2026-11-01T01:30:00',
+        etag: '"old"',
+      },
+      {},
+    );
+    expect(x.core.request.mock.calls[1][1].path).toBe(
+      '/v1/calendars/calendar-1/events/event-1?recurrence_key=2026-11-01T01%3A30%3A00',
+    );
   });
 
   it('busy_and_slots_post_bodies', async () => {

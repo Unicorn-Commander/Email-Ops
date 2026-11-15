@@ -377,7 +377,7 @@ describe('calendar core compatibility', () => {
       },
       {},
     );
-    expect(result[0].id).toBe('event-1');
+    expect(result[0].id).toBe('event-1#2026-11-01T01:30:00');
     expect(result[0].timezone).toBe('America/New_York');
     expect(x.core.request.mock.calls[1][1].path).toContain(
       '/occurrences?from_date=2026-10-31&until_date=2026-11-09',

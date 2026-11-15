@@ -29,6 +29,7 @@ import {
   CalendarCoreClient,
   CalendarCoreIncomingRequest,
   coreCreateBody,
+  coreEventPath,
   corePatchBody,
   coreRange,
 } from './core.client';
@@ -563,7 +564,7 @@ export class CalendarService {
     if (backend === 'core') {
       const raw = await this.coreRequest(incoming, {
         method: 'PATCH',
-        path: `/v1/calendars/${encodeURIComponent(input.calendar_id)}/events/${encodeURIComponent(input.event_id)}`,
+        path: coreEventPath(input.calendar_id, input.event_id),
         workspaceId,
         scope: 'calendar:write',
         operationKey: coreIdempotencyKey('update', workspaceId, input.request_id, input.event_id, {
@@ -607,7 +608,7 @@ export class CalendarService {
     if ((await this.calendarBackend(workspaceId, ucUid)) === 'core') {
       await this.coreRequest(incoming, {
         method: 'DELETE',
-        path: `/v1/calendars/${encodeURIComponent(input.calendar_id)}/events/${encodeURIComponent(input.event_id)}`,
+        path: coreEventPath(input.calendar_id, input.event_id),
         workspaceId,
         scope: 'calendar:write',
         operationKey: coreIdempotencyKey('cancel', workspaceId, input.request_id, input.event_id, {
@@ -828,7 +829,11 @@ export class CalendarService {
         ? new Date(Date.parse(start) + coreDurationMs(String(timing.duration))).toISOString()
         : (fallback?.end ?? '');
     const summary = stringValue(source.title) ?? fallback?.summary ?? '';
-    const id = stringValue(row.id ?? row.event_id);
+    const baseId = stringValue(row.id ?? row.event_id);
+    const id =
+      baseId && stringValue(row.recurrence_key)
+        ? `${baseId}#${String(row.recurrence_key)}`
+        : baseId;
     if (!id || (!row.dates && !row.timing)) throw new CalendarCoreSetupError();
     const uid = stringValue(row.uid ?? source.uid ?? row.event_id) ?? fallback?.uid ?? id;
     return {
