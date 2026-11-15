@@ -7,7 +7,9 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ForbiddenException,
   INestApplication,
+  NotFoundException,
   RequestMethod,
   UnauthorizedException,
   ValidationPipe,
@@ -22,6 +24,7 @@ import { CalendarBridgeClient } from '../calendar/calendar-bridge.client';
 import { ApprovalSessionService } from '../approvals/approval-session.service';
 import { ApprovalTokensService } from '../approvals/approval-tokens.service';
 import { PatService } from '../auth/pat.service';
+import { WorkspacesController } from '../workspaces/workspaces.controller';
 import { WorkspacesService } from '../workspaces/workspaces.service';
 import { MemberRemovalService } from './member-removal.service';
 import {
@@ -521,6 +524,43 @@ describe('MemberRemovalService (the one removal function)', () => {
     // Last-owner protection still holds on the app's own screen.
     await expect(workspaces.removeMember(WS_A, w.grace as any, 'sub-grace')).rejects.toBeInstanceOf(
       BadRequestException,
+    );
+  });
+});
+
+describe('GET workspaces/:workspaceId/members/:userKey/removal (the confirm step)', () => {
+  it('owner only, same guards as the member DELETE, answers plan()', async () => {
+    const guardsOf = (name: 'removalPlan' | 'removeMember') =>
+      Reflect.getMetadata('__guards__', WorkspacesController.prototype[name]);
+    expect(guardsOf('removalPlan')).toEqual(guardsOf('removeMember'));
+    expect(Reflect.getMetadata(PATH_METADATA, WorkspacesController.prototype.removalPlan)).toBe(
+      ':workspaceId/members/:userKey/removal',
+    );
+    expect(Reflect.getMetadata(METHOD_METADATA, WorkspacesController.prototype.removalPlan)).toBe(
+      RequestMethod.GET,
+    );
+
+    const w = world();
+    await credentials(w);
+    const workspaces = new WorkspacesService(w.prisma, {} as any, w.removal);
+    const before = w.db.snapshot();
+    await expect(workspaces.removalPlan(WS_A, w.grace as any, 'sub-ada')).resolves.toEqual({
+      member: true,
+      calendar_device_keys: 1,
+      approval_sessions: 1,
+      personal_access_tokens: 0,
+    });
+    expect(w.db.snapshot()).toBe(before); // read-only
+
+    // A non-owner is refused, even for their own row.
+    await expect(workspaces.removalPlan(WS_A, w.ada as any, 'sub-ada')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    // No such member: 404 from the controller, as the DELETE answers.
+    await expect(workspaces.removalPlan(WS_A, w.grace as any, 'sub-nobody')).resolves.toBeNull();
+    const controller = new WorkspacesController(workspaces, {} as any);
+    await expect(controller.removalPlan(WS_A, w.grace as any, 'sub-nobody')).rejects.toBeInstanceOf(
+      NotFoundException,
     );
   });
 });

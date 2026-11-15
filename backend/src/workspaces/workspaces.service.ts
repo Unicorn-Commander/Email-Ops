@@ -38,7 +38,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
-import { MemberRemovalService } from '../provisioning/member-removal.service';
+import { MemberRemovalService, RevocationPlan } from '../provisioning/member-removal.service';
 import { MyWorkspace } from '../common/workspace/list-my-workspaces';
 import { roleAtLeast, roleRank } from '../common/workspace/role-rank';
 import {
@@ -251,6 +251,21 @@ export class WorkspacesService {
       protectLastOwner: true,
     });
     return result.removed;
+  }
+
+  /** What removing this member would revoke, shown before the removal is
+   * confirmed. OWNER only. Null → 404 (no such member, as the DELETE answers). */
+  async removalPlan(
+    workspaceId: string,
+    user: User,
+    targetUserKey: string,
+  ): Promise<(RevocationPlan & { member: boolean }) | null> {
+    await this.requireRole(workspaceId, user, WorkspaceRole.OWNER);
+    const target = await this.prisma.membership.findUnique({
+      where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
+    });
+    if (!target) return null;
+    return this.removal.plan(workspaceId, targetUserKey);
   }
 
   // ── invitations (admin surface) ──────────────────────────────────────────

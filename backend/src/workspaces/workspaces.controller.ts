@@ -171,6 +171,25 @@ export class WorkspacesController {
     return updated;
   }
 
+  @Get(':workspaceId/members/:userKey/removal')
+  @UseGuards(WorkspaceMembershipGuard)
+  @ApiOperation({ summary: 'What removing this member would revoke (counts only).' })
+  @ApiResponse({
+    status: 200,
+    description: '{ member, calendar_device_keys, approval_sessions, personal_access_tokens }.',
+  })
+  @ApiResponse({ status: 403, description: 'Requires the owner role.' })
+  @ApiResponse({ status: 404, description: 'No such member in this organization.' })
+  async removalPlan(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Param('userKey') userKey: string,
+  ) {
+    const plan = await this.workspaces.removalPlan(workspaceId, user, userKey);
+    if (!plan) throw new NotFoundException('No such member in this organization.');
+    return plan;
+  }
+
   @Delete(':workspaceId/members/:userKey')
   @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({ summary: 'Remove a member (or leave the organization).' })
