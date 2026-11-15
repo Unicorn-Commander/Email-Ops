@@ -169,6 +169,69 @@ export class CalendarService {
     return setting.calendarBackend;
   }
 
+  async deviceStatus<T = unknown>(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+  ): Promise<T> {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.deviceStatus<T>(incoming, workspaceId);
+  }
+
+  async enrollDevice<T = unknown>(
+    workspaceId: string,
+    ucUid: string | null,
+    body: Record<string, unknown>,
+    incoming: CalendarCoreIncomingRequest,
+    requestId?: string,
+  ): Promise<T> {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.enrollDevice<T>(incoming, workspaceId, body, requestId);
+  }
+
+  async calendarFeed<T = unknown>(
+    workspaceId: string,
+    ucUid: string | null,
+    incoming: CalendarCoreIncomingRequest,
+  ): Promise<T> {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.calendarFeed<T>(incoming, workspaceId);
+  }
+
+  async setDefaultCalendar<T = unknown>(
+    workspaceId: string,
+    ucUid: string | null,
+    calendarId: string,
+    incoming: CalendarCoreIncomingRequest,
+    requestId?: string,
+  ): Promise<T> {
+    await this.requireCore(workspaceId, ucUid);
+    return this.core!.setDefaultCalendar<T>(incoming, workspaceId, calendarId, requestId);
+  }
+
+  async revokeDevice<T = unknown>(
+    workspaceId: string,
+    ucUid: string | null,
+    deviceId: string,
+    incoming: CalendarCoreIncomingRequest,
+  ): Promise<T> {
+    await this.requireCore(workspaceId, ucUid);
+    return this.coreRequest<T>(incoming, {
+      method: 'DELETE',
+      path: `/v1/devices/${encodeURIComponent(deviceId)}`,
+      workspaceId,
+      scope: 'calendar:devices',
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  private async requireCore(workspaceId: string, ucUid: string | null): Promise<void> {
+    if ((await this.calendarBackend(workspaceId, ucUid)) !== 'core') {
+      throw new BadRequestException('Calendar core is not enabled for this workspace.');
+    }
+    if (!this.core) throw new ServiceUnavailableException('Calendar core is unavailable.');
+  }
+
   private async visibleMailbox(
     workspaceId: string,
     ucUid: string | null,

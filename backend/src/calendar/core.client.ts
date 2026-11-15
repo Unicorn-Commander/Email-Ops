@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { HttpException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { User } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -21,8 +21,20 @@ export type CoreRequest = {
 
 export type CalendarCoreIncomingRequest = {
   headers?: { cookie?: string };
-  res?: { once?: (event: string, handler: () => void) => void };
+  res?: {
+    once?: (event: string, handler: () => void) => void;
+    setHeader?: (name: string, value: string) => void;
+  };
 };
+
+export class CalendarCoreUpstreamError extends HttpException {
+  constructor(
+    public readonly code: 'maintenance' | 'request_in_progress' | 'feed_busy',
+    public readonly retryAfter?: string,
+  ) {
+    super({ message: code, error: code }, code === 'request_in_progress' ? 409 : 503);
+  }
+}
 
 /** Bearers are held only on the incoming request and discarded with it. */
 @Injectable()
@@ -132,13 +144,31 @@ export class CalendarCoreClient {
           if (byScope.get(key) === bearerPromise) byScope.delete(key);
           continue;
         }
-        if (!response.ok) throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        if (!response.ok) {
+          // Only an allowlisted code and a validated retry interval may cross
+          // this boundary. The upstream body is never included in an error.
+          const rawError = await response.text();
+          const code = rawError.length <= 4096 ? upstreamCode(rawError) : null;
+          if (
+            (response.status === 503 && (code === 'maintenance' || code === 'feed_busy')) ||
+            (response.status === 409 && code === 'request_in_progress')
+          ) {
+            const retryAfter =
+              code === 'maintenance'
+                ? safeRetryAfter(response.headers.get('retry-after'))
+                : undefined;
+            if (retryAfter) incoming.res?.setHeader?.('Retry-After', retryAfter);
+            throw new CalendarCoreUpstreamError(code, retryAfter);
+          }
+          throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        }
         const raw = await response.text();
         if (Buffer.byteLength(raw) > 65536 || raw.includes(bearer))
           throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
         if (!raw.trim()) return undefined as T;
         return JSON.parse(raw) as T;
-      } catch {
+      } catch (error) {
+        if (error instanceof CalendarCoreUpstreamError) throw error;
         throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
       } finally {
         clearTimeout(timer);
@@ -420,6 +450,36 @@ export class CalendarCoreClient {
         : new CalendarIdentityError(401, 'calendar_reauthentication_required');
     }
   }
+}
+
+function upstreamCode(raw: string): string | null {
+  try {
+    const body: unknown = JSON.parse(raw);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const row = body as Record<string, unknown>;
+    const error = row.error;
+    const code =
+      row.code ??
+      (typeof error === 'object' && error !== null
+        ? (error as Record<string, unknown>).code
+        : error);
+    return typeof code === 'string' ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeRetryAfter(value: string | null): string | undefined {
+  if (!value) return undefined;
+  if (/^\d{1,8}$/.test(value)) return value;
+  if (
+    /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(
+      value,
+    ) &&
+    Number.isFinite(Date.parse(value))
+  )
+    return value;
+  return undefined;
 }
 
 function withQuery(path: string, values: Record<string, string | number | undefined>): string {

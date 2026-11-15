@@ -1,5 +1,6 @@
 import {
   Body,
+  BadRequestException,
   Controller,
   Delete,
   ForbiddenException,
@@ -13,7 +14,7 @@ import {
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { User } from '@prisma/client';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -22,14 +23,20 @@ import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decora
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { CalendarDevicesService } from './calendar-devices.service';
+import { CalendarService } from './calendar.service';
 
 class CalendarDeviceCreateDto {
-  @IsString() @MinLength(1) @MaxLength(320) mailboxId!: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(320) mailboxId?: string;
   @IsString() @MinLength(1) @MaxLength(64) @Matches(/^[\x20-\x7e]+$/) label!: string;
 }
 
 class CalendarDeviceListQuery {
-  @IsString() @MinLength(1) @MaxLength(320) mailboxId!: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(320) mailboxId?: string;
+}
+
+function legacyMailboxId(value?: string): string {
+  if (!value) throw new BadRequestException('mailboxId is required.');
+  return value;
 }
 
 function assertHumanRequest(request: Request): void {
@@ -46,7 +53,10 @@ function assertHumanRequest(request: Request): void {
 @Controller('workspaces/:workspaceId/calendar/devices')
 @UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
 export class CalendarDevicesController {
-  constructor(private readonly devices: CalendarDevicesService) {}
+  constructor(
+    private readonly devices: CalendarDevicesService,
+    private readonly calendar: CalendarService,
+  ) {}
 
   @Get()
   @Throttle({ short: { ttl: 60_000, limit: 30 }, long: { ttl: 3_600_000, limit: 300 } })
@@ -57,11 +67,11 @@ export class CalendarDevicesController {
     @Query() query: CalendarDeviceListQuery,
   ) {
     assertHumanRequest(request);
-    const items = await this.devices.list(
-      workspaceId,
-      ucUidOf(user as WithWorkspaceClaim),
-      query.mailboxId,
-    );
+    const ucUid = ucUidOf(user as WithWorkspaceClaim);
+    if ((await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core') {
+      return this.calendar.deviceStatus(workspaceId, ucUid, request);
+    }
+    const items = await this.devices.list(workspaceId, ucUid, legacyMailboxId(query.mailboxId));
     return { items, count: items.length };
   }
 
@@ -75,11 +85,21 @@ export class CalendarDevicesController {
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     assertHumanRequest(request);
+    const ucUid = ucUidOf(user as WithWorkspaceClaim);
+    if ((await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core') {
+      return this.calendar.enrollDevice(
+        workspaceId,
+        ucUid,
+        { label: body.label },
+        request,
+        idempotencyKey,
+      );
+    }
     return this.devices.create(
       workspaceId,
-      ucUidOf(user as WithWorkspaceClaim),
+      ucUid,
       user.id,
-      body,
+      { mailboxId: legacyMailboxId(body.mailboxId), label: body.label },
       idempotencyKey,
     );
   }
@@ -93,10 +113,10 @@ export class CalendarDevicesController {
     @Param('id') id: string,
   ) {
     assertHumanRequest(request);
-    return this.devices.revoke(
-      workspaceId,
-      ucUidOf(user as WithWorkspaceClaim),
-      decodeURIComponent(id),
-    );
+    const ucUid = ucUidOf(user as WithWorkspaceClaim);
+    if ((await this.calendar.calendarBackend(workspaceId, ucUid)) === 'core') {
+      return this.calendar.revokeDevice(workspaceId, ucUid, decodeURIComponent(id), request);
+    }
+    return this.devices.revoke(workspaceId, ucUid, decodeURIComponent(id));
   }
 }
