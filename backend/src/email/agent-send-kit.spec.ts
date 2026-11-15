@@ -347,7 +347,11 @@ describe('approve_send_kit and agent-inbox projections', () => {
 
     const service = serviceWithTx(tx);
     await expect(
-      service.approveAgentInboxItem('workspace-1', 'agent-1', 'inbox-1', null, false, true),
+      service.approveAgentInboxItem('workspace-1', 'agent-1', 'inbox-1', {
+        note: null,
+        trustRecipients: false,
+        agentPrincipal: true,
+      }),
     ).rejects.toThrow('daily cap');
 
     expect(count).toHaveBeenCalledWith({
@@ -683,7 +687,11 @@ describe('approve_send_kit and agent-inbox projections', () => {
     };
 
     await expect(
-      serviceWithTx(tx).approveAgentInboxItem('workspace-1', 'human-1', 'inbox-returned', null, false, true),
+      serviceWithTx(tx).approveAgentInboxItem('workspace-1', 'human-1', 'inbox-returned', {
+        note: null,
+        trustRecipients: false,
+        agentPrincipal: true,
+      }),
     ).rejects.toMatchObject({ response: { reason: 'kit_returned' } });
   });
 

@@ -85,13 +85,15 @@ describe('AgentInboxController (delegation)', () => {
     const out = await ctrl.approve(WS, userWith(bothSkus), 'item-9', { note: 'lgtm' });
 
     expect(peekAgentInboxKind).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'item-9');
-    expect(approveAgentInboxItem).toHaveBeenCalledWith(
-      WS,
-      'kc-sub-aaron',
-      'item-9',
-      'lgtm',
-      undefined,
-    );
+    expect(approveAgentInboxItem).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'item-9', {
+      note: 'lgtm',
+      trustRecipients: undefined,
+      agentPrincipal: false,
+      reviewerRole: undefined,
+      factualCorrection: undefined,
+      sendAt: undefined,
+      confirmUnknownOutcome: false,
+    });
     expect(out).toMatchObject({ inbox: { state: 'approved' }, message: { status: 'sent' } });
   });
 
@@ -103,19 +105,15 @@ describe('AgentInboxController (delegation)', () => {
 
     await ctrl.approve(WS, userWith(bothSkus), 'item-10', { send_at: sendAt.toISOString() });
 
-    expect(approveAgentInboxItem).toHaveBeenCalledWith(
-      WS,
-      'kc-sub-aaron',
-      'item-10',
-      null,
-      undefined,
-      false,
-      undefined,
-      undefined,
-      undefined,
+    expect(approveAgentInboxItem).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'item-10', {
+      note: null,
+      trustRecipients: undefined,
+      agentPrincipal: false,
+      reviewerRole: undefined,
+      factualCorrection: undefined,
       sendAt,
-      false,
-    );
+      confirmUnknownOutcome: false,
+    });
   });
 
   it('POST approve rejects a past send_at before the service can act', async () => {
@@ -173,7 +171,15 @@ describe('AgentInboxController (delegation)', () => {
       .mockResolvedValue({ inbox: { state: 'approved' }, message: { status: 'sent' } });
     const ctrl = make({ peekAgentInboxKind, approveAgentInboxItem });
     await ctrl.approve(WS, userWith(bothSkus), 'item-9', { note: 'ok', trustRecipients: false });
-    expect(approveAgentInboxItem).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'item-9', 'ok', false);
+    expect(approveAgentInboxItem).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'item-9', {
+      note: 'ok',
+      trustRecipients: false,
+      agentPrincipal: false,
+      reviewerRole: undefined,
+      factualCorrection: undefined,
+      sendAt: undefined,
+      confirmUnknownOutcome: false,
+    });
   });
 
   it('POST approve and bulk-approve refuse body edits from PAT callers', async () => {
@@ -270,13 +276,15 @@ describe('AgentInboxController (delegation)', () => {
     // against was routing a CLEANUP approval through the dual-SKU compose gate.
     const out = await ctrl.approve(WS, userWith(['email-ops']), 'item-c1', { note: 'run it' });
 
-    expect(approveAgentInboxItem).toHaveBeenCalledWith(
-      WS,
-      'kc-sub-aaron',
-      'item-c1',
-      'run it',
-      undefined,
-    );
+    expect(approveAgentInboxItem).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'item-c1', {
+      note: 'run it',
+      trustRecipients: undefined,
+      agentPrincipal: false,
+      reviewerRole: undefined,
+      factualCorrection: undefined,
+      sendAt: undefined,
+      confirmUnknownOutcome: false,
+    });
     expect(out).toMatchObject({ inbox: { state: 'approved' } });
   });
 
@@ -287,13 +295,15 @@ describe('AgentInboxController (delegation)', () => {
       .mockResolvedValue({ inbox: { state: 'approved' }, message: null });
     const ctrl = make({ peekAgentInboxKind, approveAgentInboxItem });
     await ctrl.approve(WS, userWith(bothSkus), 'item-c2', {});
-    expect(approveAgentInboxItem).toHaveBeenCalledWith(
-      WS,
-      'kc-sub-aaron',
-      'item-c2',
-      null,
-      undefined,
-    );
+    expect(approveAgentInboxItem).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'item-c2', {
+      note: null,
+      trustRecipients: undefined,
+      agentPrincipal: false,
+      reviewerRole: undefined,
+      factualCorrection: undefined,
+      sendAt: undefined,
+      confirmUnknownOutcome: false,
+    });
   });
 
   it('POST approve of a NOTICE item needs no send entitlement', async () => {
@@ -305,13 +315,15 @@ describe('AgentInboxController (delegation)', () => {
 
     const out = await ctrl.approve(WS, userWith([]), 'item-n1', { note: 'acknowledged' });
 
-    expect(approveAgentInboxItem).toHaveBeenCalledWith(
-      WS,
-      'kc-sub-aaron',
-      'item-n1',
-      'acknowledged',
-      undefined,
-    );
+    expect(approveAgentInboxItem).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'item-n1', {
+      note: 'acknowledged',
+      trustRecipients: undefined,
+      agentPrincipal: false,
+      reviewerRole: undefined,
+      factualCorrection: undefined,
+      sendAt: undefined,
+      confirmUnknownOutcome: false,
+    });
     expect(out).toMatchObject({ inbox: { kind: 'NOTICE', state: 'approved' }, message: null });
   });
 

@@ -399,7 +399,7 @@ describe('suppressed recipients never sent', () => {
     // The approval re-checks the live suppression (email.service.ts:4006)
     // and refuses without touching the transport.
     await expect(
-      service.approveAgentInboxItem(WS_A, UC_UID, itemId, 'fictional approval'),
+      service.approveAgentInboxItem(WS_A, UC_UID, itemId, { note: 'fictional approval' }),
     ).rejects.toMatchObject({
       response: {
         reason: RECIPIENT_SUPPRESSED,

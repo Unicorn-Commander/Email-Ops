@@ -929,39 +929,21 @@ export class EmailOpsTools {
     if (!gate.allowed) {
       throw new ForbiddenException(gate.reason);
     }
-    const res =
-      args.body === undefined && args.factual_correction === undefined
-        ? await this.email.approveAgentInboxItem(
-            workspaceId,
-            ucUidOf(user as WithWorkspaceClaim),
-            args.item_id,
-            args.note ?? null,
-            args.trust_recipients,
-            agentPrincipal,
-            role,
-          )
-        : args.body === undefined
-          ? await this.email.approveAgentInboxItem(
-              workspaceId,
-              ucUidOf(user as WithWorkspaceClaim),
-              args.item_id,
-              args.note ?? null,
-              args.trust_recipients,
-              agentPrincipal,
-              role,
-              args.factual_correction,
-            )
-          : await this.email.approveAgentInboxItem(
-              workspaceId,
-              ucUidOf(user as WithWorkspaceClaim),
-              args.item_id,
-              args.note ?? null,
-              args.trust_recipients,
-              agentPrincipal,
-              role,
-              args.factual_correction,
-              args.body,
-            );
+    const res = await this.email.approveAgentInboxItem(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      args.item_id,
+      {
+        note: args.note ?? null,
+        trustRecipients: args.trust_recipients,
+        agentPrincipal,
+        reviewerRole: role,
+        ...(args.factual_correction === undefined
+          ? {}
+          : { factualCorrection: args.factual_correction }),
+        ...(args.body === undefined ? {} : { approvedBody: args.body }),
+      },
+    );
     if (!res) return { ok: false, reason: 'agent-inbox item not found in this workspace' };
     return { ok: true, ...res };
   }

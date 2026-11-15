@@ -104,15 +104,11 @@ describe('calendar NOTICE approval persistence (integration)', () => {
   it('legacy_notice_approval_unchanged', async () => {
     backend = 'legacy';
     const { row } = await item();
-    const result = await service.approveAgentInboxItem(
-      workspaceId,
-      user.keycloakId,
-      row.id,
-      null,
-      undefined,
-      false,
-      WorkspaceRole.OWNER,
-    );
+    const result = await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+    });
 
     expect(result?.inbox.state).toBe('approved');
     expect(calendar.applyCalendarDraft).toHaveBeenCalledWith(workspaceId, user.keycloakId, expect.anything());
@@ -125,15 +121,11 @@ describe('calendar NOTICE approval persistence (integration)', () => {
   it('core_pat_human_denied_stays_pending', async () => {
     const { row } = await item();
     await expect(
-      service.approveAgentInboxItem(
-        workspaceId,
-        user.keycloakId,
-        row.id,
-        null,
-        undefined,
-        false,
-        WorkspaceRole.OWNER,
-      ),
+      service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+        note: null,
+        agentPrincipal: false,
+        reviewerRole: WorkspaceRole.OWNER,
+      }),
     ).rejects.toThrow('calendar_reauthentication_required');
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({
       state: 'PENDING',
@@ -143,7 +135,12 @@ describe('calendar NOTICE approval persistence (integration)', () => {
 
   it('notice_applies_after_human_approval', async () => {
     const { row, requestId } = await item();
-    const result = await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, 'approved by human', undefined, false, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE);
+    const result = await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: 'approved by human',
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+      calendarIncoming: COOKIE,
+    });
     expect(result?.inbox.state).toBe('approved');
     expect(calendar.createEvent).toHaveBeenCalledWith(workspaceId, user.keycloakId, expect.objectContaining({ request_id: requestId }), COOKIE);
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'APPROVED', reviewedByUcUid: user.keycloakId });
@@ -152,35 +149,64 @@ describe('calendar NOTICE approval persistence (integration)', () => {
   it('approved_status_only_after_application', async () => {
     const { row } = await item();
     calendar.createEvent.mockRejectedValue(new ServiceUnavailableException('core maintenance'));
-    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE)).rejects.toThrow('core maintenance');
+    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+      calendarIncoming: COOKIE,
+    })).rejects.toThrow('core maintenance');
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'PENDING', reviewedByUcUid: null });
   });
 
   it('agent_approved_true_denied', async () => {
     const { row } = await item();
-    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, true, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE)).rejects.toThrow('fresh verified human session');
+    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: true,
+      reviewerRole: WorkspaceRole.OWNER,
+      calendarIncoming: COOKIE,
+    })).rejects.toThrow('fresh verified human session');
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'PENDING' });
   });
 
   it('stored_approver_is_not_authorization', async () => {
     const { row } = await item();
     await prisma.agentInboxItem.update({ where: { id: row.id }, data: { reviewNote: 'stored approver' } });
-    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER)).rejects.toThrow('calendar_reauthentication_required');
+    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+    })).rejects.toThrow('calendar_reauthentication_required');
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'PENDING' });
   });
 
   it('changed_owner_grant_or_etag_denied', async () => {
     const { row } = await item('update');
     calendar.updateEvent.mockRejectedValue(new ServiceUnavailableException('etag no longer matches'));
-    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE)).rejects.toThrow('etag no longer matches');
+    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+      calendarIncoming: COOKIE,
+    })).rejects.toThrow('etag no longer matches');
     expect(calendar.updateEvent).toHaveBeenCalledWith(workspaceId, user.keycloakId, expect.objectContaining({ etag: 'etag-1', request_id: expect.any(String) }), COOKIE);
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'PENDING' });
   });
 
   it('lost_response_applies_once', async () => {
     const { row, requestId } = await item();
-    await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE);
-    await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE);
+    await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+      calendarIncoming: COOKIE,
+    });
+    await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+      calendarIncoming: COOKIE,
+    });
     expect(calendar.createEvent).toHaveBeenCalledTimes(1);
     expect(calendar.createEvent.mock.calls[0][2].request_id).toBe(requestId);
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'APPROVED' });
@@ -189,15 +215,29 @@ describe('calendar NOTICE approval persistence (integration)', () => {
   it('maintenance_keeps_notice_pending', async () => {
     const { row } = await item('cancel');
     calendar.deleteEvent.mockRejectedValue(new ServiceUnavailableException('maintenance'));
-    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE)).rejects.toThrow('maintenance');
+    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+      calendarIncoming: COOKIE,
+    })).rejects.toThrow('maintenance');
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'PENDING' });
   });
 
   it('retry_rechecks_authorization', async () => {
     const { row } = await item();
-    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER)).rejects.toThrow('calendar_reauthentication_required');
+    await expect(service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+    })).rejects.toThrow('calendar_reauthentication_required');
     await expect(prisma.agentInboxItem.findUnique({ where: { id: row.id } })).resolves.toMatchObject({ state: 'PENDING' });
-    await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, null, undefined, false, WorkspaceRole.OWNER, undefined, undefined, undefined, false, COOKIE);
+    await service.approveAgentInboxItem(workspaceId, user.keycloakId, row.id, {
+      note: null,
+      agentPrincipal: false,
+      reviewerRole: WorkspaceRole.OWNER,
+      calendarIncoming: COOKIE,
+    });
     // The unauthenticated attempt reaches the core path and is refused there; only the cookie attempt applies.
     expect(calendar.createEvent).toHaveBeenCalledTimes(2);
     expect(calendar.createEvent.mock.calls[0][3]).toBeUndefined();
