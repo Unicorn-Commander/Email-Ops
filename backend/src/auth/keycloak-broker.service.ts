@@ -190,8 +190,10 @@ export class KeycloakBrokerService {
     // The compatibility branch supports existing isolated broker test doubles.
     if (typeof this.authService.readKcRefreshState === 'function') {
       try {
-        const accessToken = await this.refreshCalendarPerson(user.id, () =>
-          this.authService.readKcRefreshState(user.id),
+        const accessToken = await this.refreshCalendarPerson(
+          user.id,
+          () => this.authService.readKcRefreshState(user.id),
+          'broker',
         );
         const latest = await this.authService.readKcRefreshState(user.id);
         if (!latest?.kcRefreshTokenEnc) return { ok: false, reason: 'no_session' };
@@ -204,7 +206,7 @@ export class KeycloakBrokerService {
     }
     const refreshToken = this.loadRefreshToken(user.kcRefreshTokenEnc);
     if (!refreshToken) return { ok: false, reason: 'no_session' };
-    const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken);
+    const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken, this.timeoutMs);
     if (!refreshed.ok) return refreshed;
     if (refreshed.refreshToken) {
       await this.authService.storeKcRefreshToken(user, refreshed.refreshToken);
@@ -238,8 +240,10 @@ export class KeycloakBrokerService {
   async refreshCalendarPerson(
     userId: string,
     revalidate: () => Promise<User | null>,
+    purpose: 'calendar' | 'broker' = 'calendar',
   ): Promise<string> {
-    const deadline = Date.now() + 5000;
+    const timeoutMs = purpose === 'calendar' ? 5000 : this.timeoutMs;
+    const deadline = Date.now() + timeoutMs;
     const previous = this.refreshLocks.get(userId) ?? Promise.resolve();
     let unlock!: () => void;
     const current = new Promise<void>((resolve) => {
@@ -251,13 +255,15 @@ export class KeycloakBrokerService {
     const wait = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => reject(new CalendarIdentityError(503, 'calendar_identity_unavailable')),
-        5000,
+        timeoutMs,
       );
     });
     try {
       await Promise.race([previous, wait]);
-      const config = this.calendarConfiguration();
-      if (!config) throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+      if (purpose === 'calendar' && !this.calendarConfiguration())
+        throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+      if (!this.issuer || !this.clientId || !this.clientSecret)
+        throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
       let observed = await revalidate();
       if (!observed?.kcRefreshTokenEnc)
         throw new CalendarIdentityError(401, 'calendar_reauthentication_required');

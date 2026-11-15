@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { User } from '@prisma/client';
 import * as jwt from 'jsonwebtoken';
-import jwksClient from 'jwks-rsa';
+import jwksClient, { JwksClient } from 'jwks-rsa';
 import { AuthService } from '../auth/auth.service';
 import { CalendarIdentityError, KeycloakBrokerService } from '../auth/keycloak-broker.service';
 import { MembershipService } from '../common/workspace/membership.service';
@@ -21,6 +21,7 @@ export type CoreRequest = {
 @Injectable()
 export class CalendarCoreClient {
   private readonly cache = new WeakMap<object, Map<string, Promise<string>>>();
+  private readonly jwksByIssuer = new Map<string, JwksClient>();
 
   constructor(
     private readonly config: ConfigService,
@@ -75,7 +76,6 @@ export class CalendarCoreClient {
           await this.verifyPerson(source, {
             issuer,
             subject: user.keycloakId!,
-            audience: this.broker.calendarConfiguration()!.clientId,
             clientId: this.broker.calendarConfiguration()!.clientId,
             now,
           });
@@ -119,6 +119,7 @@ export class CalendarCoreClient {
           signal: controller.signal,
           headers: {
             Authorization: `Bearer ${bearer}`,
+            'X-Workspace-Id': operation.workspaceId,
             Accept: 'application/json',
             ...(operation.body === undefined ? {} : { 'Content-Type': 'application/json' }),
             ...(operation.operationKey ? { 'Idempotency-Key': operation.operationKey } : {}),
@@ -163,7 +164,7 @@ export class CalendarCoreClient {
     expected: {
       issuer: string;
       subject: string;
-      audience: string;
+      audience?: string;
       clientId: string;
       now: number;
       scope?: CalendarScope;
@@ -186,7 +187,7 @@ export class CalendarCoreClient {
       const claims = decoded.payload as jwt.JwtPayload & Record<string, unknown>;
       if (
         claims.iss !== expected.issuer ||
-        claims.aud !== expected.audience ||
+        (expected.audience !== undefined && claims.aud !== expected.audience) ||
         claims.sub !== expected.subject ||
         claims.azp !== expected.clientId ||
         claims.typ !== 'Bearer' ||
@@ -212,15 +213,19 @@ export class CalendarCoreClient {
           !Array.isArray(claims.scopes) ||
           !claims.scopes.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 128) ||
           !claims.scopes.includes(expected.scope) ||
-          claims.workspace_id !== expected.workspaceId
+          (claims.workspace_id !== undefined && claims.workspace_id !== expected.workspaceId)
         )
           throw new Error();
       }
-      const jwks = jwksClient({
-        jwksUri: `${expected.issuer}/protocol/openid-connect/certs`,
-        cache: true,
-        rateLimit: true,
-      });
+      let jwks = this.jwksByIssuer.get(expected.issuer);
+      if (!jwks) {
+        jwks = jwksClient({
+          jwksUri: `${expected.issuer}/protocol/openid-connect/certs`,
+          cache: true,
+          rateLimit: true,
+        });
+        this.jwksByIssuer.set(expected.issuer, jwks);
+      }
       const key = await jwks.getSigningKey(decoded.header.kid);
       jwt.verify(token, key.getPublicKey(), {
         algorithms: ['RS256'],
@@ -230,7 +235,9 @@ export class CalendarCoreClient {
         ignoreNotBefore: true,
       });
     } catch {
-      throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+      throw expected.scope
+        ? new CalendarIdentityError(503, 'calendar_identity_unavailable')
+        : new CalendarIdentityError(401, 'calendar_reauthentication_required');
     }
   }
 }
