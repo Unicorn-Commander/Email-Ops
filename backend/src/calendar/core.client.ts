@@ -368,10 +368,11 @@ export class CalendarCoreClient {
   async deviceStatus<T = unknown>(
     incoming: CalendarCoreIncomingRequest,
     workspaceId: string,
+    page?: { limit?: number; cursor?: string },
   ): Promise<T> {
     return this.request<T>(incoming, {
       method: 'GET',
-      path: '/v1/device-passwords',
+      path: withQuery('/v1/device-passwords', { limit: page?.limit, cursor: page?.cursor }),
       workspaceId,
       scope: 'calendar:devices',
       headers: { 'Cache-Control': 'no-store' },
