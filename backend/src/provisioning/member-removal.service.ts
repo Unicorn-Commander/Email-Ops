@@ -242,12 +242,15 @@ export class MemberRemovalService {
       }));
       if (!revoked?.ok) {
         result.revoked.revocation_pending = 1;
-        this.logger.warn(
-          `Keycloak revocation pending: user=${token.id} status=${revoked?.status ?? 0}`,
-        );
+        this.logRevocationPending(token.id, revoked?.status ?? null);
       }
     }
     return result;
+  }
+
+  /** Keep credential-bearing objects out of the logging scope entirely. */
+  private logRevocationPending(userId: string, status: number | null): void {
+    this.logger.warn(`Keycloak revocation pending: user=${userId} status=${status ?? 0}`);
   }
 
   /** Davis is authoritative for device keys: confirm every revoke first. */
