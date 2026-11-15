@@ -959,57 +959,32 @@ export class McpService {
         description:
           'Stage an immutable campaign request for a human to approve. An agent principal may create it as PENDING_HUMAN; that request grants nothing until a human approves it. Renewal or widening requires a new request. Approve and revoke stay human-only.',
         inputSchema: {
-          workspace_id: z.string().optional(),
-          campaign_key: z.string().min(1).max(200),
-          mailbox_id: z.string().min(1).max(200),
-          body_template: z.string().min(1).max(100000),
-          subject: z.string().min(1).max(500),
-          placeholder_rules: z.record(z.string(), z.string()).optional(),
+          workspace_id: z.string().optional(), campaign_key: z.string().min(1).max(200),
+          mailbox_id: z.string().min(1).max(200), body_template: z.string().min(1).max(100000),
+          subject: z.string().min(1).max(500), placeholder_rules: z.record(z.string(), z.string()).optional(),
           optional_lines: z.array(z.number().int().nonnegative()).max(100).optional(),
-          cap_per_day: z.number().int().min(1).max(100000),
-          expires_at: z.string().datetime(),
-          recipient_rules: z
-            .object({
-              blockedDomains: z.array(z.string()).max(200).optional(),
-              allowedDomains: z.array(z.string()).max(200).optional(),
-            })
-            .strict()
-            .optional(),
+          cap_per_day: z.number().int().min(1).max(100000), expires_at: z.string().datetime(),
+          recipient_rules: z.object({ blockedDomains: z.array(z.string()).max(200).optional(), allowedDomains: z.array(z.string()).max(200).optional() }).strict().optional(),
         },
       },
       async (args: any) => wrap(await tools.requestStandingApproval(user, args)),
     );
     registerTool(
       'list_standing_approvals',
-      {
-        title: 'List standing campaign approvals',
-        description:
-          'Human session only. Review campaign limits, expiry, reservations and approval links.',
-        inputSchema: { workspace_id: z.string().optional() },
-      },
+      { title: 'List standing campaign approvals', description: 'Human session only. Review campaign limits, expiry, reservations and approval links.',
+        inputSchema: { workspace_id: z.string().optional() } },
       async (args: any) => wrap(await tools.listStandingApprovals(user, args ?? {})),
     );
     registerTool(
       'approve_standing_approval',
-      {
-        title: 'Approve a standing campaign request',
-        description:
-          'Human session only. Bind the grant to the reviewed definition hash. PAT and federation callers are refused.',
-        inputSchema: {
-          workspace_id: z.string().optional(),
-          id: z.string(),
-          definition_sha256: z.string().regex(/^[0-9a-f]{64}$/),
-        },
-      },
+      { title: 'Approve a standing campaign request', description: 'Human session only. Bind the grant to the reviewed definition hash. PAT and federation callers are refused.',
+        inputSchema: { workspace_id: z.string().optional(), id: z.string(), definition_sha256: z.string().regex(/^[0-9a-f]{64}$/) } },
       async (args: any) => wrap(await tools.approveStandingApproval(user, args)),
     );
     registerTool(
       'revoke_standing_approval',
-      {
-        title: 'Revoke standing campaign approval',
-        description: 'Human session only. Immediately stop subsequent campaign send reservations.',
-        inputSchema: { workspace_id: z.string().optional(), id: z.string() },
-      },
+      { title: 'Revoke standing campaign approval', description: 'Human session only. Immediately stop subsequent campaign send reservations.',
+        inputSchema: { workspace_id: z.string().optional(), id: z.string() } },
       async (args: any) => wrap(await tools.revokeStandingApproval(user, args)),
     );
 
