@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { WorkspacesService } from './workspaces.service';
 
@@ -15,6 +16,12 @@ const member = {
   email: 'calendar-member@example.com',
   username: 'calendar-member',
 } as User;
+const admin = {
+  id: 'calendar-admin-id',
+  keycloakId: 'calendar-admin',
+  email: 'calendar-admin@example.com',
+  username: 'calendar-admin',
+} as User;
 const stranger = {
   id: 'calendar-stranger-id',
   keycloakId: 'calendar-stranger',
@@ -22,7 +29,10 @@ const stranger = {
   username: 'calendar-stranger',
 } as User;
 
-function makeService(role: WorkspaceRole = WorkspaceRole.OWNER) {
+function makeService(
+  role: WorkspaceRole = WorkspaceRole.OWNER,
+  operatorSwitch: string | undefined = 'enabled',
+) {
   const prisma = {
     membership: {
       findFirst: jest.fn().mockResolvedValue({ role, status: MembershipStatus.ACTIVE }),
@@ -35,8 +45,14 @@ function makeService(role: WorkspaceRole = WorkspaceRole.OWNER) {
   const membership = {
     assertWorkspaceWritable: jest.fn(),
   };
+  const service = new WorkspacesService(
+    prisma as never,
+    membership as never,
+    new ConfigService({ CALENDAR_BACKEND_OPERATOR_SWITCH: operatorSwitch }),
+  );
+  jest.spyOn((service as any).logger, 'log').mockImplementation();
   return {
-    service: new WorkspacesService(prisma as never, membership as never),
+    service,
     prisma,
     membership,
   };
@@ -82,5 +98,43 @@ describe('workspace calendar backend settings', () => {
       data: { calendarBackend: 'core' },
       select: { calendarBackend: true },
     });
+  });
+
+  it('operator_switch_requires_enabled_owner_and_workspace_membership', async () => {
+    const disabledOwner = makeService(WorkspaceRole.OWNER, 'disabled');
+    await expect(
+      disabledOwner.service.updateWorkspaceSettings(WORKSPACE_ID, owner, { calendarBackend: 'core' }),
+    ).rejects.toMatchObject({ status: 403, message: 'The calendar backend is changed by the operator during cutover.' });
+    expect(disabledOwner.prisma.workspace.update).not.toHaveBeenCalled();
+
+    const disabledAdmin = makeService(WorkspaceRole.ADMIN, 'disabled');
+    await expect(
+      disabledAdmin.service.updateWorkspaceSettings(WORKSPACE_ID, admin, { calendarBackend: 'core' }),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(disabledAdmin.prisma.workspace.update).not.toHaveBeenCalled();
+
+    const enabledAdmin = makeService(WorkspaceRole.ADMIN, 'enabled');
+    await expect(
+      enabledAdmin.service.updateWorkspaceSettings(WORKSPACE_ID, admin, { calendarBackend: 'core' }),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(enabledAdmin.prisma.workspace.update).not.toHaveBeenCalled();
+
+    const enabledOwner = makeService(WorkspaceRole.OWNER, 'enabled');
+    await expect(
+      enabledOwner.service.updateWorkspaceSettings(WORKSPACE_ID, owner, { calendarBackend: 'core' }),
+    ).resolves.toEqual({ calendar_backend: 'core' });
+    expect(enabledOwner.prisma.workspace.update).toHaveBeenCalledTimes(1);
+    expect((enabledOwner.service as any).logger.log).toHaveBeenCalledWith(
+      'calendar backend switch workspace=calendar-backend-unit caller=calendar-owner from=legacy to=core',
+    );
+
+    const otherWorkspaceOwner = makeService(WorkspaceRole.OWNER, 'enabled');
+    otherWorkspaceOwner.prisma.membership.findFirst.mockResolvedValue(null);
+    await expect(
+      otherWorkspaceOwner.service.updateWorkspaceSettings('another-workspace', owner, {
+        calendarBackend: 'core',
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(otherWorkspaceOwner.prisma.workspace.update).not.toHaveBeenCalled();
   });
 });
