@@ -11,22 +11,25 @@ export class CalendarCoreError extends Error {
   }
 }
 
-async function coreRequest<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function coreRequest<T>(path: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}): Promise<T> {
   const bearer = getToken();
   const response = await fetch(`${API_BASE}${path}`, {
     method,
     credentials: 'include',
+    cache: 'no-store',
     headers: {
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+      ...headers,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    const code = typeof data?.error === 'string' ? data.error : typeof data?.code === 'string' ? data.code : 'calendar_unavailable';
+    const code = typeof data?.error === 'string' ? data.error : typeof data?.error?.code === 'string' ? data.error.code : typeof data?.code === 'string' ? data.code : 'calendar_unavailable';
     throw new CalendarCoreError(response.status, code, response.headers.get('Retry-After'));
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
@@ -40,8 +43,9 @@ export function coreListEvents(workspaceId: string, calendarId: string, start: s
 
 export function coreWriteEvent(workspaceId: string, operation: 'create' | 'update' | 'delete', eventId: string | null, body: CalendarEventInput & { request_id: string; etag?: string | null }): Promise<CalendarEvent | { deleted: boolean }> {
   const path = `${base(workspaceId)}/events${eventId ? `/${encodeURIComponent(eventId)}` : ''}`;
-  if (operation === 'delete') return coreRequest(`${path}?${query({ mailbox_id: body.mailbox_id, calendar_id: body.calendar_id, etag: body.etag, request_id: body.request_id })}`, 'DELETE');
-  return coreRequest(path, operation === 'create' ? 'POST' : 'PATCH', body);
+  const headers = { 'Idempotency-Key': body.request_id };
+  if (operation === 'delete') return coreRequest(`${path}?${query({ mailbox_id: body.mailbox_id, calendar_id: body.calendar_id, etag: body.etag, request_id: body.request_id })}`, 'DELETE', undefined, headers);
+  return coreRequest(path, operation === 'create' ? 'POST' : 'PATCH', body, headers);
 }
 
 export interface CalendarView {
@@ -52,6 +56,7 @@ export interface CalendarView {
   color: string | null;
   timezone: string;
   ctag: string | null;
+  etag?: string | null;
 }
 
 export interface CalendarAttendee {
@@ -183,9 +188,19 @@ export async function listCalendarDevices(
   workspaceId: string,
   mailboxId?: string,
 ): Promise<{ items: CalendarDevice[]; count: number }> {
+  if (mailboxId === undefined) {
+    const rows = await allPages<CoreDevice>(`${base(workspaceId)}/devices`);
+    const items = rows.map(coreDevice);
+    return { items, count: items.length };
+  }
   const result = await apiGet<{ items?: CalendarDevice[]; devices?: CalendarDevice[]; count?: number }>(`${base(workspaceId)}/devices?${query({ mailboxId })}`);
   const items = result.items ?? result.devices ?? [];
   return { items, count: result.count ?? items.length };
+}
+
+type CoreDevice = { id: string; app_id: string; label: string; created_at?: string; expires_at: string; revoked_at: string | null; login?: string; secret?: string; dav_url?: string };
+function coreDevice(row: CoreDevice): CalendarDevice {
+  return { id: row.id, mailbox_id: '', label: row.label, davis_app_id: row.app_id, created_at: row.created_at ?? '', expires_at: row.expires_at, revoked_at: row.revoked_at, status: row.revoked_at ? 'revoked' : Date.parse(row.expires_at) <= Date.now() ? 'expired' : 'active' };
 }
 
 export async function createCalendarDevice(
@@ -193,13 +208,16 @@ export async function createCalendarDevice(
   body: { mailboxId?: string; label: string },
 ): Promise<CalendarDeviceSecret> {
   const idempotencyKey = `calendar-device-${randomId()}`;
-  return apiPost(`${base(workspaceId)}/devices`, body, undefined, { 'Idempotency-Key': idempotencyKey });
+  const created = await apiPost<CalendarDeviceSecret | CoreDevice>(`${base(workspaceId)}/devices`, body, undefined, { 'Idempotency-Key': idempotencyKey });
+  if (body.mailboxId !== undefined) return created as CalendarDeviceSecret;
+  const row = created as CoreDevice;
+  return { ...coreDevice(row), server_url: row.dav_url ?? '', username: row.login ?? '', secret: row.secret ?? '' };
 }
 
 export async function revokeCalendarDevice(
   workspaceId: string,
   id: string,
-): Promise<{ device: CalendarDevice; confirmed: boolean }> {
+): Promise<{ device?: CalendarDevice; confirmed: boolean }> {
   return apiDelete(`${base(workspaceId)}/devices/${encodeURIComponent(id)}`);
 }
 
@@ -207,3 +225,41 @@ function randomId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
+
+
+export type CalendarAccount = { id: string; etag: string; default_calendar_id: string | null };
+export type EnrollmentSession = { id: string; label: string; platform: 'apple' | 'android' | 'other'; status: string; expires_at: string; etag: string };
+export type EnrollmentOneTime = EnrollmentSession & { url?: string; qr?: string; profile_url?: string };
+export type FeedLink = { id: string; label: string; calendar_ids: string[]; mode: 'full' | 'busy'; status: string; expires_at: string | null; etag: string };
+export type FeedOneTime = FeedLink & { url?: string };
+type CorePage<T> = { data: T[]; next_cursor: string | null };
+
+async function allPages<T>(path: string): Promise<T[]> {
+  const items: T[] = [];
+  let cursor: string | null = null;
+  const seen = new Set<string>();
+  do {
+    const page: CorePage<T> = await coreRequest(`${path}${cursor ? `?${query({ cursor })}` : ''}`);
+    if (!Array.isArray(page?.data) || (page.next_cursor !== null && typeof page.next_cursor !== 'string')) throw new CalendarCoreError(503, 'calendar_unavailable', null);
+    items.push(...page.data);
+    cursor = page.next_cursor;
+    if (cursor && seen.has(cursor)) throw new CalendarCoreError(503, 'calendar_unavailable', null);
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  return items;
+}
+
+const mutation = () => ({ 'Idempotency-Key': crypto.randomUUID() });
+export const coreAccount = (workspaceId: string) => coreRequest<CalendarAccount>(`${base(workspaceId)}/account`);
+export const coreDefaultCalendar = (workspaceId: string, calendarId: string) => coreRequest<CalendarAccount>(`${base(workspaceId)}/account/default-calendar`, 'PUT', { calendar_id: calendarId }, mutation());
+export const coreEnrollmentSessions = (workspaceId: string) => allPages<EnrollmentSession>(`${base(workspaceId)}/enrollment-sessions`);
+export const coreCreateEnrollment = (workspaceId: string, label: string, platform: EnrollmentSession['platform']) => coreRequest<EnrollmentOneTime>(`${base(workspaceId)}/enrollment-sessions`, 'POST', { label, platform }, mutation());
+export const coreApproveEnrollment = (workspaceId: string, session: EnrollmentSession) => coreRequest<EnrollmentOneTime>(`${base(workspaceId)}/enrollment-sessions/${encodeURIComponent(session.id)}/approve`, 'POST', undefined, { ...mutation(), 'If-Match': session.etag });
+export const coreRevokeEnrollment = (workspaceId: string, session: EnrollmentSession) => coreRequest<void>(`${base(workspaceId)}/enrollment-sessions/${encodeURIComponent(session.id)}`, 'DELETE', undefined, { ...mutation(), 'If-Match': session.etag });
+export const coreFeedLinks = (workspaceId: string) => allPages<FeedLink>(`${base(workspaceId)}/feed-links`);
+export const coreIssueFeed = (workspaceId: string, input: Pick<FeedLink, 'label' | 'calendar_ids' | 'mode'>) => coreRequest<FeedOneTime>(`${base(workspaceId)}/feed-links`, 'POST', input, mutation());
+export const coreRotateFeed = (workspaceId: string, feed: FeedLink) => coreRequest<FeedOneTime>(`${base(workspaceId)}/feed-links/${encodeURIComponent(feed.id)}/rotate`, 'POST', undefined, { ...mutation(), 'If-Match': feed.etag });
+export const coreRevokeFeed = (workspaceId: string, feed: FeedLink) => coreRequest<void>(`${base(workspaceId)}/feed-links/${encodeURIComponent(feed.id)}`, 'DELETE', undefined, { ...mutation(), 'If-Match': feed.etag });
+export const coreCreateCalendar = (workspaceId: string, input: { display_name: string; timezone: string }) => coreRequest<CalendarView>(`${base(workspaceId)}/calendars`, 'POST', input, mutation());
+export const coreUpdateCalendar = (workspaceId: string, calendar: CalendarView, display_name: string) => coreRequest<CalendarView>(`${base(workspaceId)}/calendars/${encodeURIComponent(calendar.id)}`, 'PATCH', { display_name }, { ...mutation(), 'If-Match': calendar.etag ?? calendar.ctag ?? '' });
+export const coreDeleteCalendar = (workspaceId: string, calendar: CalendarView) => coreRequest<void>(`${base(workspaceId)}/calendars/${encodeURIComponent(calendar.id)}`, 'DELETE', undefined, { ...mutation(), 'If-Match': calendar.etag ?? calendar.ctag ?? '' });
