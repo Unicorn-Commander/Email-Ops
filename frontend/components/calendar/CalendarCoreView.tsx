@@ -155,7 +155,7 @@ export function CalendarCoreView({ workspaceId }: { workspaceId: string }) {
             setWriteError('The request is still in progress. Refresh before trying another change.');
           } else {
             setNotice(noticeFor(error));
-            setWriteError('The event could not be saved. Your edits are still here.');
+            setWriteError(error instanceof CalendarCoreError && error.status === 412 ? 'This event changed elsewhere. Refresh before saving your edits.' : 'The event could not be saved. Your edits are still here.');
           }
           return;
         }
