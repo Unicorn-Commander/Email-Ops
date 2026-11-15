@@ -2,10 +2,13 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
+  Headers,
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Req,
   UseGuards,
@@ -16,6 +19,7 @@ import {
   IsBoolean,
   IsInt,
   IsISO8601,
+  IsIn,
   IsOptional,
   IsString,
   Max,
@@ -82,12 +86,286 @@ class FreeTimeQuery extends CalendarRangeQuery {
   @IsOptional() @IsInt() @Min(1) @Max(20) limit?: number;
 }
 
+class CorePageQuery {
+  @IsOptional() @IsInt() @Min(1) @Max(100) limit?: number;
+  @IsOptional() @IsString() cursor?: string;
+}
+
+class EnrollmentSessionDto {
+  @IsString() label!: string;
+  @IsIn(['apple', 'android', 'other']) platform!: 'apple' | 'android' | 'other';
+}
+
+class FeedLinkDto {
+  @IsString() label!: string;
+  @IsArray() @IsString({ each: true }) calendar_ids!: string[];
+  @IsIn(['full', 'busy']) mode!: 'full' | 'busy';
+  @IsOptional() @IsISO8601() expires_at?: string;
+}
+
+class CalendarMetadataDto {
+  @IsString() display_name!: string;
+  @IsString() timezone!: string;
+  @IsOptional() @IsString() description?: string;
+  @IsOptional() @IsString() color?: string | null;
+  @IsOptional() @IsString() owner_account_id?: string;
+}
+
+class CalendarMetadataPatchDto {
+  @IsOptional() @IsString() display_name?: string;
+  @IsOptional() @IsString() timezone?: string;
+  @IsOptional() @IsString() description?: string;
+  @IsOptional() @IsString() color?: string | null;
+}
+
+class DefaultCalendarDto {
+  @IsString() calendar_id!: string;
+}
+
+function personUid(user: User, request: Request): string | null {
+  const actor = request.user as
+    | (User & { __patAuth?: unknown; __isFederationActor?: boolean })
+    | undefined;
+  if (!actor || actor.__patAuth || actor.__isFederationActor) {
+    throw new ForbiddenException('A human login is required for calendar household management.');
+  }
+  return ucUidOf(user as WithWorkspaceClaim);
+}
+
 @ApiTags('calendar')
 @ApiBearerAuth()
 @Controller('workspaces/:workspaceId/calendar')
 @UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
 export class CalendarController {
   constructor(private readonly calendar: CalendarService) {}
+
+  @Get('account')
+  async getAccount(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+  ) {
+    return this.calendar.getAccount(workspaceId, personUid(user, request), request);
+  }
+
+  @Put('account/default-calendar')
+  async setDefaultCalendar(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Body() body: DefaultCalendarDto,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.setDefaultCalendar(
+      workspaceId,
+      personUid(user, request),
+      body.calendar_id,
+      request,
+      requestId,
+    );
+  }
+
+  @Get('enrollment-sessions')
+  async listEnrollmentSessions(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Query() page: CorePageQuery,
+  ) {
+    return this.calendar.listEnrollmentSessions(
+      workspaceId,
+      personUid(user, request),
+      request,
+      page,
+    );
+  }
+
+  @Post('enrollment-sessions')
+  async createEnrollmentSession(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Body() body: EnrollmentSessionDto,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.createEnrollmentSession(
+      workspaceId,
+      personUid(user, request),
+      request,
+      body,
+      requestId,
+    );
+  }
+
+  @Post('enrollment-sessions/:sessionId/approve')
+  async approveEnrollmentSession(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Param('sessionId') sessionId: string,
+    @Headers('if-match') etag: string,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.approveEnrollmentSession(
+      workspaceId,
+      personUid(user, request),
+      request,
+      sessionId,
+      etag,
+      requestId,
+    );
+  }
+
+  @Delete('enrollment-sessions/:sessionId')
+  async revokeEnrollmentSession(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Param('sessionId') sessionId: string,
+    @Headers('if-match') etag: string,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.revokeEnrollmentSession(
+      workspaceId,
+      personUid(user, request),
+      request,
+      sessionId,
+      etag,
+      requestId,
+    );
+  }
+
+  @Get('feed-links')
+  async listFeedLinks(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Query() page: CorePageQuery,
+  ) {
+    return this.calendar.calendarFeed(workspaceId, personUid(user, request), request, page);
+  }
+
+  @Post('feed-links')
+  async issueFeedLink(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Body() body: FeedLinkDto,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.issueFeedLink(
+      workspaceId,
+      personUid(user, request),
+      request,
+      body,
+      requestId,
+    );
+  }
+
+  @Post('feed-links/:feedId/rotate')
+  async rotateFeedLink(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Param('feedId') feedId: string,
+    @Headers('if-match') etag: string,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.rotateFeedLink(
+      workspaceId,
+      personUid(user, request),
+      request,
+      feedId,
+      etag,
+      requestId,
+    );
+  }
+
+  @Delete('feed-links/:feedId')
+  async revokeFeedLink(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Param('feedId') feedId: string,
+    @Headers('if-match') etag: string,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.revokeFeedLink(
+      workspaceId,
+      personUid(user, request),
+      request,
+      feedId,
+      etag,
+      requestId,
+    );
+  }
+
+  @Post('calendars')
+  async createCalendar(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Body() body: CalendarMetadataDto,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.createCalendar(
+      workspaceId,
+      personUid(user, request),
+      request,
+      body,
+      requestId,
+    );
+  }
+
+  @Get('calendars/:calendarId')
+  async getCalendar(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Param('calendarId') calendarId: string,
+  ) {
+    return this.calendar.getCalendar(workspaceId, personUid(user, request), request, calendarId);
+  }
+
+  @Patch('calendars/:calendarId')
+  async updateCalendar(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Param('calendarId') calendarId: string,
+    @Body() body: CalendarMetadataPatchDto,
+    @Headers('if-match') etag: string,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.updateCalendar(
+      workspaceId,
+      personUid(user, request),
+      request,
+      calendarId,
+      body,
+      etag,
+      requestId,
+    );
+  }
+
+  @Delete('calendars/:calendarId')
+  async deleteCalendar(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Req() request: Request,
+    @Param('calendarId') calendarId: string,
+    @Headers('if-match') etag: string,
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    return this.calendar.deleteCalendar(
+      workspaceId,
+      personUid(user, request),
+      request,
+      calendarId,
+      etag,
+      requestId,
+    );
+  }
 
   @Get('calendars')
   async listCalendars(

@@ -19,6 +19,7 @@ type Recorded = {
   url: URL;
   init: RequestInit;
   headers: Record<string, string>;
+  scope?: string;
   body?: Record<string, any>;
 };
 type Reply = {
@@ -35,6 +36,10 @@ function harness(replies: Reply[]) {
     keycloakId: 'fictional-subject',
     kcRefreshTokenEnc: 'fictional',
   };
+  const exchange = jest
+    .fn()
+    .mockResolvedValueOnce({ accessToken: 'fictional-core-token-1', expiresIn: 60 })
+    .mockResolvedValue({ accessToken: 'fictional-core-token-2', expiresIn: 60 });
   const client = new CalendarCoreClient(
     { get: () => 'https://calendar.example.com' } as never,
     { calendarSessionUser: jest.fn().mockResolvedValue(user) } as never,
@@ -44,10 +49,7 @@ function harness(replies: Reply[]) {
         clientId: 'calendar',
       }),
       refreshCalendarPerson: jest.fn().mockResolvedValue('fictional-person-token'),
-      exchangeCalendarPerson: jest
-        .fn()
-        .mockResolvedValueOnce({ accessToken: 'fictional-core-token-1', expiresIn: 60 })
-        .mockResolvedValue({ accessToken: 'fictional-core-token-2', expiresIn: 60 }),
+      exchangeCalendarPerson: exchange,
     } as never,
     { isActiveMember: jest.fn().mockResolvedValue(true) } as never,
   );
@@ -60,6 +62,7 @@ function harness(replies: Reply[]) {
       url: new URL(String(url)),
       init: init!,
       headers: init!.headers as Record<string, string>,
+      scope: exchange.mock.calls[exchange.mock.calls.length - 1]?.[1],
       body: init!.body ? JSON.parse(String(init!.body)) : undefined,
     });
     const reply = replies.shift();
@@ -105,6 +108,7 @@ function assertShape(value: Record<string, any>, schemaRef: any) {
 function assertRoute(call: Recorded, method: string, template: string) {
   const operation = api.paths[template]?.[method.toLowerCase()];
   expect(operation).toBeDefined();
+  expect(call.scope).toBe(operation.security?.[0]?.personBearer?.[0]);
   expect(call.init.method).toBe(method);
   const pattern = new RegExp(`^${template.replace(/\{[^}]+\}/g, '([^/]+)')}$`);
   const match = call.url.pathname.match(pattern);
@@ -318,6 +322,120 @@ const cases: Record<string, () => Promise<void>> = {
     expect(x.calls[1].headers['If-Match']).toBe('"account-1"');
     expect(x.calls[1].body).toEqual({ calendar_id: calendarId });
   },
+  async listEnrollmentSessions() {
+    const x = harness([page]);
+    await expect(
+      x.client.listEnrollmentSessions(incoming, workspaceId, { limit: 2, cursor: 'next' }),
+    ).resolves.toEqual({ data: page.data, next_cursor: null });
+    assertRoute(x.calls[0], 'GET', '/v1/enrollment-sessions');
+    expect(Object.fromEntries(x.calls[0].url.searchParams)).toEqual({ limit: '2', cursor: 'next' });
+  },
+  async createEnrollmentSession() {
+    const x = harness([
+      {
+        status: 201,
+        data: { id: eventId, url: 'https://calendar.example.com/enroll/fictional' },
+        etag: '"session-1"',
+      },
+    ]);
+    await expect(
+      x.client.createEnrollmentSession(incoming, workspaceId, {
+        label: 'Fictional phone',
+        platform: 'apple',
+      }),
+    ).resolves.toMatchObject({ id: eventId, etag: '"session-1"' });
+    assertRoute(x.calls[0], 'POST', '/v1/enrollment-sessions');
+    expect(x.calls[0].body).toEqual({ label: 'Fictional phone', platform: 'apple' });
+    expect(x.calls[0].headers['Cache-Control']).toBe('no-store');
+  },
+  async approveEnrollmentSession() {
+    const x = harness([{ data: { id: eventId }, etag: '"session-2"' }]);
+    await x.client.approveEnrollmentSession(incoming, workspaceId, eventId, '"session-1"');
+    assertRoute(x.calls[0], 'POST', '/v1/enrollment-sessions/{session_id}/approve');
+    expect(x.calls[0].headers['If-Match']).toBe('"session-1"');
+  },
+  async revokeEnrollmentSession() {
+    const x = harness([{ status: 204 }]);
+    await expect(
+      x.client.revokeEnrollmentSession(incoming, workspaceId, eventId, '"session-2"'),
+    ).resolves.toBeUndefined();
+    assertRoute(x.calls[0], 'DELETE', '/v1/enrollment-sessions/{session_id}');
+    expect(x.calls[0].headers['If-Match']).toBe('"session-2"');
+  },
+  async issueFeedLink() {
+    const x = harness([
+      { status: 201, data: { id: eventId, url: 'https://calendar.example.com/feeds/fictional' } },
+    ]);
+    await x.client.issueFeedLink(incoming, workspaceId, {
+      label: 'Family',
+      calendar_ids: [calendarId],
+      mode: 'busy',
+    });
+    assertRoute(x.calls[0], 'POST', '/v1/feed-links');
+    expect(x.calls[0].body).toEqual({ label: 'Family', calendar_ids: [calendarId], mode: 'busy' });
+    expect(x.calls[0].headers['Cache-Control']).toBe('no-store');
+  },
+  async rotateFeedLink() {
+    const x = harness([
+      { data: { id: eventId, url: 'https://calendar.example.com/feeds/fictional-new' } },
+    ]);
+    await x.client.rotateFeedLink(incoming, workspaceId, eventId, '"feed-1"');
+    assertRoute(x.calls[0], 'POST', '/v1/feed-links/{feed_id}/rotate');
+    expect(x.calls[0].headers['If-Match']).toBe('"feed-1"');
+  },
+  async revokeFeedLink() {
+    const x = harness([{ status: 204 }]);
+    await expect(
+      x.client.revokeFeedLink(incoming, workspaceId, eventId, '"feed-2"'),
+    ).resolves.toBeUndefined();
+    assertRoute(x.calls[0], 'DELETE', '/v1/feed-links/{feed_id}');
+    expect(x.calls[0].headers['If-Match']).toBe('"feed-2"');
+  },
+  async createCalendar() {
+    const x = harness([{ status: 201, data: { id: calendarId }, etag: '"calendar-1"' }]);
+    await expect(
+      x.client.createCalendar(incoming, workspaceId, { display_name: 'Family', timezone: 'UTC' }),
+    ).resolves.toEqual({ id: calendarId, etag: '"calendar-1"' });
+    assertRoute(x.calls[0], 'POST', '/v1/calendars');
+    expect(x.calls[0].body).toEqual({ display_name: 'Family', timezone: 'UTC' });
+  },
+  async getCalendar() {
+    const x = harness([{ data: { id: calendarId }, etag: '"calendar-1"' }]);
+    await expect(x.client.getCalendar(incoming, workspaceId, calendarId)).resolves.toEqual({
+      id: calendarId,
+      etag: '"calendar-1"',
+    });
+    assertRoute(x.calls[0], 'GET', '/v1/calendars/{calendar_id}');
+  },
+  async updateCalendar() {
+    const x = harness([{ data: { id: calendarId }, etag: '"calendar-2"' }]);
+    await x.client.updateCalendar(
+      incoming,
+      workspaceId,
+      calendarId,
+      { display_name: 'Family 2' },
+      '"calendar-1"',
+    );
+    assertRoute(x.calls[0], 'PATCH', '/v1/calendars/{calendar_id}');
+    expect(x.calls[0].body).toEqual({ display_name: 'Family 2' });
+    expect(x.calls[0].headers['If-Match']).toBe('"calendar-1"');
+  },
+  async deleteCalendar() {
+    const x = harness([{ status: 204 }]);
+    await expect(
+      x.client.deleteCalendar(incoming, workspaceId, calendarId, '"calendar-2"'),
+    ).resolves.toBeUndefined();
+    assertRoute(x.calls[0], 'DELETE', '/v1/calendars/{calendar_id}');
+    expect(x.calls[0].headers['If-Match']).toBe('"calendar-2"');
+  },
+  async getAccount() {
+    const x = harness([{ data: { id: accountId }, etag: '"account-1"' }]);
+    await expect(x.client.getAccount(incoming, workspaceId)).resolves.toEqual({
+      id: accountId,
+      etag: '"account-1"',
+    });
+    assertRoute(x.calls[0], 'GET', '/v1/me');
+  },
 };
 
 afterEach(() => jest.restoreAllMocks());
@@ -413,7 +531,7 @@ it('uses the busy-query schema and rejects legacy request fields', async () => {
       method: 'POST',
       path: '/v1/busy-query',
       workspaceId,
-      scope: 'calendar:read',
+      scope: 'calendar:busy',
       operationKey: 'fictional-busy-request-1',
       body: {
         calendar_ids: [calendarId],

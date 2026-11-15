@@ -9,7 +9,12 @@ import { CalendarIdentityError, KeycloakBrokerService } from '../auth/keycloak-b
 import { MembershipService } from '../common/workspace/membership.service';
 import { CalendarEventInput, DEFAULT_CALENDAR_TIMEZONE } from './calendar.types';
 
-export type CalendarScope = 'calendar:read' | 'calendar:write' | 'calendar:devices';
+export type CalendarScope =
+  | 'calendar:read'
+  | 'calendar:write'
+  | 'calendar:devices'
+  | 'calendar:manage'
+  | 'calendar:busy';
 export type CoreRequest = {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   path: string;
@@ -71,7 +76,13 @@ export class CalendarCoreClient {
       operation.path.startsWith('//') ||
       operation.path.includes('\\') ||
       !operation.workspaceId ||
-      !['calendar:read', 'calendar:write', 'calendar:devices'].includes(operation.scope)
+      ![
+        'calendar:read',
+        'calendar:write',
+        'calendar:devices',
+        'calendar:manage',
+        'calendar:busy',
+      ].includes(operation.scope)
     ) {
       throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
     }
@@ -227,7 +238,7 @@ export class CalendarCoreClient {
       method: 'GET',
       path: withQuery('/v1/calendars', { owner_account_id: accountId }),
       workspaceId,
-      scope: 'calendar:read',
+      scope: 'calendar:busy',
     });
   }
 
@@ -270,7 +281,7 @@ export class CalendarCoreClient {
       method: 'POST',
       path: '/v1/free-slots',
       workspaceId,
-      scope: 'calendar:read',
+      scope: 'calendar:busy',
       operationKey: idempotencyKey('slots', workspaceId, undefined, undefined, input),
       body: {
         calendar_ids: input.calendar_ids ?? [input.calendar_id],
@@ -390,13 +401,237 @@ export class CalendarCoreClient {
   async calendarFeed<T = unknown>(
     incoming: CalendarCoreIncomingRequest,
     workspaceId: string,
+    page?: { limit?: number; cursor?: string },
   ): Promise<T> {
     return this.request<T>(incoming, {
       method: 'GET',
+      path: withQuery('/v1/feed-links', { limit: page?.limit, cursor: page?.cursor }),
+      workspaceId,
+      scope: 'calendar:devices',
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  async listEnrollmentSessions<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    page?: { limit?: number; cursor?: string },
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'GET',
+      path: withQuery('/v1/enrollment-sessions', { limit: page?.limit, cursor: page?.cursor }),
+      workspaceId,
+      scope: 'calendar:devices',
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  async createEnrollmentSession<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    body: { label: string; platform: 'apple' | 'android' | 'other' },
+    requestId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'POST',
+      path: '/v1/enrollment-sessions',
+      workspaceId,
+      scope: 'calendar:devices',
+      operationKey: idempotencyKey('enrollment-create', workspaceId, requestId, undefined, body),
+      headers: { 'Cache-Control': 'no-store' },
+      body: { label: body.label, platform: body.platform },
+    });
+  }
+
+  async approveEnrollmentSession<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    sessionId: string,
+    etag: string,
+    requestId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'POST',
+      path: `/v1/enrollment-sessions/${encodeURIComponent(sessionId)}/approve`,
+      workspaceId,
+      scope: 'calendar:devices',
+      operationKey: idempotencyKey('enrollment-approve', workspaceId, requestId, sessionId, etag),
+      headers: { 'If-Match': requiredEtag(etag), 'Cache-Control': 'no-store' },
+    });
+  }
+
+  async revokeEnrollmentSession<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    sessionId: string,
+    etag: string,
+    requestId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'DELETE',
+      path: `/v1/enrollment-sessions/${encodeURIComponent(sessionId)}`,
+      workspaceId,
+      scope: 'calendar:devices',
+      operationKey: idempotencyKey('enrollment-revoke', workspaceId, requestId, sessionId, etag),
+      headers: { 'If-Match': requiredEtag(etag), 'Cache-Control': 'no-store' },
+    });
+  }
+
+  async issueFeedLink<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    body: { label: string; calendar_ids: string[]; mode: 'full' | 'busy'; expires_at?: string },
+    requestId?: string,
+  ): Promise<T> {
+    const payload = {
+      label: body.label,
+      calendar_ids: body.calendar_ids,
+      mode: body.mode,
+      ...(body.expires_at === undefined ? {} : { expires_at: body.expires_at }),
+    };
+    return this.request<T>(incoming, {
+      method: 'POST',
       path: '/v1/feed-links',
       workspaceId,
-      scope: 'calendar:read',
+      scope: 'calendar:devices',
+      operationKey: idempotencyKey('feed-issue', workspaceId, requestId, undefined, payload),
       headers: { 'Cache-Control': 'no-store' },
+      body: payload,
+    });
+  }
+
+  async rotateFeedLink<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    feedId: string,
+    etag: string,
+    requestId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'POST',
+      path: `/v1/feed-links/${encodeURIComponent(feedId)}/rotate`,
+      workspaceId,
+      scope: 'calendar:devices',
+      operationKey: idempotencyKey('feed-rotate', workspaceId, requestId, feedId, etag),
+      headers: { 'If-Match': requiredEtag(etag), 'Cache-Control': 'no-store' },
+    });
+  }
+
+  async revokeFeedLink<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    feedId: string,
+    etag: string,
+    requestId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'DELETE',
+      path: `/v1/feed-links/${encodeURIComponent(feedId)}`,
+      workspaceId,
+      scope: 'calendar:devices',
+      operationKey: idempotencyKey('feed-revoke', workspaceId, requestId, feedId, etag),
+      headers: { 'If-Match': requiredEtag(etag), 'Cache-Control': 'no-store' },
+    });
+  }
+
+  async createCalendar<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    body: {
+      display_name: string;
+      timezone: string;
+      description?: string;
+      color?: string | null;
+      owner_account_id?: string;
+    },
+    requestId?: string,
+  ): Promise<T> {
+    const payload = {
+      display_name: body.display_name,
+      timezone: body.timezone,
+      ...(body.description === undefined ? {} : { description: body.description }),
+      ...(body.color === undefined ? {} : { color: body.color }),
+      ...(body.owner_account_id === undefined ? {} : { owner_account_id: body.owner_account_id }),
+    };
+    return this.request<T>(incoming, {
+      method: 'POST',
+      path: '/v1/calendars',
+      workspaceId,
+      scope: 'calendar:manage',
+      operationKey: idempotencyKey('calendar-create', workspaceId, requestId, undefined, payload),
+      body: payload,
+    });
+  }
+
+  async getCalendar<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    calendarId: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'GET',
+      path: `/v1/calendars/${encodeURIComponent(calendarId)}`,
+      workspaceId,
+      scope: 'calendar:busy',
+    });
+  }
+
+  async updateCalendar<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    calendarId: string,
+    body: { display_name?: string; timezone?: string; description?: string; color?: string | null },
+    etag: string,
+    requestId?: string,
+  ): Promise<T> {
+    const payload = Object.fromEntries(
+      Object.entries(body).filter(
+        ([key, value]) =>
+          ['display_name', 'timezone', 'description', 'color'].includes(key) && value !== undefined,
+      ),
+    );
+    if (!Object.keys(payload).length)
+      throw new BadRequestException('Calendar update requires metadata.');
+    return this.request<T>(incoming, {
+      method: 'PATCH',
+      path: `/v1/calendars/${encodeURIComponent(calendarId)}`,
+      workspaceId,
+      scope: 'calendar:manage',
+      operationKey: idempotencyKey('calendar-update', workspaceId, requestId, calendarId, {
+        payload,
+        etag,
+      }),
+      headers: { 'If-Match': requiredEtag(etag) },
+      body: payload,
+    });
+  }
+
+  async deleteCalendar<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    calendarId: string,
+    etag: string,
+    requestId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'DELETE',
+      path: `/v1/calendars/${encodeURIComponent(calendarId)}`,
+      workspaceId,
+      scope: 'calendar:manage',
+      operationKey: idempotencyKey('calendar-delete', workspaceId, requestId, calendarId, etag),
+      headers: { 'If-Match': requiredEtag(etag) },
+    });
+  }
+
+  async getAccount<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'GET',
+      path: '/v1/me',
+      workspaceId,
+      scope: 'calendar:read',
     });
   }
 
@@ -406,18 +641,13 @@ export class CalendarCoreClient {
     calendarId: string,
     requestId?: string,
   ): Promise<T> {
-    const account = await this.request<{ etag?: string }>(incoming, {
-      method: 'GET',
-      path: '/v1/me',
-      workspaceId,
-      scope: 'calendar:read',
-    });
+    const account = await this.getAccount<{ etag?: string }>(incoming, workspaceId);
     if (!account?.etag) throw new CalendarCoreHttpError('missing_account_etag', 428);
     return this.request<T>(incoming, {
       method: 'PUT',
       path: '/v1/me/default-calendar',
       workspaceId,
-      scope: 'calendar:write',
+      scope: 'calendar:manage',
       operationKey: idempotencyKey('default', workspaceId, requestId, calendarId, { calendarId }),
       headers: { 'Cache-Control': 'no-store', 'If-Match': account.etag },
       body: { calendar_id: calendarId },
@@ -597,6 +827,12 @@ function idempotencyKey(
     ? [operation, workspaceId, normalizedRequestId]
     : [operation, workspaceId, eventId ?? null, value];
   return `calendar-${operation}-${createHash('sha256').update(JSON.stringify(stable)).digest('hex')}`;
+}
+
+function requiredEtag(etag: string): string {
+  if (typeof etag !== 'string' || !etag.trim())
+    throw new CalendarCoreHttpError('missing_etag', 428);
+  return etag;
 }
 
 function localParts(instant: string, timeZone: string): { date: string; time: string } {
