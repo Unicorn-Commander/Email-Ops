@@ -106,7 +106,10 @@ describe('calendar person exchange', () => {
   it('accepts a source access token with account audience', async () => {
     const x = setup({ source: token({ aud: ['account'] }) });
     await expect(x.client.request(x.request, x.operation)).resolves.toEqual({});
-    expect(x.broker.exchangeCalendarPerson).toHaveBeenCalledWith(expect.any(String), 'calendar:read');
+    expect(x.broker.exchangeCalendarPerson).toHaveBeenCalledWith(
+      expect.any(String),
+      'calendar:read',
+    );
   });
 
   it('source subject mismatch requires reauthentication without exchange', async () => {
@@ -125,17 +128,20 @@ describe('calendar person exchange', () => {
     const x = setup();
     (jest.requireMock('jwks-rsa').default as jest.Mock).mockClear();
     await x.client.request(x.request, x.operation);
-    expect((jest.requireMock('jwks-rsa').default as jest.Mock)).toHaveBeenCalledTimes(1);
+    expect(jest.requireMock('jwks-rsa').default as jest.Mock).toHaveBeenCalledTimes(1);
   });
 
   it('source expiry requires reauthentication while invalid exchange claims mean identity unavailable', async () => {
     const source = setup({ source: token({ aud: ['account'], exp: now() }) });
-    await expect(source.client.request(source.request, source.operation))
-      .rejects.toMatchObject({ status: 401, code: 'calendar_reauthentication_required' });
+    await expect(source.client.request(source.request, source.operation)).rejects.toMatchObject({
+      status: 401,
+      code: 'calendar_reauthentication_required',
+    });
     expect(source.broker.exchangeCalendarPerson).not.toHaveBeenCalled();
     const exchanged = setup({ exchanged: token({ aud: ['calendar-ops'] }) });
-    await expect(exchanged.client.request(exchanged.request, exchanged.operation))
-      .rejects.toMatchObject({ status: 503, code: 'calendar_identity_unavailable' });
+    await expect(
+      exchanged.client.request(exchanged.request, exchanged.operation),
+    ).rejects.toMatchObject({ status: 503, code: 'calendar_identity_unavailable' });
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
@@ -467,42 +473,60 @@ describe('calendar person exchange', () => {
     const broker = new KeycloakBrokerService(
       {
         get: (name: string) =>
-          ({
-            KEYCLOAK_URL: 'http://auth.example.com',
-            KEYCLOAK_REALM: 'test',
-            KEYCLOAK_CLIENT_ID: 'email-ops',
-            KEYCLOAK_CLIENT_SECRET: 'fictional-secret',
-            KEYCLOAK_TIMEOUT_MS: '12000',
-          } as Record<string, string>)[name],
+          (
+            ({
+              KEYCLOAK_URL: 'http://auth.example.com',
+              KEYCLOAK_REALM: 'test',
+              KEYCLOAK_CLIENT_ID: 'email-ops',
+              KEYCLOAK_CLIENT_SECRET: 'fictional-secret',
+              KEYCLOAK_TIMEOUT_MS: '12000',
+            }) as Record<string, string>
+          )[name],
       } as any,
       auth,
     );
     const source = token({ session_state: 'fictional-session', aud: ['account'] });
     global.fetch = jest.fn(async (url: string) => {
       if (url.endsWith('/protocol/openid-connect/token'))
-        return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: source }) };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ access_token: source }),
+        };
       if (url.endsWith('/broker/google/token'))
         return { ok: true, status: 200, text: async () => 'fictional-provider-access' };
-      if (url.endsWith('/account/linked-accounts/google'))
-        return { ok: true, status: 204 };
+      if (url.endsWith('/account/linked-accounts/google')) return { ok: true, status: 204 };
       if (url.includes('/account/linked-accounts?'))
         return { ok: true, status: 200, json: async () => [] };
       if (url.endsWith('/userinfo'))
-        return { ok: true, status: 200, json: async () => ({ picture: 'https://images.example.com/a.png' }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ picture: 'https://images.example.com/a.png' }),
+        };
       throw new Error('unexpected stub URL');
     }) as any;
     const timer = jest.spyOn(global, 'setTimeout');
-    await expect(broker.getProviderAccessToken(x.user, 'google')).resolves.toBe('fictional-provider-access');
-    await expect(broker.buildAccountLinkUrl(x.user, 'google', 'https://email.example.com/callback'))
-      .resolves.toMatch(/^http:\/\/auth\.example\.com\/realms\/test\/broker\/google\/link\?/);
-    await expect(broker.unlinkBrokerIdentity(x.user, 'google')).resolves.toMatchObject({ ok: true });
+    await expect(broker.getProviderAccessToken(x.user, 'google')).resolves.toBe(
+      'fictional-provider-access',
+    );
+    await expect(
+      broker.buildAccountLinkUrl(x.user, 'google', 'https://email.example.com/callback'),
+    ).resolves.toMatch(/^http:\/\/auth\.example\.com\/realms\/test\/broker\/google\/link\?/);
+    await expect(broker.unlinkBrokerIdentity(x.user, 'google')).resolves.toMatchObject({
+      ok: true,
+    });
     await expect(broker.getUserAvatarUrl(x.user)).resolves.toBe('https://images.example.com/a.png');
     expect(timer.mock.calls.some((call) => call[1] === 12000)).toBe(true);
-    expect((global.fetch as jest.Mock).mock.calls.filter(([url]) => url.endsWith('/protocol/openid-connect/token')))
-      .toHaveLength(4);
+    expect(
+      (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
+        url.endsWith('/protocol/openid-connect/token'),
+      ),
+    ).toHaveLength(4);
     (global.fetch as jest.Mock).mockClear();
-    await expect(broker.refreshCalendarPerson(x.user.id, async () => x.user))
-      .rejects.toMatchObject({ status: 503, code: 'calendar_identity_unavailable' });
+    await expect(broker.refreshCalendarPerson(x.user.id, async () => x.user)).rejects.toMatchObject(
+      { status: 503, code: 'calendar_identity_unavailable' },
+    );
     expect(global.fetch).not.toHaveBeenCalled();
   });
 });
