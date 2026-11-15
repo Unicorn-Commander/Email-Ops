@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { HttpException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { User } from '@prisma/client';
 import { createHash, randomUUID } from 'crypto';
@@ -9,6 +9,17 @@ import { decrypt } from '../connected-accounts/crypto';
 type IdpAlias = 'google' | 'microsoft';
 
 export type BrokerUnlinkReason = 'no_session' | 'broker_down' | 'rejected';
+
+export class CalendarIdentityError extends HttpException {
+  constructor(
+    status: 401 | 503,
+    public readonly code: string,
+  ) {
+    super({ message: code, error: code }, status);
+  }
+
+  get statusCode(): number { return this.getStatus(); }
+}
 
 /**
  * Result of removing one identity-broker link for the user who owns the
@@ -22,6 +33,7 @@ export type BrokerUnlinkResult =
 @Injectable()
 export class KeycloakBrokerService {
   private readonly logger = new Logger(KeycloakBrokerService.name);
+  private readonly refreshLocks = new Map<string, Promise<void>>();
 
   constructor(
     private readonly config: ConfigService,
@@ -29,21 +41,9 @@ export class KeycloakBrokerService {
   ) {}
 
   async getProviderAccessToken(user: User, alias: IdpAlias): Promise<string | null> {
-    const refreshToken = this.loadRefreshToken(user.kcRefreshTokenEnc);
-    if (!refreshToken) {
-      return null;
-    }
-
-    const refreshResult = await this.refreshKeycloakAccessToken(refreshToken);
-    if (!refreshResult) {
-      return null;
-    }
-
-    if (refreshResult.refreshToken) {
-      await this.authService.storeKcRefreshToken(user, refreshResult.refreshToken);
-    }
-
-    return this.fetchBrokerToken(refreshResult.accessToken, alias);
+    const refreshed = await this.refreshForBroker(user);
+    if (!refreshed.ok) return null;
+    return this.fetchBrokerToken(refreshed.accessToken, alias);
   }
 
   /**
@@ -61,14 +61,8 @@ export class KeycloakBrokerService {
     alias: IdpAlias,
     redirectUri: string,
   ): Promise<string | null> {
-    const refreshToken = this.loadRefreshToken(user.kcRefreshTokenEnc);
-    if (!refreshToken) return null;
-
-    const refreshed = await this.refreshKeycloakAccessToken(refreshToken);
-    if (!refreshed) return null;
-    if (refreshed.refreshToken) {
-      await this.authService.storeKcRefreshToken(user, refreshed.refreshToken);
-    }
+    const refreshed = await this.refreshForBroker(user);
+    if (!refreshed.ok) return null;
 
     const sessionState = this.sessionStateOf(refreshed.accessToken);
     const issuer = this.issuer;
@@ -96,14 +90,8 @@ export class KeycloakBrokerService {
    * unlink the account that token belongs to.
    */
   async unlinkBrokerIdentity(user: User, alias: IdpAlias): Promise<BrokerUnlinkResult> {
-    const refreshToken = this.loadRefreshToken(user.kcRefreshTokenEnc);
-    if (!refreshToken) return { ok: false, reason: 'no_session' };
-
-    const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken);
+    const refreshed = await this.refreshForBroker(user);
     if (!refreshed.ok) return { ok: false, reason: refreshed.reason };
-    if (refreshed.refreshToken) {
-      await this.authService.storeKcRefreshToken(user, refreshed.refreshToken);
-    }
 
     const issuer = this.issuer;
     if (!issuer) return { ok: false, reason: 'broker_down' };
@@ -187,9 +175,197 @@ export class KeycloakBrokerService {
       );
       const token = parsed.refresh_token ?? parsed.refreshToken ?? parsed.token;
       return typeof token === 'string' && token.trim() ? token.trim() : null;
-    } catch (err) {
-      this.logger.warn(`Failed to decrypt Keycloak refresh token: ${(err as Error).message}`);
+    } catch {
+      this.logger.warn('Failed to decrypt Keycloak refresh token');
       return null;
+    }
+  }
+
+  private async refreshForBroker(
+    user: User,
+  ): Promise<{ ok: true; accessToken: string } | { ok: false; reason: BrokerUnlinkReason }> {
+    // AuthService always provides the current-row accessor in the application.
+    // The compatibility branch supports existing isolated broker test doubles.
+    if (typeof this.authService.readKcRefreshState === 'function') {
+      try {
+        const accessToken = await this.refreshCalendarPerson(user.id, () =>
+          this.authService.readKcRefreshState(user.id),
+        );
+        const latest = await this.authService.readKcRefreshState(user.id);
+        if (!latest?.kcRefreshTokenEnc) return { ok: false, reason: 'no_session' };
+        return { ok: true, accessToken };
+      } catch (error) {
+        if (error instanceof CalendarIdentityError && error.statusCode === 401)
+          return { ok: false, reason: 'no_session' };
+        return { ok: false, reason: 'broker_down' };
+      }
+    }
+    const refreshToken = this.loadRefreshToken(user.kcRefreshTokenEnc);
+    if (!refreshToken) return { ok: false, reason: 'no_session' };
+    const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken);
+    if (!refreshed.ok) return refreshed;
+    if (refreshed.refreshToken) {
+      await this.authService.storeKcRefreshToken(user, refreshed.refreshToken);
+    }
+    return { ok: true, accessToken: refreshed.accessToken };
+  }
+
+  calendarConfiguration(): { issuer: string; clientId: string; clientSecret: string } | null {
+    const issuer = this.issuer;
+    const clientId = this.clientId;
+    const clientSecret = this.clientSecret;
+    if (!issuer || !clientId || !clientSecret) return null;
+    try {
+      const url = new URL(issuer);
+      if (
+        url.protocol !== 'https:' ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        !url.pathname.includes('/realms/')
+      )
+        return null;
+      return { issuer, clientId, clientSecret };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Refresh under a process-local user lock. The database CAS covers other processes. */
+  async refreshCalendarPerson(
+    userId: string,
+    revalidate: () => Promise<User | null>,
+  ): Promise<string> {
+    const deadline = Date.now() + 5000;
+    const previous = this.refreshLocks.get(userId) ?? Promise.resolve();
+    let unlock!: () => void;
+    const current = new Promise<void>((resolve) => {
+      unlock = resolve;
+    });
+    const queued = previous.then(() => current);
+    this.refreshLocks.set(userId, queued);
+    let timer: NodeJS.Timeout | undefined;
+    const wait = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new CalendarIdentityError(503, 'calendar_identity_unavailable')),
+        5000,
+      );
+    });
+    try {
+      await Promise.race([previous, wait]);
+      const config = this.calendarConfiguration();
+      if (!config) throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+      let observed = await revalidate();
+      if (!observed?.kcRefreshTokenEnc)
+        throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const ciphertext = observed.kcRefreshTokenEnc;
+        const refreshToken = this.loadRefreshToken(ciphertext);
+        if (!refreshToken)
+          throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken, remaining);
+        if (refreshed.ok) {
+          if (refreshed.refreshToken) {
+            let persisted: boolean;
+            try {
+              persisted = await this.authService.rotateKcRefreshToken(
+                userId,
+                ciphertext,
+                observed.kcRefreshUpdatedAt,
+                refreshed.refreshToken,
+              );
+            } catch {
+              throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+            }
+            if (!persisted) {
+              observed = (await revalidate()) as User;
+              if (!observed?.kcRefreshTokenEnc)
+                throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+              if (attempt === 0 && observed.kcRefreshTokenEnc !== ciphertext) continue;
+              throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+            }
+          }
+          return refreshed.accessToken;
+        }
+        if (refreshed.reason !== 'no_session')
+          throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(50, Math.max(0, deadline - Date.now()))),
+        );
+        observed = (await revalidate()) as User;
+        if (!observed?.kcRefreshTokenEnc)
+          throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+        if (attempt === 0 && observed.kcRefreshTokenEnc !== ciphertext) continue;
+        throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+      }
+      throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+    } finally {
+      if (timer) clearTimeout(timer);
+      unlock();
+      if (this.refreshLocks.get(userId) === queued) this.refreshLocks.delete(userId);
+    }
+  }
+
+  async exchangeCalendarPerson(
+    sourceAccessToken: string,
+    scope: string,
+  ): Promise<{
+    accessToken: string;
+    expiresIn: number;
+  }> {
+    const config = this.calendarConfiguration();
+    if (!config || !['calendar:read', 'calendar:write', 'calendar:devices'].includes(scope)) {
+      throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+    }
+    const authorization = Buffer.from(`${config.clientId}:${config.clientSecret}`).toString(
+      'base64',
+    );
+    let response: Response;
+    try {
+      response = await this.fetchWithTimeout(
+        `${config.issuer}/protocol/openid-connect/token`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            Authorization: `Basic ${authorization}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+            'Cache-Control': 'no-store',
+          },
+          body: new URLSearchParams({
+            grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+            subject_token: sourceAccessToken,
+            subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+            requested_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+            audience: 'calendar-ops',
+            scope,
+          }),
+        },
+        5000,
+      );
+      if (response.status !== 200) throw new Error('exchange failed');
+      const raw = await this.readBounded(response);
+      const data = JSON.parse(raw) as Record<string, unknown>;
+      if (
+        typeof data.access_token !== 'string' ||
+        data.access_token.length > 16384 ||
+        data.access_token.length === 0 ||
+        data.issued_token_type !== 'urn:ietf:params:oauth:token-type:access_token' ||
+        data.token_type !== 'Bearer' ||
+        !Number.isInteger(data.expires_in) ||
+        (data.expires_in as number) < 1 ||
+        (data.expires_in as number) > 300 ||
+        data.refresh_token ||
+        data.id_token
+      )
+        throw new Error('exchange profile');
+      return { accessToken: data.access_token, expiresIn: data.expires_in as number };
+    } catch {
+      throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
     }
   }
 
@@ -200,14 +376,8 @@ export class KeycloakBrokerService {
    * null when no token is stored, the refresh fails, or no avatar is set.
    */
   async getUserAvatarUrl(user: User): Promise<string | null> {
-    const refreshToken = this.loadRefreshToken(user.kcRefreshTokenEnc);
-    if (!refreshToken) return null;
-
-    const refreshed = await this.refreshKeycloakAccessToken(refreshToken);
-    if (!refreshed) return null;
-    if (refreshed.refreshToken) {
-      await this.authService.storeKcRefreshToken(user, refreshed.refreshToken);
-    }
+    const refreshed = await this.refreshForBroker(user);
+    if (!refreshed.ok) return null;
 
     const issuer = this.issuer;
     if (!issuer) return null;
@@ -223,7 +393,7 @@ export class KeycloakBrokerService {
       const payload = (await res.json()) as Record<string, unknown>;
       return avatarUrlFromClaims(payload);
     } catch (err) {
-      this.logger.warn(`Keycloak userinfo fetch failed: ${(err as Error).message}`);
+      this.logger.warn('Keycloak userinfo fetch failed');
       return null;
     }
   }
@@ -253,10 +423,39 @@ export class KeycloakBrokerService {
     return Number.isFinite(n) && n > 0 ? n : 10000;
   }
 
-  private fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  private fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs = this.timeoutMs,
+  ): Promise<Response> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     return fetch(url, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
+  }
+
+  private async readBounded(response: Response): Promise<string> {
+    const length = response.headers?.get('content-length');
+    if (length && Number(length) > 65536) throw new Error('oversized identity response');
+    if (!response.body) {
+      const text = await response.text();
+      if (Buffer.byteLength(text) > 65536) throw new Error('oversized identity response');
+      return text;
+    }
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        total += part.value.byteLength;
+        if (total > 65536) throw new Error('oversized identity response');
+        chunks.push(Buffer.from(part.value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks).toString('utf8');
   }
 
   private async refreshKeycloakAccessToken(
@@ -269,6 +468,7 @@ export class KeycloakBrokerService {
 
   private async refreshKeycloakAccessTokenDetailed(
     refreshToken: string,
+    timeoutMs = 5000,
   ): Promise<
     | { ok: true; accessToken: string; refreshToken: string | null }
     | { ok: false; reason: BrokerUnlinkReason }
@@ -281,16 +481,25 @@ export class KeycloakBrokerService {
     }
 
     try {
-      const res = await this.fetchWithTimeout(`${issuer}/protocol/openid-connect/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          grant_type: 'refresh_token',
-          client_id: clientId,
-          client_secret: clientSecret,
-          refresh_token: refreshToken,
-        }),
-      });
+      const res = await this.fetchWithTimeout(
+        `${issuer}/protocol/openid-connect/token`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+            'Cache-Control': 'no-store',
+          },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            client_id: clientId,
+            client_secret: clientSecret,
+            refresh_token: refreshToken,
+          }),
+        },
+        timeoutMs,
+      );
       if (!res.ok) {
         this.logger.warn(`Keycloak refresh token exchange failed with HTTP ${res.status}`);
         if (res.status === 400 || res.status === 401) return { ok: false, reason: 'no_session' };
@@ -298,9 +507,10 @@ export class KeycloakBrokerService {
         return { ok: false, reason: 'broker_down' };
       }
 
-      const payload = (await res.json()) as Record<string, unknown>;
+      const raw = await this.readBounded(res);
+      const payload = JSON.parse(raw) as Record<string, unknown>;
       const accessToken = this.extractString(payload, ['access_token', 'accessToken']);
-      if (!accessToken) {
+      if (!accessToken || accessToken.length > 16384) {
         return { ok: false, reason: 'broker_down' };
       }
       return {
@@ -309,7 +519,7 @@ export class KeycloakBrokerService {
         refreshToken: this.extractString(payload, ['refresh_token', 'refreshToken']),
       };
     } catch (err) {
-      this.logger.warn(`Keycloak refresh token exchange failed: ${(err as Error).message}`);
+      this.logger.warn('Keycloak refresh token exchange failed');
       return { ok: false, reason: 'broker_down' };
     }
   }
@@ -385,7 +595,7 @@ export class KeycloakBrokerService {
 
       return text;
     } catch (err) {
-      this.logger.warn(`Keycloak broker token fetch failed: ${(err as Error).message}`);
+      this.logger.warn('Keycloak broker token fetch failed');
       return null;
     }
   }

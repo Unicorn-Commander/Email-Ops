@@ -609,6 +609,10 @@ export class AuthService implements OnModuleInit {
     return result.count === 1;
   }
 
+  async readKcRefreshState(userId: string): Promise<User | null> {
+    return this.prisma.user.findUnique({ where: { id: userId } });
+  }
+
   /** Only a browser session minted after the Keycloak callback can enter this path. */
   async calendarSessionUser(token: string, issuer: string): Promise<User | null> {
     try {
@@ -616,10 +620,14 @@ export class AuthService implements OnModuleInit {
         algorithms: ['HS256'],
       });
       if (
-        payload.act !== undefined || payload.login_iss !== issuer ||
-        !payload.login_sub || payload.login_sub !== payload.uc_uid ||
-        !payload.sub || payload.sub.startsWith('agent:')
-      ) return null;
+        payload.act !== undefined ||
+        payload.login_iss !== issuer ||
+        !payload.login_sub ||
+        payload.login_sub !== payload.uc_uid ||
+        !payload.sub ||
+        payload.sub.startsWith('agent:')
+      )
+        return null;
       const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
       return user?.isActive && user.keycloakId === payload.login_sub ? user : null;
     } catch {
@@ -628,13 +636,30 @@ export class AuthService implements OnModuleInit {
   }
 
   async clearKcRefreshTokenForSession(token: string, issuer: string): Promise<void> {
-    const user = await this.calendarSessionUser(token, issuer);
+    let user = await this.calendarSessionUser(token, issuer);
+    if (!user) {
+      // Sessions issued before the calendar binding still sign out the same
+      // local user. They cannot be used to enter the calendar exchange path.
+      try {
+        const payload = this.jwtService.verify<JwtPayload & { act?: unknown }>(token, {
+          algorithms: ['HS256'],
+        });
+        if (payload.sub && payload.uc_uid && payload.act === undefined) {
+          const found = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+          if (found?.isActive && found.keycloakId === payload.uc_uid) user = found;
+        }
+      } catch {
+        /* Missing and invalid cookies still sign out locally. */
+      }
+    }
     if (!user) return;
     await this.prisma.user.updateMany({
       where: { id: user.id, keycloakId: user.keycloakId },
       data: {
         kcRefreshTokenEnc: null,
-        kcRefreshUpdatedAt: new Date(Math.max(Date.now(), (user.kcRefreshUpdatedAt?.getTime() ?? 0) + 1)),
+        kcRefreshUpdatedAt: new Date(
+          Math.max(Date.now(), (user.kcRefreshUpdatedAt?.getTime() ?? 0) + 1),
+        ),
       },
     });
   }

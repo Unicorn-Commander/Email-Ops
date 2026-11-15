@@ -12,6 +12,7 @@ import { ExplicitCredentialGuard } from './guards/explicit-credential.guard';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { WorkspaceModule } from '../common/workspace/workspace.module';
 import { KeycloakBrokerService } from './keycloak-broker.service';
+import { CalendarCoreClient } from '../calendar/core.client';
 
 @Module({
   imports: [
@@ -34,10 +35,19 @@ import { KeycloakBrokerService } from './keycloak-broker.service';
     JwtStrategy,
     KeycloakStrategy,
     KeycloakBrokerService,
+    CalendarCoreClient,
     PatService,
     JwtAuthGuard,
     ExplicitCredentialGuard,
   ],
-  exports: [AuthService, JwtModule, JwtAuthGuard, ExplicitCredentialGuard, KeycloakBrokerService, PatService],
+  exports: [
+    AuthService,
+    JwtModule,
+    JwtAuthGuard,
+    ExplicitCredentialGuard,
+    KeycloakBrokerService,
+    CalendarCoreClient,
+    PatService,
+  ],
 })
 export class AuthModule {}

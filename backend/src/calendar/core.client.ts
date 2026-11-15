@@ -1,0 +1,236 @@
+import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { User } from '@prisma/client';
+import * as jwt from 'jsonwebtoken';
+import jwksClient from 'jwks-rsa';
+import { AuthService } from '../auth/auth.service';
+import { CalendarIdentityError, KeycloakBrokerService } from '../auth/keycloak-broker.service';
+import { MembershipService } from '../common/workspace/membership.service';
+
+export type CalendarScope = 'calendar:read' | 'calendar:write' | 'calendar:devices';
+export type CoreRequest = {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  path: string;
+  workspaceId: string;
+  scope: CalendarScope;
+  operationKey?: string;
+  body?: unknown;
+};
+
+/** Bearers are held only on the incoming request and discarded with it. */
+@Injectable()
+export class CalendarCoreClient {
+  private readonly cache = new WeakMap<object, Map<string, Promise<string>>>();
+
+  constructor(
+    private readonly config: ConfigService,
+    private readonly auth: AuthService,
+    private readonly broker: KeycloakBrokerService,
+    private readonly membership: MembershipService,
+  ) {}
+
+  async request<T>(
+    incoming: {
+      headers?: { cookie?: string };
+      res?: { once?: (event: string, handler: () => void) => void };
+    },
+    operation: CoreRequest,
+  ): Promise<T> {
+    const issuer = this.broker.calendarConfiguration()?.issuer;
+    const base = this.config.get<string>('CALENDAR_CORE_URL');
+    if (
+      !issuer ||
+      !base ||
+      !/^https:\/\//.test(base) ||
+      !operation.path.startsWith('/') ||
+      operation.path.startsWith('//') ||
+      operation.path.includes('\\') ||
+      !operation.workspaceId ||
+      !['calendar:read', 'calendar:write', 'calendar:devices'].includes(operation.scope)
+    ) {
+      throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+    }
+    const token = this.cookieToken(incoming);
+    if (!token) throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+    const eligible = async (): Promise<User | null> => {
+      const user = await this.auth.calendarSessionUser(token, issuer);
+      if (!user?.keycloakId) return null;
+      return (await this.membership.isActiveMember(user, operation.workspaceId)) ? user : null;
+    };
+    const user = await eligible();
+    if (!user) throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+    const key = `${user.id}\0${operation.workspaceId}\0${operation.scope}`;
+    let byScope = this.cache.get(incoming);
+    if (!byScope) {
+      byScope = new Map();
+      this.cache.set(incoming, byScope);
+      incoming.res?.once?.('finish', () => this.cache.delete(incoming));
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let bearerPromise = byScope.get(key);
+      if (!bearerPromise) {
+        bearerPromise = (async () => {
+          const source = await this.broker.refreshCalendarPerson(user.id, eligible);
+          const now = Math.floor(Date.now() / 1000);
+          await this.verifyPerson(source, {
+            issuer,
+            subject: user.keycloakId!,
+            audience: this.broker.calendarConfiguration()!.clientId,
+            clientId: this.broker.calendarConfiguration()!.clientId,
+            now,
+          });
+          const exchanged = await this.broker.exchangeCalendarPerson(source, operation.scope);
+          await this.verifyPerson(exchanged.accessToken, {
+            issuer,
+            subject: user.keycloakId!,
+            audience: 'calendar-ops',
+            clientId: this.broker.calendarConfiguration()!.clientId,
+            scope: operation.scope,
+            workspaceId: operation.workspaceId,
+            expiresIn: exchanged.expiresIn,
+            now,
+          });
+          const after = await eligible();
+          if (!after?.kcRefreshTokenEnc)
+            throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+          return exchanged.accessToken;
+        })();
+        byScope.set(key, bearerPromise);
+      }
+      let bearer: string;
+      try {
+        bearer = await bearerPromise;
+      } catch (error) {
+        if (byScope.get(key) === bearerPromise) byScope.delete(key);
+        throw error;
+      }
+      const latest = await eligible();
+      if (!latest?.kcRefreshTokenEnc)
+        throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const target = new URL(operation.path, base);
+        if (target.origin !== new URL(base).origin)
+          throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        const response = await fetch(target.toString(), {
+          method: operation.method,
+          redirect: 'error',
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${bearer}`,
+            Accept: 'application/json',
+            ...(operation.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+            ...(operation.operationKey ? { 'Idempotency-Key': operation.operationKey } : {}),
+          },
+          body: operation.body === undefined ? undefined : JSON.stringify(operation.body),
+        });
+        if (response.status === 401 && attempt === 0) {
+          if (byScope.get(key) === bearerPromise) byScope.delete(key);
+          continue;
+        }
+        if (!response.ok) throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        const raw = await response.text();
+        if (Buffer.byteLength(raw) > 65536 || raw.includes(bearer))
+          throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        return JSON.parse(raw) as T;
+      } catch {
+        throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+  }
+
+  private cookieToken(incoming: { headers?: { cookie?: string } }): string | null {
+    const raw = incoming.headers?.cookie;
+    if (typeof raw !== 'string') return null;
+    const part = raw
+      .split(';')
+      .map((p) => p.trim())
+      .find((p) => p.startsWith('access_token='));
+    if (!part) return null;
+    try {
+      return decodeURIComponent(part.slice('access_token='.length));
+    } catch {
+      return null;
+    }
+  }
+
+  private async verifyPerson(
+    token: string,
+    expected: {
+      issuer: string;
+      subject: string;
+      audience: string;
+      clientId: string;
+      now: number;
+      scope?: CalendarScope;
+      workspaceId?: string;
+      expiresIn?: number;
+    },
+  ): Promise<void> {
+    try {
+      if (token.length === 0 || token.length > 16384) throw new Error();
+      const decoded = jwt.decode(token, { complete: true });
+      if (
+        !decoded ||
+        typeof decoded.payload !== 'object' ||
+        decoded.header.alg !== 'RS256' ||
+        decoded.header.typ !== 'JWT' ||
+        typeof decoded.header.kid !== 'string' ||
+        !decoded.header.kid
+      )
+        throw new Error();
+      const claims = decoded.payload as jwt.JwtPayload & Record<string, unknown>;
+      if (
+        claims.iss !== expected.issuer ||
+        claims.aud !== expected.audience ||
+        claims.sub !== expected.subject ||
+        claims.azp !== expected.clientId ||
+        claims.typ !== 'Bearer' ||
+        'act' in claims ||
+        !Number.isInteger(claims.iat) ||
+        !Number.isInteger(claims.exp) ||
+        !claims.iat ||
+        !claims.exp ||
+        claims.exp <= claims.iat ||
+        (expected.scope !== undefined && claims.exp - claims.iat > 300) ||
+        claims.exp <= expected.now ||
+        claims.iat > expected.now + 5 ||
+        (claims.nbf !== undefined &&
+          (!Number.isInteger(claims.nbf) || claims.nbf > expected.now + 5)) ||
+        expected.subject.length < 1 ||
+        expected.subject.length > 256 ||
+        /^(oidc:|agent:)/.test(expected.subject) ||
+        (expected.expiresIn !== undefined && expected.expiresIn > claims.exp - claims.iat)
+      )
+        throw new Error();
+      if (expected.scope) {
+        if (
+          !Array.isArray(claims.scopes) ||
+          !claims.scopes.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 128) ||
+          !claims.scopes.includes(expected.scope) ||
+          claims.workspace_id !== expected.workspaceId
+        )
+          throw new Error();
+      }
+      const jwks = jwksClient({
+        jwksUri: `${expected.issuer}/protocol/openid-connect/certs`,
+        cache: true,
+        rateLimit: true,
+      });
+      const key = await jwks.getSigningKey(decoded.header.kid);
+      jwt.verify(token, key.getPublicKey(), {
+        algorithms: ['RS256'],
+        issuer: expected.issuer,
+        clockTimestamp: expected.now,
+        clockTolerance: 0,
+        ignoreNotBefore: true,
+      });
+    } catch {
+      throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+    }
+  }
+}

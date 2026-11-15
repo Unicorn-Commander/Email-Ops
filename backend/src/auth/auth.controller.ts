@@ -89,19 +89,34 @@ export class AuthController {
   @ApiResponse({ status: 200, description: '{ ok: true } — the access_token cookie is cleared.' })
   async logout(@Req() req: any, @Res() res: any) {
     const cookie = typeof req?.headers?.cookie === 'string' ? req.headers.cookie : '';
-    const entry = cookie.split(';').map((part: string) => part.trim()).find((part: string) => part.startsWith('access_token='));
+    const entry = cookie
+      .split(';')
+      .map((part: string) => part.trim())
+      .find((part: string) => part.startsWith('access_token='));
     const token = entry ? entry.slice('access_token='.length) : '';
     const base = this.configService.get<string>('KEYCLOAK_URL')?.trim().replace(/\/+$/, '');
     const realm = this.configService.get<string>('KEYCLOAK_REALM', 'uchub')?.trim();
     try {
-      if (token && base && realm) {
+      if (token) {
         let decoded = '';
-        try { decoded = decodeURIComponent(token); } catch { decoded = token; }
-        await this.authService.clearKcRefreshTokenForSession(decoded, `${base}/realms/${realm}`);
+        try {
+          decoded = decodeURIComponent(token);
+        } catch {
+          decoded = token;
+        }
+        await this.authService.clearKcRefreshTokenForSession(
+          decoded,
+          base && realm ? `${base}/realms/${realm}` : '',
+        );
       }
     } finally {
       res.clearCookie('access_token', { path: '/' });
-      res.clearCookie('eo_approval_session', { path: '/api/v1/approvals', httpOnly: true, secure: true, sameSite: 'strict' });
+      res.clearCookie('eo_approval_session', {
+        path: '/api/v1/approvals',
+        httpOnly: true,
+        secure: true,
+        sameSite: 'strict',
+      });
     }
     return res.json({ ok: true });
   }
