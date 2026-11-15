@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { User } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import * as jwt from 'jsonwebtoken';
 import jwksClient, { JwksClient } from 'jwks-rsa';
 import { AuthService } from '../auth/auth.service';
@@ -14,7 +15,13 @@ export type CoreRequest = {
   workspaceId: string;
   scope: CalendarScope;
   operationKey?: string;
+  headers?: Record<string, string>;
   body?: unknown;
+};
+
+export type CalendarCoreIncomingRequest = {
+  headers?: { cookie?: string };
+  res?: { once?: (event: string, handler: () => void) => void };
 };
 
 /** Bearers are held only on the incoming request and discarded with it. */
@@ -31,10 +38,7 @@ export class CalendarCoreClient {
   ) {}
 
   async request<T>(
-    incoming: {
-      headers?: { cookie?: string };
-      res?: { once?: (event: string, handler: () => void) => void };
-    },
+    incoming: CalendarCoreIncomingRequest,
     operation: CoreRequest,
   ): Promise<T> {
     const issuer = this.broker.calendarConfiguration()?.issuer;
@@ -123,6 +127,7 @@ export class CalendarCoreClient {
             Accept: 'application/json',
             ...(operation.body === undefined ? {} : { 'Content-Type': 'application/json' }),
             ...(operation.operationKey ? { 'Idempotency-Key': operation.operationKey } : {}),
+            ...operation.headers,
           },
           body: operation.body === undefined ? undefined : JSON.stringify(operation.body),
         });
@@ -142,6 +147,109 @@ export class CalendarCoreClient {
       }
     }
     throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+  }
+
+  async listCalendars<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    accountId?: string,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'GET',
+      path: withQuery('/v1/calendars', { account_id: accountId }),
+      workspaceId,
+      scope: 'calendar:read',
+    });
+  }
+
+  async listEvents<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    input: { calendarId: string; start: string; end: string },
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'GET',
+      path: withQuery('/v1/events', {
+        calendar_id: input.calendarId,
+        start: input.start,
+        end: input.end,
+      }),
+      workspaceId,
+      scope: 'calendar:read',
+    });
+  }
+
+  async findFreeTime<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    input: Record<string, string | number | undefined>,
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'GET',
+      path: withQuery('/v1/free-time', input),
+      workspaceId,
+      scope: 'calendar:read',
+    });
+  }
+
+  async createEvent<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    input: { accountId: string; calendarId: string; event: Record<string, unknown>; requestId?: string },
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'POST',
+      path: '/v1/events',
+      workspaceId,
+      scope: 'calendar:write',
+      operationKey: idempotencyKey('create', input.requestId, input.event),
+      body: { account_id: input.accountId, calendar_id: input.calendarId, ...input.event },
+    });
+  }
+
+  async updateEvent<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    input: {
+      accountId: string;
+      calendarId: string;
+      eventId: string;
+      event: Record<string, unknown>;
+      etag?: string | null;
+      requestId?: string;
+    },
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'PATCH',
+      path: `/v1/events/${encodeURIComponent(input.eventId)}`,
+      workspaceId,
+      scope: 'calendar:write',
+      operationKey: idempotencyKey('update', input.requestId ?? input.eventId, input.event),
+      headers: input.etag ? { 'If-Match': input.etag } : undefined,
+      body: { account_id: input.accountId, calendar_id: input.calendarId, ...input.event },
+    });
+  }
+
+  async cancelEvent<T = unknown>(
+    incoming: CalendarCoreIncomingRequest,
+    workspaceId: string,
+    input: {
+      accountId: string;
+      calendarId: string;
+      eventId: string;
+      etag?: string | null;
+      requestId?: string;
+    },
+  ): Promise<T> {
+    return this.request<T>(incoming, {
+      method: 'DELETE',
+      path: `/v1/events/${encodeURIComponent(input.eventId)}`,
+      workspaceId,
+      scope: 'calendar:write',
+      operationKey: idempotencyKey('cancel', input.requestId ?? input.eventId, input),
+      headers: input.etag ? { 'If-Match': input.etag } : undefined,
+      body: { account_id: input.accountId, calendar_id: input.calendarId },
+    });
   }
 
   private cookieToken(incoming: { headers?: { cookie?: string } }): string | null {
@@ -240,4 +348,17 @@ export class CalendarCoreClient {
         : new CalendarIdentityError(401, 'calendar_reauthentication_required');
     }
   }
+}
+
+function withQuery(path: string, values: Record<string, string | number | undefined>): string {
+  const query = Object.entries(values)
+    .filter(([, value]) => value !== undefined && value !== '')
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
+    .join('&');
+  return query ? `${path}?${query}` : path;
+}
+
+function idempotencyKey(operation: string, requestId: string | undefined, value: unknown): string {
+  const stable = requestId?.trim() || JSON.stringify(value);
+  return `calendar-${operation}-${createHash('sha256').update(stable).digest('hex')}`;
 }
