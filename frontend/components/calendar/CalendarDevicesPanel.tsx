@@ -208,7 +208,7 @@ export function CalendarDevicesPanel({
                   value={label}
                   maxLength={64}
                   onChange={(event) => setLabel(event.target.value)}
-                  placeholder="iPhone · Aaron"
+                  placeholder="My phone"
                   autoComplete="off"
                 />
               </div>
@@ -279,7 +279,7 @@ export function CalendarDevicesPanel({
         description="The secret is shown once and disappears when this dialog closes. It is not stored in the browser."
         className="max-w-xl"
         footer={
-          <Button onClick={() => setOneTime(null)}>Done — I saved it</Button>
+          <Button onClick={() => setOneTime(null)}>Done, I saved it</Button>
         }
       >
         {oneTime && <OneTimeKeyDetails device={oneTime} />}
