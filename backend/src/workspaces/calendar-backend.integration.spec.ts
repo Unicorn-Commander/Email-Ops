@@ -12,6 +12,7 @@ describe('WorkspacesService calendar backend settings (integration)', () => {
   let prisma: PrismaService;
   let membership: MembershipService;
   let service: WorkspacesService;
+  let connected = false;
   const workspaceIds: string[] = [];
   const userIds: string[] = [];
 
@@ -49,12 +50,13 @@ describe('WorkspacesService calendar backend settings (integration)', () => {
     process.env.DATABASE_URL = DB_URL;
     prisma = new PrismaService();
     await prisma.$connect();
+    connected = true;
     membership = new MembershipService(prisma, new ConfigService());
     service = new WorkspacesService(prisma, membership);
   });
 
   afterAll(async () => {
-    if (!prisma) return;
+    if (!prisma || !connected) return;
     await prisma.workspace.deleteMany({ where: { id: { in: workspaceIds } } });
     await prisma.user.deleteMany({ where: { id: { in: userIds } } });
     await prisma.$disconnect();
