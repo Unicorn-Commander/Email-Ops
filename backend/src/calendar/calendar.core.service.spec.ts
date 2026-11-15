@@ -44,7 +44,7 @@ describe('CalendarService core web surfaces', () => {
       incoming,
       expect.objectContaining({
         method: 'DELETE',
-        path: '/v1/devices/device-1',
+        path: '/v1/device-passwords/device-1',
         scope: 'calendar:devices',
       }),
     );
