@@ -58,6 +58,35 @@ describe('calendar core compatibility', () => {
     expect(calls).toEqual(['six']);
   });
 
+  it('mcp_draft_gets_unique_request_id', async () => {
+    const staged: unknown[] = [];
+    const membership = { resolveAndAuthorize: jest.fn().mockResolvedValue('workspace-1') };
+    const calendar = {
+      calendarBackend: jest.fn().mockResolvedValue('core'),
+      stageCalendarAction: jest.fn().mockImplementation((_workspace, _uid, payload) => {
+        staged.push(payload);
+        return { status: 'pending_approval', request: { id: 'notice-1' } };
+      }),
+    };
+    const tools = new CalendarTools(membership as never, calendar as never);
+    const args = {
+      workspace_id: 'workspace-1',
+      mailbox_id: 'account-1',
+      calendar_id: 'calendar-1',
+      summary: 'Unique draft',
+      start: '2026-11-15T10:00:00Z',
+      end: '2026-11-15T11:00:00Z',
+    };
+
+    await tools.createEvent(user, args);
+    await tools.createEvent(user, args);
+
+    const requestIds = staged.map((payload) => (payload as { request_id: string }).request_id);
+    expect(requestIds[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(requestIds[1]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(requestIds[0]).not.toBe(requestIds[1]);
+  });
+
   it('core_error_never_calls_legacy', async () => {
     const x = fixture();
     x.core.request.mockRejectedValue(new Error('core unavailable'));
@@ -71,6 +100,39 @@ describe('calendar core compatibility', () => {
     await x.service.createEvent('workspace-1', 'person-1', input, {});
     await x.service.createEvent('workspace-1', 'person-1', input, {});
     expect(x.core.request.mock.calls[0][1].operationKey).toBe(x.core.request.mock.calls[1][1].operationKey);
+  });
+
+  it('different_updates_get_different_request_keys', async () => {
+    const x = fixture({ id: 'core-event-1', uid: 'event-1', start: '2026-11-15T10:00:00Z', end: '2026-11-15T11:00:00Z' });
+    const base = {
+      mailbox_id: 'account-1',
+      calendar_id: 'calendar-1',
+      event_id: 'event-1',
+      start: '2026-11-15T10:00:00Z',
+      end: '2026-11-15T11:00:00Z',
+    };
+    await x.service.updateEvent('workspace-1', 'person-1', { ...base, summary: 'First update' }, {});
+    await x.service.updateEvent('workspace-1', 'person-1', { ...base, summary: 'Second update' }, {});
+    expect(x.core.request.mock.calls[0][1].operationKey).not.toBe(
+      x.core.request.mock.calls[1][1].operationKey,
+    );
+  });
+
+  it('same_request_id_is_scoped_by_workspace', async () => {
+    const x = fixture({ id: 'core-event-1', uid: 'event-1', start: '2026-11-15T10:00:00Z', end: '2026-11-15T11:00:00Z' });
+    const input = {
+      mailbox_id: 'account-1',
+      calendar_id: 'calendar-1',
+      request_id: 'same-request',
+      summary: 'Workspace-scoped request',
+      start: '2026-11-15T10:00:00Z',
+      end: '2026-11-15T11:00:00Z',
+    };
+    await x.service.createEvent('workspace-1', 'person-1', input, {});
+    await x.service.createEvent('workspace-2', 'person-1', input, {});
+    expect(x.core.request.mock.calls[0][1].operationKey).not.toBe(
+      x.core.request.mock.calls[1][1].operationKey,
+    );
   });
 
   it('account_without_mailbox', async () => {
@@ -96,6 +158,45 @@ describe('calendar core compatibility', () => {
       summary: 'No bypass', start: '2026-11-15T10:00:00Z', end: '2026-11-15T11:00:00Z',
     })).rejects.toMatchObject({ response: { code: 'calendar_core_approval_required' } });
     expect(x.core.request).not.toHaveBeenCalled();
+  });
+
+  it('core_agent_reads_refused_before_clients', async () => {
+    const x = fixture();
+    const membership = { resolveAndAuthorize: jest.fn().mockResolvedValue('workspace-1') };
+    const tools = new CalendarTools(membership as never, x.service);
+    const refusal = {
+      response: {
+        code: 'calendar_core_person_only',
+        message: 'Calendar reads for agents are not available on this workspace yet.',
+      },
+    };
+
+    await expect(
+      tools.listCalendars(agent, { workspace_id: 'workspace-1', mailbox_id: 'account-1' }),
+    ).rejects.toMatchObject(refusal);
+    await expect(
+      tools.listEvents(agent, {
+        workspace_id: 'workspace-1',
+        mailbox_id: 'account-1',
+        calendar_id: 'calendar-1',
+        start: '2026-11-15T00:00:00Z',
+        end: '2026-11-16T00:00:00Z',
+      }),
+    ).rejects.toMatchObject(refusal);
+    await expect(
+      tools.findFreeTime(agent, {
+        workspace_id: 'workspace-1',
+        mailbox_id: 'account-1',
+        calendar_id: 'calendar-1',
+        start: '2026-11-15T00:00:00Z',
+        end: '2026-11-16T00:00:00Z',
+        duration_minutes: 30,
+      }),
+    ).rejects.toMatchObject(refusal);
+    expect(x.core.request).not.toHaveBeenCalled();
+    expect(x.legacy.listCalendars).not.toHaveBeenCalled();
+    expect(x.legacy.listEvents).not.toHaveBeenCalled();
+    expect(x.legacy.freeBusy).not.toHaveBeenCalled();
   });
 
   it('notice_stays_pending', async () => {

@@ -1,5 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
 import { User } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
 import { MembershipService } from '../common/workspace/membership.service';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { enforceExtraScope, PatTaggedIdentity } from '../mcp/mcp-scopes';
@@ -108,12 +109,13 @@ export class CalendarTools {
         message: 'A verified human approval session is required for calendar writes.',
       });
     }
+    const requestId = args.request_id ?? randomUUID();
     const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'create',
       mailbox_id: args.mailbox_id,
       calendar_id: args.calendar_id,
-      request_id: args.request_id ?? args.draft_id,
+      request_id: requestId,
       event: eventInput(args),
     };
     if (args.approved === true && !core) {
@@ -143,6 +145,7 @@ export class CalendarTools {
         message: 'A verified human approval session is required for calendar writes.',
       });
     }
+    const requestId = args.request_id ?? randomUUID();
     const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'update',
@@ -150,7 +153,7 @@ export class CalendarTools {
       calendar_id: args.calendar_id,
       event_id: args.event_id,
       etag: args.etag ?? null,
-      request_id: args.request_id ?? args.draft_id,
+      request_id: requestId,
       event: eventInput(args),
     };
     if (args.approved === true && !core) {
@@ -182,6 +185,7 @@ export class CalendarTools {
         message: 'A verified human approval session is required for calendar writes.',
       });
     }
+    const requestId = args.request_id ?? randomUUID();
     const payload: CalendarDraftRequestPayload = {
       type: 'calendar_event_draft',
       operation: 'cancel',
@@ -189,7 +193,7 @@ export class CalendarTools {
       calendar_id: args.calendar_id,
       event_id: args.event_id,
       etag: args.etag ?? null,
-      request_id: args.request_id ?? args.draft_id,
+      request_id: requestId,
     };
     if (args.approved === true && !core) {
       return this.calendar.deleteEvent(workspaceId, ucUidOf(user as WithWorkspaceClaim), args);
