@@ -8,7 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { CalendarBridgeClient } from '../calendar/calendar-bridge.client';
+import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-bridge.client';
 import { tenancyEnabled } from '../common/workspace/feature-flags';
 
 /** What one removal revokes, by credential kind. Counts only, never secrets. */
@@ -65,7 +65,10 @@ const NOTHING: RevocationPlan = {
  *
  * Device keys live at Davis, so Davis confirms each revoke before the single
  * database transaction stamps the rows and deletes the membership. If Davis
- * cannot confirm, nothing changes in this database and the call can be retried.
+ * cannot confirm one, this database is unchanged but keys revoked earlier in
+ * the same attempt stay revoked at Davis: the removal did not finish, and a
+ * retry completes it (a second revoke of the same key is confirmed, see
+ * `revokeAtDavis`).
  */
 @Injectable()
 export class MemberRemovalService {
@@ -203,15 +206,30 @@ export class MemberRemovalService {
       }),
     );
     for (const key of keys) {
-      try {
-        await this.bridge.revokeKey(key.davisAppId);
-      } catch {
+      if (!(await this.revokeAtDavis(key.davisAppId))) {
         throw new BadGatewayException(
-          'The calendar device-key revoke could not be confirmed. Nothing was removed; retry.',
+          'The calendar device-key revoke could not be confirmed, so the removal did not finish. ' +
+            'It is safe to retry.',
         );
       }
     }
     return keys.map((key) => key.id);
+  }
+
+  /**
+   * True when the key no longer authenticates at Davis. The bridge
+   * (infrastructure/calendar/davis/bridge, `revoke`) answers a second DELETE of
+   * a key it already revoked with 200 {app_id, confirmed: true}, and 404 when
+   * Davis no longer lists a bridge-managed key with that id at all. Either way
+   * the key is gone, so a retry after a partial attempt is never stuck.
+   */
+  private async revokeAtDavis(appId: string): Promise<boolean> {
+    try {
+      await this.bridge.revokeKey(appId);
+      return true;
+    } catch (error) {
+      return error instanceof CalendarBridgeError && error.status === 404;
+    }
   }
 
   /** The person's other active memberships decide whether unbound tokens go. */

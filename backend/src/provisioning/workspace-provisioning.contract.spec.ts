@@ -20,7 +20,7 @@ import { Test } from '@nestjs/testing';
 import { randomUUID } from 'crypto';
 import * as jwt from 'jsonwebtoken';
 import { PrismaService } from '../prisma/prisma.service';
-import { CalendarBridgeClient } from '../calendar/calendar-bridge.client';
+import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-bridge.client';
 import { ApprovalSessionService } from '../approvals/approval-session.service';
 import { ApprovalTokensService } from '../approvals/approval-tokens.service';
 import { PatService } from '../auth/pat.service';
@@ -155,12 +155,18 @@ class FakeDb {
 class FakeDavis {
   live = new Set<string>();
   failRevoke = false;
+  /** Revokes of these app ids fail with a bridge 502. */
+  failFor = new Set<string>();
+  /** A key already gone at Davis answers 404 (the bridge's `not found`). */
+  goneAnswers404 = false;
   revoked: string[] = [];
   isConfigured() {
     return true;
   }
   async revokeKey(appId: string) {
     if (this.failRevoke) throw new Error('bridge unavailable');
+    if (this.failFor.has(appId)) throw new CalendarBridgeError(502);
+    if (this.goneAnswers404 && !this.live.has(appId)) throw new CalendarBridgeError(404);
     this.live.delete(appId);
     this.revoked.push(appId);
     return { confirmed: true };
@@ -526,6 +532,23 @@ describe('MemberRemovalService (the one removal function)', () => {
       BadRequestException,
     );
   });
+
+  it('an owner of workspace A cannot remove a member of workspace B by naming B', async () => {
+    const w = world();
+    const c = await credentials(w);
+    const workspaces = new WorkspacesService(w.prisma, {} as any, w.removal);
+    const before = w.db.snapshot();
+    // Grace owns A and has no membership in B.
+    await expect(workspaces.removeMember(WS_B, w.grace as any, 'sub-ada')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(workspaces.removalPlan(WS_B, w.grace as any, 'sub-ada')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(w.db.snapshot()).toBe(before);
+    expect(w.davis.authenticate('davis-app-b')).toBe(true);
+    await expect(w.sessions.resolve(c.sessionB)).resolves.toMatchObject({ id: 'user-ada' });
+  });
 });
 
 describe('GET workspaces/:workspaceId/members/:userKey/removal (the confirm step)', () => {
@@ -723,9 +746,28 @@ describe('provisioning routes with the flag ON', () => {
     });
   });
 
-  it('POST still refuses an unknown field', async () => {
-    const res = await started.call('POST', '', { ...CONTRACT_BODY, price: 0 });
-    expect(res.status).toBe(400);
+  it('POST ignores a field the control plane adds later, and still checks the known ones', async () => {
+    const res = await started.call('POST', '', {
+      ...CONTRACT_BODY,
+      template_set_version: 3,
+      owner: { ...CONTRACT_BODY.owner, display_name: 'Harbor Owner' },
+    });
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ status: 'active' });
+    expect(res.body.workspace_id).toMatch(/^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$/);
+    expect(JSON.stringify(res.body)).not.toContain('template_set_version');
+    expect(started.w.db.snapshot()).not.toContain('template_set_version');
+    expect(started.w.db.snapshot()).not.toContain('owner@harbor-lights.example.com');
+
+    const { org_id: _omit, ...withoutOrg } = CONTRACT_BODY;
+    expect((await started.call('POST', '', withoutOrg)).status).toBe(400);
+    expect((await started.call('POST', '', { ...CONTRACT_BODY, entitlements: 'all' })).status).toBe(
+      400,
+    );
+    expect(
+      (await started.call('POST', '', { ...CONTRACT_BODY, owner: { email: 42 } })).status,
+    ).toBe(400);
+    expect((await started.call('POST', '', [CONTRACT_BODY])).status).toBe(400);
   });
 
   it('GET by path id returns {workspace_id, status}; unknown and unmapped are 404', async () => {
@@ -790,5 +832,48 @@ describe('provisioning routes with the flag ON', () => {
     expect((await started.call('DELETE', `/${WS_A}/members/sub-nobody`)).status).toBe(204);
     expect(started.w.db.snapshot()).toBe(before);
     expect((await started.call('DELETE', '/ws-unknown/members/sub-ada')).status).toBe(404);
+  });
+
+  it('DELETE member: a partial Davis failure is 502 with the DB unchanged, and a retry completes', async () => {
+    const { w } = started;
+    seedDeviceKey(w.db, w.davis, WS_A, 'davis-app-a2');
+    await credentials(w);
+    w.davis.failFor.add('davis-app-a2');
+    w.davis.goneAnswers404 = true; // the strictest bridge answer for a key already revoked
+    const before = w.db.snapshot();
+
+    const failed = await started.call('DELETE', `/${WS_A}/members/sub-ada`);
+    expect(failed.status).toBe(502);
+    expect(JSON.stringify(failed.body)).toContain('did not finish');
+    expect(JSON.stringify(failed.body)).toContain('safe to retry');
+    expect(JSON.stringify(failed.body)).not.toContain('Nothing was removed');
+    expect(w.db.snapshot()).toBe(before);
+    // Key 1 is already revoked at Davis, key 2 is still live.
+    expect(w.davis.authenticate('davis-app-a')).toBe(false);
+    expect(w.davis.authenticate('davis-app-a2')).toBe(true);
+
+    w.davis.failFor.clear();
+    const retried = await started.call('DELETE', `/${WS_A}/members/sub-ada`);
+    expect(retried.status).toBe(204);
+    expect(
+      w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_A),
+    ).toBe(false);
+    const keysA = w.db.tables.calendarDeviceKey.filter((k) => k.workspaceId === WS_A);
+    expect(keysA.map((k) => k.davisAppId).sort()).toEqual(['davis-app-a', 'davis-app-a2']);
+    expect(keysA.every((k) => k.revokedAt instanceof Date)).toBe(true);
+    expect(w.davis.authenticate('davis-app-a2')).toBe(false);
+    // Another workspace's key is untouched.
+    expect(w.davis.authenticate('davis-app-b')).toBe(true);
+    expect(
+      w.db.tables.calendarDeviceKey.find((k) => k.davisAppId === 'davis-app-b')?.revokedAt,
+    ).toBeNull();
+  });
+
+  it('DELETE member: any other bridge answer for a key is still a 502', async () => {
+    const { w } = started;
+    w.davis.failFor.add('davis-app-a');
+    const before = w.db.snapshot();
+    expect((await started.call('DELETE', `/${WS_A}/members/sub-ada`)).status).toBe(502);
+    expect(w.db.snapshot()).toBe(before);
   });
 });
