@@ -18,7 +18,9 @@ export class CalendarIdentityError extends HttpException {
     super({ message: code, error: code }, status);
   }
 
-  get statusCode(): number { return this.getStatus(); }
+  get statusCode(): number {
+    return this.getStatus();
+  }
 }
 
 /**
@@ -323,9 +325,8 @@ export class KeycloakBrokerService {
     const authorization = Buffer.from(`${config.clientId}:${config.clientSecret}`).toString(
       'base64',
     );
-    let response: Response;
     try {
-      response = await this.fetchWithTimeout(
+      const response = await this.fetchIdentityText(
         `${config.issuer}/protocol/openid-connect/token`,
         {
           method: 'POST',
@@ -348,8 +349,7 @@ export class KeycloakBrokerService {
         5000,
       );
       if (response.status !== 200) throw new Error('exchange failed');
-      const raw = await this.readBounded(response);
-      const data = JSON.parse(raw) as Record<string, unknown>;
+      const data = JSON.parse(response.text) as Record<string, unknown>;
       if (
         typeof data.access_token !== 'string' ||
         data.access_token.length > 16384 ||
@@ -433,6 +433,34 @@ export class KeycloakBrokerService {
     return fetch(url, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
   }
 
+  private async fetchIdentityText(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<{ ok: boolean; status: number; text: string }> {
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error('identity request timeout'));
+      }, timeoutMs);
+    });
+    const work = async () => {
+      const response = await fetch(url, { ...init, signal: controller.signal });
+      return {
+        ok: response.ok,
+        status: response.status,
+        text: response.ok ? await this.readBounded(response) : '',
+      };
+    };
+    try {
+      return await Promise.race([work(), timedOut]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async readBounded(response: Response): Promise<string> {
     const length = response.headers?.get('content-length');
     if (length && Number(length) > 65536) throw new Error('oversized identity response');
@@ -481,7 +509,7 @@ export class KeycloakBrokerService {
     }
 
     try {
-      const res = await this.fetchWithTimeout(
+      const res = await this.fetchIdentityText(
         `${issuer}/protocol/openid-connect/token`,
         {
           method: 'POST',
@@ -507,8 +535,7 @@ export class KeycloakBrokerService {
         return { ok: false, reason: 'broker_down' };
       }
 
-      const raw = await this.readBounded(res);
-      const payload = JSON.parse(raw) as Record<string, unknown>;
+      const payload = JSON.parse(res.text) as Record<string, unknown>;
       const accessToken = this.extractString(payload, ['access_token', 'accessToken']);
       if (!accessToken || accessToken.length > 16384) {
         return { ok: false, reason: 'broker_down' };

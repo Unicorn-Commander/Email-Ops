@@ -391,6 +391,7 @@ describe('calendar person exchange', () => {
       {} as any,
     );
     (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
       status: 200,
       text: async () =>
         JSON.stringify({
