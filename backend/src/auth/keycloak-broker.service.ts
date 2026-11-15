@@ -267,6 +267,41 @@ export class KeycloakBrokerService {
     return { accessToken: detailed.accessToken, refreshToken: detailed.refreshToken };
   }
 
+  /** Decrypt only for this request. Never return, log, or persist the plaintext. */
+  async revokeRefreshToken(encrypted: string): Promise<{ ok: boolean; status: number | null }> {
+    const issuer = this.issuer;
+    const clientId = this.clientId;
+    const clientSecret = this.clientSecret;
+    if (!issuer || !clientId || !clientSecret) return { ok: false, status: null };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const parsed = decrypt<{ refresh_token?: string; refreshToken?: string; token?: string }>(
+        encrypted,
+      );
+      const token = parsed.refresh_token ?? parsed.refreshToken ?? parsed.token;
+      if (typeof token !== 'string' || !token.trim()) return { ok: false, status: null };
+      const response = await fetch(`${issuer}/protocol/openid-connect/revoke`, {
+        method: 'POST',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          token: token.trim(),
+          token_type_hint: 'refresh_token',
+          client_id: clientId,
+          client_secret: clientSecret,
+        }),
+      });
+      return { ok: response.ok, status: response.status };
+    } catch {
+      return { ok: false, status: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async refreshKeycloakAccessTokenDetailed(
     refreshToken: string,
   ): Promise<

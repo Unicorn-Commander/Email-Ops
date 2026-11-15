@@ -2,6 +2,7 @@ import {
   BadGatewayException,
   BadRequestException,
   Injectable,
+  Logger,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -10,9 +11,12 @@ import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-bridge.client';
 import { tenancyEnabled } from '../common/workspace/feature-flags';
+import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
 
 /** What one removal revokes, by credential kind. Counts only, never secrets. */
 export interface RevocationPlan {
+  /** Per-user broker session: removal affects access from every workspace. */
+  refresh_token: number;
   /** Calendar device keys this person created in this workspace (bound). */
   calendar_device_keys: number;
   /** Remembered approval sessions of this person in this workspace (bound). */
@@ -31,7 +35,7 @@ export interface MemberRemovalResult {
    * this workspace are still revoked when the person exists; `revoked` counts them.
    */
   removed: boolean;
-  revoked: RevocationPlan;
+  revoked: RevocationPlan & { revocation_pending: number };
 }
 
 export interface MemberRemovalOptions {
@@ -43,6 +47,7 @@ export interface MemberRemovalOptions {
 }
 
 const NOTHING: RevocationPlan = {
+  refresh_token: 0,
   calendar_device_keys: 0,
   approval_sessions: 0,
   personal_access_tokens: 0,
@@ -59,7 +64,8 @@ const NOTHING: RevocationPlan = {
  * - credentials not bound to one workspace (personal access tokens) are revoked
  *   only with the person's last active membership, or always when tenancy is
  *   off (this app then does not enforce membership at request time);
- * - nothing in another workspace is touched;
+ * - the per-user Keycloak refresh token is cleared on every removal, ending
+ *   calendar/broker access from every workspace until the next sign-in;
  * - revocation is a `revokedAt` stamp, so a credential never comes back when
  *   the person is added again.
  *
@@ -72,12 +78,14 @@ const NOTHING: RevocationPlan = {
  */
 @Injectable()
 export class MemberRemovalService {
+  private readonly logger = new Logger(MemberRemovalService.name);
   private readonly bridge: CalendarBridgeClient;
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() bridge?: CalendarBridgeClient,
     @Optional() private readonly config?: ConfigService,
+    @Optional() private readonly broker?: KeycloakBrokerService,
   ) {
     this.bridge = bridge ?? new CalendarBridgeClient(config ?? new ConfigService());
   }
@@ -96,10 +104,11 @@ export class MemberRemovalService {
     if (userIds.length === 0) return { member, ...NOTHING };
     return this.prisma.withWorkspace(workspaceId, null, async (tx) => {
       const now = new Date();
-      const [keys, sessions, revokesPats] = await Promise.all([
+      const [keys, sessions, revokesPats, refreshTokens] = await Promise.all([
         tx.calendarDeviceKey.count({ where: this.boundKeyWhere(workspaceId, userIds, now) }),
         tx.approvalSession.count({ where: this.boundSessionWhere(workspaceId, userIds) }),
         this.revokesUnbound(tx, workspaceId, subject),
+        tx.user.count({ where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } } }),
       ]);
       const pats = revokesPats
         ? await tx.personalAccessToken.count({ where: this.patWhere(userIds) })
@@ -109,6 +118,7 @@ export class MemberRemovalService {
         calendar_device_keys: keys,
         approval_sessions: sessions,
         personal_access_tokens: pats,
+        refresh_token: refreshTokens > 0 ? 1 : 0,
       };
     });
   }
@@ -125,7 +135,9 @@ export class MemberRemovalService {
     const userIds = await this.userIds(subject);
     const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);
 
-    return this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+    const captured: { id: string; encrypted: string }[] = [];
+    const pendingClears: string[] = [];
+    const result = await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
       if (options.protectLastOwner) {
         await tx.$executeRaw`
           SELECT 1 FROM "memberships"
@@ -135,7 +147,9 @@ export class MemberRemovalService {
       const fresh = await tx.membership.findUnique({
         where: { userKey_workspaceId: { userKey: subject, workspaceId } },
       });
-      if (!fresh && userIds.length === 0) return { removed: false, revoked: { ...NOTHING } };
+      if (!fresh && userIds.length === 0) {
+        return { removed: false, revoked: { ...NOTHING, revocation_pending: 0 } };
+      }
       if (
         fresh &&
         options.protectLastOwner &&
@@ -179,6 +193,46 @@ export class MemberRemovalService {
           })
         : { count: 0 };
 
+      const users = await tx.user.findMany({
+        where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } },
+        select: { id: true, kcRefreshTokenEnc: true, kcRefreshUpdatedAt: true },
+      });
+      let cleared = 0;
+      for (const user of users) {
+        let current: (typeof users)[number] | null = user;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!current || current.kcRefreshTokenEnc === null) break;
+          const updated = await tx.user.updateMany({
+            where: {
+              id: current.id,
+              kcRefreshTokenEnc: current.kcRefreshTokenEnc,
+              kcRefreshUpdatedAt: current.kcRefreshUpdatedAt,
+            },
+            data: {
+              kcRefreshTokenEnc: null,
+              kcRefreshUpdatedAt: new Date(
+                Math.max(Date.now(), (current.kcRefreshUpdatedAt?.getTime() ?? 0) + 1),
+              ),
+            },
+          });
+          if (updated.count === 1) {
+            captured.push({ id: current.id, encrypted: current.kcRefreshTokenEnc });
+            cleared += 1;
+            break;
+          }
+          // A refresh rotated the token. Retry once with the current value,
+          // and never revoke a token whose conditional clear did not succeed.
+          if (attempt === 0) {
+            current = await tx.user.findUnique({
+              where: { id: user.id },
+              select: { id: true, kcRefreshTokenEnc: true, kcRefreshUpdatedAt: true },
+            });
+          } else {
+            pendingClears.push(user.id);
+          }
+        }
+      }
+
       if (fresh) {
         await tx.membership.delete({
           where: { userKey_workspaceId: { userKey: subject, workspaceId } },
@@ -191,9 +245,30 @@ export class MemberRemovalService {
           calendar_device_keys: keys.count,
           approval_sessions: sessions.count,
           personal_access_tokens: pats.count,
+          refresh_token: cleared > 0 ? 1 : 0,
+          revocation_pending: pendingClears.length > 0 ? 1 : 0,
         },
       };
     });
+
+    // The transaction has committed. A realm failure must not undo removal.
+    for (const userId of pendingClears) this.logRevocationPending(userId, null);
+    for (const token of captured) {
+      const revoked = await this.broker?.revokeRefreshToken(token.encrypted).catch(() => ({
+        ok: false,
+        status: null,
+      }));
+      if (!revoked?.ok) {
+        result.revoked.revocation_pending = 1;
+        this.logRevocationPending(token.id, revoked?.status ?? null);
+      }
+    }
+    return result;
+  }
+
+  /** Keep credential-bearing objects out of the logging scope entirely. */
+  private logRevocationPending(userId: string, status: number | null): void {
+    this.logger.warn(`Keycloak revocation pending: user=${userId} status=${status ?? 0}`);
   }
 
   /** Davis is authoritative for device keys: confirm every revoke first. */

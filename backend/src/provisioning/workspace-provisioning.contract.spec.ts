@@ -9,6 +9,7 @@ import {
   BadRequestException,
   ForbiddenException,
   INestApplication,
+  Logger,
   NotFoundException,
   RequestMethod,
   UnauthorizedException,
@@ -24,6 +25,9 @@ import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-
 import { ApprovalSessionService } from '../approvals/approval-session.service';
 import { ApprovalTokensService } from '../approvals/approval-tokens.service';
 import { PatService } from '../auth/pat.service';
+import { AuthService } from '../auth/auth.service';
+import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
+import { encrypt } from '../connected-accounts/crypto';
 import { WorkspacesController } from '../workspaces/workspaces.controller';
 import { WorkspacesService } from '../workspaces/workspaces.service';
 import { MemberRemovalService } from './member-removal.service';
@@ -75,6 +79,7 @@ class FakeDb {
     personalAccessToken: [],
   };
   creates: Record<string, number> = {};
+  activeTransactions = 0;
 
   snapshot() {
     return JSON.stringify(this.tables, (_k, v) => v);
@@ -128,11 +133,14 @@ class FakeDb {
       const before = JSON.parse(JSON.stringify(db.tables), (_k, v) =>
         typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) ? new Date(v) : v,
       );
+      db.activeTransactions += 1;
       try {
         return await fn(client);
       } catch (error) {
         db.tables = before; // rollback
         throw error;
+      } finally {
+        db.activeTransactions -= 1;
       }
     };
     client.$transaction = transact;
@@ -240,17 +248,19 @@ function world(env: Record<string, string> = {}) {
   const prisma = db.client() as PrismaService;
   const davis = new FakeDavis();
   const config = new ConfigService({ JWT_SECRET: APPROVAL_SECRET, ...env });
+  const broker = new KeycloakBrokerService(config, {} as AuthService);
   const removal = new MemberRemovalService(
     prisma,
     davis as unknown as CalendarBridgeClient,
     config,
+    broker,
   );
   const sessions = new ApprovalSessionService(prisma, new ApprovalTokensService(config));
   const pats = new PatService(prisma);
   const people = seedPeople(db);
   seedDeviceKey(db, davis, WS_A, 'davis-app-a');
   seedDeviceKey(db, davis, WS_B, 'davis-app-b');
-  return { db, prisma, davis, removal, sessions, pats, ...people };
+  return { db, prisma, davis, removal, broker, sessions, pats, ...people };
 }
 
 async function credentials(w: ReturnType<typeof world>) {
@@ -269,6 +279,8 @@ const NOTHING_REVOKED = {
   calendar_device_keys: 0,
   approval_sessions: 0,
   personal_access_tokens: 0,
+  refresh_token: 0,
+  revocation_pending: 0,
 };
 
 // ── the one removal function ────────────────────────────────────────────────
@@ -286,7 +298,13 @@ describe('MemberRemovalService (the one removal function)', () => {
     const result = await w.removal.remove(WS_A, 'sub-ada');
     expect(result).toEqual({
       removed: true,
-      revoked: { calendar_device_keys: 1, approval_sessions: 1, personal_access_tokens: 0 },
+      revoked: {
+        calendar_device_keys: 1,
+        approval_sessions: 1,
+        personal_access_tokens: 0,
+        refresh_token: 0,
+        revocation_pending: 0,
+      },
     });
 
     // After: the workspace-bound credentials are refused.
@@ -315,6 +333,8 @@ describe('MemberRemovalService (the one removal function)', () => {
       calendar_device_keys: 1,
       approval_sessions: 1,
       personal_access_tokens: 1,
+      refresh_token: 0,
+      revocation_pending: 0,
     });
     await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
     expect(w.davis.authenticate('davis-app-b')).toBe(false);
@@ -374,7 +394,13 @@ describe('MemberRemovalService (the one removal function)', () => {
     await credentials(w);
     expect(await w.removal.remove(WS_A, 'sub-nobody')).toEqual({
       removed: false,
-      revoked: { calendar_device_keys: 0, approval_sessions: 0, personal_access_tokens: 0 },
+      revoked: {
+        calendar_device_keys: 0,
+        approval_sessions: 0,
+        personal_access_tokens: 0,
+        refresh_token: 0,
+        revocation_pending: 0,
+      },
     });
     await w.removal.remove(WS_A, 'sub-ada');
     const before = w.db.snapshot();
@@ -392,6 +418,7 @@ describe('MemberRemovalService (the one removal function)', () => {
       calendar_device_keys: 1,
       approval_sessions: 1,
       personal_access_tokens: 0,
+      refresh_token: 0,
     });
     await w.removal.remove(WS_A, 'sub-ada');
     await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toMatchObject({
@@ -412,7 +439,12 @@ describe('MemberRemovalService (the one removal function)', () => {
       const c = await credentials(w);
       dropRow(w, WS_A);
       dropRow(w, WS_B);
-      const expected = { calendar_device_keys: 1, approval_sessions: 1, personal_access_tokens: 1 };
+      const expected = {
+        calendar_device_keys: 1,
+        approval_sessions: 1,
+        personal_access_tokens: 1,
+        refresh_token: 0,
+      };
       await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toEqual({
         member: false,
         ...expected,
@@ -420,7 +452,7 @@ describe('MemberRemovalService (the one removal function)', () => {
 
       await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
         removed: false,
-        revoked: expected,
+        revoked: { ...expected, revocation_pending: 0 },
       });
       expect(w.davis.authenticate('davis-app-a')).toBe(false);
       await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
@@ -450,10 +482,17 @@ describe('MemberRemovalService (the one removal function)', () => {
         calendar_device_keys: 1,
         approval_sessions: 1,
         personal_access_tokens: 0,
+        refresh_token: 0,
       });
       await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
         removed: false,
-        revoked: { calendar_device_keys: 1, approval_sessions: 1, personal_access_tokens: 0 },
+        revoked: {
+          calendar_device_keys: 1,
+          approval_sessions: 1,
+          personal_access_tokens: 0,
+          refresh_token: 0,
+          revocation_pending: 0,
+        },
       });
       expect(w.davis.authenticate('davis-app-a')).toBe(false);
       await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
@@ -469,14 +508,19 @@ describe('MemberRemovalService (the one removal function)', () => {
       const w = world({ EMAIL_OPS_TENANCY_ENABLED: 'false' });
       const c = await credentials(w);
       dropRow(w, WS_A);
-      const expected = { calendar_device_keys: 1, approval_sessions: 1, personal_access_tokens: 1 };
+      const expected = {
+        calendar_device_keys: 1,
+        approval_sessions: 1,
+        personal_access_tokens: 1,
+        refresh_token: 0,
+      };
       await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toEqual({
         member: false,
         ...expected,
       });
       await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
         removed: false,
-        revoked: expected,
+        revoked: { ...expected, revocation_pending: 0 },
       });
       expect(w.davis.authenticate('davis-app-a')).toBe(false);
       await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
@@ -551,6 +595,255 @@ describe('MemberRemovalService (the one removal function)', () => {
   });
 });
 
+describe('member removal Keycloak refresh-token revocation', () => {
+  let previousKey: string | undefined;
+  let fetchStub: jest.SpyInstance;
+  let logs: jest.SpyInstance[];
+  const fixtureToken = randomUUID();
+  const fixtureClientSecret = randomUUID();
+  const previousStamp = new Date('2025-01-01T00:00:00Z');
+
+  beforeEach(() => {
+    previousKey = process.env.CONNECTED_ACCOUNT_ENC_KEY;
+    process.env.CONNECTED_ACCOUNT_ENC_KEY = Buffer.alloc(32, 7).toString('base64');
+    fetchStub = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+    logs = (['warn', 'error', 'log', 'debug', 'verbose'] as const).map((method) =>
+      jest.spyOn(Logger.prototype, method).mockImplementation(() => undefined),
+    );
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+    if (previousKey === undefined) delete process.env.CONNECTED_ACCOUNT_ENC_KEY;
+    else process.env.CONNECTED_ACCOUNT_ENC_KEY = previousKey;
+  });
+
+  function storedWorld() {
+    const w = world({
+      KEYCLOAK_URL: 'https://identity.example.com',
+      KEYCLOAK_REALM: 'fixture',
+      KEYCLOAK_CLIENT_ID: 'fixture-broker',
+      KEYCLOAK_CLIENT_SECRET: fixtureClientSecret,
+      KEYCLOAK_TIMEOUT_MS: '60000',
+      EMAIL_OPS_TENANCY_ENABLED: 'true',
+    });
+    const user = w.db.tables.user.find((row) => row.id === w.ada.id)!;
+    user.kcRefreshTokenEnc = encrypt({ refresh_token: fixtureToken });
+    user.kcRefreshUpdatedAt = previousStamp;
+    return { ...w, user };
+  }
+
+  function expectNoSecrets(result: unknown, ...secrets: string[]) {
+    const output = JSON.stringify([result, ...logs.map((log) => log.mock.calls)]);
+    for (const secret of [fixtureToken, fixtureClientSecret, ...secrets]) {
+      // Boolean assertions prevent even a failing test from printing credentials.
+      expect(output.includes(secret)).toBe(false);
+    }
+  }
+
+  it('plans one per-user token, clears it atomically, and revokes once after commit', async () => {
+    const w = storedWorld();
+    const encrypted = w.user.kcRefreshTokenEnc;
+    const before = w.db.snapshot();
+    expect((await w.removal.plan(WS_A, 'sub-ada')).refresh_token).toBe(1);
+    expect(w.db.snapshot() === before).toBe(true);
+    expect(fetchStub).not.toHaveBeenCalled();
+    fetchStub.mockImplementation(async (url: string, init: RequestInit) => {
+      expect(w.db.activeTransactions).toBe(0);
+      expect(w.user.kcRefreshTokenEnc === null).toBe(true);
+      expect(w.user.kcRefreshUpdatedAt > previousStamp).toBe(true);
+      expect(
+        w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_A),
+      ).toBe(false);
+      expect(url).toBe(
+        'https://identity.example.com/realms/fixture/protocol/openid-connect/revoke',
+      );
+      expect(init.method).toBe('POST');
+      expect(init.redirect).toBe('manual');
+      expect(init.headers).toEqual({ 'Content-Type': 'application/x-www-form-urlencoded' });
+      const body = init.body as URLSearchParams;
+      expect(body.get('token') === fixtureToken).toBe(true);
+      expect(body.get('client_secret') === fixtureClientSecret).toBe(true);
+      expect(body.get('client_id')).toBe('fixture-broker');
+      expect(body.get('token_type_hint')).toBe('refresh_token');
+      return new Response(null, { status: 204 });
+    });
+    const result = await w.removal.remove(WS_A, 'sub-ada');
+    expect(result).toMatchObject({
+      removed: true,
+      revoked: { refresh_token: 1, revocation_pending: 0 },
+    });
+    expect(fetchStub.mock.calls.length).toBe(1);
+    expect(
+      w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_B),
+    ).toBe(true);
+    expect((await w.removal.plan(WS_B, 'sub-ada')).refresh_token).toBe(0);
+    await w.removal.remove(WS_B, 'sub-ada');
+    expect(fetchStub.mock.calls.length).toBe(1);
+    expectNoSecrets(result, encrypted);
+  });
+
+  it.each([302, 400, 503])(
+    'keeps removal committed and reports pending on HTTP %i',
+    async (status) => {
+      const w = storedWorld();
+      const encrypted = w.user.kcRefreshTokenEnc;
+      fetchStub.mockResolvedValue(new Response(fixtureToken, { status }));
+      const result = await w.removal.remove(WS_A, 'sub-ada');
+      expect(result).toMatchObject({
+        removed: true,
+        revoked: { refresh_token: 1, revocation_pending: 1 },
+      });
+      expect(w.user.kcRefreshTokenEnc === null).toBe(true);
+      expect(fetchStub.mock.calls.length).toBe(1);
+      expect(logs[0].mock.calls).toEqual([
+        [`Keycloak revocation pending: user=user-ada status=${status}`],
+      ]);
+      expectNoSecrets(result, encrypted);
+    },
+  );
+
+  it('does not log a network exception or undo removal', async () => {
+    const w = storedWorld();
+    const encrypted = w.user.kcRefreshTokenEnc;
+    fetchStub.mockRejectedValue(new Error(fixtureToken));
+    const result = await w.removal.remove(WS_A, 'sub-ada');
+    expect(result).toMatchObject({ removed: true, revoked: { revocation_pending: 1 } });
+    expect(w.user.kcRefreshTokenEnc === null).toBe(true);
+    expect(logs[0].mock.calls).toEqual([['Keycloak revocation pending: user=user-ada status=0']]);
+    expectNoSecrets(result, encrypted);
+  });
+
+  it('aborts at five seconds regardless of the refresh timeout setting', async () => {
+    jest.useFakeTimers();
+    const w = storedWorld();
+    const encrypted = w.user.kcRefreshTokenEnc;
+    let signal: AbortSignal | undefined;
+    let started!: () => void;
+    const requestStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    fetchStub.mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          signal = init.signal!;
+          signal.addEventListener('abort', () => reject(new Error(fixtureToken)), { once: true });
+          started();
+        }),
+    );
+    const pending = w.removal.remove(WS_A, 'sub-ada');
+    await requestStarted;
+    await jest.advanceTimersByTimeAsync(4999);
+    expect(signal?.aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    const result = await pending;
+    expect(signal?.aborted).toBe(true);
+    expect(result).toMatchObject({ removed: true, revoked: { revocation_pending: 1 } });
+    expectNoSecrets(result, encrypted);
+  });
+
+  it('re-reads a rotated token once inside the transaction and clears and revokes it', async () => {
+    const w = storedWorld();
+    const encrypted = w.user.kcRefreshTokenEnc;
+    const newerToken = randomUUID();
+    const newer = encrypt({ refresh_token: newerToken });
+    const newerStamp = new Date(previousStamp.getTime() + 1000);
+    const findUnique = w.prisma.user.findUnique.bind(w.prisma.user);
+    const reread = jest.spyOn(w.prisma.user, 'findUnique').mockImplementation((args: any) => {
+      expect(w.db.activeTransactions).toBe(1);
+      return findUnique(args);
+    });
+    const updateMany = w.prisma.user.updateMany.bind(w.prisma.user);
+    const clear = jest.spyOn(w.prisma.user, 'updateMany').mockImplementationOnce((args: any) => {
+      expect(w.db.activeTransactions).toBe(1);
+      w.user.kcRefreshTokenEnc = newer;
+      w.user.kcRefreshUpdatedAt = newerStamp;
+      return updateMany(args);
+    });
+    fetchStub.mockImplementation(async (_url: string, init: RequestInit) => {
+      expect(w.db.activeTransactions).toBe(0);
+      expect(w.user.kcRefreshTokenEnc === null).toBe(true);
+      expect((init.body as URLSearchParams).get('token') === newerToken).toBe(true);
+      return new Response(null, { status: 204 });
+    });
+    const result = await w.removal.remove(WS_A, 'sub-ada');
+    expect(w.user.kcRefreshTokenEnc === null).toBe(true);
+    expect(w.user.kcRefreshUpdatedAt > newerStamp).toBe(true);
+    expect(result).toMatchObject({
+      removed: true,
+      revoked: { refresh_token: 1, revocation_pending: 0 },
+    });
+    expect(reread.mock.calls.length).toBe(1);
+    expect(clear.mock.calls.length).toBe(2);
+    expect(fetchStub.mock.calls.length).toBe(1);
+    expect(logs[0].mock.calls.length).toBe(0);
+    expectNoSecrets(result, encrypted, newer, newerToken);
+  });
+
+  it('reports pending after two lost clear races without revoking either stale token', async () => {
+    const w = storedWorld();
+    const encrypted = w.user.kcRefreshTokenEnc;
+    const rotatedTokens = [randomUUID(), randomUUID()];
+    const rotated = rotatedTokens.map((token) => encrypt({ refresh_token: token }));
+    const reread = jest.spyOn(w.prisma.user, 'findUnique');
+    const updateMany = w.prisma.user.updateMany.bind(w.prisma.user);
+    let rotations = 0;
+    const clear = jest.spyOn(w.prisma.user, 'updateMany').mockImplementation((args: any) => {
+      expect(w.db.activeTransactions).toBe(1);
+      w.user.kcRefreshTokenEnc = rotated[rotations];
+      rotations += 1;
+      w.user.kcRefreshUpdatedAt = new Date(previousStamp.getTime() + rotations * 1000);
+      return updateMany(args);
+    });
+    const result = await w.removal.remove(WS_A, 'sub-ada');
+    expect(result).toMatchObject({
+      removed: true,
+      revoked: { refresh_token: 0, revocation_pending: 1 },
+    });
+    expect(w.user.kcRefreshTokenEnc === rotated[1]).toBe(true);
+    expect(w.user.kcRefreshUpdatedAt).toEqual(new Date(previousStamp.getTime() + 2000));
+    expect(
+      w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_A),
+    ).toBe(false);
+    expect(reread.mock.calls.length).toBe(1);
+    expect(clear.mock.calls.length).toBe(2);
+    expect(fetchStub.mock.calls.length).toBe(0);
+    expect(logs[0].mock.calls).toEqual([['Keycloak revocation pending: user=user-ada status=0']]);
+    expectNoSecrets(result, encrypted, ...rotated, ...rotatedTokens);
+  });
+
+  it('makes no revoke call when there is no stored token', async () => {
+    const w = world();
+    const result = await w.removal.remove(WS_A, 'sub-ada');
+    expect(result.revoked.refresh_token).toBe(0);
+    expect(result.revoked.revocation_pending).toBe(0);
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it('rolls back the clear and does not revoke when membership deletion fails', async () => {
+    const w = storedWorld();
+    const before = w.db.snapshot();
+    jest.spyOn(w.prisma.membership, 'delete').mockRejectedValueOnce(new Error('fixture rollback'));
+    await expect(w.removal.remove(WS_A, 'sub-ada')).rejects.toThrow('fixture rollback');
+    expect(w.db.snapshot() === before).toBe(true);
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it('reports pending without leaking malformed ciphertext', async () => {
+    const w = storedWorld();
+    w.user.kcRefreshTokenEnc = 'fixture-malformed-ciphertext';
+    const result = await w.removal.remove(WS_A, 'sub-ada');
+    expect(result).toMatchObject({
+      removed: true,
+      revoked: { refresh_token: 1, revocation_pending: 1 },
+    });
+    expect(w.user.kcRefreshTokenEnc === null).toBe(true);
+    expect(fetchStub).not.toHaveBeenCalled();
+    expectNoSecrets(result, 'fixture-malformed-ciphertext');
+  });
+});
+
 describe('GET workspaces/:workspaceId/members/:userKey/removal (the confirm step)', () => {
   it('owner only, same guards as the member DELETE, answers plan()', async () => {
     const guardsOf = (name: 'removalPlan' | 'removeMember') =>
@@ -572,6 +865,7 @@ describe('GET workspaces/:workspaceId/members/:userKey/removal (the confirm step
       calendar_device_keys: 1,
       approval_sessions: 1,
       personal_access_tokens: 0,
+      refresh_token: 0,
     });
     expect(w.db.snapshot()).toBe(before); // read-only
 
@@ -618,6 +912,7 @@ async function startApp(env: Record<string, string>) {
       { provide: ConfigService, useValue: config },
       { provide: PrismaService, useValue: w.prisma },
       { provide: CalendarBridgeClient, useValue: w.davis },
+      { provide: KeycloakBrokerService, useValue: w.broker },
       WorkspaceProvisioningService,
       MemberRemovalService,
       ProvisioningEnabledGuard,

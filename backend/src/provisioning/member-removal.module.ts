@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { AuthModule } from '../auth/auth.module';
 import { CalendarBridgeClient } from '../calendar/calendar-bridge.client';
 import { MemberRemovalService } from './member-removal.service';
 
@@ -9,6 +10,7 @@ import { MemberRemovalService } from './member-removal.service';
  * whole CalendarModule (and its controllers). PrismaService is global.
  */
 @Module({
+  imports: [AuthModule],
   providers: [MemberRemovalService, CalendarBridgeClient],
   exports: [MemberRemovalService],
 })
