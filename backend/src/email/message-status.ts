@@ -10,7 +10,7 @@
  *
  * Ranking rationale:
  *   QUEUED(10) < SENT(20) < DELIVERED(30)         — the linear send progression.
- *   BOUNCED(40) / FAILED(40) / REJECTED(40)       — terminal: once a message has
+ *   BOUNCED(40) / FAILED(40) / REJECTED(40) / WITHDRAWN(40): terminal; once a message has
  *     bounced/failed/been-rejected, no later "softer" signal (e.g. a late Open
  *     for a since-bounced address) pulls it back to DELIVERED.
  *   DRAFT(0) / PENDING_APPROVAL(5)                 — pre-send lifecycle; a webhook
@@ -36,6 +36,9 @@ export const STATUS_RANK: Record<EmailMessageStatus, number> = {
   FAILED: 40,
   REJECTED: 40,
   UNKNOWN_OUTCOME: 40,
+  // Withdrawn by the drafting application before a person decided: terminal,
+  // a webhook never targets it (nothing was handed to a provider).
+  WITHDRAWN: 40,
 };
 
 /**

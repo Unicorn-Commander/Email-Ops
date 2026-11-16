@@ -58,6 +58,12 @@ export const MCP_TOOL_SCOPES = {
   approve_agent_inbox_item: 'agent-inbox:approve',
   bulk_approve_agent_inbox_items: 'agent-inbox:approve',
   reject_agent_inbox_item: 'agent-inbox:approve',
+  // An application takes back, or reads, the draft IT staged. Both act only on
+  // the caller's own staged drafts, so they cost what staging costs (mail:write)
+  // and never the reviewer's agent-inbox:approve: the inbox withholds that from
+  // the application that drafts.
+  withdraw_agent_inbox_draft: 'mail:write',
+  get_agent_inbox_draft: 'mail:write',
   propose_send_kit: 'mail:write',
   list_send_kits: 'agent-inbox:read',
   get_send_kit: 'agent-inbox:read',

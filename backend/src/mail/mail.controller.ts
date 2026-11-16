@@ -64,6 +64,8 @@ import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membersh
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
+import { credentialIdentityOf } from '../auth/credential-identity';
+
 import { EmailService } from '../email/email.service';
 import { composeAttachmentPolicy, validateComposeAttachments } from '../email/compose-attachments';
 import { BulkThreadAction, ComposeInput, MailFolder } from '../email/email.types';
@@ -714,7 +716,9 @@ export class MailController {
       externalSource: 'email-ops-client',
       externalRef: randomUUID(),
       draftedBy: null,
+      stagedByCredential: credentialIdentityOf(user),
       fromMailboxAccountId: mailboxId,
+
       draftId: body.draft_id ?? null,
       cc: body.cc?.length ? body.cc : undefined,
       bcc: body.bcc?.length ? body.bcc : undefined,

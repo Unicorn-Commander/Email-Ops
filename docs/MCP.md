@@ -198,6 +198,8 @@ agent-origin path is `external_source` set to the agent key and no
 | `approve_agent_inbox_item` | Approve draft (sends it) | `workspace_id?`, `item_id`, `note?` | No |
 | `bulk_approve_agent_inbox_items` | Approve up to 200 drafts with per-sender pacing and a returned schedule | `workspace_id?`, `item_ids`, `note?`, `trust_recipients?` | No |
 | `reject_agent_inbox_item` | Reject draft (never sends) | `workspace_id?`, `item_id`, `note?` | No |
+| `withdraw_agent_inbox_draft` | The staging application takes back its own pending draft (state `withdrawn`, never sends) | `workspace_id?`, `external_source`, `external_ref`, `note?` | No |
+| `get_agent_inbox_draft` | Read one draft's state by the caller's own compose tuple, without a compose call | `workspace_id?`, `external_source`, `external_ref` | Yes |
 | `propose_send_kit` | Propose a personalised kit for a human to see and approve; the proposal is not send-authorizing | `workspace_id?`, `kit_id`, `title`, `body_template`, `placeholder_rules?`, `optional_lines?`, `subjects`, `recipients`, `from_address`, `cap_per_day`, `expires_at`, `note?` | No |
 | `list_send_kits` | List send-kit proposals and approvals, including computed `EXPIRED`, `RETURNED`, and `SUPERSEDED` states plus `unsent_count`, optionally filtered by state | `workspace_id?`, `state?` (`PROPOSED`/`APPROVED`/`REJECTED`/`EXPIRED`/`RETURNED`/`SUPERSEDED`) | Yes |
 | `get_send_kit` | Get the full send-kit definition, including retained/unsent recipients, `unsent_count`, and a return note when present | `workspace_id?`, `kit_id` | Yes |
@@ -218,7 +220,53 @@ with the other filters; results remain newest first and bounded at 200. Both
 filters preserve workspace and mailbox visibility. EMAIL items include the
 message's `external_source` and `external_ref`, null when absent; CLEANUP items
 carry null for both. With either filter, `count` is the number of returned items;
-unfiltered pending calls retain the existing pending queue count.
+unfiltered pending calls retain the existing pending queue count. `state` also
+accepts `withdrawn`.
+
+#### Withdrawing a draft you staged
+
+An application that staged a draft with `compose_email` (`mode=draft`) can take
+it back before a person decides, for example when the signer it was waiting on
+has signed or the request it invites to was voided. `withdraw_agent_inbox_draft`
+addresses the draft by the same `(external_source, external_ref)` tuple the
+compose used and costs `mail:write`, the staging scope. It never needs
+`agent-inbox:approve`: the inbox withholds reviewer authority from the
+application that drafts.
+
+- The item moves `pending` to `withdrawn` (its own state, so a withdrawal is
+  never mistaken for a person's rejection), leaves the pending queue, shows in
+  the decided listing as `withdrawn`, can no longer be approved or rejected, and
+  no email leaves. The message status becomes `withdrawn`. The audit feed records
+  `WITHDRAWN`, not `REJECTED`.
+- Bound to the authenticated credential, never to the user. At compose time
+  the staging credential's identity is stored on the inbox item: a personal
+  access token by its token id (never the token value), a service-account or
+  client-credentials token by its client id. Withdraw succeeds only when the
+  caller's credential identity equals the stored one and the `external_source`
+  matches. A second token of the same person, another application's token, or
+  the same tuple under a different `external_source`, reads
+  `{ ok: false, reason: "... not found ..." }`; nothing changes.
+- A reviewer credential never withdraws: a signed-in person, or a token that
+  holds `agent-inbox:approve`, gets `{ ok: false, reason: "a reviewer credential
+  cannot withdraw ..." }` and rejects the item instead, so the decision stays a
+  reviewer's.
+- Drafts staged before the credential was recorded (rows with no stored
+  identity, including anything staged from a person's session) cannot be
+  withdrawn by API; a person rejects them.
+
+- A draft already approved, rejected or withdrawn is returned unchanged with
+  `withdrawn: false` and its current `draft.state`. A draft whose message may
+  already have left (`message_status: unknown_outcome`) is also left for a
+  person.
+- Result: `{ ok, withdrawn, draft }` where `draft` is `{ item_id, message_id,
+  external_source, external_ref, state, message_status, send_at, reviewed_at,
+  review_note, created_at, updated_at }`.
+
+`get_agent_inbox_draft` returns the same `draft` shape for one tuple, so the
+application learns a draft's state without repeating the compose call (the only
+per-reference read before this). It is fenced to the same credential: a draft
+this credential did not stage reads `ok: false`.
+
 
 ### Triage & Sender Policy
 

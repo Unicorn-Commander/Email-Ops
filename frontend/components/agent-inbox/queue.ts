@@ -1,7 +1,7 @@
 import type { AgentInboxItemView, BulkApproveAgentInboxResult } from '../../lib/api';
 
 export type QueueSort = 'created' | 'kit' | 'sender' | 'recipient' | 'tier';
-export type QueueStateFilter = 'all' | 'pending' | 'approved' | 'rejected';
+export type QueueStateFilter = 'all' | 'pending' | 'approved' | 'rejected' | 'withdrawn';
 export type QueueKitFilter = 'all' | 'with-kit' | 'without-kit' | string;
 
 export interface AgentInboxOpenTarget {

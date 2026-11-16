@@ -21,8 +21,15 @@ export const KNOWN_SCOPES = [
 export type PatScope = (typeof KNOWN_SCOPES)[number];
 
 export interface PatRecord {
+  /**
+   * The token ROW id (never the token value or its hash). Names the credential
+   * for credential-bound actions (see auth/credential-identity.ts). Optional:
+   * pure scope checks and older fixtures do not carry it.
+   */
+  id?: string;
   /** Scope strings the token holds (may include `*` / `prefix:*` wildcards). */
   scopes: string[];
+
   /** Mailbox account ids allowed to the token; omitted/empty preserves legacy reach. */
   mailboxIds?: string[];
   /** ISO expiry; null = never expires. */

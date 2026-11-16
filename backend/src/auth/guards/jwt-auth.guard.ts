@@ -87,7 +87,11 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
 
     const augmented = record.user as PatAuthenticatedUser;
     augmented.__patAuth = {
+      // The row id names the credential (credential-bound actions compare it);
+      // the token value and its hash never leave PatService.
+      id: record.id,
       scopes: record.scopes,
+
       ...(record.mailboxIds?.length ? { mailboxIds: record.mailboxIds } : {}),
       expiresAt: record.expiresAt,
       revokedAt: record.revokedAt,

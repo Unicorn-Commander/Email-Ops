@@ -82,6 +82,8 @@ import { TrustedCorrespondentsService } from '../trusted-correspondents/trusted-
 import { TrustedCorrespondentView } from '../email/email.types';
 import { StandingApprovalsService, StandingRequest } from '../approvals/standing-approvals.service';
 import { assertHumanApproval, isAgentPrincipal } from '../approvals/human-approval';
+import { credentialIdentityOf, isReviewerCredential } from '../auth/credential-identity';
+
 import {
   HardBounceSweepResult,
   SuppressionService,
@@ -104,7 +106,11 @@ export const MCP_ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024;
  */
 export const BULK_DISPOSITION_CONCURRENCY = 5;
 
+/** One answer for "not yours, or not there": no probing across credentials. */
+const NOT_OWN_DRAFT = 'agent-inbox draft not found for this credential and reference';
+
 export class EmailOpsTools {
+
   constructor(
     private readonly membership: MembershipService,
     private readonly email: EmailService,
@@ -468,6 +474,10 @@ export class EmailOpsTools {
       body: args.body,
       mode,
       inReplyToThreadId: args.in_reply_to_thread_id ?? null,
+      // From the VERIFIED credential, never from args: the one identity that
+      // may later withdraw the draft (withdraw_agent_inbox_draft).
+      stagedByCredential: credentialIdentityOf(user),
+
       externalSource: args.external_source,
       externalRef: args.external_ref,
       draftedBy: args.external_source,
@@ -873,7 +883,7 @@ export class EmailOpsTools {
     user: User,
     args: {
       workspace_id?: string;
-      state?: 'pending' | 'approved' | 'rejected';
+      state?: 'pending' | 'approved' | 'rejected' | 'withdrawn';
       message_ids?: string[];
       external_source?: string;
     },
@@ -1016,6 +1026,64 @@ export class EmailOpsTools {
     if (!res) return { ok: false, reason: 'agent-inbox item not found in this workspace' };
     return { ok: true, ...res };
   }
+
+  /**
+   * An application takes back the draft it staged, addressed by its own compose
+   * tuple. Member authority only (the same gate compose_email passes); the
+   * reviewer's assertCanReviewInbox is deliberately NOT consulted. Bound to the
+   * AUTHENTICATED CREDENTIAL, not the user: the service fences the row to the
+   * credential identity that staged it (`pat:<token id>` / `client:<client
+   * id>`), so a second token of the same person reads not-found rather than a
+   * refusal. A reviewer credential (a person's session, or a PAT holding
+   * agent-inbox:approve) is refused outright: it rejects instead, so the
+   * decision stays a reviewer's.
+   */
+  async withdrawAgentInboxDraft(
+    user: User,
+    args: { workspace_id?: string; external_source: string; external_ref: string; note?: string },
+  ): Promise<unknown> {
+    const workspaceId = await this.resolve(user, args.workspace_id);
+    if (isReviewerCredential(user)) {
+      return {
+        ok: false,
+        reason:
+          'a reviewer credential cannot withdraw a draft: reject it instead (reject_agent_inbox_item); ' +
+          'withdraw is for the application token that staged it',
+      };
+    }
+    const credential = credentialIdentityOf(user);
+    if (!credential) return { ok: false, reason: NOT_OWN_DRAFT };
+    const res = await this.email.withdrawAgentInboxDraft(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      credential,
+      args.external_source,
+      args.external_ref,
+      args.note ?? null,
+    );
+    if (!res) return { ok: false, reason: NOT_OWN_DRAFT };
+    return { ok: true, ...res };
+  }
+
+  /** Read one staged draft's state by the caller's own compose tuple (no compose); same credential fence. */
+  async getAgentInboxDraft(
+    user: User,
+    args: { workspace_id?: string; external_source: string; external_ref: string },
+  ): Promise<unknown> {
+    const workspaceId = await this.resolve(user, args.workspace_id);
+    const credential = credentialIdentityOf(user);
+    if (!credential) return { ok: false, reason: NOT_OWN_DRAFT };
+    const draft = await this.email.getAgentInboxDraft(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      credential,
+      args.external_source,
+      args.external_ref,
+    );
+    if (!draft) return { ok: false, reason: NOT_OWN_DRAFT };
+    return { ok: true, draft };
+  }
+
 
   async requestStandingApproval(user: User, args: StandingRequest & { workspace_id?: string }) {
     // Agents stage PENDING_HUMAN. The row grants nothing until a human approves it.
@@ -1451,6 +1519,8 @@ export class EmailOpsTools {
         return AgentInboxState.APPROVED;
       case 'rejected':
         return AgentInboxState.REJECTED;
+      case 'withdrawn':
+        return AgentInboxState.WITHDRAWN;
       case 'pending':
         return AgentInboxState.PENDING;
       default:

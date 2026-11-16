@@ -214,7 +214,16 @@ export interface ComposeInput {
    * (`fromAddress` / `fromMailboxAccountId` / workspace default).
    */
   replyAll?: boolean;
+  /**
+   * INTERNAL. The authenticated credential staging this draft (`pat:<token row
+   * id>` or `client:<client id>`, see auth/credential-identity.ts), stamped on
+   * the agent-inbox item so only that credential can withdraw it. The REST/MCP
+   * controllers derive it from the VERIFIED principal, never from wire input;
+   * null (a person's session, a first-party runtime) means no API withdrawal.
+   */
+  stagedByCredential?: string | null;
   // ── Wave 7 (agent-send autonomy matrix) — INTERNAL fields. Set only by
+
   // first-party runtimes (the agent-reply runtime); the REST/MCP controllers
   // never map them from wire input, so an external caller cannot forge them.
   /** Stamp the outbound with X-UC-Agent-Autoreply: 1 (runtime loop protection). */
@@ -285,6 +294,32 @@ export interface AgentInboxView {
 export interface AgentInboxListView extends AgentInboxView {
   external_source: string | null;
   external_ref: string | null;
+}
+
+/**
+ * One staged draft as the application that staged it sees it, addressed by
+ * the compose idempotency tuple (external_source, external_ref). `state` is the
+ * inbox item state (pending | approved | rejected | withdrawn); `message_status`
+ * is the message's own status (pending_approval, sent, withdrawn, ...).
+ */
+export interface AgentInboxDraftView {
+  item_id: string;
+  message_id: string;
+  external_source: string;
+  external_ref: string;
+  state: string;
+  message_status: string;
+  send_at: string | null;
+  reviewed_at: string | null;
+  review_note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** withdraw_agent_inbox_draft: `withdrawn` is false when the draft was left as it was. */
+export interface AgentInboxWithdrawResult {
+  withdrawn: boolean;
+  draft: AgentInboxDraftView;
 }
 
 /**

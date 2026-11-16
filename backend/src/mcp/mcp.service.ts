@@ -87,7 +87,7 @@ const COMPOSE_ATTACHMENT = z
       });
     }
   });
-const INBOX_STATE = z.enum(['pending', 'approved', 'rejected']);
+const INBOX_STATE = z.enum(['pending', 'approved', 'rejected', 'withdrawn']);
 const SEND_KIT_STATE = z.enum([
   'PROPOSED',
   'APPROVED',
@@ -955,6 +955,51 @@ export class McpService {
         },
       },
       async (args: any) => wrap(await tools.rejectAgentInboxItem(user, args)),
+    );
+
+    registerTool(
+      'withdraw_agent_inbox_draft',
+      {
+        title: 'Withdraw a draft this application staged',
+        description:
+          'Take back a PENDING agent-inbox draft that THIS caller staged with compose_email ' +
+          '(mode=draft), addressed by the same (external_source, external_ref) tuple. The item ' +
+          'becomes WITHDRAWN (not REJECTED: no person decided), leaves the pending queue, can no ' +
+          'longer be approved, and never sends. Costs mail:write (the staging scope), not ' +
+          'agent-inbox:approve. Bound to the AUTHENTICATED CREDENTIAL that staged the draft (a PAT by ' +
+          'its token id, a service account by its client id), never to the user: a second token of ' +
+          'the same person, or any other application, reads ok:false not-found. A reviewer ' +
+          'credential (a signed-in person, or a PAT holding agent-inbox:approve) is refused: it ' +
+          'rejects instead. Drafts staged before the credential was recorded can only be rejected ' +
+          'by a person. A draft already approved or rejected is returned unchanged with ' +
+          'withdrawn:false. Returns { ok, withdrawn, draft }.',
+        inputSchema: {
+          workspace_id: z.string().optional(),
+          external_source: z.string().min(1).max(64),
+          external_ref: z.string().min(1).max(256),
+          note: z.string().max(2000).optional(),
+        },
+      },
+      async (args: any) => wrap(await tools.withdrawAgentInboxDraft(user, args)),
+    );
+
+    registerTool(
+      'get_agent_inbox_draft',
+      {
+        title: 'Read the state of a draft this application staged',
+        description:
+          'Read one agent-inbox draft by the (external_source, external_ref) tuple THIS caller ' +
+          'staged it with, without repeating the compose call. draft.state is pending | approved | ' +
+          'rejected | withdrawn and draft.message_status is the message status. Fenced to the same ' +
+          'authenticated credential as withdraw: ok:false when no such draft was staged by this ' +
+          'credential. Returns { ok, draft }.',
+        inputSchema: {
+          workspace_id: z.string().optional(),
+          external_source: z.string().min(1).max(64),
+          external_ref: z.string().min(1).max(256),
+        },
+      },
+      async (args: any) => wrap(await tools.getAgentInboxDraft(user, args)),
     );
 
     registerTool(

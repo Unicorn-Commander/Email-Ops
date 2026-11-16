@@ -1627,4 +1627,233 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       expect(stalwart.sendCalls[0].req.bcc).toEqual(['d@acme.test']);
     });
   });
+
+  describe('agent inbox withdraw (an application takes back its own staged draft)', () => {
+    // ONE user (Pat Example, uc-uid-pat-example), several credentials: the
+    // Legal-Ops PAT stages invitations; a second PAT of the same user belongs to
+    // another application; a reviewer PAT of the same user holds
+    // agent-inbox:approve. Withdraw binds to the CREDENTIAL that staged the
+    // draft, never to the user. Fictional people and hosts only.
+    const USER = 'uc-uid-pat-example';
+    const LEGAL_PAT = 'pat:11111111-1111-4111-8111-111111111111';
+    const OTHER_PAT = 'pat:22222222-2222-4222-8222-222222222222';
+    const LEGAL_CLIENT = 'client:legal-ops-service';
+    const OTHER_CLIENT = 'client:customer-ops-service';
+
+    async function stage(ref: string, source = 'legal-ops', credential: string | null = LEGAL_PAT) {
+      const draft = await service.composeEmail(WS, USER, {
+        contactId: null,
+        toAddress: 'signer@example.com',
+        subject: 'Your signature is still waiting',
+        body: 'Hello, the agreement is still waiting for your signature.',
+        mode: 'draft',
+        externalSource: source,
+        externalRef: ref,
+        stagedByCredential: credential,
+      });
+      const item = await prisma.agentInboxItem.findUniqueOrThrow({ where: { messageId: draft.id } });
+      expect(item.state).toBe(AgentInboxState.PENDING);
+      expect(item.stagedByCredential).toBe(credential);
+      return { draft, item };
+    }
+
+    it('withdraws a pending draft it staged: not pending, listed as withdrawn, cannot be approved, nothing sent', async () => {
+      const ref = `invitation-${randomUUID()}`;
+      const { draft, item } = await stage(ref);
+
+      const result = await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref, 'Signer signed');
+
+      expect(result).toMatchObject({
+        withdrawn: true,
+        draft: {
+          item_id: item.id,
+          message_id: draft.id,
+          external_source: 'legal-ops',
+          external_ref: ref,
+          state: 'withdrawn',
+          message_status: 'withdrawn',
+          review_note: 'Signer signed',
+        },
+      });
+      expect(result?.draft.reviewed_at).toBeTruthy();
+
+      // Not pending any more; decided listing shows it as withdrawn, not rejected.
+      const pending = await service.listAgentInbox(WS, USER, AgentInboxState.PENDING, {
+        messageIds: [draft.id],
+      });
+      expect(pending).toEqual([]);
+      const rejected = await service.listAgentInbox(WS, USER, AgentInboxState.REJECTED, {
+        messageIds: [draft.id],
+      });
+      expect(rejected).toEqual([]);
+      const withdrawn = await service.listAgentInbox(WS, USER, AgentInboxState.WITHDRAWN, {
+
+        messageIds: [draft.id],
+      });
+      expect(withdrawn).toHaveLength(1);
+      expect(withdrawn[0]).toMatchObject({
+        id: item.id,
+        state: 'withdrawn',
+        message_status: 'withdrawn',
+        external_source: 'legal-ops',
+        external_ref: ref,
+      });
+
+      // A person can no longer approve it, and nothing leaves.
+      const approved = await service.approveAgentInboxItem(WS, 'uc-approver', item.id, { note: 'ok' });
+      expect(approved?.inbox.state).toBe('withdrawn');
+      expect(stalwart.sendCalls).toHaveLength(0);
+      // Nor reject it into a person's decision.
+      const rejectedAgain = await service.rejectAgentInboxItem(WS, 'uc-approver', item.id, 'no');
+      expect(rejectedAgain?.inbox.state).toBe('withdrawn');
+      const row = await prisma.emailMessage.findUniqueOrThrow({ where: { id: draft.id } });
+      expect(row.status).toBe('WITHDRAWN');
+      expect(row.sentAt).toBeNull();
+      const updated = await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: item.id } });
+      expect(updated.state).toBe(AgentInboxState.WITHDRAWN);
+      // Not a person's decision: no reviewer is attributed.
+      expect(updated.reviewedByUcUid).toBeNull();
+
+      // Audited as a withdrawal, not as a rejection.
+      const events = await prisma.agentActionEvent.findMany({
+        where: { workspaceId: WS, messageId: draft.id },
+      });
+      expect(events.map((e) => e.kind)).toContain('WITHDRAWN');
+      expect(events.map((e) => e.kind)).not.toContain('REJECTED');
+
+      // A repeat is idempotent: already withdrawn, unchanged.
+      const again = await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref);
+      expect(again).toMatchObject({ withdrawn: false, draft: { state: 'withdrawn' } });
+    });
+
+    it("refuses a second PAT of the SAME user (distinct source): the first PAT's draft stays pending", async () => {
+      const ref = `invitation-${randomUUID()}`;
+      const { draft, item } = await stage(ref);
+      // The second application stages its own draft under its own source, so
+      // both credentials are live for the same user in the same workspace.
+      await stage(`${ref}-other`, 'other-app', OTHER_PAT);
+
+      // The second PAT, naming the first's source and reference, sees nothing.
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, OTHER_PAT, 'legal-ops', ref),
+      ).resolves.toBeNull();
+      // Nor under its own source: the tuple is the first's.
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, OTHER_PAT, 'other-app', ref),
+      ).resolves.toBeNull();
+      // The staging PAT naming a source it did not stage under sees nothing.
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'other-app', ref),
+      ).resolves.toBeNull();
+      // The user alone (no credential) is never enough.
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, null, 'legal-ops', ref),
+      ).resolves.toBeNull();
+      // And the read is fenced the same way.
+      await expect(service.getAgentInboxDraft(WS, USER, OTHER_PAT, 'legal-ops', ref)).resolves.toBeNull();
+      await expect(service.getAgentInboxDraft(WS, USER, null, 'legal-ops', ref)).resolves.toBeNull();
+
+      const still = await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: item.id } });
+      expect(still.state).toBe(AgentInboxState.PENDING);
+      const row = await prisma.emailMessage.findUniqueOrThrow({ where: { id: draft.id } });
+      expect(row.status).toBe('PENDING_APPROVAL');
+
+      // The staging credential can.
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref),
+      ).resolves.toMatchObject({ withdrawn: true, draft: { state: 'withdrawn' } });
+    });
+
+    it('binds a service account (client credentials) draft to its client id the same way', async () => {
+      const ref = `invitation-${randomUUID()}`;
+      const { item } = await stage(ref, 'legal-ops', LEGAL_CLIENT);
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, OTHER_CLIENT, 'legal-ops', ref),
+      ).resolves.toBeNull();
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref),
+      ).resolves.toBeNull();
+      expect(
+        (await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: item.id } })).state,
+      ).toBe(AgentInboxState.PENDING);
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, LEGAL_CLIENT, 'legal-ops', ref),
+      ).resolves.toMatchObject({ withdrawn: true });
+    });
+
+    it('cannot withdraw a draft staged without a credential identity (rows from before the column)', async () => {
+      const ref = `invitation-${randomUUID()}`;
+      const { item } = await stage(ref, 'legal-ops', null);
+      // Nothing matches a null identity, not even "no credential".
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref),
+      ).resolves.toBeNull();
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, null, 'legal-ops', ref),
+      ).resolves.toBeNull();
+      await expect(
+        service.withdrawAgentInboxDraft(WS, USER, '', 'legal-ops', ref),
+      ).resolves.toBeNull();
+      expect(
+        (await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: item.id } })).state,
+      ).toBe(AgentInboxState.PENDING);
+      // A person can still reject it.
+      const rejected = await service.rejectAgentInboxItem(WS, 'uc-approver', item.id, 'moot');
+      expect(rejected?.inbox.state).toBe('rejected');
+    });
+
+    it('leaves an approved or rejected draft unchanged', async () => {
+      const approvedRef = `invitation-${randomUUID()}`;
+      const a = await stage(approvedRef);
+      await service.approveAgentInboxItem(WS, 'uc-approver', a.item.id, { note: 'send it' });
+      expect(stalwart.sendCalls).toHaveLength(1);
+      const afterApprove = await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', approvedRef);
+
+      expect(afterApprove).toMatchObject({
+        withdrawn: false,
+        draft: { state: 'approved', message_status: 'sent' },
+      });
+      const aRow = await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: a.item.id } });
+      expect(aRow.state).toBe(AgentInboxState.APPROVED);
+
+      const rejectedRef = `invitation-${randomUUID()}`;
+      const r = await stage(rejectedRef);
+      await service.rejectAgentInboxItem(WS, 'uc-approver', r.item.id, 'not now');
+      const afterReject = await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', rejectedRef);
+
+      expect(afterReject).toMatchObject({
+        withdrawn: false,
+        draft: { state: 'rejected', message_status: 'rejected', review_note: 'not now' },
+      });
+      const rRow = await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: r.item.id } });
+      expect(rRow.state).toBe(AgentInboxState.REJECTED);
+      expect(rRow.reviewedByUcUid).toBe('uc-approver');
+      expect(stalwart.sendCalls).toHaveLength(1);
+    });
+
+    it('reads one draft state by reference without a compose call', async () => {
+      const ref = `invitation-${randomUUID()}`;
+      const { draft, item } = await stage(ref);
+      await expect(service.getAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref)).resolves.toMatchObject({
+        item_id: item.id,
+        message_id: draft.id,
+        state: 'pending',
+        message_status: 'pending_approval',
+        reviewed_at: null,
+      });
+      await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref);
+      await expect(service.getAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref)).resolves.toMatchObject({
+        state: 'withdrawn',
+        message_status: 'withdrawn',
+      });
+      await expect(
+        service.getAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', `unknown-${randomUUID()}`),
+      ).resolves.toBeNull();
+
+      // The read never composes: still exactly one message for the reference.
+      await expect(
+        prisma.emailMessage.count({ where: { workspaceId: WS, externalSource: 'legal-ops', externalRef: ref } }),
+      ).resolves.toBe(1);
+    });
+  });
 });

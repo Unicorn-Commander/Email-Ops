@@ -48,8 +48,9 @@ describe('MCP PAT scope enforcement', () => {
     // Send-kit proposals: +4 lifecycle/read tools alongside approve_send_kit,
     // plus read-only mail-domain verification, plus agent pause/resume, plus
     // the paced bulk inbox approval plus the workspace suppression tools are
-    // all included in the registered scope surface → 83.
-    expect(toolNames).toHaveLength(83);
+    // all included in the registered scope surface, plus the two application
+    // draft tools (withdraw_agent_inbox_draft, get_agent_inbox_draft) → 85.
+    expect(toolNames).toHaveLength(85);
     for (const toolName of toolNames) {
       expect(() => enforceMcpToolScope(pat(['*']), toolName, NOW)).not.toThrow();
     }
@@ -72,6 +73,20 @@ describe('MCP PAT scope enforcement', () => {
     expect(MCP_TOOL_SCOPES.list_suppressed_recipients).toBe('mail:read');
     expect(MCP_TOOL_SCOPES.suppress_recipient).toBe('mail:write');
     expect(MCP_TOOL_SCOPES.sweep_hard_bounces).toBe('mail:write');
+  });
+
+  it('prices the application draft tools at the staging scope, not reviewer authority', () => {
+    // A drafting application holds mail:write to stage; taking its own draft
+    // back, or reading its state, must not require agent-inbox:approve.
+    expect(MCP_TOOL_SCOPES.withdraw_agent_inbox_draft).toBe('mail:write');
+    expect(MCP_TOOL_SCOPES.get_agent_inbox_draft).toBe('mail:write');
+    const draftOnly = pat(['mail:read', 'mail:write', 'agent-inbox:read']);
+    expect(() => enforceMcpToolScope(draftOnly, 'withdraw_agent_inbox_draft', NOW)).not.toThrow();
+    expect(() => enforceMcpToolScope(draftOnly, 'get_agent_inbox_draft', NOW)).not.toThrow();
+    const readerOnly = pat(['mail:read', 'agent-inbox:read']);
+    expect(() => enforceMcpToolScope(readerOnly, 'withdraw_agent_inbox_draft', NOW)).toThrow(
+      ForbiddenException,
+    );
   });
 
   it('does not scope-check a JWT identity', () => {

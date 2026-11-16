@@ -159,6 +159,7 @@ function degradedMessage(item: AgentInboxItemView): StagedMessageView {
 function StateBadge({ state }: { state: string }) {
   if (state === 'approved') return <Badge variant="success">approved</Badge>;
   if (state === 'rejected') return <Badge variant="danger">rejected</Badge>;
+  if (state === 'withdrawn') return <Badge variant="neutral">withdrawn</Badge>;
   return <Badge variant="warning">pending</Badge>;
 }
 
