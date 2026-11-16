@@ -34,7 +34,16 @@ export interface EmailHealthReport {
   queue: {
     pending_approvals: number;
     oldest_pending_age_hours: number | null;
+    /**
+     * Non-delivered terminal sends in the last 7 days: FAILED + BOUNCED +
+     * UNKNOWN_OUTCOME. Includes unknown_outcome (a send whose provider result was
+     * never confirmed), so a silent outage cannot read as "no failed sends".
+     */
     failed_sends_7d: number;
+    /** Sends in the last 7 days whose outcome is unknown (message_status unknown_outcome). Subset of failed_sends_7d. */
+    unknown_outcome_7d: number;
+    /** Age in hours of the oldest unknown_outcome send in the last 7 days; null when there are none. */
+    oldest_unknown_outcome_age_hours: number | null;
   };
   generated_at: string;
 }
