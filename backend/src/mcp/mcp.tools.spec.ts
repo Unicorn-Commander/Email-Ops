@@ -915,4 +915,125 @@ describe('EmailOpsTools', () => {
       );
     });
   });
+
+  describe('application draft tools (withdraw + read by reference)', () => {
+    const draft = {
+      item_id: 'item-1',
+      message_id: 'message-1',
+      external_source: 'legal-ops',
+      external_ref: 'invitation-1',
+      state: 'withdrawn',
+      message_status: 'withdrawn',
+    };
+    let email: { withdrawAgentInboxDraft: jest.Mock; getAgentInboxDraft: jest.Mock };
+    let membership: { resolveAndAuthorize: jest.Mock; assertCanReviewInbox: jest.Mock };
+    let t: EmailOpsTools;
+
+    beforeEach(() => {
+      membership = {
+        resolveAndAuthorize: jest.fn().mockResolvedValue('ws-1'),
+        assertCanReviewInbox: jest.fn().mockRejectedValue(new Error('reviewer authority must not be required')),
+      };
+      email = {
+        withdrawAgentInboxDraft: jest.fn().mockResolvedValue({ withdrawn: true, draft }),
+        getAgentInboxDraft: jest.fn().mockResolvedValue({ ...draft, state: 'pending' }),
+      };
+      t = new EmailOpsTools(
+        membership as any,
+        email as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+    });
+
+    it('withdraws with member authority only and forwards the caller identity + reference', async () => {
+      const result = await t.withdrawAgentInboxDraft({ __ucUid: 'uid-legal' } as any, {
+        workspace_id: 'requested-ws',
+        external_source: 'legal-ops',
+        external_ref: 'invitation-1',
+        note: 'signer signed',
+      });
+      expect(result).toEqual({ ok: true, withdrawn: true, draft });
+      expect(membership.resolveAndAuthorize).toHaveBeenCalledWith(expect.anything(), 'requested-ws');
+      expect(membership.assertCanReviewInbox).not.toHaveBeenCalled();
+      expect(email.withdrawAgentInboxDraft).toHaveBeenCalledWith(
+        'ws-1',
+        'uid-legal',
+        'legal-ops',
+        'invitation-1',
+        'signer signed',
+      );
+    });
+
+    it('reports a draft it cannot see as not found (no leak between applications)', async () => {
+      email.withdrawAgentInboxDraft.mockResolvedValue(null);
+      const result = await t.withdrawAgentInboxDraft({ __ucUid: 'uid-other' } as any, {
+        external_source: 'legal-ops',
+        external_ref: 'invitation-1',
+      });
+      expect(result).toMatchObject({ ok: false });
+      expect((result as { reason: string }).reason).toMatch(/not found/i);
+      expect(email.withdrawAgentInboxDraft).toHaveBeenCalledWith(
+        'ws-1',
+        'uid-other',
+        'legal-ops',
+        'invitation-1',
+        null,
+      );
+    });
+
+    it('reads one draft by reference without composing', async () => {
+      const result = await t.getAgentInboxDraft({ __ucUid: 'uid-legal' } as any, {
+        external_source: 'legal-ops',
+        external_ref: 'invitation-1',
+      });
+      expect(result).toEqual({ ok: true, draft: { ...draft, state: 'pending' } });
+      expect(email.getAgentInboxDraft).toHaveBeenCalledWith('ws-1', 'uid-legal', 'legal-ops', 'invitation-1');
+      email.getAgentInboxDraft.mockResolvedValue(null);
+      expect(
+        await t.getAgentInboxDraft({ __ucUid: 'uid-legal' } as any, {
+          external_source: 'legal-ops',
+          external_ref: 'missing',
+        }),
+      ).toMatchObject({ ok: false });
+    });
+
+    it('resolves workspace authorization before touching a draft', async () => {
+      membership.resolveAndAuthorize.mockRejectedValue(new ForbiddenException());
+      await expect(
+        t.withdrawAgentInboxDraft({ __ucUid: 'uid-legal' } as any, {
+          external_source: 'legal-ops',
+          external_ref: 'invitation-1',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(email.withdrawAgentInboxDraft).not.toHaveBeenCalled();
+    });
+
+    it('lists the withdrawn slice of the queue', async () => {
+      const list = { listAgentInbox: jest.fn().mockResolvedValue([]) };
+      const lister = new EmailOpsTools(
+        membership as any,
+        list as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+      await lister.listAgentInbox({ __ucUid: 'uid-1' } as any, { state: 'withdrawn' });
+      expect(list.listAgentInbox).toHaveBeenCalledWith('ws-1', 'uid-1', AgentInboxState.WITHDRAWN, {
+        messageIds: undefined,
+        externalSource: undefined,
+      });
+    });
+  });
 });

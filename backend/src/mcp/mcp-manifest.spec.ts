@@ -161,6 +161,27 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
     expect(request?.description).toContain('Approve and revoke stay human-only');
   });
 
+  it('advertises the application draft tools at the staging scope (write:mail), the read as read-only', () => {
+    // withdraw_agent_inbox_draft / get_agent_inbox_draft act only on drafts the
+    // calling token staged itself, so they cost what staging costs (mail:write ->
+    // write:mail), never the reviewer's write:agent_inbox.
+    const byName = new Map(
+      (manifest.tools as { name: string; scopes_required: string[]; read_only: boolean }[]).map(
+        (t) => [t.name, t],
+      ),
+    );
+    expect(byName.get('withdraw_agent_inbox_draft')).toMatchObject({
+      scopes_required: ['write:mail'],
+      read_only: false,
+    });
+    expect(byName.get('get_agent_inbox_draft')).toMatchObject({
+      scopes_required: ['write:mail'],
+      read_only: true,
+    });
+    expect(byName.get('withdraw_agent_inbox_draft')?.description).toContain('WITHDRAWN');
+    expect(byName.get('list_agent_inbox')?.input_schema.properties.state.enum).toContain('withdrawn');
+  });
+
   it('gives every tool the per-tool fields the gateway validator requires', () => {
     for (const t of manifest.tools as Record<string, unknown>[]) {
       expect(typeof t.name).toBe('string');
