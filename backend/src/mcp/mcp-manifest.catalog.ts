@@ -1189,7 +1189,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     },
     {
       "name": "list_agent_inbox",
-      "description": "List the agent-inbox queue: agent-drafted messages awaiting human approval before send (mode=draft composes land here), plus NOTICE items from mail rules. Each item includes its kind and payload. Defaults to PENDING; pass state to filter. Returns { items: [...], count }.",
+      "description": "List the agent-inbox queue: agent-drafted messages awaiting human approval before send (mode=draft composes land here), plus NOTICE items from mail rules. Each item includes its kind, payload, external_source and external_ref (null without an email reference). Defaults to PENDING, at most 200 newest items. message_ids accepts up to 200 message ids and returns visible items regardless of age or state unless state is given. external_source filters by the message source; filters combine, newest first. Returns { items: [...], count }; filtered count is the number returned.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1203,6 +1203,16 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
               "approved",
               "rejected"
             ]
+          },
+          "message_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200
+          },
+          "external_source": {
+            "type": "string"
           }
         },
         "additionalProperties": false,

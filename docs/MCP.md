@@ -194,7 +194,7 @@ agent-origin path is `external_source` set to the agent key and no
 
 | Tool Name | Purpose | Key Parameters | Read-Only |
 | :--- | :--- | :--- | :--- |
-| `list_agent_inbox` | List agent-inbox queue | `workspace_id?`, `state?` | Yes |
+| `list_agent_inbox` | List agent-inbox queue | `workspace_id?`, `state?`, `message_ids?`, `external_source?` | Yes |
 | `approve_agent_inbox_item` | Approve draft (sends it) | `workspace_id?`, `item_id`, `note?` | No |
 | `bulk_approve_agent_inbox_items` | Approve up to 200 drafts with per-sender pacing and a returned schedule | `workspace_id?`, `item_ids`, `note?`, `trust_recipients?` | No |
 | `reject_agent_inbox_item` | Reject draft (never sends) | `workspace_id?`, `item_id`, `note?` | No |
@@ -209,6 +209,16 @@ Inbox list items and the single `inbox` result returned by approve/reject includ
 `body_sha256` (the exact stored plain-text body), `thread_id` (the reply thread
 recorded at compose), and `kit_id`. `body_preview` remains a short display
 preview; the REST detail route returns the full staged message for review.
+
+`list_agent_inbox` defaults to the 200 newest pending items. Pass `message_ids`
+(up to 200 ids) to retrieve visible queue items for those messages regardless of
+age and, unless `state` is supplied, across all states. An empty array returns
+no items. `external_source` filters by the message source and can be combined
+with the other filters; results remain newest first and bounded at 200. Both
+filters preserve workspace and mailbox visibility. EMAIL items include the
+message's `external_source` and `external_ref`, null when absent; CLEANUP items
+carry null for both. With either filter, `count` is the number of returned items;
+unfiltered pending calls retain the existing pending queue count.
 
 ### Triage & Sender Policy
 

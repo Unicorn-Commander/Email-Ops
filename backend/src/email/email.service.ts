@@ -90,6 +90,7 @@ import { routeFromAddress, routingTable } from '../mail-provider/mail-routing';
 import {
   AGENT_REPLY_RUNTIME_SOURCE,
   AgentInboxDetailView,
+  AgentInboxListView,
   AgentInboxView,
   AutoSentItemView,
   ComposeInput,
@@ -2749,12 +2750,16 @@ export class EmailService {
     );
   }
 
-  /** The agent-inbox queue (PENDING by default), newest-first. */
+  /** Newest-first queue; message ID lookups span all states unless specified. */
   async listAgentInbox(
     workspaceId: string,
     ucUid: string | null,
     state?: AgentInboxState,
-  ): Promise<AgentInboxView[]> {
+    filters: { messageIds?: string[]; externalSource?: string } = {},
+  ): Promise<AgentInboxListView[]> {
+    if (filters.messageIds && filters.messageIds.length > 200) {
+      throw new BadRequestException('message_ids must contain at most 200 message ids.');
+    }
     const result = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
       const items = await tx.agentInboxItem.findMany({
@@ -2765,7 +2770,15 @@ export class EmailService {
         where: {
           workspaceId,
           ...this.agentInboxScopeWhere(scope),
-          ...(state ? { state } : { state: AgentInboxState.PENDING }),
+          ...(state
+            ? { state }
+            : filters.messageIds !== undefined
+              ? {}
+              : { state: AgentInboxState.PENDING }),
+          ...(filters.messageIds !== undefined ? { messageId: { in: filters.messageIds } } : {}),
+          ...(filters.externalSource !== undefined
+            ? { message: { is: { externalSource: filters.externalSource } } }
+            : {}),
         },
         orderBy: { createdAt: 'desc' },
         include: { message: true },
@@ -2793,9 +2806,11 @@ export class EmailService {
     // persist, so old pending batches become reviewable too. Degrade-clean.
     await this.backfillNativeCleanupTargets(workspaceId, ucUid, result.items);
     const kits = new Map(result.kits.map((kit) => [kit.kitId, kit]));
-    return result.items.map((it) =>
-      this.inboxView(it, it.message, kits.get(it.message?.kitId ?? '')),
-    );
+    return result.items.map((it) => ({
+      ...this.inboxView(it, it.message, kits.get(it.message?.kitId ?? '')),
+      external_source: it.kind === AgentInboxKind.EMAIL ? (it.message?.externalSource ?? null) : null,
+      external_ref: it.kind === AgentInboxKind.EMAIL ? (it.message?.externalRef ?? null) : null,
+    }));
   }
 
   /** Pending inbox rows plus one pending item for every proposed send kit. */
