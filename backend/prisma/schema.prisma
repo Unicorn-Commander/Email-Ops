@@ -121,6 +121,9 @@ enum EmailMessageStatus {
   FAILED
   BOUNCED
   UNKNOWN_OUTCOME
+  // The drafting application took its staged draft back before a person
+  // decided. Terminal like REJECTED, but not a person's decision.
+  WITHDRAWN
 }
 
 // ── Message direction within a mailbox (Email-Ops OWNS this) ──
@@ -192,6 +195,9 @@ enum AgentInboxState {
   PENDING
   APPROVED
   REJECTED
+  // Withdrawn by the application that staged it (withdraw_agent_inbox_draft).
+  // Never a person's decision; never sends.
+  WITHDRAWN
 }
 
 enum AgentInboxKind {
@@ -263,6 +269,8 @@ enum AgentActionKind {
   SEND_KIT_EXTENDED
   SEND_KIT_REPROPOSED
   SEND_KIT_RETURNED
+  // The drafting application withdrew its own staged draft.
+  WITHDRAWN
 }
 
 // ── Mailbox ownership + agent access (the command-center plane) ──
