@@ -1590,7 +1590,16 @@ export class JamesClient extends StalwartPort {
     }
     // Wave 7: custom outbound headers via the RFC 8621 header:{name} property
     // form (e.g. the X-UC-Agent-Autoreply loop-protection marker).
+    // Message-ID is the exception: James rejects a create that carries
+    // header:Message-ID:asText ("Message-ID was already defined by convenience
+    // headers"), so the stable outbound id goes in the RFC 8621 convenience
+    // messageId property (bare id, angle brackets stripped) instead.
     for (const h of request.headers ?? []) {
+      if (h.name.toLowerCase() === 'message-id') {
+        const id = h.value.trim().replace(/^<|>$/g, '');
+        if (id) outbound.messageId = [id];
+        continue;
+      }
       outbound[`header:${h.name}:asText`] = h.value;
     }
     if (request.attachments?.length) {

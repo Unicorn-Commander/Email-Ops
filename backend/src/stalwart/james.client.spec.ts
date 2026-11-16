@@ -286,6 +286,56 @@ describe('JamesClient', () => {
       expect(emailSet.create.outbound['header:X-Email-Ops-Rule:asText']).toBe('rule-1');
     });
 
+    it('DESK-26: a Message-ID header becomes the convenience messageId, never header:Message-ID:asText', async () => {
+      const fetchSpy = jest.fn().mockImplementation(async (url: string, init: RequestInit) => {
+        if (String(url).endsWith('/session')) return jsonResponse(SESSION);
+        const body = JSON.parse(init.body as string);
+        if (body.methodCalls.some((c: any[]) => c[0] === 'Identity/get')) {
+          return jsonResponse({
+            methodResponses: [
+              ['Identity/get', { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] }, '0'],
+            ],
+          });
+        }
+        if (body.methodCalls.some((c: any[]) => c[0] === 'Mailbox/query')) {
+          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']] });
+        }
+        return jsonResponse({
+          methodResponses: [
+            ['Email/set', { created: { outbound: { id: 'em-2', threadId: 'th-2' } } }, '0'],
+            ['EmailSubmission/set', { created: { sub: { id: 'sub-2' } } }, '1'],
+          ],
+        });
+      });
+      global.fetch = fetchSpy as any;
+      const client = new JamesClient(makeConfig(CONFIGURED));
+      for (const name of ['Message-ID', 'message-id']) {
+        fetchSpy.mockClear();
+        const r = await client.send(
+          'sales@unicorncommander.ai',
+          {
+            fromAddress: 'sales@unicorncommander.ai',
+            toAddress: 'jane@acme.test',
+            subject: 's',
+            body: 'b',
+            headers: [
+              { name: 'X-UC-Agent-Autoreply', value: '1' },
+              { name, value: '<stable-123@example.com>' },
+            ],
+          },
+          false,
+        );
+        expect(r).toMatchObject({ accepted: true, lane: 'james', providerMessageId: 'em-2' });
+        const emailSet = JSON.parse(
+          fetchSpy.mock.calls.find(([, i]: any) => i?.body && JSON.parse(i.body).methodCalls.some((c: any[]) => c[0] === 'Email/set'))[1].body,
+        ).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
+        const outbound = emailSet.create.outbound;
+        expect(outbound.messageId).toEqual(['stable-123@example.com']);
+        expect(Object.keys(outbound).filter((k) => /^header:message-id/i.test(k))).toEqual([]);
+        expect(outbound['header:X-UC-Agent-Autoreply:asText']).toBe('1');
+      }
+    });
+
   });
 
   describe('webmail-wave additions', () => {
