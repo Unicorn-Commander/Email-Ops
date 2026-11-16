@@ -55,7 +55,10 @@ export interface CreatePatOptions {
 }
 
 export interface ResolvedPatRecord {
+  /** The token row id: the credential's identity. Never the token or its hash. */
+  id: string;
   user: User;
+
   scopes: string[];
   mailboxIds: string[];
   expiresAt: string | null;
@@ -265,7 +268,9 @@ export class PatService {
     }
 
     const resolved: ResolvedPatRecord = {
+      id: record.id,
       user: record.user,
+
       scopes: record.scopes,
       // Tokens minted before mailbox scoping have no column value in older
       // fixtures/clients; treat that shape exactly like an empty allowlist.

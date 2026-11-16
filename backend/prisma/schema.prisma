@@ -1311,7 +1311,15 @@ model AgentInboxItem {
   reviewedByUcUid String?
   reviewedAt      DateTime?
   reviewNote      String?
+  // The authenticated CREDENTIAL that staged this draft, never the user:
+  // `pat:<token row id>` for a personal access token, `client:<client id>` for a
+  // service-account or federation token (backend/src/auth/credential-identity.ts).
+  // withdraw_agent_inbox_draft is allowed to exactly this credential. Null for
+  // a person's session and for rows staged before 20261116120000: those can
+  // only be rejected by a reviewer.
+  stagedByCredential String?
   // Immutable draft baseline; legacy rows deliberately remain unknown.
+
   bodySha256       String?
   // Plain-text body approved for delivery (confirmed again on accepted send).
   sentBodySha256    String?

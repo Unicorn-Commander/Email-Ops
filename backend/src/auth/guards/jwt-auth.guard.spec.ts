@@ -56,7 +56,6 @@ describe('JwtAuthGuard', () => {
       revokedAt: null,
     });
     expect(JSON.stringify(req.user)).not.toContain('eo_pat_ABCDEFGHJKMN');
-
   });
 
   it('rejects an eo_pat_ bearer that fails to resolve with 401 + WWW-Authenticate', async () => {

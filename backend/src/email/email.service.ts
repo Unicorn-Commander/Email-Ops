@@ -28,9 +28,10 @@
  *   - listAgentInbox(state?) — the queue (pending by default).
  *   - approveAgentInboxItem — PENDING → APPROVED, hand the staged draft to the
  *     send lane, advance the message to queued/sent/failed.
- *   - withdrawAgentInboxDraft: PENDING -> WITHDRAWN by the APPLICATION that staged
+ *   - withdrawAgentInboxDraft: PENDING -> WITHDRAWN by the CREDENTIAL that staged
  *     the draft (addressed by its own compose tuple), never a person's decision;
  *     getAgentInboxDraft reads that one draft's state without a compose call.
+
  *   - rejectAgentInboxItem  — PENDING → REJECTED; the message is marked REJECTED
  *     and never leaves.
  */
@@ -2373,8 +2374,11 @@ export class EmailService {
               approvalTier: approval.tier,
               approvalReason: approval.matchedReason,
               draftedBy: input.draftedBy ?? input.externalSource,
+              // The credential that staged it, the only one allowed to withdraw.
+              stagedByCredential: input.stagedByCredential ?? null,
               summary: itemSummary,
               ...(Object.keys(inboxPayload).length
+
                 ? { payload: inboxPayload as unknown as Prisma.InputJsonValue }
                 : {}),
             },
@@ -2854,14 +2858,18 @@ export class EmailService {
   // voided, the reminder is moot. It holds mail:write, never agent-inbox:approve,
   // so it cannot reject; and a rejection would read as a person's decision
   // anyway. These two methods address the draft by the caller's OWN compose
-  // tuple and are fenced to the principal that staged it (the message's
-  // actorUcUid): any other caller, any other tuple, reads null exactly like an
-  // unknown id, so one application cannot probe or withdraw another's drafts.
+  // tuple and are fenced to the CREDENTIAL that staged it (the item's
+  // stagedByCredential, `pat:<token id>` or `client:<client id>`, never the
+  // user: one person holds many tokens): any other credential, any other
+  // tuple, reads null exactly like an unknown id, so one application cannot
+  // probe or withdraw another's drafts, and a reviewer's token cannot withdraw
+  // what an application staged. A null credential matches nothing.
 
-  /** One staged draft's state by (external_source, external_ref); null when not the caller's. */
+  /** One staged draft's state by (external_source, external_ref); null when not this credential's. */
   async getAgentInboxDraft(
     workspaceId: string,
     ucUid: string | null,
+    credential: string | null,
     externalSource: string,
     externalRef: string,
   ): Promise<AgentInboxDraftView | null> {
@@ -2870,9 +2878,11 @@ export class EmailService {
         tx,
         workspaceId,
         ucUid,
+        credential,
         externalSource,
         externalRef,
       );
+
       return own ? this.draftView(own.item, own.message) : null;
     });
   }
@@ -2883,19 +2893,21 @@ export class EmailService {
    * reject does, audited as WITHDRAWN (not REJECTED). Only a PENDING item whose
    * message is still PENDING_APPROVAL or FAILED changes; anything else (already
    * approved, rejected, withdrawn, or a message that may have left:
-   * UNKNOWN_OUTCOME) is returned unchanged with `withdrawn: false`. Not the
-   * caller's draft → null.
+   * UNKNOWN_OUTCOME) is returned unchanged with `withdrawn: false`. Not this
+   * credential's draft → null.
    */
   async withdrawAgentInboxDraft(
     workspaceId: string,
     ucUid: string | null,
+    credential: string | null,
     externalSource: string,
     externalRef: string,
     note?: string | null,
   ): Promise<AgentInboxWithdrawResult | null> {
     const probe = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-      this.findOwnStagedDraft(tx, workspaceId, ucUid, externalSource, externalRef),
+      this.findOwnStagedDraft(tx, workspaceId, ucUid, credential, externalSource, externalRef),
     );
+
     if (!probe) return null;
     if (!this.withdrawable(probe.item.state, probe.message.status)) {
       return { withdrawn: false, draft: this.draftView(probe.item, probe.message) };
@@ -2921,9 +2933,11 @@ export class EmailService {
           tx,
           workspaceId,
           ucUid,
+          credential,
           externalSource,
           externalRef,
         );
+
         return current
           ? { withdrawn: false, draft: this.draftView(current.item, current.message) }
           : null;
@@ -2961,17 +2975,21 @@ export class EmailService {
 
   /**
    * The caller's own staged EMAIL draft by the compose tuple, or null. Fences:
-   * the workspace (the unique tuple is per workspace), the staging principal
-   * (message.actorUcUid === caller), and the member's mailbox scope exactly as
-   * the queue listing applies it.
+   * the workspace (the unique tuple is per workspace), the staging CREDENTIAL
+   * (item.stagedByCredential === the caller's credential identity; a null or
+   * empty credential on either side never matches, so rows staged before the
+   * column, or by a person's session, are never addressable here), and the
+   * member's mailbox scope exactly as the queue listing applies it.
    */
   private async findOwnStagedDraft(
     tx: WorkspaceTxClient,
     workspaceId: string,
     ucUid: string | null,
+    credential: string | null,
     externalSource: string,
     externalRef: string,
   ): Promise<{ item: AgentInboxItem; message: EmailMessage } | null> {
+    if (!credential) return null;
     const message = await tx.emailMessage.findUnique({
       where: {
         workspaceId_externalSource_externalRef: { workspaceId, externalSource, externalRef },
@@ -2980,7 +2998,9 @@ export class EmailService {
     });
     if (!message || !message.agentInbox) return null;
     if (message.agentInbox.kind !== AgentInboxKind.EMAIL) return null;
-    if ((message.actorUcUid ?? '') !== (ucUid ?? '')) return null;
+    if (!message.agentInbox.stagedByCredential) return null;
+    if (message.agentInbox.stagedByCredential !== credential) return null;
+
     const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
     if (scope.governed) {
       const visible = message.mailboxAccountId

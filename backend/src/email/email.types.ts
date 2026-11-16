@@ -214,7 +214,16 @@ export interface ComposeInput {
    * (`fromAddress` / `fromMailboxAccountId` / workspace default).
    */
   replyAll?: boolean;
+  /**
+   * INTERNAL. The authenticated credential staging this draft (`pat:<token row
+   * id>` or `client:<client id>`, see auth/credential-identity.ts), stamped on
+   * the agent-inbox item so only that credential can withdraw it. The REST/MCP
+   * controllers derive it from the VERIFIED principal, never from wire input;
+   * null (a person's session, a first-party runtime) means no API withdrawal.
+   */
+  stagedByCredential?: string | null;
   // ── Wave 7 (agent-send autonomy matrix) — INTERNAL fields. Set only by
+
   // first-party runtimes (the agent-reply runtime); the REST/MCP controllers
   // never map them from wire input, so an external caller cannot forge them.
   /** Stamp the outbound with X-UC-Agent-Autoreply: 1 (runtime loop protection). */

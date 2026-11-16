@@ -400,7 +400,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         __workspaceClaim?: string | null;
         __ucUid?: string | null;
         __entitlements?: string[] | null;
+        __clientId?: string | null;
       };
+
       augmented.__workspaceClaim = payload?.workspace_id ?? payload?.tenant_id ?? null;
       // Local session tokens use the local User.id as `sub`, while MCP and
       // Keycloak identities use the stable Keycloak subject. New local tokens
@@ -415,7 +417,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       // subscription.products) and normalized to a string[]; never an HTTP
       // header — this rides only on the cryptographically-verified token.
       augmented.__entitlements = JwtStrategy.readEntitlements(payload);
+      // The OAuth client behind a SERVICE token (client credentials, or an RFC
+      // 8693 actor), so a credential-bound action can name the credential. A
+      // person's token (local session, or a verified human realm token) carries
+      // none: a person is a reviewer, not an application.
+      augmented.__clientId = JwtStrategy.readClientId(payload);
       return user;
+
     } catch (error) {
       this.logger.warn(`JWT validation failed: ${(error as Error).message ?? 'unknown'}`);
       // Preserve an explicit audience rejection as-is; collapse the rest.
@@ -436,4 +444,27 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   private static isHumanRealmPayload(payload: any): boolean {
     return AuthService.isHumanRealmToken(payload);
   }
+
+  /**
+   * The client id of a service-account token: `act.client_id` (an actor), then
+   * `client_id` / `clientId`, then `azp` (Keycloak client-credentials grants set
+   * azp to the client). Null for a human realm token (verified email, no actor
+   * or client claim) and for a local session token (no issuer, no client claim):
+   * their `azp`, when present, names the web client the PERSON signed in with,
+   * not an application credential.
+   */
+  static readClientId(payload: any): string | null {
+    const pick = (raw: unknown): string | null =>
+      typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+    if (!payload || AuthService.isHumanRealmToken(payload)) return null;
+    const actor = pick(payload?.act?.client_id);
+    if (actor) return actor;
+    const explicit = pick(payload?.client_id) ?? pick(payload?.clientId);
+    if (explicit) return explicit;
+    // azp alone counts only for a token that is clearly not a person's: no
+    // email at all (a service account's token carries none).
+    const hasEmail = typeof payload?.email === 'string' && payload.email.trim() !== '';
+    return hasEmail ? null : pick(payload?.azp);
+  }
 }
+
