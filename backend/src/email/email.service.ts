@@ -28,7 +28,7 @@
  *   - listAgentInbox(state?) — the queue (pending by default).
  *   - approveAgentInboxItem — PENDING → APPROVED, hand the staged draft to the
  *     send lane, advance the message to queued/sent/failed.
- *   - withdrawAgentInboxDraft — PENDING → WITHDRAWN by the APPLICATION that staged
+ *   - withdrawAgentInboxDraft: PENDING -> WITHDRAWN by the APPLICATION that staged
  *     the draft (addressed by its own compose tuple), never a person's decision;
  *     getAgentInboxDraft reads that one draft's state without a compose call.
  *   - rejectAgentInboxItem  — PENDING → REJECTED; the message is marked REJECTED
