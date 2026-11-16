@@ -388,7 +388,8 @@ export async function fetchMyWorkspaces(token?: string): Promise<MyWorkspace[]> 
 
 // ── Agent-inbox (Phase 2) ─────────────────────────────────────────────────
 
-export type AgentInboxState = 'pending' | 'approved' | 'rejected';
+/** `withdrawn`: the drafting application took the draft back; not a person's decision. */
+export type AgentInboxState = 'pending' | 'approved' | 'rejected' | 'withdrawn';
 
 export type AgentInboxItemKind = 'EMAIL' | 'CLEANUP' | 'NOTICE';
 

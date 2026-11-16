@@ -28,6 +28,7 @@
 ## ops
 
 - [ops/agent-inbox-states.md](ops/agent-inbox-states.md) - Agent-inbox item lifecycle (operator)
+- [ops/migration-20261116-agent-inbox-withdrawn.md](ops/migration-20261116-agent-inbox-withdrawn.md) - WITHDRAWN enum migration: apply order, rollback rehearsal, way-back SQL (operator)
 - [ops/external-imap-allowlist.md](ops/external-imap-allowlist.md) - External IMAP allowlist (operator)
 
 ## releases

@@ -11,7 +11,8 @@ its own enum and is separate from the message status enum it points at.
 
 ## Status values
 
-`AgentInboxState` has exactly three values (`backend/prisma/schema.prisma:190-194`):
+`AgentInboxState` has four values (`backend/prisma/schema.prisma`, enum
+`AgentInboxState`):
 
 - `PENDING`: default; a `mode=draft` compose lands here
   (`backend/prisma/schema.prisma:187`, `backend/prisma/schema.prisma:1288`).
@@ -19,6 +20,10 @@ its own enum and is separate from the message status enum it points at.
   (`backend/prisma/schema.prisma:188`).
 - `REJECTED`: a human declined it; it never leaves
   (`backend/prisma/schema.prisma:188-189`).
+- `WITHDRAWN`: the application that staged it took it back before a human
+  decided (`withdraw_agent_inbox_draft`, migration
+  `20261116120000_agent_inbox_withdrawn`). Not a human decision: no
+  `reviewedByUcUid` is recorded, only `reviewedAt` and a note. It never leaves.
 
 Two related enums classify the item but are not states:
 
@@ -51,6 +56,13 @@ The linked message uses `EmailMessageStatus`
 - `PENDING -> REJECTED` on reject
   (`backend/src/email/email.service.ts:4541`,
   `backend/src/email/email.service.ts:4615-4623`).
+- `PENDING -> WITHDRAWN` when the staging application withdraws its own draft
+  by `(external_source, external_ref)` (`EmailService.withdrawAgentInboxDraft`).
+  A conditional `updateMany` on `state = PENDING` makes it atomic against a
+  racing approve or reject. Only the principal whose `actorUcUid` staged the
+  message may do it; the message goes `PENDING_APPROVAL -> WITHDRAWN` (a
+  `FAILED` message keeps its failure record; an `UNKNOWN_OUTCOME` message is
+  left for a human). The audit feed records `WITHDRAWN`.
 - `APPROVED -> PENDING` when the send is not accepted (see Send failure)
   (`backend/src/email/email.service.ts:4481-4484`).
 - `APPROVED -> PENDING` when a recipient is found suppressed
@@ -64,6 +76,12 @@ Non-pending items are terminal for the human actions:
   (`backend/src/email/email.service.ts:4568-4576`).
 - There is no `APPROVED -> REJECTED` path: a reject cannot unsend delivered
   mail (see the agent-inbox approve spec).
+- `WITHDRAWN` is terminal: approve and reject return the current view, bulk
+  approve reports `refused` with reason `withdrawn`, the scheduler never selects
+  it (it fires only `APPROVED` or `PENDING` items), and a repeated withdraw
+  answers `withdrawn: false`.
+- Rolling the backend back below this migration needs the row rewrite in
+  `migration-20261116-agent-inbox-withdrawn.md` first.
 
 ## Approve path (single item)
 

@@ -121,14 +121,19 @@ export function useAgentInbox(): UseAgentInbox {
       if (!silent) setLoad('loading');
       try {
         if (slice === 'history') {
-          // The merged decided view: both decided slices + the pending count.
-          const [approved, rejected, pending] = await Promise.all([
+          // The merged decided view: every decided slice + the pending count.
+          // Withdrawn drafts (taken back by the application that staged them)
+          // are decided too, but shown as withdrawn, never as rejected.
+          const [approved, rejected, withdrawn, pending] = await Promise.all([
             listAgentInbox(ws.workspace_id, 'approved'),
             listAgentInbox(ws.workspace_id, 'rejected'),
+            listAgentInbox(ws.workspace_id, 'withdrawn'),
             listAgentInbox(ws.workspace_id, 'pending'),
           ]);
           setItems(
-            [...approved.items, ...rejected.items].sort((a, b) => decidedAt(b) - decidedAt(a)),
+            [...approved.items, ...rejected.items, ...withdrawn.items].sort(
+              (a, b) => decidedAt(b) - decidedAt(a),
+            ),
           );
           setPendingCount(pending.count);
         } else {

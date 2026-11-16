@@ -2866,7 +2866,13 @@ export class EmailService {
     externalRef: string,
   ): Promise<AgentInboxDraftView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const own = await this.findOwnStagedDraft(tx, workspaceId, ucUid, externalSource, externalRef);
+      const own = await this.findOwnStagedDraft(
+        tx,
+        workspaceId,
+        ucUid,
+        externalSource,
+        externalRef,
+      );
       return own ? this.draftView(own.item, own.message) : null;
     });
   }
@@ -2911,8 +2917,16 @@ export class EmailService {
         },
       });
       if (claimed.count !== 1) {
-        const current = await this.findOwnStagedDraft(tx, workspaceId, ucUid, externalSource, externalRef);
-        return current ? { withdrawn: false, draft: this.draftView(current.item, current.message) } : null;
+        const current = await this.findOwnStagedDraft(
+          tx,
+          workspaceId,
+          ucUid,
+          externalSource,
+          externalRef,
+        );
+        return current
+          ? { withdrawn: false, draft: this.draftView(current.item, current.message) }
+          : null;
       }
       // The message follows only from the pure staged state; a FAILED attempt
       // keeps its failure record (the item state is what the queue reads).

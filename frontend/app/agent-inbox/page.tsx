@@ -1111,6 +1111,7 @@ function QueueControls({
           <option value="pending">State: pending</option>
           <option value="approved">State: approved</option>
           <option value="rejected">State: rejected</option>
+          <option value="withdrawn">State: withdrawn</option>
         </select>
         <label className="sr-only" htmlFor="agent-inbox-kit">Filter agent inbox kit</label>
         <select
@@ -1710,6 +1711,7 @@ function AutoSentRow({ item, onSelect }: { item: AutoSentItemView; onSelect: () 
 function StateBadge({ state }: { state: string }) {
   if (state === 'approved') return <Badge variant="success">approved</Badge>;
   if (state === 'rejected') return <Badge variant="danger">rejected</Badge>;
+  if (state === 'withdrawn') return <Badge variant="neutral">withdrawn</Badge>;
   return <Badge variant="warning">pending</Badge>;
 }
 

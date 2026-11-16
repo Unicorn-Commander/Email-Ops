@@ -46,6 +46,10 @@ Notes:
   a sender. That is a good default for a first token.
 - `mail:write` alone does **not** put mail on the wire: sending through the
   agent compose path also requires `agent-inbox:approve`.
+- `mail:write` is enough for an agent to take back a draft it staged itself
+  (`withdraw_agent_inbox_draft`) or read that draft's state
+  (`get_agent_inbox_draft`). It can never withdraw another agent's draft, and a
+  withdrawal shows as `withdrawn`, not as your rejection.
 
 ## Mailbox access
 
