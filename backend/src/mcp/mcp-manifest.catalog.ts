@@ -1339,7 +1339,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'withdraw_agent_inbox_draft',
       description:
-        'Take back a PENDING agent-inbox draft that THIS caller staged with compose_email (mode=draft), addressed by the same (external_source, external_ref) tuple. The item becomes WITHDRAWN (not REJECTED: no person decided), leaves the pending queue, can no longer be approved, and never sends. Costs mail:write (the staging scope), not agent-inbox:approve. Only the token identity that staged the draft can withdraw it; another application reads ok:false not-found. A draft already approved or rejected is returned unchanged with withdrawn:false. Returns { ok, withdrawn, draft }.',
+        'Take back a PENDING agent-inbox draft that THIS caller staged with compose_email (mode=draft), addressed by the same (external_source, external_ref) tuple. The item becomes WITHDRAWN (not REJECTED: no person decided), leaves the pending queue, can no longer be approved, and never sends. Costs mail:write (the staging scope), not agent-inbox:approve. Bound to the AUTHENTICATED CREDENTIAL that staged the draft (a PAT by its token id, a service account by its client id), never to the user: a second token of the same person, or any other application, reads ok:false not-found. A reviewer credential (a signed-in person, or a PAT holding agent-inbox:approve) is refused: it rejects instead. Drafts staged before the credential was recorded can only be rejected by a person. A draft already approved or rejected is returned unchanged with withdrawn:false. Returns { ok, withdrawn, draft }.',
       input_schema: {
         type: 'object',
         properties: {
@@ -1372,7 +1372,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'get_agent_inbox_draft',
       description:
-        'Read one agent-inbox draft by the (external_source, external_ref) tuple THIS caller staged it with, without repeating the compose call. draft.state is pending | approved | rejected | withdrawn and draft.message_status is the message status. ok:false when no such draft is visible to this caller. Returns { ok, draft }.',
+        'Read one agent-inbox draft by the (external_source, external_ref) tuple THIS caller staged it with, without repeating the compose call. draft.state is pending | approved | rejected | withdrawn and draft.message_status is the message status. Fenced to the same authenticated credential as withdraw: ok:false when no such draft was staged by this credential. Returns { ok, draft }.',
       input_schema: {
         type: 'object',
         properties: {

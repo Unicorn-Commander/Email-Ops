@@ -59,8 +59,12 @@ The linked message uses `EmailMessageStatus`
 - `PENDING -> WITHDRAWN` when the staging application withdraws its own draft
   by `(external_source, external_ref)` (`EmailService.withdrawAgentInboxDraft`).
   A conditional `updateMany` on `state = PENDING` makes it atomic against a
-  racing approve or reject. Only the principal whose `actorUcUid` staged the
-  message may do it; the message goes `PENDING_APPROVAL -> WITHDRAWN` (a
+  racing approve or reject. Only the credential recorded in the item's
+  `stagedByCredential` (`pat:<token id>` or `client:<client id>`, stamped at
+  compose time from the verified principal, never the user) may do it; a null
+  value (a person's session, or a row from before the column) is never
+  withdrawable. The message goes `PENDING_APPROVAL -> WITHDRAWN` (a
+
   `FAILED` message keeps its failure record; an `UNKNOWN_OUTCOME` message is
   left for a human). The audit feed records `WITHDRAWN`.
 - `APPROVED -> PENDING` when the send is not accepted (see Send failure)

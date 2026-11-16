@@ -1,10 +1,19 @@
 # Migration 20261116120000_agent_inbox_withdrawn (operator)
 
 Adds one enum value, `WITHDRAWN`, to three Postgres enum types:
-`AgentInboxState`, `EmailMessageStatus` and `AgentActionKind`
+`AgentInboxState`, `EmailMessageStatus` and `AgentActionKind`, and one nullable
+column, `agent_inbox_items.stagedByCredential`
 (`backend/prisma/migrations/20261116120000_agent_inbox_withdrawn/migration.sql`).
-No column is added, dropped or narrowed. All example people and hosts below are
+Nothing is dropped or narrowed. All example people and hosts below are
 fictional (example.com).
+
+`stagedByCredential` records which authenticated credential staged a draft:
+`pat:<token row id>` for a personal access token (the row id, never the token
+or its hash) or `client:<client id>` for a service-account, client-credentials
+or federation-actor token. Only that credential may withdraw the draft. Rows
+from before this migration, and rows staged from a person's session, stay
+`NULL`: they cannot be withdrawn through the API, only rejected by a reviewer.
+
 
 ## Apply order
 
@@ -32,7 +41,13 @@ old client, row carries WITHDRAWN: read FAILED -> Invalid `prisma.agentInboxItem
 old client, after way-back SQL:    read OK -> item.state=REJECTED message.status=REJECTED event.kind=REJECTED note="[rollback 20261116120000_agent_inbox_withdrawn: was WITHDRAWN by the drafting application]"
 ```
 
+The new column needs no rehearsal of its own: the previous Prisma client
+selects columns by name and never reads one it does not know, so an extra
+nullable column is invisible to it. The way-back below leaves the column in
+place.
+
 ## Way back (rollback of the backend below this change)
+
 
 Run this BEFORE starting the previous backend. It rewrites every row that
 carries the new value to the nearest value the previous backend knows and

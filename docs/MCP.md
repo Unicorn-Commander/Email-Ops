@@ -238,9 +238,22 @@ application that drafts.
   the decided listing as `withdrawn`, can no longer be approved or rejected, and
   no email leaves. The message status becomes `withdrawn`. The audit feed records
   `WITHDRAWN`, not `REJECTED`.
-- Only the token identity that staged the draft can withdraw it. Another
-  application's token, or the same tuple under a different `external_source`,
-  reads `{ ok: false, reason: "... not found ..." }`; nothing changes.
+- Bound to the authenticated credential, never to the user. At compose time
+  the staging credential's identity is stored on the inbox item: a personal
+  access token by its token id (never the token value), a service-account or
+  client-credentials token by its client id. Withdraw succeeds only when the
+  caller's credential identity equals the stored one and the `external_source`
+  matches. A second token of the same person, another application's token, or
+  the same tuple under a different `external_source`, reads
+  `{ ok: false, reason: "... not found ..." }`; nothing changes.
+- A reviewer credential never withdraws: a signed-in person, or a token that
+  holds `agent-inbox:approve`, gets `{ ok: false, reason: "a reviewer credential
+  cannot withdraw ..." }` and rejects the item instead, so the decision stays a
+  reviewer's.
+- Drafts staged before the credential was recorded (rows with no stored
+  identity, including anything staged from a person's session) cannot be
+  withdrawn by API; a person rejects them.
+
 - A draft already approved, rejected or withdrawn is returned unchanged with
   `withdrawn: false` and its current `draft.state`. A draft whose message may
   already have left (`message_status: unknown_outcome`) is also left for a
@@ -251,8 +264,9 @@ application that drafts.
 
 `get_agent_inbox_draft` returns the same `draft` shape for one tuple, so the
 application learns a draft's state without repeating the compose call (the only
-per-reference read before this). It is fenced the same way: not the caller's
-draft reads `ok: false`.
+per-reference read before this). It is fenced to the same credential: a draft
+this credential did not stage reads `ok: false`.
+
 
 ### Triage & Sender Policy
 
