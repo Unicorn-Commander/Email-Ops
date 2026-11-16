@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
@@ -21,6 +22,7 @@ import { EmailService } from './email.service';
 import {
   AgentAutonomyLevel,
   AgentInboxKind,
+  AgentInboxState,
   MessageDisposition,
   WorkspaceRole,
 } from '@prisma/client';
@@ -989,6 +991,268 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       expect(items.find((item) => item.subject === 'Stored document review')?.attachments).toEqual([
         { name: 'stored.txt', type: 'text/plain', size: 4 },
       ]);
+    });
+  });
+
+  describe('agent inbox lookup filters', () => {
+    let lookupWorkspace: string;
+    let mailboxId: string;
+    const createdAt = new Date('2026-01-01T12:00:00.000Z');
+
+    beforeEach(async () => {
+      lookupWorkspace = randomUUID();
+      await prisma.workspace.create({
+        data: { id: lookupWorkspace, slug: lookupWorkspace, displayName: 'Inbox lookup test' },
+      });
+      const mailbox = await prisma.mailboxAccount.create({
+        data: {
+          workspaceId: lookupWorkspace,
+          emailAddress: 'sender@example.com',
+          ownerKind: 'HUMAN',
+          ownerKey: UC_UID,
+        },
+      });
+      mailboxId = mailbox.id;
+    });
+
+    afterEach(async () => {
+      await prisma.workspace.delete({ where: { id: lookupWorkspace } });
+    });
+
+    async function seedItems(
+      count: number,
+      state: AgentInboxState = AgentInboxState.PENDING,
+      source: string | null = 'legal-ops',
+      start = createdAt.getTime(),
+      workspaceId = lookupWorkspace,
+      mailboxAccountId: string | null = mailboxId,
+    ) {
+      const messages = Array.from({ length: count }, (_, index) => ({
+        id: randomUUID(),
+        workspaceId,
+        mailboxAccountId,
+        externalSource: source,
+        externalRef: source === null ? null : `invitation-${index}-${randomUUID()}`,
+        fromAddress: 'sender@example.com',
+        toAddress: 'recipient@example.com',
+        subject: 'Signature invitation',
+        body: 'Please review.',
+        mode: 'DRAFT' as const,
+        status: 'PENDING_APPROVAL' as const,
+        createdAt: new Date(start + index * 1000),
+      }));
+      await prisma.emailMessage.createMany({ data: messages });
+      const items = messages.map((message) => ({
+        id: randomUUID(),
+        workspaceId,
+        messageId: message.id,
+        state,
+        createdAt: message.createdAt,
+      }));
+      await prisma.agentInboxItem.createMany({ data: items });
+      return { messages, items };
+    }
+
+    it('finds an approved item older than 200 newer approved items by message id', async () => {
+      const old = await seedItems(1, AgentInboxState.APPROVED);
+      await seedItems(200, AgentInboxState.APPROVED, 'legal-ops', createdAt.getTime() + 1000);
+      const recent = await service.listAgentInbox(lookupWorkspace, UC_UID, AgentInboxState.APPROVED);
+      expect(recent).toHaveLength(200);
+      expect(recent.map((item) => item.id)).not.toContain(old.items[0].id);
+      const found = await service.listAgentInbox(lookupWorkspace, UC_UID, undefined, {
+        messageIds: [old.messages[0].id],
+      });
+      expect(found).toHaveLength(1);
+      expect(found[0]).toMatchObject({ id: old.items[0].id, state: 'approved' });
+    });
+
+    it('returns all requested states and intersects message ids, state and source', async () => {
+      const pending = await seedItems(1);
+      const approved = await seedItems(
+        1,
+        AgentInboxState.APPROVED,
+        'legal-ops',
+        createdAt.getTime() + 1000,
+      );
+      const rejected = await seedItems(
+        1,
+        AgentInboxState.REJECTED,
+        'customer-ops',
+        createdAt.getTime() + 2000,
+      );
+      const messageIds = [pending, approved, rejected].map((batch) => batch.messages[0].id);
+      const all = await service.listAgentInbox(lookupWorkspace, UC_UID, undefined, { messageIds });
+      expect(all.map((item) => item.state)).toEqual(['rejected', 'approved', 'pending']);
+      const filtered = await service.listAgentInbox(
+        lookupWorkspace,
+        UC_UID,
+        AgentInboxState.APPROVED,
+        {
+          messageIds,
+          externalSource: 'legal-ops',
+        },
+      );
+      expect(filtered.map((item) => item.id)).toEqual([approved.items[0].id]);
+      await expect(
+        service.listAgentInbox(lookupWorkspace, UC_UID, AgentInboxState.REJECTED, {
+          messageIds,
+          externalSource: 'legal-ops',
+        }),
+      ).resolves.toEqual([]);
+    });
+
+    it('returns nothing for another workspace or an unknown message id', async () => {
+      const foreign = await seedItems(
+        1,
+        AgentInboxState.PENDING,
+        'legal-ops',
+        createdAt.getTime(),
+        WS,
+        null,
+      );
+      await expect(
+        service.listAgentInbox(lookupWorkspace, UC_UID, undefined, {
+          messageIds: [foreign.messages[0].id, randomUUID()],
+          externalSource: 'legal-ops',
+        }),
+      ).resolves.toEqual([]);
+    });
+
+    it('keeps mailbox scope when filtering by ids and source', async () => {
+      await prisma.membership.create({
+        data: {
+          workspaceId: lookupWorkspace,
+          userKey: UC_UID,
+          role: 'MEMBER',
+          status: 'ACTIVE',
+          mailboxScope: 'OWNED',
+        },
+      });
+      const foreignMailbox = await prisma.mailboxAccount.create({
+        data: {
+          workspaceId: lookupWorkspace,
+          emailAddress: 'other@example.com',
+          ownerKind: 'HUMAN',
+          ownerKey: 'other-member',
+        },
+      });
+      const own = await seedItems(1);
+      const foreign = await seedItems(
+        1,
+        AgentInboxState.PENDING,
+        'legal-ops',
+        createdAt.getTime(),
+        lookupWorkspace,
+        foreignMailbox.id,
+      );
+      const messageIds = [own.messages[0].id, foreign.messages[0].id];
+      for (const filters of [
+        { messageIds },
+        { externalSource: 'legal-ops' },
+        { messageIds, externalSource: 'legal-ops' },
+      ]) {
+        const items = await service.listAgentInbox(lookupWorkspace, UC_UID, undefined, filters);
+        expect(items.map((item) => item.id)).toEqual([own.items[0].id]);
+      }
+    });
+
+    it('filters by message source before taking the 200 newest pending items', async () => {
+      const legal = await seedItems(201);
+      await seedItems(1, AgentInboxState.PENDING, 'customer-ops', createdAt.getTime() + 300000);
+      await seedItems(1, AgentInboxState.APPROVED, 'legal-ops', createdAt.getTime() + 400000);
+      const items = await service.listAgentInbox(lookupWorkspace, UC_UID, undefined, {
+        externalSource: 'legal-ops',
+      });
+      expect(items.map((item) => item.id)).toEqual(
+        legal.items
+          .slice(1)
+          .reverse()
+          .map((item) => item.id),
+      );
+      expect(items.every((item) => item.external_source === 'legal-ops')).toBe(true);
+    });
+
+    it('accepts 200 ids, rejects 201, and treats empty ids as an empty selection', async () => {
+      const seeded = await seedItems(200);
+      const messageIds = seeded.messages.map((message) => message.id);
+      expect(
+        await service.listAgentInbox(lookupWorkspace, UC_UID, undefined, { messageIds }),
+      ).toHaveLength(200);
+      await expect(
+        service.listAgentInbox(lookupWorkspace, UC_UID, undefined, {
+          messageIds: [...messageIds, randomUUID()],
+        }),
+      ).rejects.toThrow('at most 200 message ids');
+      await expect(
+        service.listAgentInbox(lookupWorkspace, UC_UID, undefined, { messageIds: [] }),
+      ).resolves.toEqual([]);
+    });
+
+    it('preserves the complete default item shape with additive message provenance', async () => {
+      const seeded = await seedItems(1);
+      await seedItems(1, AgentInboxState.APPROVED);
+      const message = seeded.messages[0];
+      const item = seeded.items[0];
+      // Provenance must come from the message, never the queue payload or drafter.
+      await prisma.agentInboxItem.update({
+        where: { id: item.id },
+        data: { draftedBy: 'another-agent' },
+      });
+      expect(await service.listAgentInbox(lookupWorkspace, UC_UID)).toEqual([
+        {
+          id: item.id,
+          message_id: message.id,
+          message_status: 'pending_approval',
+          send_failure_reason: null,
+          kind: 'EMAIL',
+          approval_tier: 'mailbox_owner',
+          approval_reason: null,
+          state: 'pending',
+          drafted_by: 'another-agent',
+          summary: null,
+          to_address: 'recipient@example.com',
+          to_addresses: ['recipient@example.com'],
+          cc: [],
+          bcc: [],
+          from_address: 'sender@example.com',
+          subject: 'Signature invitation',
+          body_preview: 'Please review.',
+          body_sha256: null,
+          sent_body_sha256: null,
+          edited_before_send: null,
+          factual_correction: null,
+          thread_id: null,
+          kit_id: null,
+          attachments: [],
+          sends_at: null,
+          reviewed_by_uc_uid: null,
+          reviewed_at: null,
+          review_note: null,
+          created_at: createdAt.toISOString(),
+          payload: null,
+          external_source: 'legal-ops',
+          external_ref: message.externalRef,
+        },
+      ]);
+    });
+
+    it('returns explicit null references for messages without provenance and CLEANUP items', async () => {
+      const seeded = await seedItems(1, AgentInboxState.PENDING, null);
+      const cleanup = await prisma.agentInboxItem.create({
+        data: {
+          workspaceId: lookupWorkspace,
+          kind: AgentInboxKind.CLEANUP,
+          payload: { external_source: 'not-the-message', external_ref: 'not-the-message' },
+        },
+      });
+      const items = await service.listAgentInbox(lookupWorkspace, UC_UID);
+      expect(items).toHaveLength(2);
+      for (const id of [seeded.items[0].id, cleanup.id]) {
+        expect(items.find((item) => item.id === id)).toMatchObject({
+          external_source: null,
+          external_ref: null,
+        });
+      }
     });
   });
 

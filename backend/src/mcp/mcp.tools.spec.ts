@@ -1,5 +1,5 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
-import { MessageDisposition, WorkspaceRole } from '@prisma/client';
+import { AgentInboxState, MessageDisposition, WorkspaceRole } from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
 import { BULK_DISPOSITION_CONCURRENCY, EmailOpsTools, MCP_ATTACHMENT_MAX_BYTES } from './mcp.tools';
 import { EmailService } from '../email/email.service';
@@ -205,6 +205,81 @@ describe('EmailOpsTools', () => {
         ],
         count: 1,
       });
+    });
+  });
+
+  describe('agent inbox filters', () => {
+    const items = [{ id: 'item-1', external_source: 'legal-ops', external_ref: 'invitation-1' }];
+    let email: { listAgentInbox: jest.Mock; countAgentInboxPending: jest.Mock };
+    let membership: { resolveAndAuthorize: jest.Mock };
+    let t: EmailOpsTools;
+
+    beforeEach(() => {
+      membership = { resolveAndAuthorize: jest.fn().mockResolvedValue('ws-1') };
+      email = {
+        listAgentInbox: jest.fn().mockResolvedValue(items),
+        countAgentInboxPending: jest.fn().mockResolvedValue(250),
+      };
+      t = new EmailOpsTools(
+        membership as any,
+        email as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+    });
+
+    it.each([
+      { message_ids: ['message-1'] },
+      { external_source: 'legal-ops' },
+      { message_ids: ['message-1'], external_source: 'legal-ops', state: 'approved' as const },
+      { message_ids: ['message-1'], state: 'pending' as const },
+    ])('forwards filters and returns only the matching count: %j', async (filters) => {
+      expect(
+        await t.listAgentInbox({ __ucUid: 'uid-1' } as any, {
+          workspace_id: 'requested-ws',
+          ...filters,
+        }),
+      ).toEqual({ items, count: 1 });
+      expect(membership.resolveAndAuthorize).toHaveBeenCalled();
+      expect(email.listAgentInbox).toHaveBeenCalledWith(
+        'ws-1',
+        'uid-1',
+        filters.state === 'approved'
+          ? AgentInboxState.APPROVED
+          : filters.state === 'pending'
+            ? AgentInboxState.PENDING
+            : undefined,
+        { messageIds: filters.message_ids, externalSource: filters.external_source },
+      );
+      expect(email.countAgentInboxPending).not.toHaveBeenCalled();
+    });
+
+    it('preserves the entire unfiltered response including the pending count', async () => {
+      expect(await t.listAgentInbox({ __ucUid: 'uid-1' } as any, {})).toEqual({ items, count: 250 });
+      expect(email.countAgentInboxPending).toHaveBeenCalledWith('ws-1', 'uid-1');
+    });
+
+    it('keeps an empty message selection empty, including its count', async () => {
+      email.listAgentInbox.mockResolvedValue([]);
+      expect(await t.listAgentInbox({ __ucUid: 'uid-1' } as any, { message_ids: [] })).toEqual({
+        items: [],
+        count: 0,
+      });
+      expect(email.countAgentInboxPending).not.toHaveBeenCalled();
+    });
+
+    it('resolves workspace authorization before accessing a filtered inbox', async () => {
+      membership.resolveAndAuthorize.mockRejectedValue(new ForbiddenException());
+      await expect(
+        t.listAgentInbox({ __ucUid: 'uid-1' } as any, { message_ids: ['foreign-message'] }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(email.listAgentInbox).not.toHaveBeenCalled();
     });
   });
 

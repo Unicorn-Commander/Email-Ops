@@ -281,6 +281,12 @@ export interface AgentInboxView {
   payload?: Record<string, unknown> | null;
 }
 
+/** Message provenance added to the agent-inbox listing. */
+export interface AgentInboxListView extends AgentInboxView {
+  external_source: string | null;
+  external_ref: string | null;
+}
+
 /**
  * The agent-inbox item DETAIL (Wave 7): the queue row + the FULL staged message
  * (html/text body, all recipients, attachment meta) so the approver reviews the

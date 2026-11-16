@@ -107,6 +107,20 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
     expect(accounts).not.toContain('{ address }');
   });
 
+  it('advertises bounded inbox message lookups and source filtering', () => {
+    const tool = manifest.tools.find((entry: { name: string }) => entry.name === 'list_agent_inbox');
+    expect(tool.input_schema.properties.message_ids).toEqual({
+      type: 'array',
+      items: { type: 'string' },
+      maxItems: 200,
+    });
+    expect(tool.input_schema.properties.external_source).toEqual({ type: 'string' });
+    expect(tool.input_schema.required ?? []).not.toContain('message_ids');
+    expect(tool.input_schema.required ?? []).not.toContain('external_source');
+    expect(tool.description).toContain('regardless of age or state unless state is given');
+    expect(tool.description).toContain('external_source and external_ref');
+  });
+
   it('bundles a backend catalog copy that is identical to the static manifest (no drift)', () => {
     // The backend image ships only dist/ (no frontend static file), so the per-env
     // manifest route (mcp-manifest.controller.ts) serves the bundled

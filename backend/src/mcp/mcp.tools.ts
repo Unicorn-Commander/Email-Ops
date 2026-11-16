@@ -871,7 +871,12 @@ export class EmailOpsTools {
 
   async listAgentInbox(
     user: User,
-    args: { workspace_id?: string; state?: 'pending' | 'approved' | 'rejected' },
+    args: {
+      workspace_id?: string;
+      state?: 'pending' | 'approved' | 'rejected';
+      message_ids?: string[];
+      external_source?: string;
+    },
   ): Promise<{ items: unknown[]; count: number }> {
     const workspaceId = await this.resolve(user, args.workspace_id);
     const state = this.inboxState(args.state);
@@ -879,9 +884,12 @@ export class EmailOpsTools {
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       state,
+      { messageIds: args.message_ids, externalSource: args.external_source },
     );
     const count =
-      !args.state || args.state === 'pending'
+      args.message_ids === undefined &&
+      args.external_source === undefined &&
+      (!args.state || args.state === 'pending')
         ? await (typeof (this.email as any).countAgentInboxPending === 'function'
             ? this.email.countAgentInboxPending(workspaceId, ucUidOf(user as WithWorkspaceClaim))
             : Promise.resolve(items.length))
