@@ -95,4 +95,39 @@ describe('JwtStrategy.validate ucUid resolution', () => {
 
     expect((validated as any).__ucUid).toBe(user.id);
   });
+
+  it('carries no client id for a person: a local session token or a verified human realm token', async () => {
+    const strategy = makeStrategy({ id: 'local-user-id', keycloakId: 'kc-1' });
+    const local = await strategy.validate({ sub: 'local-user-id' });
+    expect((local as any).__clientId).toBeNull();
+    const human = await strategy.validate({
+      sub: 'kc-1',
+      email: 'pat.example@example.com',
+      email_verified: true,
+      azp: 'email-ops-web',
+    });
+    expect((human as any).__clientId).toBeNull();
+  });
+
+  it('surfaces the client id of a service-account (client credentials) token', async () => {
+    const strategy = makeStrategy({ id: 'svc-user', keycloakId: 'svc-sub' });
+    const byClaim = await strategy.validate({
+      sub: 'svc-sub',
+      client_id: 'legal-ops-service',
+      preferred_username: 'service-account-legal-ops-service',
+    });
+    expect((byClaim as any).__clientId).toBe('legal-ops-service');
+    const byActor = await strategy.validate({
+      sub: 'svc-sub',
+      act: { client_id: 'customer-ops' },
+    });
+    expect((byActor as any).__clientId).toBe('customer-ops');
+    const byAzp = await strategy.validate({
+      sub: 'svc-sub',
+      azp: 'legal-ops-service',
+      preferred_username: 'service-account-legal-ops-service',
+    });
+    expect((byAzp as any).__clientId).toBe('legal-ops-service');
+  });
 });
+

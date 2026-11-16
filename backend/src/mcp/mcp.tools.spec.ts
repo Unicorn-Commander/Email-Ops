@@ -891,7 +891,40 @@ describe('EmailOpsTools', () => {
       );
     });
 
+    it('stamps the staging credential identity on a draft (PAT token id, client id), never for a person', async () => {
+      const composeEmail = jest.fn().mockResolvedValue({ id: 'm1', mode: 'draft' });
+      const t = toolsWith({ composeEmail } as any);
+      await t.composeEmail(
+        {
+          ...user,
+          __patAuth: { id: 'pat-row-7', scopes: ['mail:write'], expiresAt: null, revokedAt: null },
+        },
+        { ...base, to_address: 'signer@example.com' },
+      );
+      expect(composeEmail).toHaveBeenLastCalledWith(
+        'ws-1',
+        expect.anything(),
+        expect.objectContaining({ stagedByCredential: 'pat:pat-row-7' }),
+      );
+      await t.composeEmail(
+        { ...user, __clientId: 'legal-ops-service' },
+        { ...base, to_address: 'signer@example.com' },
+      );
+      expect(composeEmail).toHaveBeenLastCalledWith(
+        'ws-1',
+        expect.anything(),
+        expect.objectContaining({ stagedByCredential: 'client:legal-ops-service' }),
+      );
+      await t.composeEmail(user, { ...base, to_address: 'signer@example.com' });
+      expect(composeEmail).toHaveBeenLastCalledWith(
+        'ws-1',
+        expect.anything(),
+        expect.objectContaining({ stagedByCredential: null }),
+      );
+    });
+
     it('forwards direct attachments, deferred send_at, and kit_id', async () => {
+
       const composeEmail = jest.fn().mockResolvedValue({ id: 'm1' });
       const t = toolsWith({ composeEmail } as any);
       const sendAt = new Date(Date.now() + 10 * 60_000).toISOString();
@@ -952,8 +985,28 @@ describe('EmailOpsTools', () => {
       );
     });
 
-    it('withdraws with member authority only and forwards the caller identity + reference', async () => {
-      const result = await t.withdrawAgentInboxDraft({ __ucUid: 'uid-legal' } as any, {
+    // One user (uid-pat), several credentials. The staging PAT holds only the
+    // staging scope; the reviewer PAT of the SAME user also holds
+    // agent-inbox:approve; the human session is the same person signed in.
+    const stagingPat = (id = 'pat-legal-1') =>
+      ({
+        __ucUid: 'uid-pat',
+        __patAuth: { id, scopes: ['mail:read', 'mail:write'], expiresAt: null, revokedAt: null },
+      }) as any;
+    const reviewerPat = {
+      __ucUid: 'uid-pat',
+      __patAuth: {
+        id: 'pat-reviewer-1',
+        scopes: ['mail:write', 'agent-inbox:approve'],
+        expiresAt: null,
+        revokedAt: null,
+      },
+    } as any;
+    const humanSession = { __ucUid: 'uid-pat' } as any;
+    const serviceToken = { __ucUid: 'legal-ops-service', __clientId: 'legal-ops-service' } as any;
+
+    it('withdraws with member authority only and forwards the PAT credential identity + reference', async () => {
+      const result = await t.withdrawAgentInboxDraft(stagingPat(), {
         workspace_id: 'requested-ws',
         external_source: 'legal-ops',
         external_ref: 'invitation-1',
@@ -964,16 +1017,52 @@ describe('EmailOpsTools', () => {
       expect(membership.assertCanReviewInbox).not.toHaveBeenCalled();
       expect(email.withdrawAgentInboxDraft).toHaveBeenCalledWith(
         'ws-1',
-        'uid-legal',
+        'uid-pat',
+        'pat:pat-legal-1',
         'legal-ops',
         'invitation-1',
         'signer signed',
       );
     });
 
-    it('reports a draft it cannot see as not found (no leak between applications)', async () => {
+    it('binds a service account (client credentials token) by its client id, never its user', async () => {
+      await t.withdrawAgentInboxDraft(serviceToken, {
+        external_source: 'legal-ops',
+        external_ref: 'invitation-1',
+      });
+      expect(email.withdrawAgentInboxDraft).toHaveBeenCalledWith(
+        'ws-1',
+        'legal-ops-service',
+        'client:legal-ops-service',
+        'legal-ops',
+        'invitation-1',
+        null,
+      );
+    });
+
+    it('refuses a reviewer PAT of the same user: it rejects instead, and the service is never asked', async () => {
+      const result = await t.withdrawAgentInboxDraft(reviewerPat, {
+        external_source: 'legal-ops',
+        external_ref: 'invitation-1',
+      });
+      expect(result).toMatchObject({ ok: false });
+      expect((result as { reason: string }).reason).toMatch(/reject/i);
+      expect(email.withdrawAgentInboxDraft).not.toHaveBeenCalled();
+    });
+
+    it('refuses a signed-in person (a reviewer credential): reject_agent_inbox_item is the path', async () => {
+      const result = await t.withdrawAgentInboxDraft(humanSession, {
+        external_source: 'legal-ops',
+        external_ref: 'invitation-1',
+      });
+      expect(result).toMatchObject({ ok: false });
+      expect((result as { reason: string }).reason).toMatch(/reject/i);
+      expect(email.withdrawAgentInboxDraft).not.toHaveBeenCalled();
+    });
+
+    it("a second PAT of the same user carries its own identity, so the service answers not found (no leak)", async () => {
       email.withdrawAgentInboxDraft.mockResolvedValue(null);
-      const result = await t.withdrawAgentInboxDraft({ __ucUid: 'uid-other' } as any, {
+      const result = await t.withdrawAgentInboxDraft(stagingPat('pat-other-2'), {
         external_source: 'legal-ops',
         external_ref: 'invitation-1',
       });
@@ -981,39 +1070,56 @@ describe('EmailOpsTools', () => {
       expect((result as { reason: string }).reason).toMatch(/not found/i);
       expect(email.withdrawAgentInboxDraft).toHaveBeenCalledWith(
         'ws-1',
-        'uid-other',
+        'uid-pat',
+        'pat:pat-other-2',
         'legal-ops',
         'invitation-1',
         null,
       );
     });
 
-    it('reads one draft by reference without composing', async () => {
-      const result = await t.getAgentInboxDraft({ __ucUid: 'uid-legal' } as any, {
+    it('reads one draft by reference without composing, fenced to the same credential', async () => {
+      const result = await t.getAgentInboxDraft(stagingPat(), {
         external_source: 'legal-ops',
         external_ref: 'invitation-1',
       });
       expect(result).toEqual({ ok: true, draft: { ...draft, state: 'pending' } });
-      expect(email.getAgentInboxDraft).toHaveBeenCalledWith('ws-1', 'uid-legal', 'legal-ops', 'invitation-1');
+      expect(email.getAgentInboxDraft).toHaveBeenCalledWith(
+        'ws-1',
+        'uid-pat',
+        'pat:pat-legal-1',
+        'legal-ops',
+        'invitation-1',
+      );
       email.getAgentInboxDraft.mockResolvedValue(null);
       expect(
-        await t.getAgentInboxDraft({ __ucUid: 'uid-legal' } as any, {
+        await t.getAgentInboxDraft(stagingPat(), {
           external_source: 'legal-ops',
           external_ref: 'missing',
         }),
       ).toMatchObject({ ok: false });
+      // A human session has no application credential: nothing to match.
+      email.getAgentInboxDraft.mockClear();
+      expect(
+        await t.getAgentInboxDraft(humanSession, {
+          external_source: 'legal-ops',
+          external_ref: 'invitation-1',
+        }),
+      ).toMatchObject({ ok: false });
+      expect(email.getAgentInboxDraft).not.toHaveBeenCalled();
     });
 
     it('resolves workspace authorization before touching a draft', async () => {
       membership.resolveAndAuthorize.mockRejectedValue(new ForbiddenException());
       await expect(
-        t.withdrawAgentInboxDraft({ __ucUid: 'uid-legal' } as any, {
+        t.withdrawAgentInboxDraft(stagingPat(), {
           external_source: 'legal-ops',
           external_ref: 'invitation-1',
         }),
       ).rejects.toThrow(ForbiddenException);
       expect(email.withdrawAgentInboxDraft).not.toHaveBeenCalled();
     });
+
 
     it('lists the withdrawn slice of the queue', async () => {
       const list = { listAgentInbox: jest.fn().mockResolvedValue([]) };

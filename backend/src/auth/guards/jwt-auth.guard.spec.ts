@@ -32,6 +32,7 @@ describe('JwtAuthGuard', () => {
 
   it('routes an eo_pat_ bearer through PatService and sets req.user + __patAuth on success', async () => {
     const resolvePatRecord = jest.fn().mockResolvedValue({
+      id: 'pat-row-1',
       user: { id: 'u1', email: 'a@b.com' },
       scopes: ['mail:read'],
       expiresAt: null,
@@ -45,11 +46,17 @@ describe('JwtAuthGuard', () => {
     expect(result).toBe(true);
     expect(resolvePatRecord).toHaveBeenCalledWith('eo_pat_ABCDEFGHJKMN');
     expect(req.user).toMatchObject({ id: 'u1' });
+    // The token ROW id rides on the principal (it names the credential for
+    // credential-bound actions such as withdrawing a staged draft); the token
+    // value and its hash never do.
     expect(req.user.__patAuth).toEqual({
+      id: 'pat-row-1',
       scopes: ['mail:read'],
       expiresAt: null,
       revokedAt: null,
     });
+    expect(JSON.stringify(req.user)).not.toContain('eo_pat_ABCDEFGHJKMN');
+
   });
 
   it('rejects an eo_pat_ bearer that fails to resolve with 401 + WWW-Authenticate', async () => {
