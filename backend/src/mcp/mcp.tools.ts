@@ -873,7 +873,7 @@ export class EmailOpsTools {
     user: User,
     args: {
       workspace_id?: string;
-      state?: 'pending' | 'approved' | 'rejected';
+      state?: 'pending' | 'approved' | 'rejected' | 'withdrawn';
       message_ids?: string[];
       external_source?: string;
     },
@@ -1015,6 +1015,49 @@ export class EmailOpsTools {
     );
     if (!res) return { ok: false, reason: 'agent-inbox item not found in this workspace' };
     return { ok: true, ...res };
+  }
+
+  /**
+   * An application takes back the draft it staged, addressed by its own compose
+   * tuple. Member authority only (the same gate compose_email passes); the
+   * reviewer's assertCanReviewInbox is deliberately NOT consulted. The service
+   * fences the row to the token identity that staged it, so another
+   * application's token reads not-found rather than a refusal.
+   */
+  async withdrawAgentInboxDraft(
+    user: User,
+    args: { workspace_id?: string; external_source: string; external_ref: string; note?: string },
+  ): Promise<unknown> {
+    const workspaceId = await this.resolve(user, args.workspace_id);
+    const res = await this.email.withdrawAgentInboxDraft(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      args.external_source,
+      args.external_ref,
+      args.note ?? null,
+    );
+    if (!res) {
+      return { ok: false, reason: 'agent-inbox draft not found for this caller and reference' };
+    }
+    return { ok: true, ...res };
+  }
+
+  /** Read one staged draft's state by the caller's own compose tuple (no compose). */
+  async getAgentInboxDraft(
+    user: User,
+    args: { workspace_id?: string; external_source: string; external_ref: string },
+  ): Promise<unknown> {
+    const workspaceId = await this.resolve(user, args.workspace_id);
+    const draft = await this.email.getAgentInboxDraft(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      args.external_source,
+      args.external_ref,
+    );
+    if (!draft) {
+      return { ok: false, reason: 'agent-inbox draft not found for this caller and reference' };
+    }
+    return { ok: true, draft };
   }
 
   async requestStandingApproval(user: User, args: StandingRequest & { workspace_id?: string }) {
@@ -1451,6 +1494,8 @@ export class EmailOpsTools {
         return AgentInboxState.APPROVED;
       case 'rejected':
         return AgentInboxState.REJECTED;
+      case 'withdrawn':
+        return AgentInboxState.WITHDRAWN;
       case 'pending':
         return AgentInboxState.PENDING;
       default:

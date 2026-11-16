@@ -1201,7 +1201,8 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
             "enum": [
               "pending",
               "approved",
-              "rejected"
+              "rejected",
+              "withdrawn"
             ]
           },
           message_ids: {
@@ -1334,6 +1335,76 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
       ],
       "tier_required": "free",
       "read_only": false
+    },
+    {
+      "name": "withdraw_agent_inbox_draft",
+      "description": "Take back a PENDING agent-inbox draft that THIS caller staged with compose_email (mode=draft), addressed by the same (external_source, external_ref) tuple. The item becomes WITHDRAWN (not REJECTED: no person decided), leaves the pending queue, can no longer be approved, and never sends. Costs mail:write (the staging scope), not agent-inbox:approve. Only the token identity that staged the draft can withdraw it; another application reads ok:false not-found. A draft already approved or rejected is returned unchanged with withdrawn:false. Returns { ok, withdrawn, draft }.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "external_source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "external_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "external_source",
+          "external_ref"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "scopes_required": [
+        "write:mail"
+      ],
+      "tier_required": "pro",
+      "read_only": false
+    },
+    {
+      "name": "get_agent_inbox_draft",
+      "description": "Read one agent-inbox draft by the (external_source, external_ref) tuple THIS caller staged it with, without repeating the compose call. draft.state is pending | approved | rejected | withdrawn and draft.message_status is the message status. ok:false when no such draft is visible to this caller. Returns { ok, draft }.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "external_source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "external_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "external_source",
+          "external_ref"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "scopes_required": [
+        "write:mail"
+      ],
+      "tier_required": "free",
+      "read_only": true
     },
     {
       "name": "propose_send_kit",

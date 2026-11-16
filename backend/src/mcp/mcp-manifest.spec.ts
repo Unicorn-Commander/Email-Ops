@@ -166,9 +166,15 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
     // calling token staged itself, so they cost what staging costs (mail:write ->
     // write:mail), never the reviewer's write:agent_inbox.
     const byName = new Map(
-      (manifest.tools as { name: string; scopes_required: string[]; read_only: boolean }[]).map(
-        (t) => [t.name, t],
-      ),
+      (
+        manifest.tools as {
+          name: string;
+          description: string;
+          input_schema: { properties: Record<string, { enum?: string[] }> };
+          scopes_required: string[];
+          read_only: boolean;
+        }[]
+      ).map((t) => [t.name, t]),
     );
     expect(byName.get('withdraw_agent_inbox_draft')).toMatchObject({
       scopes_required: ['write:mail'],

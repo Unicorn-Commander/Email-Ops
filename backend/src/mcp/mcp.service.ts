@@ -87,7 +87,7 @@ const COMPOSE_ATTACHMENT = z
       });
     }
   });
-const INBOX_STATE = z.enum(['pending', 'approved', 'rejected']);
+const INBOX_STATE = z.enum(['pending', 'approved', 'rejected', 'withdrawn']);
 const SEND_KIT_STATE = z.enum([
   'PROPOSED',
   'APPROVED',
@@ -955,6 +955,46 @@ export class McpService {
         },
       },
       async (args: any) => wrap(await tools.rejectAgentInboxItem(user, args)),
+    );
+
+    registerTool(
+      'withdraw_agent_inbox_draft',
+      {
+        title: 'Withdraw a draft this application staged',
+        description:
+          'Take back a PENDING agent-inbox draft that THIS caller staged with compose_email ' +
+          '(mode=draft), addressed by the same (external_source, external_ref) tuple. The item ' +
+          'becomes WITHDRAWN (not REJECTED: no person decided), leaves the pending queue, can no ' +
+          'longer be approved, and never sends. Costs mail:write (the staging scope), not ' +
+          'agent-inbox:approve. Only the token identity that staged the draft can withdraw it; ' +
+          'another application reads ok:false not-found. A draft already approved or rejected is ' +
+          'returned unchanged with withdrawn:false. Returns { ok, withdrawn, draft }.',
+        inputSchema: {
+          workspace_id: z.string().optional(),
+          external_source: z.string().min(1).max(64),
+          external_ref: z.string().min(1).max(256),
+          note: z.string().max(2000).optional(),
+        },
+      },
+      async (args: any) => wrap(await tools.withdrawAgentInboxDraft(user, args)),
+    );
+
+    registerTool(
+      'get_agent_inbox_draft',
+      {
+        title: 'Read the state of a draft this application staged',
+        description:
+          'Read one agent-inbox draft by the (external_source, external_ref) tuple THIS caller ' +
+          'staged it with, without repeating the compose call. draft.state is pending | approved | ' +
+          'rejected | withdrawn and draft.message_status is the message status. ok:false when no ' +
+          'such draft is visible to this caller. Returns { ok, draft }.',
+        inputSchema: {
+          workspace_id: z.string().optional(),
+          external_source: z.string().min(1).max(64),
+          external_ref: z.string().min(1).max(256),
+        },
+      },
+      async (args: any) => wrap(await tools.getAgentInboxDraft(user, args)),
     );
 
     registerTool(

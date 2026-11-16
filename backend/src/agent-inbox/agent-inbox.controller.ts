@@ -7,7 +7,7 @@ import { externalImapSendEnabled, isHumanMailSession } from '../external-imap/sm
  * + workspace-membership (WorkspaceMembershipGuard) guards, mirroring the auth
  * pattern of the other authed surfaces.
  *
- *   GET    workspaces/:workspaceId/agent-inbox?state=pending|approved|rejected
+ *   GET    workspaces/:workspaceId/agent-inbox?state=pending|approved|rejected|withdrawn
  *   POST   workspaces/:workspaceId/agent-inbox/:id/approve   (body: { note? })
  *   POST   workspaces/:workspaceId/agent-inbox/:id/reject    (body: { note? })
  *
@@ -126,8 +126,8 @@ class ApproveBodyDto extends ReviewBodyDto {
 /** The state filter for the queue list (defaults to pending in the service). */
 class InboxQueryDto {
   @IsOptional()
-  @IsIn(['pending', 'approved', 'rejected'])
-  state?: 'pending' | 'approved' | 'rejected';
+  @IsIn(['pending', 'approved', 'rejected', 'withdrawn'])
+  state?: 'pending' | 'approved' | 'rejected' | 'withdrawn';
 }
 
 class ApproveSendKitDto {
@@ -630,6 +630,8 @@ export class AgentInboxController {
         return AgentInboxState.APPROVED;
       case 'rejected':
         return AgentInboxState.REJECTED;
+      case 'withdrawn':
+        return AgentInboxState.WITHDRAWN;
       case 'pending':
         return AgentInboxState.PENDING;
       default:

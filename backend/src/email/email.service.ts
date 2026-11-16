@@ -28,6 +28,9 @@
  *   - listAgentInbox(state?) — the queue (pending by default).
  *   - approveAgentInboxItem — PENDING → APPROVED, hand the staged draft to the
  *     send lane, advance the message to queued/sent/failed.
+ *   - withdrawAgentInboxDraft — PENDING → WITHDRAWN by the APPLICATION that staged
+ *     the draft (addressed by its own compose tuple), never a person's decision;
+ *     getAgentInboxDraft reads that one draft's state without a compose call.
  *   - rejectAgentInboxItem  — PENDING → REJECTED; the message is marked REJECTED
  *     and never leaves.
  */
@@ -48,9 +51,11 @@ import {
   AgentSendKit,
   AgentSendKitState,
   AgentInboxApprovalTier,
+  AgentInboxItem,
   AgentInboxKind,
   AgentInboxState,
   EmailDirection,
+  EmailMessage,
   EmailMessageStatus,
   EmailMode,
   MailboxAccount,
@@ -90,8 +95,10 @@ import { routeFromAddress, routingTable } from '../mail-provider/mail-routing';
 import {
   AGENT_REPLY_RUNTIME_SOURCE,
   AgentInboxDetailView,
+  AgentInboxDraftView,
   AgentInboxListView,
   AgentInboxView,
+  AgentInboxWithdrawResult,
   AutoSentItemView,
   ComposeInput,
   ComposeAttachmentInput,
@@ -2840,6 +2847,152 @@ export class EmailService {
     });
   }
 
+  // ── application-owned drafts: read + withdraw by the compose tuple ──────
+  //
+  // The application that staged a draft (compose_email mode=draft) may need to
+  // take it back before a person decides: the signer signed, the request was
+  // voided, the reminder is moot. It holds mail:write, never agent-inbox:approve,
+  // so it cannot reject; and a rejection would read as a person's decision
+  // anyway. These two methods address the draft by the caller's OWN compose
+  // tuple and are fenced to the principal that staged it (the message's
+  // actorUcUid): any other caller, any other tuple, reads null exactly like an
+  // unknown id, so one application cannot probe or withdraw another's drafts.
+
+  /** One staged draft's state by (external_source, external_ref); null when not the caller's. */
+  async getAgentInboxDraft(
+    workspaceId: string,
+    ucUid: string | null,
+    externalSource: string,
+    externalRef: string,
+  ): Promise<AgentInboxDraftView | null> {
+    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      const own = await this.findOwnStagedDraft(tx, workspaceId, ucUid, externalSource, externalRef);
+      return own ? this.draftView(own.item, own.message) : null;
+    });
+  }
+
+  /**
+   * Withdraw the caller's own staged draft: PENDING → WITHDRAWN, the message
+   * PENDING_APPROVAL → WITHDRAWN, the mirrored provider draft tidied exactly as
+   * reject does, audited as WITHDRAWN (not REJECTED). Only a PENDING item whose
+   * message is still PENDING_APPROVAL or FAILED changes; anything else (already
+   * approved, rejected, withdrawn, or a message that may have left:
+   * UNKNOWN_OUTCOME) is returned unchanged with `withdrawn: false`. Not the
+   * caller's draft → null.
+   */
+  async withdrawAgentInboxDraft(
+    workspaceId: string,
+    ucUid: string | null,
+    externalSource: string,
+    externalRef: string,
+    note?: string | null,
+  ): Promise<AgentInboxWithdrawResult | null> {
+    const probe = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.findOwnStagedDraft(tx, workspaceId, ucUid, externalSource, externalRef),
+    );
+    if (!probe) return null;
+    if (!this.withdrawable(probe.item.state, probe.message.status)) {
+      return { withdrawn: false, draft: this.draftView(probe.item, probe.message) };
+    }
+    // A withdrawn draft must not survive as a mirrored copy in the user's real
+    // Drafts folder. Best-effort, outside the tx, a no-op without a mirror.
+    await this.reconcileMirroredDraft(workspaceId, ucUid, probe.item.id, 'rejected');
+    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      // Conditional claim: only a still-PENDING row flips, so a person's
+      // approve or reject racing this call wins or loses atomically.
+      const claimed = await tx.agentInboxItem.updateMany({
+        where: { id: probe.item.id, workspaceId, state: AgentInboxState.PENDING },
+        data: {
+          state: AgentInboxState.WITHDRAWN,
+          // Not a person's decision: no reviewer attribution, only the note.
+          reviewedByUcUid: null,
+          reviewedAt: new Date(),
+          reviewNote: note ?? `Withdrawn by ${externalSource}`,
+        },
+      });
+      if (claimed.count !== 1) {
+        const current = await this.findOwnStagedDraft(tx, workspaceId, ucUid, externalSource, externalRef);
+        return current ? { withdrawn: false, draft: this.draftView(current.item, current.message) } : null;
+      }
+      // The message follows only from the pure staged state; a FAILED attempt
+      // keeps its failure record (the item state is what the queue reads).
+      await tx.emailMessage.updateMany({
+        where: { id: probe.message.id, status: EmailMessageStatus.PENDING_APPROVAL },
+        data: { status: EmailMessageStatus.WITHDRAWN },
+      });
+      this.logger.log(
+        `agent-inbox item ${probe.item.id} WITHDRAWN by ${externalSource}: message ${probe.message.id} will not be sent`,
+      );
+      await this.recordAction(tx, workspaceId, {
+        kind: AgentActionKind.WITHDRAWN,
+        agentKey: probe.item.draftedBy ?? externalSource,
+        messageId: probe.message.id,
+        actorUcUid: ucUid,
+        detail: probe.message.subject ?? null,
+      });
+      const fresh = await tx.agentInboxItem.findUniqueOrThrow({
+        where: { id: probe.item.id },
+        include: { message: true },
+      });
+      return { withdrawn: true, draft: this.draftView(fresh, fresh.message ?? probe.message) };
+    });
+  }
+
+  private withdrawable(state: AgentInboxState, status: EmailMessageStatus): boolean {
+    return (
+      state === AgentInboxState.PENDING &&
+      (status === EmailMessageStatus.PENDING_APPROVAL || status === EmailMessageStatus.FAILED)
+    );
+  }
+
+  /**
+   * The caller's own staged EMAIL draft by the compose tuple, or null. Fences:
+   * the workspace (the unique tuple is per workspace), the staging principal
+   * (message.actorUcUid === caller), and the member's mailbox scope exactly as
+   * the queue listing applies it.
+   */
+  private async findOwnStagedDraft(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+    externalSource: string,
+    externalRef: string,
+  ): Promise<{ item: AgentInboxItem; message: EmailMessage } | null> {
+    const message = await tx.emailMessage.findUnique({
+      where: {
+        workspaceId_externalSource_externalRef: { workspaceId, externalSource, externalRef },
+      },
+      include: { agentInbox: true },
+    });
+    if (!message || !message.agentInbox) return null;
+    if (message.agentInbox.kind !== AgentInboxKind.EMAIL) return null;
+    if ((message.actorUcUid ?? '') !== (ucUid ?? '')) return null;
+    const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+    if (scope.governed) {
+      const visible = message.mailboxAccountId
+        ? scope.ids.includes(message.mailboxAccountId)
+        : scope.unrestricted;
+      if (!visible) return null;
+    }
+    return { item: message.agentInbox, message };
+  }
+
+  private draftView(item: AgentInboxItem, message: EmailMessage): AgentInboxDraftView {
+    return {
+      item_id: item.id,
+      message_id: message.id,
+      external_source: message.externalSource ?? '',
+      external_ref: message.externalRef ?? '',
+      state: item.state.toLowerCase(),
+      message_status: this.statusWire(message.status),
+      send_at: message.sendAt ? message.sendAt.toISOString() : null,
+      reviewed_at: item.reviewedAt ? item.reviewedAt.toISOString() : null,
+      review_note: item.reviewNote ?? null,
+      created_at: item.createdAt.toISOString(),
+      updated_at: item.updatedAt.toISOString(),
+    };
+  }
+
   async listSendKits(
     workspaceId: string,
     ucUid: string | null,
@@ -3666,6 +3819,11 @@ export class EmailService {
           resultById.set(id, { item_id: id, status: 'already_rejected', send_at: null });
           continue;
         }
+        if (row.state === AgentInboxState.WITHDRAWN) {
+          // The drafting application took it back; a person cannot send it.
+          resultById.set(id, { item_id: id, status: 'refused', reason: 'withdrawn' });
+          continue;
+        }
         if (
           row.approvalTier === AgentInboxApprovalTier.OWNER_ADMIN &&
           reviewerRole !== undefined &&
@@ -3846,12 +4004,19 @@ export class EmailService {
             });
             continue;
           }
-          resultById.set(scheduled.itemId, {
-            item_id: scheduled.itemId,
-            status:
-              current.state === AgentInboxState.REJECTED ? 'already_rejected' : 'already_approved',
-            send_at: current.message?.sendAt?.toISOString?.() ?? null,
-          });
+          resultById.set(
+            scheduled.itemId,
+            current.state === AgentInboxState.WITHDRAWN
+              ? { item_id: scheduled.itemId, status: 'refused', reason: 'withdrawn' }
+              : {
+                  item_id: scheduled.itemId,
+                  status:
+                    current.state === AgentInboxState.REJECTED
+                      ? 'already_rejected'
+                      : 'already_approved',
+                  send_at: current.message?.sendAt?.toISOString?.() ?? null,
+                },
+          );
           continue;
         }
         await tx.emailMessage.update({

@@ -288,6 +288,32 @@ export interface AgentInboxListView extends AgentInboxView {
 }
 
 /**
+ * One staged draft as the application that staged it sees it, addressed by
+ * the compose idempotency tuple (external_source, external_ref). `state` is the
+ * inbox item state (pending | approved | rejected | withdrawn); `message_status`
+ * is the message's own status (pending_approval, sent, withdrawn, ...).
+ */
+export interface AgentInboxDraftView {
+  item_id: string;
+  message_id: string;
+  external_source: string;
+  external_ref: string;
+  state: string;
+  message_status: string;
+  send_at: string | null;
+  reviewed_at: string | null;
+  review_note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** withdraw_agent_inbox_draft: `withdrawn` is false when the draft was left as it was. */
+export interface AgentInboxWithdrawResult {
+  withdrawn: boolean;
+  draft: AgentInboxDraftView;
+}
+
+/**
  * The agent-inbox item DETAIL (Wave 7): the queue row + the FULL staged message
  * (html/text body, all recipients, attachment meta) so the approver reviews the
  * exact email — plus payload (which carries payload.policy hold reasons).
