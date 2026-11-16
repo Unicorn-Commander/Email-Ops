@@ -1204,16 +1204,16 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
               "rejected"
             ]
           },
-          "message_ids": {
-            "type": "array",
-            "items": {
-              "type": "string"
+          message_ids: {
+            type: 'array',
+            items: {
+              type: 'string',
             },
-            "maxItems": 200
+            maxItems: 200,
           },
-          "external_source": {
-            "type": "string"
-          }
+          external_source: {
+            type: 'string',
+          },
         },
         "additionalProperties": false,
         "$schema": "http://json-schema.org/draft-07/schema#"

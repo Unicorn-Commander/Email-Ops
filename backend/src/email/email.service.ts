@@ -2808,7 +2808,8 @@ export class EmailService {
     const kits = new Map(result.kits.map((kit) => [kit.kitId, kit]));
     return result.items.map((it) => ({
       ...this.inboxView(it, it.message, kits.get(it.message?.kitId ?? '')),
-      external_source: it.kind === AgentInboxKind.EMAIL ? (it.message?.externalSource ?? null) : null,
+      external_source:
+        it.kind === AgentInboxKind.EMAIL ? (it.message?.externalSource ?? null) : null,
       external_ref: it.kind === AgentInboxKind.EMAIL ? (it.message?.externalRef ?? null) : null,
     }));
   }
