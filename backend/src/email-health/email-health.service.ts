@@ -9,7 +9,12 @@
  */
 
 import { Injectable } from '@nestjs/common';
-import { AgentAutonomyLevel, AgentInboxState, AgentSendKitState, EmailMessageStatus } from '@prisma/client';
+import {
+  AgentAutonomyLevel,
+  AgentInboxState,
+  AgentSendKitState,
+  EmailMessageStatus,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { FederationPrincipalCheck } from '../common/workspace/federation-principal.check';
@@ -66,9 +71,7 @@ export class EmailHealthService {
       };
     }
     if (s.missingRequired.length > 0) {
-      const who = s.missingRequired
-        .map((f) => `${f.actor} -> ${f.workspaceSlug}`)
-        .join('; ');
+      const who = s.missingRequired.map((f) => `${f.actor} -> ${f.workspaceSlug}`).join('; ');
       return {
         key: 'federation_principals',
         label: 'Federation principals',
@@ -112,10 +115,8 @@ export class EmailHealthService {
     const engineConfigured = this.stalwart.isConfigured();
     const since = new Date(Date.now() - SEVEN_DAYS_MS);
 
-    const { mailboxes, agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown } = await this.prisma.withWorkspace(
-      workspaceId,
-      ucUid,
-      async (tx) => {
+    const { mailboxes, agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown } =
+      await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
         const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
         const mailboxes = await tx.mailboxAccount.findMany({
           where: {
@@ -127,63 +128,63 @@ export class EmailHealthService {
         });
         const visibleMailboxIds = scope.ids;
         const visibleAddresses = mailboxes.map((mailbox) => mailbox.emailAddress);
-        const mailboxMessageScope = scope.governed ? { mailboxAccountId: { in: visibleMailboxIds } } : {};
+        const mailboxMessageScope = scope.governed
+          ? { mailboxAccountId: { in: visibleMailboxIds } }
+          : {};
         const inboxItemScope = scope.governed
           ? { message: { is: { mailboxAccountId: { in: visibleMailboxIds } } } }
           : {};
-        const kitScope = scope.governed
-          ? { fromAddress: { in: visibleAddresses } }
-          : {};
-        const [agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown] = await Promise.all([
-          tx.agent.findMany({
-            where: {
-              workspaceId,
-              active: true,
-              ...(scope.governed ? { mailboxAccountId: { in: visibleMailboxIds } } : {}),
-            },
-            select: { autonomyLevel: true, mailboxAccountId: true },
-          }),
-          tx.agentInboxItem.findMany({
-            where: { workspaceId, state: AgentInboxState.PENDING, ...inboxItemScope },
-            select: { createdAt: true },
-            orderBy: { createdAt: 'asc' },
-          }),
-          tx.agentSendKit?.findMany
-            ? tx.agentSendKit.findMany({
-                where: { workspaceId, state: AgentSendKitState.PROPOSED, ...kitScope },
-                select: { proposedAt: true },
-              })
-            : Promise.resolve([]),
-          tx.emailMessage.count({
-            where: {
-              workspaceId,
-              status: { in: FAILED_SEND_STATUSES },
-              createdAt: { gte: since },
-              ...mailboxMessageScope,
-            },
-          }),
-          tx.emailMessage.count({
-            where: {
-              workspaceId,
-              status: EmailMessageStatus.UNKNOWN_OUTCOME,
-              createdAt: { gte: since },
-              ...mailboxMessageScope,
-            },
-          }),
-          tx.emailMessage.findFirst({
-            where: {
-              workspaceId,
-              status: EmailMessageStatus.UNKNOWN_OUTCOME,
-              createdAt: { gte: since },
-              ...mailboxMessageScope,
-            },
-            select: { createdAt: true },
-            orderBy: { createdAt: 'asc' },
-          }),
-        ]);
+        const kitScope = scope.governed ? { fromAddress: { in: visibleAddresses } } : {};
+        const [agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown] =
+          await Promise.all([
+            tx.agent.findMany({
+              where: {
+                workspaceId,
+                active: true,
+                ...(scope.governed ? { mailboxAccountId: { in: visibleMailboxIds } } : {}),
+              },
+              select: { autonomyLevel: true, mailboxAccountId: true },
+            }),
+            tx.agentInboxItem.findMany({
+              where: { workspaceId, state: AgentInboxState.PENDING, ...inboxItemScope },
+              select: { createdAt: true },
+              orderBy: { createdAt: 'asc' },
+            }),
+            tx.agentSendKit?.findMany
+              ? tx.agentSendKit.findMany({
+                  where: { workspaceId, state: AgentSendKitState.PROPOSED, ...kitScope },
+                  select: { proposedAt: true },
+                })
+              : Promise.resolve([]),
+            tx.emailMessage.count({
+              where: {
+                workspaceId,
+                status: { in: FAILED_SEND_STATUSES },
+                createdAt: { gte: since },
+                ...mailboxMessageScope,
+              },
+            }),
+            tx.emailMessage.count({
+              where: {
+                workspaceId,
+                status: EmailMessageStatus.UNKNOWN_OUTCOME,
+                createdAt: { gte: since },
+                ...mailboxMessageScope,
+              },
+            }),
+            tx.emailMessage.findFirst({
+              where: {
+                workspaceId,
+                status: EmailMessageStatus.UNKNOWN_OUTCOME,
+                createdAt: { gte: since },
+                ...mailboxMessageScope,
+              },
+              select: { createdAt: true },
+              orderBy: { createdAt: 'asc' },
+            }),
+          ]);
         return { mailboxes, agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown };
-      },
-    );
+      });
 
     const defaultMailbox = mailboxes.find((m) => m.isDefault)?.emailAddress ?? null;
     const autonomousAgents = agents.filter(
@@ -192,7 +193,9 @@ export class EmailHealthService {
     const agentsWithoutMailbox = agents.filter((a) => !a.mailboxAccountId).length;
     const pendingDates = [
       ...pending.map((row) => row.createdAt),
-      ...proposedKits.map((row) => row.proposedAt).filter((date): date is Date => date instanceof Date),
+      ...proposedKits
+        .map((row) => row.proposedAt)
+        .filter((date): date is Date => date instanceof Date),
     ].sort((a, b) => a.getTime() - b.getTime());
     const pendingApprovals = pending.length + proposedKits.length;
     const oldestPendingAgeHours = pendingDates.length
@@ -207,12 +210,18 @@ export class EmailHealthService {
 
     checks.push(
       engineConfigured
-        ? { key: 'engine', label: 'Mail engine', status: 'ok', detail: 'Configured — sends route to the engine.' }
+        ? {
+            key: 'engine',
+            label: 'Mail engine',
+            status: 'ok',
+            detail: 'Configured — sends route to the engine.',
+          }
         : {
             key: 'engine',
             label: 'Mail engine',
             status: 'fail',
-            detail: 'Not configured — sends record FAILED (degrade-clean) until the engine is wired.',
+            detail:
+              'Not configured — sends record FAILED (degrade-clean) until the engine is wired.',
           },
     );
 
@@ -254,7 +263,12 @@ export class EmailHealthService {
     }
 
     if (failed7d === 0) {
-      checks.push({ key: 'failed_sends', label: 'Recent sends', status: 'ok', detail: 'No failed sends in the last 7 days.' });
+      checks.push({
+        key: 'failed_sends',
+        label: 'Recent sends',
+        status: 'ok',
+        detail: 'No failed sends in the last 7 days.',
+      });
     } else {
       const unknownNote =
         unknown7d > 0

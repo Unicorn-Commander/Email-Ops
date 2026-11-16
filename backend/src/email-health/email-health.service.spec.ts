@@ -38,14 +38,16 @@ describe('EmailHealthService', () => {
       agentInboxItem: { findMany: jest.fn().mockResolvedValue(opts.pending) },
       emailMessage: {
         count,
-        findFirst: jest.fn().mockResolvedValue(
-          opts.oldestUnknownAt ? { createdAt: opts.oldestUnknownAt } : null,
-        ),
+        findFirst: jest
+          .fn()
+          .mockResolvedValue(opts.oldestUnknownAt ? { createdAt: opts.oldestUnknownAt } : null),
       },
     };
     lastEmailMessage = tx.emailMessage;
     const prisma = {
-      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) => fn(tx)),
+      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) =>
+        fn(tx),
+      ),
     } as unknown as PrismaService;
     const stalwart = { isConfigured: () => opts.engineConfigured } as unknown as StalwartPort;
     // FederationPrincipalCheck is process-level; these specs assert the
@@ -66,8 +68,10 @@ describe('EmailHealthService', () => {
     return new EmailHealthService(prisma, stalwart, federationPrincipals);
   }
 
-  const check = (r: { checks: Array<{ key: string; status: string; detail: string }> }, key: string) =>
-    r.checks.find((c) => c.key === key);
+  const check = (
+    r: { checks: Array<{ key: string; status: string; detail: string }> },
+    key: string,
+  ) => r.checks.find((c) => c.key === key);
 
   it('reports OK when the engine is configured, a default mailbox exists, queue empty, no failures', async () => {
     const svc = make({
