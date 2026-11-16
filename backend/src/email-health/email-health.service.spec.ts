@@ -1,4 +1,4 @@
-import { AgentAutonomyLevel } from '@prisma/client';
+import { AgentAutonomyLevel, EmailMessageStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { EmailHealthService } from './email-health.service';
@@ -13,19 +13,37 @@ describe('EmailHealthService', () => {
   const WS = '0190a000-7e57-7000-8000-00000000e001';
   const UID = 'uc-uid';
 
+  /** The tx of the most recent make(), so a test can inspect the queries the report ran. */
+  let lastEmailMessage: { count: jest.Mock; findFirst: jest.Mock };
+
   function make(opts: {
     engineConfigured: boolean;
     mailboxes: Array<{ emailAddress: string; isDefault: boolean }>;
     agents: Array<{ autonomyLevel: AgentAutonomyLevel; mailboxAccountId: string | null }>;
     pending: Array<{ createdAt: Date }>;
     failed7d: number;
+    /** Count of UNKNOWN_OUTCOME sends in the window (a subset of failed7d). */
+    unknown7d?: number;
+    /** createdAt of the oldest UNKNOWN_OUTCOME send in the window. */
+    oldestUnknownAt?: Date | null;
   }) {
+    const count = jest.fn(({ where }: { where: { status: unknown } }) =>
+      Promise.resolve(
+        where.status === EmailMessageStatus.UNKNOWN_OUTCOME ? (opts.unknown7d ?? 0) : opts.failed7d,
+      ),
+    );
     const tx = {
       mailboxAccount: { findMany: jest.fn().mockResolvedValue(opts.mailboxes) },
       agent: { findMany: jest.fn().mockResolvedValue(opts.agents) },
       agentInboxItem: { findMany: jest.fn().mockResolvedValue(opts.pending) },
-      emailMessage: { count: jest.fn().mockResolvedValue(opts.failed7d) },
+      emailMessage: {
+        count,
+        findFirst: jest.fn().mockResolvedValue(
+          opts.oldestUnknownAt ? { createdAt: opts.oldestUnknownAt } : null,
+        ),
+      },
     };
+    lastEmailMessage = tx.emailMessage;
     const prisma = {
       withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) => fn(tx)),
     } as unknown as PrismaService;
@@ -48,7 +66,7 @@ describe('EmailHealthService', () => {
     return new EmailHealthService(prisma, stalwart, federationPrincipals);
   }
 
-  const check = (r: { checks: Array<{ key: string; status: string }> }, key: string) =>
+  const check = (r: { checks: Array<{ key: string; status: string; detail: string }> }, key: string) =>
     r.checks.find((c) => c.key === key);
 
   it('reports OK when the engine is configured, a default mailbox exists, queue empty, no failures', async () => {
@@ -118,6 +136,50 @@ describe('EmailHealthService', () => {
     expect(check(r, 'failed_sends')?.status).toBe('warn');
     expect(r.queue.failed_sends_7d).toBe(2);
     expect(r.status).toBe('attention');
+  });
+
+  it('counts unknown_outcome sends as failed: N unknown items make the report non-green with count N', async () => {
+    const N = 64;
+    const oldestAgeHours = 100;
+    const svc = make({
+      engineConfigured: true,
+      mailboxes: [{ emailAddress: 'desk@example.com', isDefault: true }],
+      agents: [],
+      pending: [],
+      failed7d: N,
+      unknown7d: N,
+      oldestUnknownAt: new Date(Date.now() - oldestAgeHours * 3_600_000),
+    });
+    const r = await svc.getReport(WS, UID);
+    expect(r.status).toBe('attention');
+    expect(r.queue.failed_sends_7d).toBe(N);
+    expect(r.queue.unknown_outcome_7d).toBe(N);
+    expect(r.queue.oldest_unknown_outcome_age_hours).toBeCloseTo(oldestAgeHours, 0);
+    expect(check(r, 'failed_sends')?.status).toBe('warn');
+    expect(check(r, 'failed_sends')?.detail).toContain(`${N} of them unknown outcome`);
+    expect(check(r, 'failed_sends')?.detail).not.toBe('No failed sends in the last 7 days.');
+  });
+
+  it('counts FAILED + BOUNCED + UNKNOWN_OUTCOME as failed, never REJECTED or WITHDRAWN', async () => {
+    const svc = make({
+      engineConfigured: true,
+      mailboxes: [{ emailAddress: 'desk@example.com', isDefault: true }],
+      agents: [],
+      pending: [],
+      failed7d: 0,
+    });
+    const r = await svc.getReport(WS, UID);
+    const failedWhere = lastEmailMessage.count.mock.calls[0][0].where;
+    expect(failedWhere.status.in).toEqual([
+      EmailMessageStatus.FAILED,
+      EmailMessageStatus.BOUNCED,
+      EmailMessageStatus.UNKNOWN_OUTCOME,
+    ]);
+    expect(failedWhere.status.in).not.toContain(EmailMessageStatus.REJECTED);
+    expect(failedWhere.status.in).not.toContain(EmailMessageStatus.WITHDRAWN);
+    expect(r.queue.unknown_outcome_7d).toBe(0);
+    expect(r.queue.oldest_unknown_outcome_age_hours).toBeNull();
+    expect(check(r, 'failed_sends')?.status).toBe('ok');
   });
 
   it('flags a missing default mailbox (warn) when mailboxes exist but none is default', async () => {

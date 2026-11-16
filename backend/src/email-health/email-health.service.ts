@@ -19,6 +19,20 @@ import { EmailHealthCheck, EmailHealthReport } from './email-health.types';
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_PENDING_HOURS = 24;
 
+/**
+ * Message statuses that count as a failed send in the health report: every
+ * non-delivered terminal outcome. UNKNOWN_OUTCOME is included on purpose: the
+ * provider result was never confirmed (e.g. "submission returned no id"), so the
+ * message may or may not have left, and it must not read as healthy. REJECTED
+ * (a person declined the draft) and WITHDRAWN (the drafting app took it back)
+ * are deliberate decisions, not send failures, and are excluded.
+ */
+const FAILED_SEND_STATUSES: EmailMessageStatus[] = [
+  EmailMessageStatus.FAILED,
+  EmailMessageStatus.BOUNCED,
+  EmailMessageStatus.UNKNOWN_OUTCOME,
+];
+
 @Injectable()
 export class EmailHealthService {
   constructor(
@@ -98,7 +112,7 @@ export class EmailHealthService {
     const engineConfigured = this.stalwart.isConfigured();
     const since = new Date(Date.now() - SEVEN_DAYS_MS);
 
-    const { mailboxes, agents, pending, proposedKits, failed7d } = await this.prisma.withWorkspace(
+    const { mailboxes, agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown } = await this.prisma.withWorkspace(
       workspaceId,
       ucUid,
       async (tx) => {
@@ -120,7 +134,7 @@ export class EmailHealthService {
         const kitScope = scope.governed
           ? { fromAddress: { in: visibleAddresses } }
           : {};
-        const [agents, pending, proposedKits, failed7d] = await Promise.all([
+        const [agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown] = await Promise.all([
           tx.agent.findMany({
             where: {
               workspaceId,
@@ -143,13 +157,31 @@ export class EmailHealthService {
           tx.emailMessage.count({
             where: {
               workspaceId,
-              status: EmailMessageStatus.FAILED,
+              status: { in: FAILED_SEND_STATUSES },
               createdAt: { gte: since },
               ...mailboxMessageScope,
             },
           }),
+          tx.emailMessage.count({
+            where: {
+              workspaceId,
+              status: EmailMessageStatus.UNKNOWN_OUTCOME,
+              createdAt: { gte: since },
+              ...mailboxMessageScope,
+            },
+          }),
+          tx.emailMessage.findFirst({
+            where: {
+              workspaceId,
+              status: EmailMessageStatus.UNKNOWN_OUTCOME,
+              createdAt: { gte: since },
+              ...mailboxMessageScope,
+            },
+            select: { createdAt: true },
+            orderBy: { createdAt: 'asc' },
+          }),
         ]);
-        return { mailboxes, agents, pending, proposedKits, failed7d };
+        return { mailboxes, agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown };
       },
     );
 
@@ -166,6 +198,10 @@ export class EmailHealthService {
     const oldestPendingAgeHours = pendingDates.length
       ? Math.round(((Date.now() - pendingDates[0].getTime()) / 3_600_000) * 10) / 10
       : null;
+    const oldestUnknownOutcomeAgeHours =
+      oldestUnknown?.createdAt instanceof Date
+        ? Math.round(((Date.now() - oldestUnknown.createdAt.getTime()) / 3_600_000) * 10) / 10
+        : null;
 
     const checks: EmailHealthCheck[] = [];
 
@@ -217,16 +253,20 @@ export class EmailHealthService {
       });
     }
 
-    checks.push(
-      failed7d === 0
-        ? { key: 'failed_sends', label: 'Recent sends', status: 'ok', detail: 'No failed sends in the last 7 days.' }
-        : {
-            key: 'failed_sends',
-            label: 'Recent sends',
-            status: 'warn',
-            detail: `${failed7d} send${failed7d === 1 ? '' : 's'} FAILED in the last 7 days.`,
-          },
-    );
+    if (failed7d === 0) {
+      checks.push({ key: 'failed_sends', label: 'Recent sends', status: 'ok', detail: 'No failed sends in the last 7 days.' });
+    } else {
+      const unknownNote =
+        unknown7d > 0
+          ? ` ${unknown7d} of them unknown outcome (provider result never confirmed), oldest ${formatAge(oldestUnknownOutcomeAgeHours)} old.`
+          : '';
+      checks.push({
+        key: 'failed_sends',
+        label: 'Recent sends',
+        status: 'warn',
+        detail: `${failed7d} send${failed7d === 1 ? '' : 's'} failed (FAILED, BOUNCED or unknown outcome) in the last 7 days.${unknownNote}`,
+      });
+    }
 
     if (agentsWithoutMailbox > 0) {
       checks.push({
@@ -268,6 +308,8 @@ export class EmailHealthService {
         pending_approvals: pendingApprovals,
         oldest_pending_age_hours: oldestPendingAgeHours,
         failed_sends_7d: failed7d,
+        unknown_outcome_7d: unknown7d,
+        oldest_unknown_outcome_age_hours: oldestUnknownOutcomeAgeHours,
       },
       generated_at: new Date().toISOString(),
     };
