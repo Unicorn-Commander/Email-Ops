@@ -33,9 +33,12 @@ dump_encrypted(){
 EOF
 
 # --- stub external commands -------------------------------------------------
-printf '#!/bin/sh\ncase "$1" in\n inspect) exit 0;;\n run) printf DATA; exit 0;;\n *) exit 0;;\nesac\n' > "${BIN}/docker"
+# docker: `inspect` always OK; `run` (the Garage aws-cli push) honors
+# STUB_DOCKER_RUN_FAIL so a test can force the Garage copy to fail.
+printf '#!/bin/sh\ncase "$1" in\n inspect) exit 0;;\n run) printf DATA; exit "${STUB_DOCKER_RUN_FAIL:-0}";;\n *) exit 0;;\nesac\n' > "${BIN}/docker"
 printf '#!/bin/sh\nexit "${STUB_SSH_FAIL:-0}"\n'   > "${BIN}/ssh"
-printf '#!/bin/sh\nexit "${STUB_RSYNC_FAIL:-0}"\n' > "${BIN}/rsync"
+# rsync: records that it ran (STUB_RSYNC_MARKER) then honors STUB_RSYNC_FAIL.
+printf '#!/bin/sh\n[ -n "${STUB_RSYNC_MARKER:-}" ] && : > "${STUB_RSYNC_MARKER}"\nexit "${STUB_RSYNC_FAIL:-0}"\n' > "${BIN}/rsync"
 printf '#!/bin/sh\nexit 1\n'                        > "${BIN}/tar"
 chmod +x "${BIN}/docker" "${BIN}/ssh" "${BIN}/rsync" "${BIN}/tar"
 export PATH="${BIN}:${PATH}"
@@ -111,6 +114,54 @@ rm -rf "${BDIR}"; seed "${BDIR}" emailops_OLD 5
 rc=$?
 check "$([ "${rc}" -eq 0 ] && echo yes || echo no)" "exit zero when off-device not configured (rc=${rc})"
 check "$([ "$(old_present "${BDIR}")" -eq 5 ] && echo yes || echo no)" "no dump deleted without an off-device copy"
+
+# ===========================================================================
+# backup.sh with BOTH copies configured (Garage off-box + rsync off-device).
+# Garage runs on your-host (not off-device), so rotation must hinge on rsync alone.
+echo "== backup.sh (Garage + rsync) =="
+export BACKUP_S3_BUCKET="emailops-backups"
+export BACKUP_S3_ENDPOINT="http://garage.your-host.example.com:3900"
+export BACKUP_S3_ACCESS_KEY_ID="GK_test_key"
+export BACKUP_S3_SECRET_ACCESS_KEY="GK_test_secret"
+
+echo "[a] Garage OK + rsync unset -> exit 0, NO file deleted"
+rm -rf "${BDIR}"; seed "${BDIR}" emailops_OLD 5
+( unset BACKUP_OFFSITE_SSH; STUB_DOCKER_RUN_FAIL=0 EMAIL_OPS_BACKUP_DIR="${BDIR}" \
+    bash "${SCRIPTS}/backup.sh" internal >"${WORK}/g_a.log" 2>&1 )
+rc=$?
+check "$([ "${rc}" -eq 0 ] && echo yes || echo no)" "exit 0 when Garage OK and rsync unset (rc=${rc})"
+check "$([ "$(old_present "${BDIR}")" -eq 5 ] && echo yes || echo no)" "no dump deleted with no off-device copy (Garage only)"
+if grep -q "no off-device target: rotation skipped" "${WORK}/g_a.log"; then ok "WARNING: no off-device target logged"; else no "WARNING: no off-device target logged"; fi
+
+echo "[b] Garage fail + rsync OK -> rsync still runs, exit non-zero, nothing deleted"
+rm -rf "${BDIR}"; seed "${BDIR}" emailops_OLD 5
+RSYNC_MARKER="${WORK}/rsync_ran_b"; rm -f "${RSYNC_MARKER}"
+STUB_DOCKER_RUN_FAIL=1 STUB_RSYNC_FAIL=0 STUB_RSYNC_MARKER="${RSYNC_MARKER}" \
+  EMAIL_OPS_BACKUP_DIR="${BDIR}" bash "${SCRIPTS}/backup.sh" internal >"${WORK}/g_b.log" 2>&1
+rc=$?
+check "$([ -e "${RSYNC_MARKER}" ] && echo yes || echo no)" "rsync still attempted after Garage failure"
+check "$([ "${rc}" -ne 0 ] && echo yes || echo no)" "exit non-zero when a configured copy (Garage) failed (rc=${rc})"
+check "$([ "$(old_present "${BDIR}")" -eq 5 ] && echo yes || echo no)" "no dump deleted when Garage failed"
+if grep -q "ERROR" "${WORK}/g_b.log"; then ok "logs ERROR naming the failed copy"; else no "logs ERROR naming the failed copy"; fi
+
+echo "[c] Garage OK + rsync OK -> rotation runs (newest 3 kept)"
+rm -rf "${BDIR}"; seed "${BDIR}" emailops_OLD 5
+STUB_DOCKER_RUN_FAIL=0 STUB_RSYNC_FAIL=0 EMAIL_OPS_BACKUP_DIR="${BDIR}" \
+  bash "${SCRIPTS}/backup.sh" internal >"${WORK}/g_c.log" 2>&1
+rc=$?
+check "$([ "${rc}" -eq 0 ] && echo yes || echo no)" "exit 0 when both copies succeed (rc=${rc})"
+check "$([ -e "${BDIR}/emailops_OLD5.dump" ] && echo yes || echo no)" "newest old dump kept despite age"
+check "$([ ! -e "${BDIR}/emailops_OLD1.dump" ] && echo yes || echo no)" "oldest dump rotated away"
+check "$([ ! -e "${BDIR}/emailops_OLD2.dump" ] && echo yes || echo no)" "2nd-oldest rotated (new dump + OLD5 + OLD4 = newest 3)"
+
+echo "[d] Garage OK + rsync fail -> exit non-zero, nothing deleted"
+rm -rf "${BDIR}"; seed "${BDIR}" emailops_OLD 5
+STUB_DOCKER_RUN_FAIL=0 STUB_RSYNC_FAIL=1 EMAIL_OPS_BACKUP_DIR="${BDIR}" \
+  bash "${SCRIPTS}/backup.sh" internal >"${WORK}/g_d.log" 2>&1
+rc=$?
+check "$([ "${rc}" -ne 0 ] && echo yes || echo no)" "exit non-zero when off-device rsync failed (rc=${rc})"
+check "$([ "$(old_present "${BDIR}")" -eq 5 ] && echo yes || echo no)" "no dump deleted when rsync failed"
+if grep -q "ERROR" "${WORK}/g_d.log"; then ok "logs ERROR on rsync failure"; else no "logs ERROR on rsync failure"; fi
 
 # ===========================================================================
 echo
