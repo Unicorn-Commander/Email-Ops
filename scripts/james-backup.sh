@@ -9,15 +9,40 @@ set -euo pipefail
 # Fleet encryption lib (P-00084/00956ffc): the pg dump leaves this script only
 # as AES-256 .dump.gpg. Passphrase /home/deploy/.fleet-backup-pass; escrow:
 # Vaultwarden "UC fleet — DB backup passphrase (your-prod-host+your-host)".
-source /home/deploy/backup-lib.sh
+# shellcheck source=/dev/null
+source "${BACKUP_LIB:-/home/deploy/backup-lib.sh}"
 TS="$(date +%Y%m%d-%H%M%S)"
-DIR="/home/deploy/backups/james"
+DIR="${JAMES_BACKUP_DIR:-/home/deploy/backups/james}"
 OFFSITE_SSH="deploy@your-prod-host"
 OFFSITE_DIR="/home/deploy/backups/email-ops-offsite/james"
 RETENTION_DAYS=14
+KEEP_MIN=3
 mkdir -p "${DIR}"
 log(){ echo "$(date '+%Y-%m-%d %H:%M:%S') [james-backup] $*"; }
 fail(){ log "ERROR: $*"; exit 1; }
+
+# rotate <dir> <name-pattern>...: delete backups older than RETENTION_DAYS but
+# ALWAYS keep the newest ${KEEP_MIN} local backups regardless of age. Prints the
+# number deleted. Newest-first so the keep-floor is the most recent files.
+rotate(){
+  local dir="$1"; shift
+  local -a expr=()
+  local first=1 n
+  for n in "$@"; do
+    [ "${first}" -eq 1 ] || expr+=( -o )
+    expr+=( -name "${n}" )
+    first=0
+  done
+  local f kept=0 deleted=0
+  while IFS= read -r f; do
+    [ -n "${f}" ] || continue
+    if [ "${kept}" -lt "${KEEP_MIN}" ]; then kept=$((kept+1)); continue; fi
+    if [ -n "$(find "${f}" -mtime +"${RETENTION_DAYS}" -print 2>/dev/null)" ]; then
+      rm -f "${f}" && deleted=$((deleted+1))
+    fi
+  done < <(find "${dir}" \( "${expr[@]}" \) -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+  echo "${deleted}"
+}
 
 docker inspect james-dev-postgres >/dev/null 2>&1 || fail "james-dev-postgres not found"
 
@@ -46,14 +71,16 @@ else
   rm -f "${DATAF}"; log "WARN: data-volume tar FAILED (docker/volume)"
 fi
 
-# 4. Off-DEVICE push to your-prod-host
+# 4. Off-DEVICE push to your-prod-host. Rotation is gated on this succeeding: a local
+# backup is only eligible for deletion once a copy is confirmed off-device.
 if ssh -o BatchMode=yes -o ConnectTimeout=10 "${OFFSITE_SSH}" "mkdir -p '${OFFSITE_DIR}'" 2>/dev/null \
    && rsync -aq -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "${DIR}"/james-*_"${TS}".* "${OFFSITE_SSH}:${OFFSITE_DIR}/" 2>/dev/null; then
   log "off-device push OK -> ${OFFSITE_SSH}:${OFFSITE_DIR}/"
 else
-  log "WARNING: off-device push failed (local retained)"
+  fail "off-device push failed (local backups retained; rotation skipped)"
 fi
 
-# 5. Rotate
-find "${DIR}" -name 'james-*' -mtime +"${RETENTION_DAYS}" -delete 2>/dev/null || true
+# 5. Rotate - only reached after a successful off-device copy this run.
+DEL="$(rotate "${DIR}" 'james-*')"
+if [ "${DEL}" -gt 0 ]; then log "rotated ${DEL} old backup(s)"; fi
 log "done. $(find "${DIR}" -name 'james-pg_*.dump*' | wc -l | tr -d ' ') pg dump(s) retained"

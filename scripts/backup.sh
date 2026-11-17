@@ -27,15 +27,40 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Fleet encryption lib (P-00084/00956ffc): dumps leave this script only as
 # AES-256 .dump.gpg. Passphrase /home/deploy/.fleet-backup-pass; escrow:
 # Vaultwarden "UC fleet — DB backup passphrase (your-prod-host+your-host)".
-source /home/deploy/backup-lib.sh
+# shellcheck source=/dev/null
+source "${BACKUP_LIB:-/home/deploy/backup-lib.sh}"
 
-BACKUP_DIR="/home/deploy/backups/email-ops-db/${S3_PREFIX}"
+BACKUP_DIR="${EMAIL_OPS_BACKUP_DIR:-/home/deploy/backups/email-ops-db/${S3_PREFIX}}"
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
+KEEP_MIN=3
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP_FILE="${BACKUP_DIR}/emailops_${TS}.dump"
 LOG_PREFIX="[email-ops-backup:${S3_PREFIX}]"
 log(){ echo "$(date '+%Y-%m-%d %H:%M:%S') ${LOG_PREFIX} $*"; }
 fail(){ log "ERROR: $*"; exit 1; }
+
+# rotate <dir> <name-pattern>...: delete backups older than RETENTION_DAYS but
+# ALWAYS keep the newest ${KEEP_MIN} local backups regardless of age. Prints the
+# number deleted. Newest-first so the keep-floor is the most recent files.
+rotate(){
+  local dir="$1"; shift
+  local -a expr=()
+  local first=1 n
+  for n in "$@"; do
+    [ "${first}" -eq 1 ] || expr+=( -o )
+    expr+=( -name "${n}" )
+    first=0
+  done
+  local f kept=0 deleted=0
+  while IFS= read -r f; do
+    [ -n "${f}" ] || continue
+    if [ "${kept}" -lt "${KEEP_MIN}" ]; then kept=$((kept+1)); continue; fi
+    if [ -n "$(find "${f}" -mtime +"${RETENTION_DAYS}" -print 2>/dev/null)" ]; then
+      rm -f "${f}" && deleted=$((deleted+1))
+    fi
+  done < <(find "${dir}" \( "${expr[@]}" \) -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+  echo "${deleted}"
+}
 
 command -v docker >/dev/null 2>&1 || fail "docker not on PATH"
 docker inspect "${CONTAINER}" >/dev/null 2>&1 || fail "container ${CONTAINER} not found"
@@ -50,6 +75,11 @@ fi
 BACKUP_FILE="${DUMP_ENCRYPTED_ARTIFACT}"
 log "dump OK: ${BACKUP_FILE} ($(du -h "${BACKUP_FILE}" | cut -f1))"
 
+# A local dump is only eligible for rotation once a copy is confirmed off-device
+# in THIS run. OFFSITE_OK flips to 1 on the first successful off-device copy; any
+# configured off-device copy that fails aborts the run before rotation.
+OFFSITE_OK=0
+
 # Off-box push to Garage (aws-cli container joins unicorn-network to reach it).
 if [ -n "${BACKUP_S3_BUCKET:-}" ] && [ -n "${BACKUP_S3_ENDPOINT:-}" ] \
    && [ -n "${BACKUP_S3_ACCESS_KEY_ID:-}" ] && [ -n "${BACKUP_S3_SECRET_ACCESS_KEY:-}" ]; then
@@ -63,11 +93,12 @@ if [ -n "${BACKUP_S3_BUCKET:-}" ] && [ -n "${BACKUP_S3_ENDPOINT:-}" ] \
         s3 cp "/backups/$(basename "${BACKUP_FILE}")" "s3://${BACKUP_S3_BUCKET}/${KEY}" \
            --endpoint-url "${BACKUP_S3_ENDPOINT}" >/dev/null 2>&1; then
     log "off-box push OK -> s3://${BACKUP_S3_BUCKET}/${KEY}"
+    OFFSITE_OK=1
   else
-    log "WARNING: off-box push failed (local dump retained)"
+    fail "off-box Garage push failed (local dump retained; rotation skipped)"
   fi
 else
-  log "off-box target not configured — local-only"
+  log "off-box Garage target not configured - skipped"
 fi
 
 # --- Genuine off-DEVICE copy: rsync to your-prod-host over Tailscale ------------------
@@ -76,11 +107,17 @@ if [ -n "${BACKUP_OFFSITE_SSH:-}" ]; then
   if ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKUP_OFFSITE_SSH}" "mkdir -p ${DEST}" 2>/dev/null \
      && rsync -aq -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "${BACKUP_FILE}" "${BACKUP_OFFSITE_SSH}:${DEST}/" 2>/dev/null; then
     log "off-device copy OK -> ${BACKUP_OFFSITE_SSH}:${DEST}/"
+    OFFSITE_OK=1
   else
-    log "WARNING: off-device rsync failed (local + garage copies retained)"
+    fail "off-device rsync failed (local + garage copies retained; rotation skipped)"
   fi
 fi
 
-DEL="$(find "${BACKUP_DIR}" \( -name 'emailops_*.dump' -o -name 'emailops_*.dump.gpg' \) -mtime +"${RETENTION_DAYS}" -print -delete 2>/dev/null | wc -l | tr -d ' ')"
-[ "${DEL}" -gt 0 ] && log "rotated ${DEL} old dump(s)"
+# --- Rotation: only after a successful off-device copy this run -----------------
+if [ "${OFFSITE_OK}" -ne 1 ]; then
+  log "no successful off-device copy this run - rotation skipped (local backups retained)"
+else
+  DEL="$(rotate "${BACKUP_DIR}" 'emailops_*.dump' 'emailops_*.dump.gpg')"
+  if [ "${DEL}" -gt 0 ]; then log "rotated ${DEL} old dump(s)"; fi
+fi
 log "done. $(find "${BACKUP_DIR}" \( -name 'emailops_*.dump' -o -name 'emailops_*.dump.gpg' \) | wc -l | tr -d ' ') local dump(s) retained"
