@@ -198,7 +198,7 @@ function SetupRow({ setup }: { setup: EmailHealthReport['setup'] }) {
 }
 
 /** The approval-queue health: pending, oldest age, recent failed sends. */
-function QueueRow({ queue }: { queue: EmailHealthReport['queue'] }) {
+export function QueueRow({ queue }: { queue: EmailHealthReport['queue'] }) {
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-token bg-surface-overlay px-3 py-2 text-xs">
       <Stat
@@ -217,6 +217,17 @@ function QueueRow({ queue }: { queue: EmailHealthReport['queue'] }) {
         value={String(queue.failed_sends_7d)}
         tone={queue.failed_sends_7d > 0 ? 'fail' : 'ok'}
         hint="Messages that errored on their way out in the last 7 days"
+      />
+      <Stat
+        label="Unknown outcome · 7d"
+        value={
+          `${queue.unknown_outcome_7d}` +
+          (queue.oldest_unknown_outcome_age_hours !== null
+            ? ` (oldest ${ageLabel(queue.oldest_unknown_outcome_age_hours)})`
+            : '')
+        }
+        tone={queue.unknown_outcome_7d > 0 ? 'fail' : 'ok'}
+        hint="Messages whose provider result was never confirmed"
       />
     </div>
   );
