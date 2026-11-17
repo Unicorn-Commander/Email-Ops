@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Email-Ops — DB backup (your-host). Covers BOTH stacks: internal + prod.
+# Email-Ops - DB backup (your-host). Covers BOTH stacks: internal + prod.
 #   usage: backup.sh <internal|prod>
 # Logical pg_dump (custom format) as the OWNER role (BYPASSRLS, captures every
-# workspace's rows — the NOBYPASSRLS app role would dump nothing under live RLS),
+# workspace's rows - the NOBYPASSRLS app role would dump nothing under live RLS),
 # verified restorable, rotated locally, pushed off-box to Garage. Mirrors the
 # customer-ops/majiks backup idiom. Secrets referenced by env-var name only.
-# NOTE: message BODIES live in James, not here — this protects app state
+# NOTE: message BODIES live in James, not here - this protects app state
 # (workspaces, memberships, mailbox_accounts, message metadata, cleanup batches,
 # archive refs). James is backed up separately.
 # =============================================================================
@@ -22,11 +22,12 @@ DB_NAME="emailops"
 DB_USER="email_ops_admin"     # OWNER role (BYPASSRLS)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Off-box S3/Garage config (bucket, endpoint, key) — mode-600, gitignored.
+# Off-box S3/Garage config (bucket, endpoint, key) - mode-600, gitignored.
+# shellcheck source=/dev/null
 [ -f "${SCRIPT_DIR}/.backup.env" ] && { set -a; . "${SCRIPT_DIR}/.backup.env"; set +a; }
 # Fleet encryption lib (P-00084/00956ffc): dumps leave this script only as
 # AES-256 .dump.gpg. Passphrase /home/deploy/.fleet-backup-pass; escrow:
-# Vaultwarden "UC fleet — DB backup passphrase (your-prod-host+your-host)".
+# Vaultwarden "UC fleet - DB backup passphrase (your-prod-host+your-host)".
 # shellcheck source=/dev/null
 source "${BACKUP_LIB:-/home/deploy/backup-lib.sh}"
 
