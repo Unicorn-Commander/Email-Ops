@@ -516,6 +516,9 @@ export class StalwartClient extends StalwartPort {
   ): Promise<StalwartSendResult> {
     // JMAP EmailSubmission/set is the submission path; we issue a compact
     // Email/set (draft) + EmailSubmission/set chained call and map the id.
+    const messageIdHeader = (request.headers ?? []).find(
+      (h) => h.name.toLowerCase() === 'message-id',
+    );
     const responses = await this.jmap([
       [
         'Email/set',
@@ -534,8 +537,15 @@ export class StalwartClient extends StalwartPort {
               ...(request.bodyHtml ? { htmlBody: [{ partId: 'html', type: 'text/html' }] } : {}),
               ...(request.replyTo ? { replyTo: [{ email: request.replyTo }] } : {}),
               // Wave 7: custom headers via the RFC 8621 header:{name} form.
+              // Message-ID is the exception: James/Stalwart reject header:Message-ID:asText
+              // next to the convenience messageId (RFC 8621), see PR #144 for the James side.
+              ...(messageIdHeader
+                ? { messageId: [messageIdHeader.value.trim().replace(/^<(.*)>$/, '$1')] }
+                : {}),
               ...Object.fromEntries(
-                (request.headers ?? []).map((h) => [`header:${h.name}:asText`, h.value]),
+                (request.headers ?? [])
+                  .filter((h) => h.name.toLowerCase() !== 'message-id')
+                  .map((h) => [`header:${h.name}:asText`, h.value]),
               ),
             },
           },
