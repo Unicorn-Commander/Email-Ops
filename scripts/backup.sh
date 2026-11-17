@@ -76,10 +76,16 @@ fi
 BACKUP_FILE="${DUMP_ENCRYPTED_ARTIFACT}"
 log "dump OK: ${BACKUP_FILE} ($(du -h "${BACKUP_FILE}" | cut -f1))"
 
-# A local dump is only eligible for rotation once a copy is confirmed off-device
-# in THIS run. OFFSITE_OK flips to 1 on the first successful off-device copy; any
-# configured off-device copy that fails aborts the run before rotation.
-OFFSITE_OK=0
+# A local dump is only eligible for rotation once a copy is confirmed OFF-DEVICE
+# in THIS run. Garage is "off-box" but lives on your-host itself (CHANGELOG.md), so
+# it is NOT off-device; only the rsync to your-prod-host is. Every configured copy is
+# attempted regardless of the other's result; rotation runs ONLY when the rsync
+# off-device copy succeeds. Any configured copy that fails is logged as an ERROR
+# and exits non-zero AFTER all attempts, with rotation skipped.
+GARAGE_FAILED=0
+RSYNC_OK=0
+RSYNC_FAILED=0
+RSYNC_CONFIGURED=0
 
 # Off-box push to Garage (aws-cli container joins unicorn-network to reach it).
 if [ -n "${BACKUP_S3_BUCKET:-}" ] && [ -n "${BACKUP_S3_ENDPOINT:-}" ] \
@@ -93,10 +99,10 @@ if [ -n "${BACKUP_S3_BUCKET:-}" ] && [ -n "${BACKUP_S3_ENDPOINT:-}" ] \
         -v "${BACKUP_DIR}:/backups:ro" amazon/aws-cli:latest \
         s3 cp "/backups/$(basename "${BACKUP_FILE}")" "s3://${BACKUP_S3_BUCKET}/${KEY}" \
            --endpoint-url "${BACKUP_S3_ENDPOINT}" >/dev/null 2>&1; then
-    log "off-box push OK -> s3://${BACKUP_S3_BUCKET}/${KEY}"
-    OFFSITE_OK=1
+    log "off-box Garage push OK -> s3://${BACKUP_S3_BUCKET}/${KEY}"
   else
-    fail "off-box Garage push failed (local dump retained; rotation skipped)"
+    log "ERROR: off-box Garage push failed (local dump retained)"
+    GARAGE_FAILED=1
   fi
 else
   log "off-box Garage target not configured - skipped"
@@ -104,20 +110,32 @@ fi
 
 # --- Genuine off-DEVICE copy: rsync to your-prod-host over Tailscale ------------------
 if [ -n "${BACKUP_OFFSITE_SSH:-}" ]; then
+  RSYNC_CONFIGURED=1
   DEST="${BACKUP_OFFSITE_DIR:-/home/deploy/backups/email-ops-offsite}/${S3_PREFIX}"
   if ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKUP_OFFSITE_SSH}" "mkdir -p ${DEST}" 2>/dev/null \
      && rsync -aq -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "${BACKUP_FILE}" "${BACKUP_OFFSITE_SSH}:${DEST}/" 2>/dev/null; then
     log "off-device copy OK -> ${BACKUP_OFFSITE_SSH}:${DEST}/"
-    OFFSITE_OK=1
+    RSYNC_OK=1
   else
-    fail "off-device rsync failed (local + garage copies retained; rotation skipped)"
+    log "ERROR: off-device rsync failed (local + garage copies retained)"
+    RSYNC_FAILED=1
   fi
 fi
 
-# --- Rotation: only after a successful off-device copy this run -----------------
-if [ "${OFFSITE_OK}" -ne 1 ]; then
-  log "no successful off-device copy this run - rotation skipped (local backups retained)"
-else
+# --- Decide: any configured copy failed -> non-zero exit, no rotation -----------
+FAILED_TARGETS=""
+if [ "${GARAGE_FAILED}" -eq 1 ]; then FAILED_TARGETS="garage"; fi
+if [ "${RSYNC_FAILED}" -eq 1 ]; then
+  if [ -n "${FAILED_TARGETS}" ]; then FAILED_TARGETS="${FAILED_TARGETS}+rsync"; else FAILED_TARGETS="rsync"; fi
+fi
+if [ -n "${FAILED_TARGETS}" ]; then
+  fail "off-device copy failed (${FAILED_TARGETS}); rotation skipped (local backups retained)"
+fi
+
+# --- Rotation: only after a successful genuine off-device (rsync) copy ----------
+if [ "${RSYNC_CONFIGURED}" -eq 0 ]; then
+  log "WARNING: no off-device target: rotation skipped (local backups retained)"
+elif [ "${RSYNC_OK}" -eq 1 ]; then
   DEL="$(rotate "${BACKUP_DIR}" 'emailops_*.dump' 'emailops_*.dump.gpg')"
   if [ "${DEL}" -gt 0 ]; then log "rotated ${DEL} old dump(s)"; fi
 fi
