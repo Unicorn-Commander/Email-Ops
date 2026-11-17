@@ -198,5 +198,40 @@ describe('StalwartClient', () => {
       await expect(client.listThreads('m', 'a')).resolves.toEqual([]);
       await expect(client.listMessages('m', 't')).resolves.toEqual([]);
     });
+
+    it('DESK-26: a Message-ID header becomes the convenience messageId, never header:Message-ID:asText', async () => {
+      const fetchSpy = jest.fn().mockResolvedValue(
+        jsonResponse({
+          methodResponses: [
+            ['Email/set', { created: { outbound: { id: 'em-1', threadId: 'th-1' } } }, '0'],
+            ['EmailSubmission/set', { created: { sub: { id: 'sub-1' } } }, '1'],
+          ],
+        }),
+      );
+      global.fetch = fetchSpy as any;
+      const client = new StalwartClient(makeConfig(CONFIGURED));
+      const r = await client.send(
+        'desk@x.test',
+        {
+          fromAddress: 'desk@x.test',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+          headers: [
+            { name: 'Message-ID', value: '<stable-123@example.com>' },
+            { name: 'X-UC-Agent-Autoreply', value: '1' },
+          ],
+        },
+        false,
+      );
+      expect(r).toMatchObject({ accepted: true, lane: 'stalwart', providerMessageId: 'em-1' });
+      const emailSet = JSON.parse(fetchSpy.mock.calls[0][1].body as string).methodCalls.find(
+        (c: any[]) => c[0] === 'Email/set',
+      )[1];
+      const outbound = emailSet.create.outbound;
+      expect(outbound.messageId).toEqual(['stable-123@example.com']);
+      expect(Object.keys(outbound).filter((k) => /^header:message-id/i.test(k))).toEqual([]);
+      expect(outbound['header:X-UC-Agent-Autoreply:asText']).toBe('1');
+    });
   });
 });
