@@ -1411,6 +1411,10 @@ export interface EmailHealthReport {
     pending_approvals: number;
     oldest_pending_age_hours: number | null;
     failed_sends_7d: number;
+    /** Sends in the last 7 days whose outcome is unknown (subset of failed_sends_7d). */
+    unknown_outcome_7d: number;
+    /** Age in hours of the oldest unknown_outcome send in the last 7 days; null when none. */
+    oldest_unknown_outcome_age_hours: number | null;
   };
   generated_at: string; // ISO
 }
