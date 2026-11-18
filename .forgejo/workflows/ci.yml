@@ -137,5 +137,10 @@ jobs:
         run: npm run lint
         continue-on-error: true
 
+      # Hermetic component tests (node:test + jsdom, no network). The explicit
+      # file list lives in frontend/package.json `test:components`.
+      - name: Component tests
+        run: npm run test:components
+
       - name: Build
         run: npm run build
