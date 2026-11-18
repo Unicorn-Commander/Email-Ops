@@ -354,7 +354,10 @@ export class ExternalImapProvider extends MailProviderPort {
       // failed (and invite a duplicate send) when the Sent copy could not save.
       return accepted
         ? { ...accepted, reason: 'Message sent, but the Sent copy could not be saved.' }
-        : { ...refused, reason: unknownOutcome ? 'UNKNOWN_OUTCOME' : 'The SMTP message could not be sent.' };
+        : {
+            ...refused,
+            reason: unknownOutcome ? 'UNKNOWN_OUTCOME' : 'The SMTP message could not be sent.',
+          };
     }
   }
   async findSentByMessageId(mailbox: MailboxAccount, messageId: string): Promise<boolean | null> {
@@ -362,7 +365,9 @@ export class ExternalImapProvider extends MailProviderPort {
     try {
       return await this.run(mailbox, async (client) => {
         const folders = await client.list();
-        const sent = folders.find((folder) => folder.specialUse === '\\Sent' || folder.flags.has('\\Sent'))?.path;
+        const sent = folders.find(
+          (folder) => folder.specialUse === '\\Sent' || folder.flags.has('\\Sent'),
+        )?.path;
         if (!sent) return null;
         await client.mailboxOpen(sent);
         const hits = await client.search({ header: { 'Message-ID': messageId } });

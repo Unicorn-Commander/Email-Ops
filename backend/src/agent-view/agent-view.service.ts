@@ -43,10 +43,21 @@ export class AgentViewService {
       });
       if (!agent) return null;
 
-      const mailbox = await this.resolveViewableMailbox(tx, input.workspaceId, agent, scope.ids, scope.governed);
+      const mailbox = await this.resolveViewableMailbox(
+        tx,
+        input.workspaceId,
+        agent,
+        scope.ids,
+        scope.governed,
+      );
 
       const counts = await this.countAgentInboxByState(tx, input.workspaceId, agent.key, scope);
-      const lastActivityAt = await this.lastActivityAt(tx, input.workspaceId, agent.key, mailbox?.emailAddress ?? null);
+      const lastActivityAt = await this.lastActivityAt(
+        tx,
+        input.workspaceId,
+        agent.key,
+        mailbox?.emailAddress ?? null,
+      );
 
       return { agent, mailbox, counts, lastActivityAt };
     });
@@ -75,10 +86,7 @@ export class AgentViewService {
     };
   }
 
-  async listAgentMailboxes(
-    user: User,
-    workspaceId: string,
-  ): Promise<AgentMailboxRosterResponse> {
+  async listAgentMailboxes(user: User, workspaceId: string): Promise<AgentMailboxRosterResponse> {
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
 
     const [roster, mailboxCounts] = await Promise.all([
@@ -111,7 +119,12 @@ export class AgentViewService {
             state: AgentInboxState.PENDING,
             draftedBy: { in: agents.map((agent) => agent.key) },
             ...(scope.governed
-              ? { OR: [{ messageId: null }, { message: { is: { mailboxAccountId: { in: scope.ids } } } }] }
+              ? {
+                  OR: [
+                    { messageId: null },
+                    { message: { is: { mailboxAccountId: { in: scope.ids } } } },
+                  ],
+                }
               : {}),
           },
           _count: { _all: true },
@@ -120,7 +133,9 @@ export class AgentViewService {
 
         return agents.map((agent) => ({
           agent,
-          mailbox: agent.mailboxAccountId ? (mailboxById.get(agent.mailboxAccountId) ?? null) : null,
+          mailbox: agent.mailboxAccountId
+            ? (mailboxById.get(agent.mailboxAccountId) ?? null)
+            : null,
           pending: pendingByKey.get(agent.key) ?? 0,
         }));
       }),
@@ -189,7 +204,12 @@ export class AgentViewService {
         workspaceId,
         draftedBy: agentKey,
         ...(scope.governed
-          ? { OR: [{ messageId: null }, { message: { is: { mailboxAccountId: { in: scope.ids } } } }] }
+          ? {
+              OR: [
+                { messageId: null },
+                { message: { is: { mailboxAccountId: { in: scope.ids } } } },
+              ],
+            }
           : {}),
       },
       _count: { _all: true },
@@ -236,7 +256,10 @@ export class AgentViewService {
     return new Date(Math.max(...times.map((value) => value.getTime()))).toISOString();
   }
 
-  private agentSummary(agent: NonNullable<AgentRow>, mailbox: MailboxRow | null): AgentViewAgentSummary {
+  private agentSummary(
+    agent: NonNullable<AgentRow>,
+    mailbox: MailboxRow | null,
+  ): AgentViewAgentSummary {
     return {
       id: agent.id,
       name: agent.displayName,
@@ -256,7 +279,10 @@ export class AgentViewService {
     };
   }
 
-  private findMailboxCount(counts: MailboxCountsView[], mailboxId: string | null): MailboxCountsView | null {
+  private findMailboxCount(
+    counts: MailboxCountsView[],
+    mailboxId: string | null,
+  ): MailboxCountsView | null {
     if (!mailboxId) return null;
     return counts.find((count) => count.mailbox_id === mailboxId) ?? null;
   }

@@ -105,6 +105,7 @@ describe('external IMAP existing send routing authorization', () => {
       );
       const user = {
         id: 'owner-one',
+        __humanSession: true,
         __ucUid: 'owner-one',
         __entitlements: ['email-ops', 'customer-ops'],
         ...identity,

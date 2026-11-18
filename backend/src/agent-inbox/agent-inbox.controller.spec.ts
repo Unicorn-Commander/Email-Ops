@@ -38,7 +38,7 @@ describe('AgentInboxController (delegation)', () => {
       __entitlements: entitlements,
       __workspaceClaim: WS,
     };
-    return u as User;
+    return { ...u, __humanSession: true } as User;
   }
 
   const bothSkus = ['customer-ops', 'email-ops'];

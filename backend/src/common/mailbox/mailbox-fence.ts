@@ -12,7 +12,9 @@ import { MailboxOwnerKind } from '@prisma/client';
  * `user.findFirst` and accept a match on either identity.
  */
 export async function mayActThroughMailbox(
-  db: { user: { findFirst: (args: any) => Promise<{ id: string; keycloakId: string | null } | null> } },
+  db: {
+    user: { findFirst: (args: any) => Promise<{ id: string; keycloakId: string | null } | null> };
+  },
   mb: { ownerKind: string; ownerKey: string | null },
   ucUid: string | null,
 ): Promise<boolean> {
@@ -30,7 +32,9 @@ export async function mayActThroughMailbox(
  * Async version of the fence that throws ForbiddenException on failure.
  */
 export async function assertMayActThroughMailbox(
-  db: { user: { findFirst: (args: any) => Promise<{ id: string; keycloakId: string | null } | null> } },
+  db: {
+    user: { findFirst: (args: any) => Promise<{ id: string; keycloakId: string | null } | null> };
+  },
   mb: { ownerKind: string; ownerKey: string | null },
   ucUid: string | null,
 ): Promise<void> {

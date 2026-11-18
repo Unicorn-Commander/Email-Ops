@@ -482,8 +482,8 @@ describe('agent-inbox approve: the REST front door (controller over the real ser
     process.env.UC_ENTITLEMENT_MODE = savedEnv;
   });
 
-  const userA = { __ucUid: UID_A, __entitlements: ['email-ops'], __workspaceClaim: WS_A } as never;
-  const userB = { __ucUid: UID_B, __entitlements: ['email-ops'], __workspaceClaim: WS_B } as never;
+  const userA = { __humanSession: true, __ucUid: UID_A, __entitlements: ['email-ops'], __workspaceClaim: WS_A } as never;
+  const userB = { __humanSession: true, __ucUid: UID_B, __entitlements: ['email-ops'], __workspaceClaim: WS_B } as never;
 
   function controllerFor(rows: ReturnType<typeof makeRow>[]) {
     const { service, engine } = harness(rows);

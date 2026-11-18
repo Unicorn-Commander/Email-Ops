@@ -318,6 +318,7 @@ describe('agent-inbox bulk approve: the workspace fence per item id (real servic
         assertCanReviewInbox: jest.fn().mockResolvedValue(WS_B),
       } as never);
       const userB = {
+        __humanSession: true,
         __ucUid: UID_B,
         __entitlements: ['email-ops'],
         __workspaceClaim: WS_B,
@@ -383,6 +384,7 @@ describe('agent-inbox approve: an already-rejected item never sends (no-op contr
         assertCanReviewInbox: jest.fn().mockResolvedValue(WS_A),
       } as never);
       const userA = {
+        __humanSession: true,
         __ucUid: UID_A,
         __entitlements: ['email-ops'],
         __workspaceClaim: WS_A,

@@ -264,8 +264,8 @@ function world(env: Record<string, string> = {}) {
 }
 
 async function credentials(w: ReturnType<typeof world>) {
-  const sessionA = await w.sessions.create(WS_A, w.ada as any);
-  const sessionB = await w.sessions.create(WS_B, w.ada as any);
+  const sessionA = await w.sessions.create(WS_A, { ...w.ada, __humanSession: true } as any);
+  const sessionB = await w.sessions.create(WS_B, { ...w.ada, __humanSession: true } as any);
   const pat = (
     await w.pats.createPat('user-ada', 'cli', {
       scopes: ['*'],

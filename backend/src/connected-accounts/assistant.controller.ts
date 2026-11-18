@@ -1,10 +1,4 @@
-import {
-  Body,
-  Controller,
-  HttpCode,
-  Post,
-  UseGuards,
-} from '@nestjs/common';
+import { Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { ConnectedAccountsEnginePort } from './connected-accounts.port';
@@ -45,8 +39,7 @@ export class AssistantController {
       return { ok: false, response: 'Ask me something about your inbox.' };
     }
 
-    const context =
-      body?.context && typeof body.context === 'object' ? body.context : {};
+    const context = body?.context && typeof body.context === 'object' ? body.context : {};
 
     const reply = await this.engine.chat(message, context);
     if (reply == null || reply.startsWith('ai_unavailable')) {

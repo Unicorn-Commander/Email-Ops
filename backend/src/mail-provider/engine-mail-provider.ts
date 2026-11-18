@@ -27,11 +27,7 @@ import {
   MailProviderSendResult,
   MailProviderThreadResult,
 } from './mail-provider.port';
-import {
-  isMailReadUnavailable,
-  MailReadStatus,
-  parseMailReadStatus,
-} from './mail-read-status';
+import { isMailReadUnavailable, MailReadStatus, parseMailReadStatus } from './mail-read-status';
 import { parseSearchQuery, buildGmailQuery } from '../stalwart/search-query';
 import { InboundPollResult } from '../stalwart/stalwart.types';
 
@@ -65,8 +61,7 @@ export class EngineMailProvider extends MailProviderPort {
     const pageToken = opts.pageToken?.trim() || null;
     if (offset > 0 && !pageToken) {
       return this.emptyPage('ok', {
-        reason:
-          'external mailboxes page by opaque page_token, not numeric offset — no more pages',
+        reason: 'external mailboxes page by opaque page_token, not numeric offset — no more pages',
       });
     }
 
@@ -175,7 +170,12 @@ export class EngineMailProvider extends MailProviderPort {
   ): Promise<MailProviderSendResult> {
     const auth = await this.authFor(mailbox);
     if (!auth) {
-      return { accepted: false, providerMessageId: null, threadId: null, reason: 'account_not_connected' };
+      return {
+        accepted: false,
+        providerMessageId: null,
+        threadId: null,
+        reason: 'account_not_connected',
+      };
     }
     const res = await this.engine.sendMail(auth.provider, auth.credentials, {
       from: req.from,
@@ -190,7 +190,12 @@ export class EngineMailProvider extends MailProviderPort {
       attachments: req.attachments,
     });
     if (!res) {
-      return { accepted: false, providerMessageId: null, threadId: null, reason: 'engine_unavailable' };
+      return {
+        accepted: false,
+        providerMessageId: null,
+        threadId: null,
+        reason: 'engine_unavailable',
+      };
     }
     return {
       accepted: res.accepted,
@@ -316,7 +321,12 @@ export class EngineMailProvider extends MailProviderPort {
   ): Promise<boolean> {
     const auth = await this.authFor(mailbox);
     if (!auth) return false;
-    const res = await this.engine.flagMailThread(auth.provider, auth.credentials, threadId, flagged);
+    const res = await this.engine.flagMailThread(
+      auth.provider,
+      auth.credentials,
+      threadId,
+      flagged,
+    );
     return res?.ok === true;
   }
 

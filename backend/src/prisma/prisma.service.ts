@@ -117,12 +117,15 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       throw new Error('withWorkspace requires a non-empty workspaceId');
     }
 
-    return this.$transaction(async (tx) => {
-      // set_config(setting, value, is_local) — is_local=true => SET LOCAL,
-      // scoped to this transaction only. Parameterized to prevent injection.
-      await tx.$executeRaw`SELECT set_config('app.current_workspace', ${workspaceId}, true)`;
-      await tx.$executeRaw`SELECT set_config('app.uc_uid', ${ucUid ?? ''}, true)`;
-      return fn(tx);
-    }, { maxWait: 10_000, timeout: 30_000, ...options });
+    return this.$transaction(
+      async (tx) => {
+        // set_config(setting, value, is_local) — is_local=true => SET LOCAL,
+        // scoped to this transaction only. Parameterized to prevent injection.
+        await tx.$executeRaw`SELECT set_config('app.current_workspace', ${workspaceId}, true)`;
+        await tx.$executeRaw`SELECT set_config('app.uc_uid', ${ucUid ?? ''}, true)`;
+        return fn(tx);
+      },
+      { maxWait: 10_000, timeout: 30_000, ...options },
+    );
   }
 }

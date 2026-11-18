@@ -21,10 +21,7 @@ const MIN_WINDOW_DAYS = 1;
 const MAX_WINDOW_DAYS = 90;
 
 /** Agent-action kinds that represent a real SEND (autonomous or approved-then-sent). */
-const SENT_KINDS: AgentActionKind[] = [
-  AgentActionKind.AUTONOMOUS_SEND,
-  AgentActionKind.APPROVED,
-];
+const SENT_KINDS: AgentActionKind[] = [AgentActionKind.AUTONOMOUS_SEND, AgentActionKind.APPROVED];
 
 /**
  * Parse the `?window=` query (e.g. "7d", "30d", or a bare number of days) into a

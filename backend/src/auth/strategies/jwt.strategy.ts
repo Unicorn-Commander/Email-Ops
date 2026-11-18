@@ -401,6 +401,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         __ucUid?: string | null;
         __entitlements?: string[] | null;
         __clientId?: string | null;
+        __humanSession?: boolean;
       };
 
       augmented.__workspaceClaim = payload?.workspace_id ?? payload?.tenant_id ?? null;
@@ -422,8 +423,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       // person's token (local session, or a verified human realm token) carries
       // none: a person is a reviewer, not an application.
       augmented.__clientId = JwtStrategy.readClientId(payload);
+      augmented.__humanSession = JwtStrategy.isHumanSessionPayload(
+        payload,
+        issuer,
+        this.brigadeTrustedIssuers,
+      );
       return user;
-
     } catch (error) {
       this.logger.warn(`JWT validation failed: ${(error as Error).message ?? 'unknown'}`);
       // Preserve an explicit audience rejection as-is; collapse the rest.
@@ -443,6 +448,18 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
   private static isHumanRealmPayload(payload: any): boolean {
     return AuthService.isHumanRealmToken(payload);
+  }
+
+  /**
+   * Positive human evidence: a verified human realm token (verified email, no
+   * client marker) or a LOCAL session JWT (no realm / federation issuer, no
+   * actor or client claim). A realm token without a verified email is not one.
+   */
+  static isHumanSessionPayload(payload: any, issuer: string | null, brigade: Set<string>): boolean {
+    if (!payload || payload.act || payload.client_id || payload.clientId) return false;
+    if (issuer && brigade.has(issuer)) return false;
+    if (issuer && issuer.includes('/realms/')) return AuthService.isHumanRealmToken(payload);
+    return !JwtStrategy.readClientId(payload);
   }
 
   /**
@@ -467,4 +484,3 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     return username?.startsWith('service-account-') ? pick(payload?.azp) : null;
   }
 }
-

@@ -2378,7 +2378,6 @@ export class EmailService {
               stagedByCredential: input.stagedByCredential ?? null,
               summary: itemSummary,
               ...(Object.keys(inboxPayload).length
-
                 ? { payload: inboxPayload as unknown as Prisma.InputJsonValue }
                 : {}),
             },
@@ -2605,8 +2604,14 @@ export class EmailService {
     try {
       result = await this.callEngine(prep.send.mailbox, prep.send.req);
     } catch {
-      result = { accepted: false, providerMessageId: null, threadId: null, lane: null,
-        reason: 'UNKNOWN_OUTCOME', unknownOutcome: true };
+      result = {
+        accepted: false,
+        providerMessageId: null,
+        threadId: null,
+        lane: null,
+        reason: 'UNKNOWN_OUTCOME',
+        unknownOutcome: true,
+      };
     }
 
     if (result.accepted && input.draftId && prep.send.mailbox) {
@@ -4235,23 +4240,34 @@ export class EmailService {
           include: { message: true },
         });
         if (!item) return { kind: 'null' };
-        if (sendAt && (item.state !== AgentInboxState.PENDING || item.kind !== AgentInboxKind.EMAIL || !item.message)) {
+        if (
+          sendAt &&
+          (item.state !== AgentInboxState.PENDING ||
+            item.kind !== AgentInboxKind.EMAIL ||
+            !item.message)
+        ) {
           throw new BadRequestException('Only a pending email can be approved for a future send.');
         }
         if (item.message?.status === EmailMessageStatus.UNKNOWN_OUTCOME && !confirmUnknownOutcome) {
-          throw new BadRequestException('This message may have been sent. Check Sent before retrying, then explicitly confirm the retry.');
+          throw new BadRequestException(
+            'This message may have been sent. Check Sent before retrying, then explicitly confirm the retry.',
+          );
         }
         const scheduledApproval = Boolean(
           item.state === AgentInboxState.APPROVED &&
           item.kind === AgentInboxKind.EMAIL &&
           (item.message?.status === EmailMessageStatus.PENDING_APPROVAL ||
-            (item.message?.status === EmailMessageStatus.FAILED && item.message.sendAttempts < 3)) &&
+            (item.message?.status === EmailMessageStatus.FAILED &&
+              item.message.sendAttempts < 3)) &&
           item.message?.sendAt &&
           item.message.sendAt.getTime() <= Date.now() &&
           this.readSendAt(item.payload) !== null,
         );
-        if (item.state !== AgentInboxState.PENDING && !scheduledApproval &&
-            !(confirmUnknownOutcome && item.message?.status === EmailMessageStatus.UNKNOWN_OUTCOME)) {
+        if (
+          item.state !== AgentInboxState.PENDING &&
+          !scheduledApproval &&
+          !(confirmUnknownOutcome && item.message?.status === EmailMessageStatus.UNKNOWN_OUTCOME)
+        ) {
           return {
             kind: 'result',
             value: {
@@ -4404,7 +4420,10 @@ export class EmailService {
           });
           return {
             kind: 'result',
-            value: { inbox: this.inboxView(updated, updated.message), message: this.composeView(updated.message!) },
+            value: {
+              inbox: this.inboxView(updated, updated.message),
+              message: this.composeView(updated.message!),
+            },
           };
         }
 
@@ -4605,20 +4624,22 @@ export class EmailService {
         // Claim before leaving the transaction: only the winner may call the
         // external send lane. Scheduled rows are already APPROVED, so their
         // message status is the conditional claim instead of the inbox state.
-        const unknownRetry = confirmUnknownOutcome && item.message.status === EmailMessageStatus.UNKNOWN_OUTCOME;
-        const claimed = scheduledApproval || unknownRetry
-          ? await tx.emailMessage.updateMany({
-              where: {
-                id: item.message.id,
-                workspaceId,
-                status: unknownRetry ? EmailMessageStatus.UNKNOWN_OUTCOME : item.message.status,
-              },
-              data: { status: EmailMessageStatus.QUEUED, sendAttempts: { increment: 1 } },
-            })
-          : await tx.agentInboxItem.updateMany({
-              where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
-              data: { state: AgentInboxState.APPROVED },
-            });
+        const unknownRetry =
+          confirmUnknownOutcome && item.message.status === EmailMessageStatus.UNKNOWN_OUTCOME;
+        const claimed =
+          scheduledApproval || unknownRetry
+            ? await tx.emailMessage.updateMany({
+                where: {
+                  id: item.message.id,
+                  workspaceId,
+                  status: unknownRetry ? EmailMessageStatus.UNKNOWN_OUTCOME : item.message.status,
+                },
+                data: { status: EmailMessageStatus.QUEUED, sendAttempts: { increment: 1 } },
+              })
+            : await tx.agentInboxItem.updateMany({
+                where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+                data: { state: AgentInboxState.APPROVED },
+              });
         if (claimed.count === 0) {
           const current = await tx.agentInboxItem.findFirst({
             where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
@@ -4635,7 +4656,10 @@ export class EmailService {
             : { kind: 'null' };
         }
         if (unknownRetry) {
-          await tx.agentInboxItem.update({ where: { id: itemId }, data: { state: AgentInboxState.APPROVED } });
+          await tx.agentInboxItem.update({
+            where: { id: itemId },
+            data: { state: AgentInboxState.APPROVED },
+          });
         }
         if (!scheduledApproval && !unknownRetry) {
           await tx.emailMessage.update({
@@ -4643,10 +4667,14 @@ export class EmailService {
             data: { status: EmailMessageStatus.QUEUED, sendAttempts: { increment: 1 } },
           });
         }
-        const outboundMessageId = item.message.outboundMessageId ??
+        const outboundMessageId =
+          item.message.outboundMessageId ??
           `<${randomUUID()}@${sendFromAddress.split('@')[1] ?? 'example.com'}>`;
         if (!item.message.outboundMessageId) {
-          await tx.emailMessage.update({ where: { id: item.message.id }, data: { outboundMessageId } });
+          await tx.emailMessage.update({
+            where: { id: item.message.id },
+            data: { outboundMessageId },
+          });
         }
 
         return {
@@ -4659,8 +4687,10 @@ export class EmailService {
           mailbox: mailbox ?? null,
           scheduledApproval,
           scheduledSend: Boolean(item.message.sendAt && this.readSendAt(item.payload)),
-          payload: item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
-            ? item.payload as Record<string, unknown> : {},
+          payload:
+            item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
+              ? (item.payload as Record<string, unknown>)
+              : {},
           bodySha256: item.bodySha256 ?? null,
           feedback: approvalFeedback(
             item.bodySha256,
@@ -4686,7 +4716,11 @@ export class EmailService {
             transactional: mailbox?.postmarkLane ?? true,
             // Wave 7 loop protection and RFC 8058 kit headers are both added
             // here, after the exact staged body has been reconstructed.
-            headers: [...runtimeHeaders, ...kitHeaders, { name: 'Message-ID', value: outboundMessageId }],
+            headers: [
+              ...runtimeHeaders,
+              ...kitHeaders,
+              { name: 'Message-ID', value: outboundMessageId },
+            ],
           },
         };
       },
@@ -4845,23 +4879,41 @@ export class EmailService {
       await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
         await this.stampSendResult(tx, prep.messageId, result);
         if (result.unknownOutcome) {
-          await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
+          await tx.agentInboxItem.update({
+            where: { id: prep.itemId },
+            data: { state: AgentInboxState.PENDING },
+          });
         } else if (prep.scheduledSend) {
-          const attempts = await tx.emailMessage.findUnique({ where: { id: prep.messageId }, select: { sendAttempts: true } });
+          const attempts = await tx.emailMessage.findUnique({
+            where: { id: prep.messageId },
+            select: { sendAttempts: true },
+          });
           const delays = [5, 15];
           if (attempts && attempts.sendAttempts < 3) {
             const sendAt = new Date(Date.now() + delays[attempts.sendAttempts - 1] * 60_000);
             await tx.emailMessage.update({ where: { id: prep.messageId }, data: { sendAt } });
-            await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: {
-              state: AgentInboxState.APPROVED,
-              payload: { ...prep.payload, sends_at: sendAt.toISOString() } as Prisma.InputJsonValue,
-            } });
+            await tx.agentInboxItem.update({
+              where: { id: prep.itemId },
+              data: {
+                state: AgentInboxState.APPROVED,
+                payload: {
+                  ...prep.payload,
+                  sends_at: sendAt.toISOString(),
+                } as Prisma.InputJsonValue,
+              },
+            });
           } else {
             // Expose the final FAILED reason in the normal review queue.
-            await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
+            await tx.agentInboxItem.update({
+              where: { id: prep.itemId },
+              data: { state: AgentInboxState.PENDING },
+            });
           }
         } else {
-          await tx.agentInboxItem.update({ where: { id: prep.itemId }, data: { state: AgentInboxState.PENDING } });
+          await tx.agentInboxItem.update({
+            where: { id: prep.itemId },
+            data: { state: AgentInboxState.PENDING },
+          });
         }
         if (prep.kitId && this.suppressions) {
           await this.suppressions.discardKitToken(tx, workspaceId, prep.messageId);
@@ -4872,8 +4924,10 @@ export class EmailService {
           `${result.reason ? ` (${result.reason})` : ''}; outcome=${result.unknownOutcome ? 'unknown' : 'failed'}`,
       );
       throw new BadRequestException(
-        result.unknownOutcome ? 'This message may have been sent. Check Sent before retrying.' : result.reason ??
-          'The message could not be sent — nothing was approved. Try again or reject.',
+        result.unknownOutcome
+          ? 'This message may have been sent. Check Sent before retrying.'
+          : (result.reason ??
+              'The message could not be sent — nothing was approved. Try again or reject.'),
       );
     }
 
@@ -4929,7 +4983,8 @@ export class EmailService {
     const parsed = getCalendarDraftPayload(payload);
     if (!parsed) throw new BadRequestException('Invalid calendar draft.');
     if (parsed.operation === 'cancel') {
-      if (!parsed.event_id) throw new BadRequestException('Calendar cancellation requires event_id.');
+      if (!parsed.event_id)
+        throw new BadRequestException('Calendar cancellation requires event_id.');
       return calendar.deleteEvent(
         workspaceId,
         ucUid,
@@ -6816,11 +6871,13 @@ export class EmailService {
       threadId: r.threadId,
       lane: r.lane,
       reason: r.reason ?? null,
-      unknownOutcome: !r.accepted && (
-        r.reason?.includes('no response') === true ||
-        (r.lane === 'james' && r.reason === 'james submission returned no id') ||
-        (r.lane === 'postmark' && !/^HTTP \d+$/.test(r.reason ?? '') && !r.reason?.includes('not configured'))
-      ),
+      unknownOutcome:
+        !r.accepted &&
+        (r.reason?.includes('no response') === true ||
+          (r.lane === 'james' && r.reason === 'james submission returned no id') ||
+          (r.lane === 'postmark' &&
+            !/^HTTP \d+$/.test(r.reason ?? '') &&
+            !r.reason?.includes('not configured'))),
     };
   }
 
@@ -6835,8 +6892,11 @@ export class EmailService {
     messageId: string,
     result: EngineSendResult,
   ) {
-    const status = result.accepted ? EmailMessageStatus.SENT : result.unknownOutcome
-      ? EmailMessageStatus.UNKNOWN_OUTCOME : EmailMessageStatus.FAILED;
+    const status = result.accepted
+      ? EmailMessageStatus.SENT
+      : result.unknownOutcome
+        ? EmailMessageStatus.UNKNOWN_OUTCOME
+        : EmailMessageStatus.FAILED;
     if (!result.accepted) {
       this.logger.warn(
         `message ${messageId} send NOT accepted by mail engine (lane=${result.lane ?? 'none'}): ${result.reason ?? 'unknown'}; recorded ${status}`,
@@ -6849,7 +6909,10 @@ export class EmailService {
         providerMessageId: result.providerMessageId,
         threadId: result.threadId ?? undefined,
         sentAt: result.accepted ? new Date() : null,
-        sendFailureReason: result.accepted ? null : result.reason ?? (result.unknownOutcome ? 'UNKNOWN_OUTCOME' : 'Send was not accepted'),
+        sendFailureReason: result.accepted
+          ? null
+          : (result.reason ??
+            (result.unknownOutcome ? 'UNKNOWN_OUTCOME' : 'Send was not accepted')),
       },
     });
   }

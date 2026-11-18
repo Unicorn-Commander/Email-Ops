@@ -139,7 +139,9 @@ export class JamesAdminClient extends MailEngineAdminPort {
     try {
       return await this.fetchWithTimeout(`${base}${path}`, init);
     } catch (err) {
-      this.logger.warn(`James WebAdmin ${method} ${path} transport error: ${(err as Error).message}`);
+      this.logger.warn(
+        `James WebAdmin ${method} ${path} transport error: ${(err as Error).message}`,
+      );
       return null;
     }
   }
@@ -152,7 +154,11 @@ export class JamesAdminClient extends MailEngineAdminPort {
     return false;
   }
 
-  private result(res: Response | null, what: string, idempotentConflict = false): EngineProvisionResult {
+  private result(
+    res: Response | null,
+    what: string,
+    idempotentConflict = false,
+  ): EngineProvisionResult {
     if (this.ok(res, idempotentConflict)) return { provisioned: true, reason: null };
     const reason = res ? `${what} → HTTP ${res.status}` : `${what} → transport error`;
     this.logger.warn(`James admin: ${reason}`);
@@ -303,7 +309,12 @@ export class JamesAdminClient extends MailEngineAdminPort {
       return this.result(res, `clearQuota(${address})`, true);
     }
     // WebAdmin takes the size as a raw integer body on PUT .../size.
-    const res = await this.req('PUT', `/quota/users/${this.seg(address)}/size`, undefined, String(Math.floor(quotaBytes)));
+    const res = await this.req(
+      'PUT',
+      `/quota/users/${this.seg(address)}/size`,
+      undefined,
+      String(Math.floor(quotaBytes)),
+    );
     return this.result(res, `setQuota(${address})`);
   }
 

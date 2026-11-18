@@ -58,7 +58,9 @@ export class TwilioWebhookController {
       toPhoneNumber: to,
       body: text,
     });
-    this.logger.log(`inbound twilio ${sid} → ${result.outcome} (workspace=${result.workspaceId ?? 'none'})`);
+    this.logger.log(
+      `inbound twilio ${sid} → ${result.outcome} (workspace=${result.workspaceId ?? 'none'})`,
+    );
     return EMPTY_TWIML;
   }
 }

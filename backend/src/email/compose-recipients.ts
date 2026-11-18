@@ -130,7 +130,10 @@ export function parseExplicitRecipients(input: ComposeRecipientInput): Recipient
 }
 
 /** Derived reply-all set, then any explicit to/cc/bcc merged on top. */
-export function mergeReplyAll(derived: { to: string[]; cc: string[] }, explicit: RecipientBuckets): RecipientBuckets {
+export function mergeReplyAll(
+  derived: { to: string[]; cc: string[] },
+  explicit: RecipientBuckets,
+): RecipientBuckets {
   const to = dedupeAddresses([...derived.to, ...explicit.to]);
   const cc = dedupeAddresses([...derived.cc, ...explicit.cc], to);
   const bcc = cleanList(explicit.bcc);

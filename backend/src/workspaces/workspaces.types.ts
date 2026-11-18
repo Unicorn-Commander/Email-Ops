@@ -6,12 +6,7 @@
  * `GET /auth/me/workspaces` return the identical shape.
  */
 
-import {
-  InvitationStatus,
-  MailboxScope,
-  MembershipStatus,
-  WorkspaceRole,
-} from '@prisma/client';
+import { InvitationStatus, MailboxScope, MembershipStatus, WorkspaceRole } from '@prisma/client';
 
 export type WorkspaceRoleWire = 'viewer' | 'member' | 'manager' | 'admin' | 'owner';
 export type MembershipStatusWire = 'active' | 'suspended' | 'revoked';

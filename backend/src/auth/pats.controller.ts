@@ -72,7 +72,8 @@ export class CreatePatDto {
   /** Optional mailbox account id allowlist. Omit or pass [] for all mailboxes. */
   @ApiProperty({
     required: false,
-    description: 'Mailbox account ids this token may use. Omit or pass [] for all visible mailboxes.',
+    description:
+      'Mailbox account ids this token may use. Omit or pass [] for all visible mailboxes.',
     type: [String],
   })
   @IsOptional()
@@ -181,7 +182,11 @@ export class PatsController {
   @ApiResponse({ status: 204, description: 'Revoked.' })
   @ApiResponse({ status: 403, description: 'Caller authenticated via a PAT, not a real login.' })
   @ApiResponse({ status: 404, description: 'No such token owned by the caller.' })
-  async revoke(@Req() req: Request, @CurrentUser() user: User, @Param('id') id: string): Promise<void> {
+  async revoke(
+    @Req() req: Request,
+    @CurrentUser() user: User,
+    @Param('id') id: string,
+  ): Promise<void> {
     assertNotPatAuth(req);
     await this.pats.revokePat(user.id, id);
   }

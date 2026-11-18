@@ -72,6 +72,12 @@ export class ProvisioningRequestsController {
     @Param('id') id: string,
     @Body() body: RejectDto,
   ) {
-    return this.requests.reject(workspaceId, ucUidOf(user as WithWorkspaceClaim), role, id, body.note);
+    return this.requests.reject(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      role,
+      id,
+      body.note,
+    );
   }
 }

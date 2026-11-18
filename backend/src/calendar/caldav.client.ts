@@ -1,11 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CalDavPort, CalDavRemoteEvent, CalDavWriteResult } from './caldav.port';
-import {
-  CalendarBusyInterval,
-  CalendarCredential,
-  CalendarView,
-} from './calendar.types';
+import { CalendarBusyInterval, CalendarCredential, CalendarView } from './calendar.types';
 
 const DEFAULT_DAVIS_URL = 'https://calendar.unicorncommander.ai/dav';
 
@@ -28,9 +24,11 @@ function tagValue(xml: string, name: string): string | null {
 }
 
 function responseBlocks(xml: string): string[] {
-  return [...xml.matchAll(/<(?:(?:[A-Za-z0-9_.-]+):)?response\b[^>]*>[\s\S]*?<\/(?:(?:[A-Za-z0-9_.-]+):)?response>/gi)].map(
-    (match) => match[0],
-  );
+  return [
+    ...xml.matchAll(
+      /<(?:(?:[A-Za-z0-9_.-]+):)?response\b[^>]*>[\s\S]*?<\/(?:(?:[A-Za-z0-9_.-]+):)?response>/gi,
+    ),
+  ].map((match) => match[0]);
 }
 
 function calendarResource(block: string): boolean {
@@ -46,7 +44,8 @@ function calendarData(block: string): string | null {
 
 function hrefFor(base: URL, href: string): string {
   const resolved = new URL(href, base);
-  if (resolved.origin !== base.origin) throw new Error('Davis returned a cross-origin CalDAV href.');
+  if (resolved.origin !== base.origin)
+    throw new Error('Davis returned a cross-origin CalDAV href.');
   return resolved.toString();
 }
 
@@ -129,7 +128,10 @@ export class CalDavClient extends CalDavPort {
 
   private homeHref(mailboxEmail: string): string {
     const path = this.base.pathname.replace(/\/$/, '');
-    return new URL(`${path}/calendars/${encodeURIComponent(mailboxEmail)}/`, this.base.origin).toString();
+    return new URL(
+      `${path}/calendars/${encodeURIComponent(mailboxEmail)}/`,
+      this.base.origin,
+    ).toString();
   }
 
   private async request(
@@ -180,8 +182,7 @@ export class CalDavClient extends CalDavPort {
     const response = await this.request(credential, home, {
       method: 'PROPFIND',
       headers: { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' },
-      body:
-        '<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:" xmlns:cs="http://calendarserver.org/ns/" xmlns:c="urn:ietf:params:xml:ns:caldav"><prop><displayname/><resourcetype/><getctag/><c:supported-calendar-component-set/></prop></propfind>',
+      body: '<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:" xmlns:cs="http://calendarserver.org/ns/" xmlns:c="urn:ietf:params:xml:ns:caldav"><prop><displayname/><resourcetype/><getctag/><c:supported-calendar-component-set/></prop></propfind>',
     });
     const xml = await response.text();
     return responseBlocks(xml)
@@ -263,7 +264,12 @@ export class CalDavClient extends CalDavPort {
     data: string,
     etag?: string | null,
   ): Promise<CalDavWriteResult> {
-    return this.put(credential, hrefFor(this.base, eventHref), data, etag ? { 'If-Match': etag } : {});
+    return this.put(
+      credential,
+      hrefFor(this.base, eventHref),
+      data,
+      etag ? { 'If-Match': etag } : {},
+    );
   }
 
   private async put(

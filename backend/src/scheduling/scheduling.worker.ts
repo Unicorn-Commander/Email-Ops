@@ -12,7 +12,10 @@ export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
   onModuleInit(): void {
     if ((process.env.SCHEDULING_WORKER_DISABLED ?? '').trim().toLowerCase() === 'true') return;
     const intervalMs = Number.parseInt(process.env.SCHEDULING_WORKER_INTERVAL_MS ?? '30000', 10);
-    this.timer = setInterval(() => void this.runOnce(), Number.isFinite(intervalMs) ? intervalMs : 30000);
+    this.timer = setInterval(
+      () => void this.runOnce(),
+      Number.isFinite(intervalMs) ? intervalMs : 30000,
+    );
     this.timer.unref?.();
   }
 
@@ -30,10 +33,14 @@ export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
       const scheduledSends = await this.scheduling.fireDueScheduledSends(now);
       if (typeof (this.scheduling as any).reconcileAgentInboxClaims === 'function')
         await this.scheduling.reconcileAgentInboxClaims(now);
-      const deferredAgentSends = typeof (this.scheduling as any).fireDueAgentInboxSends === 'function'
-        ? await this.scheduling.fireDueAgentInboxSends(now) : 0;
+      const deferredAgentSends =
+        typeof (this.scheduling as any).fireDueAgentInboxSends === 'function'
+          ? await this.scheduling.fireDueAgentInboxSends(now)
+          : 0;
       if (snoozes || scheduledSends || deferredAgentSends) {
-        this.logger.log(`scheduling sweep: surfaced=${snoozes} sent=${scheduledSends} deferred=${deferredAgentSends}`);
+        this.logger.log(
+          `scheduling sweep: surfaced=${snoozes} sent=${scheduledSends} deferred=${deferredAgentSends}`,
+        );
       }
       return { snoozes, scheduledSends };
     } catch (err) {

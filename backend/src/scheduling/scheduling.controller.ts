@@ -1,4 +1,14 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, Post, Put, UseGuards } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Post,
+  Put,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsISO8601, IsOptional, IsString, MaxLength } from 'class-validator';
 import { User } from '@prisma/client';
@@ -25,7 +35,14 @@ class ScheduleSendDto {
   @IsOptional() @IsArray() @ArrayMaxSize(50) @IsString({ each: true }) to_addresses?: string[];
   @IsOptional() @IsArray() @ArrayMaxSize(50) @IsString({ each: true }) cc?: string[];
   @IsOptional() @IsArray() @ArrayMaxSize(50) @IsString({ each: true }) bcc?: string[];
-  @IsOptional() @IsArray() @ArrayMaxSize(5) attachments?: { blob_id?: string; name?: string; type?: string; filename?: string; content_type?: string; content_base64?: string }[];
+  @IsOptional() @IsArray() @ArrayMaxSize(5) attachments?: {
+    blob_id?: string;
+    name?: string;
+    type?: string;
+    filename?: string;
+    content_type?: string;
+    content_base64?: string;
+  }[];
   @IsOptional() @IsString() @MaxLength(500) in_reply_to_thread_id?: string;
   @IsOptional() @IsString() @MaxLength(500) in_reply_to?: string;
   @IsOptional() @IsArray() @ArrayMaxSize(100) @IsString({ each: true }) references?: string[];
@@ -34,13 +51,15 @@ class ScheduleSendDto {
 
 function parseDate(raw: string, field: string): Date {
   const date = new Date(raw);
-  if (!Number.isFinite(date.getTime())) throw new BadRequestException(`${field} must be a valid ISO datetime.`);
+  if (!Number.isFinite(date.getTime()))
+    throw new BadRequestException(`${field} must be a valid ISO datetime.`);
   return date;
 }
 
 function parseFutureDate(raw: string, field: string): Date {
   const date = parseDate(raw, field);
-  if (date.getTime() <= Date.now()) throw new BadRequestException(`${field} must be in the future.`);
+  if (date.getTime() <= Date.now())
+    throw new BadRequestException(`${field} must be in the future.`);
   return date;
 }
 
@@ -73,7 +92,10 @@ export class SchedulingController {
 
   @Put(':mailboxId/threads/:threadId/snooze')
   @ApiOperation({ summary: 'Snooze a sovereign mailbox thread until a chosen time.' })
-  @ApiResponse({ status: 200, description: '{ snoozed, item } — false when dormant/external/refused.' })
+  @ApiResponse({
+    status: 200,
+    description: '{ snoozed, item } — false when dormant/external/refused.',
+  })
   async snoozeThread(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -114,7 +136,10 @@ export class SchedulingController {
 
   @Post(':mailboxId/scheduled-sends')
   @ApiOperation({ summary: 'Schedule an outbound email to send later from one sovereign mailbox.' })
-  @ApiResponse({ status: 201, description: '{ scheduled, item } — false when dormant/external/refused.' })
+  @ApiResponse({
+    status: 201,
+    description: '{ scheduled, item } — false when dormant/external/refused.',
+  })
   async scheduleSend(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,

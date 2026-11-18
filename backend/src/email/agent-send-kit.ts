@@ -122,7 +122,9 @@ function validateOptionalLines(bodyTemplate: string, optionalLines: number[]): v
     if (lineNumber >= lines.length) {
       throw new Error('optional_lines contains a line outside body_template.');
     }
-    const lineStart = lines.slice(0, lineNumber).reduce((total, line) => total + line.length + 1, 0);
+    const lineStart = lines
+      .slice(0, lineNumber)
+      .reduce((total, line) => total + line.length + 1, 0);
     if (!normalized.slice(lineStart + lines[lineNumber].length).startsWith('\n\n')) {
       throw new Error('Each optional line must be followed by one blank line.');
     }
@@ -132,7 +134,9 @@ function validateOptionalLines(bodyTemplate: string, optionalLines: number[]): v
   }
 }
 
-export function buildAgentSendKitDefinition(input: AgentSendKitDefinitionInput): AgentSendKitDefinition {
+export function buildAgentSendKitDefinition(
+  input: AgentSendKitDefinitionInput,
+): AgentSendKitDefinition {
   if (typeof input.bodyTemplate !== 'string') throw new Error('body_template is required.');
   if (!Array.isArray(input.subjects) || input.subjects.length === 0) {
     throw new Error('subjects must contain at least one subject.');
@@ -220,7 +224,10 @@ export function agentSendKitBodyRegex(definition: AgentSendKitDefinition): RegEx
   return new RegExp(`^(?:${parts.join('')})$(?![\\s\\S])`, 'u');
 }
 
-export function agentSendKitBodyMatches(definition: AgentSendKitDefinition, body: string | null): boolean {
+export function agentSendKitBodyMatches(
+  definition: AgentSendKitDefinition,
+  body: string | null,
+): boolean {
   if (body === null) return false;
   try {
     return agentSendKitBodyRegex(definition).test(normalizeCrLf(body));
@@ -244,7 +251,9 @@ export interface AgentSendKitCheckInput {
   now?: Date;
 }
 
-export function agentSendKitRefusalReason(input: AgentSendKitCheckInput): AgentSendKitRefusalReason | null {
+export function agentSendKitRefusalReason(
+  input: AgentSendKitCheckInput,
+): AgentSendKitRefusalReason | null {
   const { message, kit } = input;
   if (!kit) return 'kit_missing';
   if (kit.state === 'EXPIRED') return 'kit_expired';
@@ -257,11 +266,19 @@ export function agentSendKitRefusalReason(input: AgentSendKitCheckInput): AgentS
   if (normalizeAddress(message.fromAddress ?? '') !== normalizeAddress(kit.fromAddress)) {
     return 'from_mismatch';
   }
-  const to = message.toAddresses?.length ? message.toAddresses : message.toAddress ? [message.toAddress] : [];
+  const to = message.toAddresses?.length
+    ? message.toAddresses
+    : message.toAddress
+      ? [message.toAddress]
+      : [];
   if (to.length !== 1 || message.ccAddresses.length !== 0 || message.bccAddresses.length !== 0) {
     return 'extra_recipients';
   }
-  if (message.attachments !== null && message.attachments !== undefined && (!Array.isArray(message.attachments) || message.attachments.length > 0)) {
+  if (
+    message.attachments !== null &&
+    message.attachments !== undefined &&
+    (!Array.isArray(message.attachments) || message.attachments.length > 0)
+  ) {
     return 'attachments_not_allowed';
   }
   if (!kit.recipientHashes.includes(recipientHash(to[0]))) return 'recipient_not_in_kit';

@@ -51,10 +51,7 @@ export function publicBaseUrl(getEnv: EnvGetter = defaultGetter): string {
  * The resolution rule, app-relative form (unless avatarUrl is already absolute):
  * avatarUrl → known per-key placeholder → default.svg.
  */
-export function agentAvatarPath(agent: {
-  key?: string | null;
-  avatarUrl?: string | null;
-}): string {
+export function agentAvatarPath(agent: { key?: string | null; avatarUrl?: string | null }): string {
   const own = agent.avatarUrl?.trim();
   if (own) return own;
   const key = agent.key?.trim().toLowerCase() ?? '';

@@ -190,8 +190,11 @@ export class SmtpConnection {
         }),
       ]);
     } catch (error) {
-      if (dataSubmitted && error instanceof Error &&
-          !(error as Error & { smtpRejected?: boolean }).smtpRejected)
+      if (
+        dataSubmitted &&
+        error instanceof Error &&
+        !(error as Error & { smtpRejected?: boolean }).smtpRejected
+      )
         (error as Error & { unknownOutcome?: boolean }).unknownOutcome = true;
       throw error;
     } finally {

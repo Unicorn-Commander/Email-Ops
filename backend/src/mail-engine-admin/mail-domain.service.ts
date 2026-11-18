@@ -332,7 +332,7 @@ export class MailDomainService {
           // A failed manual or scheduled re-check never revokes an existing
           // verification. A human must decide whether to change that state.
           verified: matched ? true : row.verified,
-          verifiedAt: matched ? row.verifiedAt ?? now : row.verifiedAt,
+          verifiedAt: matched ? (row.verifiedAt ?? now) : row.verifiedAt,
           lastVerificationCheckAt: now,
           lastVerificationError: error,
         },
@@ -383,7 +383,9 @@ export class MailDomainService {
 
   private assertVerificationRole(role: WorkspaceRole): void {
     if (role !== WorkspaceRole.ADMIN && role !== WorkspaceRole.OWNER) {
-      throw new ForbiddenException('Mail domain verification requires workspace ADMIN or OWNER role.');
+      throw new ForbiddenException(
+        'Mail domain verification requires workspace ADMIN or OWNER role.',
+      );
     }
   }
 

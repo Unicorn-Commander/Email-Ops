@@ -18,7 +18,10 @@ export class AgentViewController {
   @ApiOperation({
     summary: 'Lightweight per-agent mailbox roster for the agent-world switcher.',
   })
-  @ApiResponse({ status: 200, description: 'Every agent with mailbox address, unread count, and pending count.' })
+  @ApiResponse({
+    status: 200,
+    description: 'Every agent with mailbox address, unread count, and pending count.',
+  })
   async roster(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
     return this.agentView.listAgentMailboxes(user, workspaceId);
   }

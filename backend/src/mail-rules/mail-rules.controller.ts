@@ -10,7 +10,15 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsBoolean, IsInt, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
+import {
+  IsArray,
+  IsBoolean,
+  IsInt,
+  IsObject,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
 import { User } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -45,14 +53,18 @@ export class MailRulesController {
   constructor(private readonly rules: MailRulesService) {}
 
   @Get()
-  @ApiOperation({ summary: 'List a mailbox\'s inbound mail rules (priority asc).' })
+  @ApiOperation({ summary: "List a mailbox's inbound mail rules (priority asc)." })
   @ApiResponse({ status: 200, description: '{ rules: MailRuleView[] }' })
   async list(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
     @Param('mailboxId') mailboxId: string,
   ) {
-    const rules = await this.rules.list(workspaceId, ucUidOf(user as WithWorkspaceClaim), mailboxId);
+    const rules = await this.rules.list(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      mailboxId,
+    );
     return { rules };
   }
 
@@ -75,7 +87,7 @@ export class MailRulesController {
   }
 
   @Patch(':ruleId')
-  @ApiOperation({ summary: 'Update any subset of an inbound mail rule\'s fields.' })
+  @ApiOperation({ summary: "Update any subset of an inbound mail rule's fields." })
   @ApiResponse({ status: 200, description: 'The updated MailRuleView.' })
   async update(
     @ResolvedWorkspace() workspaceId: string,

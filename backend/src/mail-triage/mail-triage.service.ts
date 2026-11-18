@@ -36,7 +36,12 @@ export class MailTriageService {
   async classifyInbound(
     workspaceId: string,
     ucUid: string | null,
-    input: { threadId: string; fromAddress: string | null; subject?: string | null; body?: string | null },
+    input: {
+      threadId: string;
+      fromAddress: string | null;
+      subject?: string | null;
+      body?: string | null;
+    },
   ): Promise<ClassifyResult> {
     // The engine call needs no DB tx; do it up front so the tx stays short.
     const policyApplies = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
@@ -44,11 +49,25 @@ export class MailTriageService {
     );
 
     if (policyApplies === 'ALLOW') {
-      await this.applyDisposition(workspaceId, ucUid, input.threadId, MessageDisposition.INBOX, null, 'clean');
+      await this.applyDisposition(
+        workspaceId,
+        ucUid,
+        input.threadId,
+        MessageDisposition.INBOX,
+        null,
+        'clean',
+      );
       return this.result(input.threadId, MessageDisposition.INBOX, null, 'clean', 'sender_allowed');
     }
     if (policyApplies === 'BLOCK') {
-      await this.applyDisposition(workspaceId, ucUid, input.threadId, MessageDisposition.SPAM, null, 'spam');
+      await this.applyDisposition(
+        workspaceId,
+        ucUid,
+        input.threadId,
+        MessageDisposition.SPAM,
+        null,
+        'spam',
+      );
       return this.result(input.threadId, MessageDisposition.SPAM, null, 'spam', 'sender_blocked');
     }
 
@@ -67,7 +86,13 @@ export class MailTriageService {
         verdict.score,
         'spam',
       );
-      return this.result(input.threadId, MessageDisposition.SPAM, verdict.score, 'spam', 'engine_verdict');
+      return this.result(
+        input.threadId,
+        MessageDisposition.SPAM,
+        verdict.score,
+        'spam',
+        'engine_verdict',
+      );
     }
 
     // Clean / unsure / no engine → leave in INBOX; stamp the score if we got one.

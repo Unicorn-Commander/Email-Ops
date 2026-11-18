@@ -110,7 +110,6 @@ export const BULK_DISPOSITION_CONCURRENCY = 5;
 const NOT_OWN_DRAFT = 'agent-inbox draft not found for this credential and reference';
 
 export class EmailOpsTools {
-
   constructor(
     private readonly membership: MembershipService,
     private readonly email: EmailService,
@@ -523,7 +522,12 @@ export class EmailOpsTools {
     const mailboxId = args.mailbox_id
       ? args.mailbox_id
       : args.mailbox_address
-        ? await this.email.resolveMailboxIdForCaller(workspaceId, ucUid, undefined, args.mailbox_address)
+        ? await this.email.resolveMailboxIdForCaller(
+            workspaceId,
+            ucUid,
+            undefined,
+            args.mailbox_address,
+          )
         : undefined;
     const threads = mailboxId
       ? await this.email.listMailboxInbox(
@@ -674,7 +678,12 @@ export class EmailOpsTools {
     const mailboxId = args.mailbox_id
       ? args.mailbox_id
       : args.mailbox_address
-        ? await this.email.resolveMailboxIdForCaller(workspaceId, ucUid, undefined, args.mailbox_address)
+        ? await this.email.resolveMailboxIdForCaller(
+            workspaceId,
+            ucUid,
+            undefined,
+            args.mailbox_address,
+          )
         : undefined;
     if (mailboxId) {
       const page = await this.email.listMailboxInboxPage(
@@ -1084,7 +1093,6 @@ export class EmailOpsTools {
     return { ok: true, draft };
   }
 
-
   async requestStandingApproval(user: User, args: StandingRequest & { workspace_id?: string }) {
     // Agents stage PENDING_HUMAN. The row grants nothing until a human approves it.
     const workspace = isAgentPrincipal(user)
@@ -1099,7 +1107,10 @@ export class EmailOpsTools {
     return { items: await this.standing!.list(workspace, user) };
   }
 
-  async approveStandingApproval(user: User, args: { workspace_id?: string; id: string; definition_sha256: string }) {
+  async approveStandingApproval(
+    user: User,
+    args: { workspace_id?: string; id: string; definition_sha256: string },
+  ) {
     assertHumanApproval(user);
     const workspace = await this.membership.assertCanReviewInbox(user, args.workspace_id);
     return this.standing!.approve(workspace, user, args.id, args.definition_sha256);
@@ -1189,7 +1200,11 @@ export class EmailOpsTools {
       expires_at?: string;
     },
   ): Promise<unknown> {
-    if ((user as any).__patAuth || (user as any).__isFederationActor || (user as any).__isFederationAuth) {
+    if (
+      (user as any).__patAuth ||
+      (user as any).__isFederationActor ||
+      (user as any).__isFederationAuth
+    ) {
       throw new ForbiddenException('Only a signed-in human may approve a send kit.');
     }
     const workspaceId = await this.membership.assertCanReviewInbox(user, args.workspace_id);
@@ -1211,7 +1226,11 @@ export class EmailOpsTools {
     user: User,
     args: { workspace_id?: string; kit_id: string; note?: string },
   ): Promise<unknown> {
-    if ((user as any).__patAuth || (user as any).__isFederationActor || (user as any).__isFederationAuth) {
+    if (
+      (user as any).__patAuth ||
+      (user as any).__isFederationActor ||
+      (user as any).__isFederationAuth
+    ) {
       throw new ForbiddenException('Only a signed-in human may reject a send kit.');
     }
     const workspaceId = await this.membership.assertCanReviewInbox(user, args.workspace_id);

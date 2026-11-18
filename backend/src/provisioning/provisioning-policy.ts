@@ -63,7 +63,11 @@ export function decideProvision(args: {
   const { mode, callerRole, approverMinRole, isSelfOwnMailbox, allowSelfServiceOwnMailbox } = args;
 
   // Self-service: a member may create their OWN human mailbox when allowed.
-  if (isSelfOwnMailbox && allowSelfServiceOwnMailbox && roleAtLeast(callerRole, WorkspaceRole.MEMBER)) {
+  if (
+    isSelfOwnMailbox &&
+    allowSelfServiceOwnMailbox &&
+    roleAtLeast(callerRole, WorkspaceRole.MEMBER)
+  ) {
     return 'allow';
   }
 

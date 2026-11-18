@@ -50,7 +50,9 @@ export function decrypt<T = Record<string, unknown>>(payload: string): T {
   try {
     const decipher = createDecipheriv(ALG, key, iv);
     decipher.setAuthTag(tag);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString(
+      'utf8',
+    );
     return JSON.parse(plaintext) as T;
   } catch {
     throw new Error('Connected account ciphertext could not be decrypted');

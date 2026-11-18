@@ -20,6 +20,7 @@ import { DAY_MS, standingTemplate, standingTemplateSha256 } from './standing-app
 const NOW = new Date('2026-10-26T16:00:00Z');
 const human: any = {
   id: 'human-1',
+  __humanSession: true,
   keycloakId: 'human-sub',
   email: 'reviewer@example.com',
   isActive: true,

@@ -12,7 +12,17 @@
  * BLOCK the sender; marking it Not-Spam (→ INBOX) can ALLOW (trust) the sender.
  */
 
-import { Body, Controller, Delete, Get, NotFoundException, Param, Post, Put, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  NotFoundException,
+  Param,
+  Post,
+  Put,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
 import { IsBoolean, IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
 import { MessageDisposition, SenderPolicyKind, SenderPolicyScope, User } from '@prisma/client';
@@ -52,7 +62,10 @@ export class MailTriageController {
   ) {}
 
   @Put('threads/:threadId/disposition')
-  @ApiOperation({ summary: 'Move a thread to a folder (Inbox/Archive/Trash/Spam); optionally block/trust the sender.' })
+  @ApiOperation({
+    summary:
+      'Move a thread to a folder (Inbox/Archive/Trash/Spam); optionally block/trust the sender.',
+  })
   @ApiResponse({ status: 200, description: 'The disposition (+ the sender rule, when applied).' })
   async setDisposition(
     @ResolvedWorkspace() workspaceId: string,
@@ -63,7 +76,12 @@ export class MailTriageController {
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     // Reconcile the REAL mailbox on James (move) AND tag the overlay, so the
     // manual triage sticks instead of reappearing on the next live refetch.
-    const view = await this.email.applyThreadDisposition(workspaceId, ucUid, threadId, body.disposition);
+    const view = await this.email.applyThreadDisposition(
+      workspaceId,
+      ucUid,
+      threadId,
+      body.disposition,
+    );
 
     let senderRule: SenderPolicyView | null = null;
     if (body.sender_address && (body.block_sender || body.trust_sender)) {
@@ -108,7 +126,11 @@ export class MailTriageController {
     @CurrentUser() user: User,
     @Param('id') id: string,
   ) {
-    const removed = await this.senderPolicy.remove(workspaceId, ucUidOf(user as WithWorkspaceClaim), id);
+    const removed = await this.senderPolicy.remove(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      id,
+    );
     if (!removed) throw new NotFoundException('Sender rule not found in this workspace.');
     return { removed: true };
   }

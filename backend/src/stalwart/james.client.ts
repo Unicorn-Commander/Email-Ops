@@ -145,7 +145,8 @@ export class JamesClient extends StalwartPort {
   }
 
   private get timeoutMs(): number {
-    const raw = this.config.get<string>('JAMES_TIMEOUT_MS') ?? this.config.get<string>('STALWART_TIMEOUT_MS');
+    const raw =
+      this.config.get<string>('JAMES_TIMEOUT_MS') ?? this.config.get<string>('STALWART_TIMEOUT_MS');
     const n = raw ? Number(raw) : NaN;
     return Number.isFinite(n) && n > 0 ? n : 10000;
   }
@@ -160,7 +161,8 @@ export class JamesClient extends StalwartPort {
   private authHeaders(): Record<string, string> {
     const headers: Record<string, string> = {};
     if (this.bearer) headers['Authorization'] = `Bearer ${this.bearer}`;
-    else if (this.basic) headers['Authorization'] = `Basic ${Buffer.from(this.basic).toString('base64')}`;
+    else if (this.basic)
+      headers['Authorization'] = `Basic ${Buffer.from(this.basic).toString('base64')}`;
     return headers;
   }
 
@@ -224,7 +226,8 @@ export class JamesClient extends StalwartPort {
           }
         }
         this.accountsByAddress = byAddress;
-        if (typeof s.downloadUrl === 'string' && s.downloadUrl) this.downloadUrlTemplate = s.downloadUrl;
+        if (typeof s.downloadUrl === 'string' && s.downloadUrl)
+          this.downloadUrlTemplate = s.downloadUrl;
         if (typeof s.uploadUrl === 'string' && s.uploadUrl) this.uploadUrlTemplate = s.uploadUrl;
         return id;
       }
@@ -288,7 +291,10 @@ export class JamesClient extends StalwartPort {
    * run under that mailbox's own (delegated) accountId when the session lists
    * it, else under the primary principal.
    */
-  private async jmap(methodCalls: unknown[], forAddress: string | null = null): Promise<any[] | null> {
+  private async jmap(
+    methodCalls: unknown[],
+    forAddress: string | null = null,
+  ): Promise<any[] | null> {
     const url = this.jmapUrl;
     if (!url) return null;
     const accountId = await this.resolveAccountIdFor(forAddress);
@@ -343,7 +349,10 @@ export class JamesClient extends StalwartPort {
     return Array.isArray(r) ? r[1] : undefined;
   }
 
-  private draftCreateObject(draft: StalwartDraftRequest, draftsMailboxId: string): Record<string, unknown> {
+  private draftCreateObject(
+    draft: StalwartDraftRequest,
+    draftsMailboxId: string,
+  ): Record<string, unknown> {
     const toList = draft.toAddresses?.length ? draft.toAddresses : [draft.toAddress];
     const outbound: Record<string, unknown> = {
       mailboxIds: { [draftsMailboxId]: true },
@@ -389,9 +398,7 @@ export class JamesClient extends StalwartPort {
     const create = this.draftCreateObject(draft, draftsMailboxId);
     const responses = await this.jmap(
       draftId
-        ? [
-            ['Email/set', { create: { draft: create }, destroy: [draftId] }, '0'],
-          ]
+        ? [['Email/set', { create: { draft: create }, destroy: [draftId] }, '0']]
         : [
             [
               'Email/set',
@@ -489,27 +496,43 @@ export class JamesClient extends StalwartPort {
     // so the from/to filter is real filtering, not an account workaround — then
     // fetch those emails, and fetch the threads for accurate message counts.
     // Tolerant of missing pieces (degrade to []).
-    const responses = await this.jmap([
+    const responses = await this.jmap(
       [
-        'Email/query',
-        {
-          filter: { operator: 'OR', conditions: [{ from: address }, { to: address }] },
-          collapseThreads: true,
-          sort: [{ property: 'receivedAt', isAscending: false }],
-          limit: 50,
-        },
-        '0',
+        [
+          'Email/query',
+          {
+            filter: { operator: 'OR', conditions: [{ from: address }, { to: address }] },
+            collapseThreads: true,
+            sort: [{ property: 'receivedAt', isAscending: false }],
+            limit: 50,
+          },
+          '0',
+        ],
+        [
+          'Email/get',
+          {
+            '#ids': { resultOf: '0', name: 'Email/query', path: '/ids' },
+            properties: [
+              'id',
+              'threadId',
+              'subject',
+              'from',
+              'to',
+              'receivedAt',
+              'preview',
+              'keywords',
+            ],
+          },
+          '1',
+        ],
+        [
+          'Thread/get',
+          { '#ids': { resultOf: '1', name: 'Email/get', path: '/list/*/threadId' } },
+          '2',
+        ],
       ],
-      [
-        'Email/get',
-        {
-          '#ids': { resultOf: '0', name: 'Email/query', path: '/ids' },
-          properties: ['id', 'threadId', 'subject', 'from', 'to', 'receivedAt', 'preview', 'keywords'],
-        },
-        '1',
-      ],
-      ['Thread/get', { '#ids': { resultOf: '1', name: 'Email/get', path: '/list/*/threadId' } }, '2'],
-    ], mailbox);
+      mailbox,
+    );
     if (!responses) return [];
     const emails = this.named(responses, 'Email/get')?.list;
     if (!Array.isArray(emails)) return [];
@@ -550,17 +573,20 @@ export class JamesClient extends StalwartPort {
     if (!this.jmapUrl) return [];
     // Standard JMAP Thread/get → Email/get chain (portable across JMAP engines),
     // scoped to the mailbox's own (delegated) account — thread ids live per-account.
-    const responses = await this.jmap([
-      ['Thread/get', { ids: [threadId] }, '0'],
+    const responses = await this.jmap(
       [
-        'Email/get',
-        {
-          '#ids': { resultOf: '0', name: 'Thread/get', path: '/list/*/emailIds' },
-          properties: ['threadId', 'from', 'to', 'subject', 'receivedAt', 'preview', 'keywords'],
-        },
-        '1',
+        ['Thread/get', { ids: [threadId] }, '0'],
+        [
+          'Email/get',
+          {
+            '#ids': { resultOf: '0', name: 'Thread/get', path: '/list/*/emailIds' },
+            properties: ['threadId', 'from', 'to', 'subject', 'receivedAt', 'preview', 'keywords'],
+          },
+          '1',
+        ],
       ],
-    ], mailbox);
+      mailbox,
+    );
     if (!responses) return [];
     let list = this.named(responses, 'Email/get')?.list;
     if (this.threadGetNotFound(responses, threadId)) {
@@ -609,7 +635,10 @@ export class JamesClient extends StalwartPort {
    * Thread/get(counts). Degrade-clean at every step (missing folder / failed
    * call → `{ threads: [] }`).
    */
-  async listFolderThreads(mailbox: string, query: StalwartFolderQuery): Promise<StalwartFolderThreadsResult> {
+  async listFolderThreads(
+    mailbox: string,
+    query: StalwartFolderQuery,
+  ): Promise<StalwartFolderThreadsResult> {
     if (!this.jmapUrl) return { threads: [] };
     // A custom-folder id (query.mailboxId) overrides the role — the query is
     // scoped straight to that mailbox. A foreign id yields an empty (account-
@@ -625,31 +654,47 @@ export class JamesClient extends StalwartPort {
     // (buildJmapFilter → { inMailbox } when nothing else parses).
     const filter = buildJmapFilter(parseSearchQuery(query.query), mailboxId);
 
-    const responses = await this.jmap([
+    const responses = await this.jmap(
       [
-        'Email/query',
-        {
-          filter,
-          collapseThreads: true,
-          sort: [{ property: 'receivedAt', isAscending: false }],
-          position: query.offset,
-          limit: query.limit,
-          calculateTotal: true,
-        },
-        '0',
+        [
+          'Email/query',
+          {
+            filter,
+            collapseThreads: true,
+            sort: [{ property: 'receivedAt', isAscending: false }],
+            position: query.offset,
+            limit: query.limit,
+            calculateTotal: true,
+          },
+          '0',
+        ],
+        [
+          'Email/get',
+          {
+            '#ids': { resultOf: '0', name: 'Email/query', path: '/ids' },
+            properties: [
+              'id',
+              'threadId',
+              'subject',
+              'from',
+              'to',
+              'receivedAt',
+              'preview',
+              'keywords',
+              'mailboxIds',
+              'hasAttachment',
+            ],
+          },
+          '1',
+        ],
+        [
+          'Thread/get',
+          { '#ids': { resultOf: '1', name: 'Email/get', path: '/list/*/threadId' } },
+          '2',
+        ],
       ],
-      [
-        'Email/get',
-        {
-          '#ids': { resultOf: '0', name: 'Email/query', path: '/ids' },
-          properties: [
-            'id', 'threadId', 'subject', 'from', 'to', 'receivedAt', 'preview', 'keywords', 'mailboxIds', 'hasAttachment',
-          ],
-        },
-        '1',
-      ],
-      ['Thread/get', { '#ids': { resultOf: '1', name: 'Email/get', path: '/list/*/threadId' } }, '2'],
-    ], mailbox);
+      mailbox,
+    );
     if (!responses) return { threads: [] };
     const emails = this.named(responses, 'Email/get')?.list;
     if (!Array.isArray(emails)) return { threads: [] };
@@ -697,7 +742,11 @@ export class JamesClient extends StalwartPort {
     );
     let membershipEmails = emails;
     if (allMessageIds.some((id) => !representativeIds.has(id))) {
-      const full = await this.getEmailListById(mailbox, allMessageIds, ['id', 'threadId', 'mailboxIds']);
+      const full = await this.getEmailListById(mailbox, allMessageIds, [
+        'id',
+        'threadId',
+        'mailboxIds',
+      ]);
       if (full) membershipEmails = full;
     }
     const messagesByThread = new Map<string, any[]>();
@@ -729,7 +778,10 @@ export class JamesClient extends StalwartPort {
         unread: keywords['$seen'] !== true,
         lastMessageAt: typeof (m as any).receivedAt === 'string' ? (m as any).receivedAt : null,
         lastSnippet: typeof (m as any).preview === 'string' ? (m as any).preview : null,
-        participants: [...this.toParticipants((m as any).from), ...this.toParticipants((m as any).to)],
+        participants: [
+          ...this.toParticipants((m as any).from),
+          ...this.toParticipants((m as any).to),
+        ],
         hasAttachments: (m as any).hasAttachment === true,
       });
     }
@@ -746,19 +798,22 @@ export class JamesClient extends StalwartPort {
    */
   async getThreadDetail(mailbox: string, threadId: string): Promise<StalwartMessageDetail[]> {
     if (!this.jmapUrl) return [];
-    const responses = await this.jmap([
-      ['Thread/get', { ids: [threadId] }, '0'],
+    const responses = await this.jmap(
       [
-        'Email/get',
-        {
-          '#ids': { resultOf: '0', name: 'Thread/get', path: '/list/*/emailIds' },
-          properties: JamesClient.DETAIL_PROPERTIES,
-          fetchHTMLBodyValues: true,
-          fetchTextBodyValues: true,
-        },
-        '1',
+        ['Thread/get', { ids: [threadId] }, '0'],
+        [
+          'Email/get',
+          {
+            '#ids': { resultOf: '0', name: 'Thread/get', path: '/list/*/emailIds' },
+            properties: JamesClient.DETAIL_PROPERTIES,
+            fetchHTMLBodyValues: true,
+            fetchTextBodyValues: true,
+          },
+          '1',
+        ],
       ],
-    ], mailbox);
+      mailbox,
+    );
     if (!responses) return [];
     let list = this.named(responses, 'Email/get')?.list;
     if (this.threadGetNotFound(responses, threadId)) {
@@ -779,20 +834,26 @@ export class JamesClient extends StalwartPort {
    * for a message without a Message-ID header); the forward path asks for the
    * message directly first. Null on any gap (degrade-clean).
    */
-  async getMessageDetail(mailbox: string, messageId: string): Promise<StalwartMessageDetail | null> {
+  async getMessageDetail(
+    mailbox: string,
+    messageId: string,
+  ): Promise<StalwartMessageDetail | null> {
     if (!this.jmapUrl || !messageId) return null;
-    const responses = await this.jmap([
+    const responses = await this.jmap(
       [
-        'Email/get',
-        {
-          ids: [messageId],
-          properties: JamesClient.DETAIL_PROPERTIES,
-          fetchHTMLBodyValues: true,
-          fetchTextBodyValues: true,
-        },
-        '0',
+        [
+          'Email/get',
+          {
+            ids: [messageId],
+            properties: JamesClient.DETAIL_PROPERTIES,
+            fetchHTMLBodyValues: true,
+            fetchTextBodyValues: true,
+          },
+          '0',
+        ],
       ],
-    ], mailbox);
+      mailbox,
+    );
     if (!responses) return null;
     const list = this.named(responses, 'Email/get')?.list;
     if (!Array.isArray(list) || !list.length) return null;
@@ -802,9 +863,26 @@ export class JamesClient extends StalwartPort {
 
   /** The Email/get properties both detail readers request (bodies fetched by value). */
   private static readonly DETAIL_PROPERTIES: readonly string[] = [
-    'id', 'blobId', 'size', 'threadId', 'from', 'to', 'cc', 'bcc', 'subject', 'receivedAt', 'preview', 'keywords',
-    'messageId', 'references', 'htmlBody', 'textBody', 'bodyValues', 'attachments',
-    'header:List-Unsubscribe:asText', 'header:List-Unsubscribe-Post:asText',
+    'id',
+    'blobId',
+    'size',
+    'threadId',
+    'from',
+    'to',
+    'cc',
+    'bcc',
+    'subject',
+    'receivedAt',
+    'preview',
+    'keywords',
+    'messageId',
+    'references',
+    'htmlBody',
+    'textBody',
+    'bodyValues',
+    'attachments',
+    'header:List-Unsubscribe:asText',
+    'header:List-Unsubscribe-Post:asText',
     'header:X-Email-Ops-Forwarded-From:asText',
   ];
 
@@ -869,9 +947,10 @@ export class JamesClient extends StalwartPort {
       : keywords['$sent']
         ? 'sent'
         : 'received';
-    const bodyValues = (m as any).bodyValues && typeof (m as any).bodyValues === 'object'
-      ? ((m as any).bodyValues as Record<string, { value?: unknown }>)
-      : {};
+    const bodyValues =
+      (m as any).bodyValues && typeof (m as any).bodyValues === 'object'
+        ? ((m as any).bodyValues as Record<string, { value?: unknown }>)
+        : {};
     const htmlBody = this.bodyText((m as any).htmlBody, bodyValues);
     const textBody = this.bodyText((m as any).textBody, bodyValues);
     const messageIdArr = (m as any).messageId;
@@ -892,7 +971,9 @@ export class JamesClient extends StalwartPort {
     }
     const attachments: StalwartAttachment[] = Array.isArray((m as any).attachments)
       ? (m as any).attachments
-          .filter((a: unknown) => a && typeof a === 'object' && typeof (a as any).blobId === 'string')
+          .filter(
+            (a: unknown) => a && typeof a === 'object' && typeof (a as any).blobId === 'string',
+          )
           .map((a: any) => ({
             blobId: a.blobId,
             name: typeof a.name === 'string' ? a.name : null,
@@ -1079,13 +1160,18 @@ export class JamesClient extends StalwartPort {
   }
 
   /** Move a thread into a CUSTOM folder by JMAP mailbox id (validates the target exists). */
-  async moveThreadToMailbox(mailbox: string, threadId: string, targetMailboxId: string): Promise<boolean> {
+  async moveThreadToMailbox(
+    mailbox: string,
+    threadId: string,
+    targetMailboxId: string,
+  ): Promise<boolean> {
     if (!this.jmapUrl) return false;
     // The target must be a real mailbox in THIS account — never move into an
     // unknown or foreign id (which JMAP would otherwise silently accept/refuse).
-    const probe = await this.jmap([
-      ['Mailbox/get', { ids: [targetMailboxId], properties: ['id'] }, '0'],
-    ], mailbox);
+    const probe = await this.jmap(
+      [['Mailbox/get', { ids: [targetMailboxId], properties: ['id'] }, '0']],
+      mailbox,
+    );
     if (!probe) return false;
     const exists = this.named(probe, 'Mailbox/get')?.list?.[0]?.id === targetMailboxId;
     if (!exists) return false;
@@ -1115,9 +1201,10 @@ export class JamesClient extends StalwartPort {
     let purged = 0;
     let sawAny = false;
     for (let batch = 0; batch < 100; batch += 1) {
-      const queryResp = await this.jmap([
-        ['Email/query', { filter: { inMailbox: mailboxId }, limit: 1000 }, '0'],
-      ], mailbox);
+      const queryResp = await this.jmap(
+        [['Email/query', { filter: { inMailbox: mailboxId }, limit: 1000 }, '0']],
+        mailbox,
+      );
       if (!queryResp) return sawAny ? purged : null;
       const ids = this.named(queryResp, 'Email/query')?.ids;
       if (!Array.isArray(ids)) return sawAny ? purged : null;
@@ -1206,17 +1293,20 @@ export class JamesClient extends StalwartPort {
   /** The Inbox unread/total counts for one mailbox (JMAP Mailbox `role: inbox`). */
   async getMailboxCounts(mailbox: string): Promise<StalwartMailboxCounts | null> {
     if (!this.jmapUrl) return null;
-    const responses = await this.jmap([
-      ['Mailbox/query', { filter: { role: 'inbox' } }, '0'],
+    const responses = await this.jmap(
       [
-        'Mailbox/get',
-        {
-          '#ids': { resultOf: '0', name: 'Mailbox/query', path: '/ids' },
-          properties: ['id', 'role', 'unreadEmails', 'totalEmails'],
-        },
-        '1',
+        ['Mailbox/query', { filter: { role: 'inbox' } }, '0'],
+        [
+          'Mailbox/get',
+          {
+            '#ids': { resultOf: '0', name: 'Mailbox/query', path: '/ids' },
+            properties: ['id', 'role', 'unreadEmails', 'totalEmails'],
+          },
+          '1',
+        ],
       ],
-    ], mailbox);
+      mailbox,
+    );
     if (!responses) return null;
     const list = this.named(responses, 'Mailbox/get')?.list;
     const inbox = Array.isArray(list) ? list[0] : undefined;
@@ -1232,21 +1322,25 @@ export class JamesClient extends StalwartPort {
    * email id (used to build a correct In-Reply-To/References chain when the
    * caller only has an internal message id, e.g. from the thread-detail API).
    */
-  async getMessageHeaders(mailbox: string, messageId: string): Promise<StalwartMessageHeaders | null> {
+  async getMessageHeaders(
+    mailbox: string,
+    messageId: string,
+  ): Promise<StalwartMessageHeaders | null> {
     if (!this.jmapUrl) return null;
-    const responses = await this.jmap([
-      ["Email/get", { ids: [messageId], properties: ["messageId", "references"] }, "0"],
-    ], mailbox);
+    const responses = await this.jmap(
+      [['Email/get', { ids: [messageId], properties: ['messageId', 'references'] }, '0']],
+      mailbox,
+    );
     if (!responses) return null;
-    const list = this.named(responses, "Email/get")?.list;
+    const list = this.named(responses, 'Email/get')?.list;
     const m = Array.isArray(list) ? list[0] : undefined;
     if (!m) return null;
     const messageIdArr = (m as any).messageId;
     const messageIdHeader =
-      Array.isArray(messageIdArr) && typeof messageIdArr[0] === "string" ? messageIdArr[0] : null;
+      Array.isArray(messageIdArr) && typeof messageIdArr[0] === 'string' ? messageIdArr[0] : null;
     const referencesArr = (m as any).references;
     const references = Array.isArray(referencesArr)
-      ? referencesArr.filter((r: unknown): r is string => typeof r === "string")
+      ? referencesArr.filter((r: unknown): r is string => typeof r === 'string')
       : null;
     return { messageIdHeader, references };
   }
@@ -1335,7 +1429,12 @@ export class JamesClient extends StalwartPort {
   }
 
   /** Upload a blob (an attachment) via the JMAP session `uploadUrl` template. */
-  async uploadBlob(mailbox: string, file: Buffer, type: string, _filename: string): Promise<StalwartUploadResult | null> {
+  async uploadBlob(
+    mailbox: string,
+    file: Buffer,
+    type: string,
+    _filename: string,
+  ): Promise<StalwartUploadResult | null> {
     if (!this.jmapUrl) return null;
     await this.ensureBlobTemplates();
     const accountId = await this.resolveAccountIdFor(mailbox);
@@ -1461,9 +1560,13 @@ export class JamesClient extends StalwartPort {
       ? `${request.fromName} <${request.fromAddress}>`
       : request.fromAddress;
     const headers: { Name: string; Value: string }[] = [];
-    if (request.inReplyTo) headers.push({ Name: 'In-Reply-To', Value: this.angleWrap(request.inReplyTo) });
+    if (request.inReplyTo)
+      headers.push({ Name: 'In-Reply-To', Value: this.angleWrap(request.inReplyTo) });
     if (request.references?.length) {
-      headers.push({ Name: 'References', Value: request.references.map((r) => this.angleWrap(r)).join(' ') });
+      headers.push({
+        Name: 'References',
+        Value: request.references.map((r) => this.angleWrap(r)).join(' '),
+      });
     }
     // Wave 7: custom outbound headers (e.g. the X-UC-Agent-Autoreply loop marker).
     for (const h of request.headers ?? []) {
@@ -1533,7 +1636,7 @@ export class JamesClient extends StalwartPort {
     const idResp = await this.jmap([['Identity/get', {}, '0']], request.fromAddress);
     const identities = idResp ? this.named(idResp, 'Identity/get')?.list : undefined;
     const identity = Array.isArray(identities)
-      ? identities.find((i: any) => i?.email === request.fromAddress) ?? identities[0]
+      ? (identities.find((i: any) => i?.email === request.fromAddress) ?? identities[0])
       : undefined;
     if (!identity?.id) {
       return {
@@ -1554,7 +1657,9 @@ export class JamesClient extends StalwartPort {
     const sentMailboxId = await this.resolveMailboxIdForRole(request.fromAddress, 'sent');
     const draftsMailboxId = await this.resolveMailboxIdForRole(request.fromAddress, 'drafts');
     const stageMailboxId =
-      draftsMailboxId ?? sentMailboxId ?? (await this.resolveMailboxIdForRole(request.fromAddress, 'inbox'));
+      draftsMailboxId ??
+      sentMailboxId ??
+      (await this.resolveMailboxIdForRole(request.fromAddress, 'inbox'));
     if (!stageMailboxId) {
       return {
         accepted: false,
@@ -1624,10 +1729,13 @@ export class JamesClient extends StalwartPort {
           }
         : null;
     if (sentPatch) submissionArgs.onSuccessUpdateEmail = { '#sub': sentPatch };
-    const responses = await this.jmap([
-      ['Email/set', { create: { outbound } }, '0'],
-      ['EmailSubmission/set', submissionArgs, '1'],
-    ], request.fromAddress);
+    const responses = await this.jmap(
+      [
+        ['Email/set', { create: { outbound } }, '0'],
+        ['EmailSubmission/set', submissionArgs, '1'],
+      ],
+      request.fromAddress,
+    );
     if (!responses) {
       return {
         accepted: false,
@@ -1709,14 +1817,24 @@ export class JamesClient extends StalwartPort {
   /** Every folder under the mailbox's account (JMAP `Mailbox/get` all ids). */
   async listFolders(mailbox: string): Promise<StalwartMailFolder[]> {
     if (!this.jmapUrl) return [];
-    const responses = await this.jmap([
-      ['Mailbox/get', { ids: null, properties: ['id', 'name', 'role', 'parentId', 'unreadEmails'] }, '0'],
-    ], mailbox);
+    const responses = await this.jmap(
+      [
+        [
+          'Mailbox/get',
+          { ids: null, properties: ['id', 'name', 'role', 'parentId', 'unreadEmails'] },
+          '0',
+        ],
+      ],
+      mailbox,
+    );
     if (!responses) return [];
     const list = this.named(responses, 'Mailbox/get')?.list;
     if (!Array.isArray(list)) return [];
     return list
-      .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object' && typeof (m as any).id === 'string')
+      .filter(
+        (m): m is Record<string, unknown> =>
+          !!m && typeof m === 'object' && typeof (m as any).id === 'string',
+      )
       .map((m) => ({
         id: m.id as string,
         name: typeof m.name === 'string' ? m.name : '',
@@ -1727,13 +1845,18 @@ export class JamesClient extends StalwartPort {
   }
 
   /** Create a user folder (`role: null` Mailbox). Engine failures are explicit. */
-  async createFolder(mailbox: string, name: string, parentId?: string | null): Promise<{ id: string } | null> {
+  async createFolder(
+    mailbox: string,
+    name: string,
+    parentId?: string | null,
+  ): Promise<{ id: string } | null> {
     if (!this.jmapUrl) return null;
     const create: Record<string, unknown> = { name, role: null };
     if (parentId) create.parentId = parentId;
-    const responses = await this.jmap([
-      ['Mailbox/set', { create: { newFolder: create } }, '0'],
-    ], mailbox);
+    const responses = await this.jmap(
+      [['Mailbox/set', { create: { newFolder: create } }, '0']],
+      mailbox,
+    );
     if (!responses) {
       throw new Error('James folder creation failed: no response from engine');
     }
@@ -1749,9 +1872,10 @@ export class JamesClient extends StalwartPort {
   /** Rename a folder. True iff the engine reports the id updated. */
   async renameFolder(mailbox: string, folderId: string, name: string): Promise<boolean> {
     if (!this.jmapUrl) return false;
-    const responses = await this.jmap([
-      ['Mailbox/set', { update: { [folderId]: { name } } }, '0'],
-    ], mailbox);
+    const responses = await this.jmap(
+      [['Mailbox/set', { update: { [folderId]: { name } } }, '0']],
+      mailbox,
+    );
     if (!responses) return false;
     const updated = this.named(responses, 'Mailbox/set')?.updated;
     return !!updated && Object.prototype.hasOwnProperty.call(updated, folderId);
@@ -1763,18 +1887,17 @@ export class JamesClient extends StalwartPort {
    */
   async deleteFolder(mailbox: string, folderId: string): Promise<boolean> {
     if (!this.jmapUrl) return false;
-    const probe = await this.jmap([
-      ['Mailbox/get', { ids: [folderId], properties: ['id', 'role'] }, '0'],
-    ], mailbox);
+    const probe = await this.jmap(
+      [['Mailbox/get', { ids: [folderId], properties: ['id', 'role'] }, '0']],
+      mailbox,
+    );
     if (!probe) return false;
     const list = this.named(probe, 'Mailbox/get')?.list;
     const target = Array.isArray(list) ? list[0] : undefined;
     if (!target || typeof target.id !== 'string') return false;
     // Never delete a system/role folder.
     if (target.role != null) return false;
-    const responses = await this.jmap([
-      ['Mailbox/set', { destroy: [folderId] }, '0'],
-    ], mailbox);
+    const responses = await this.jmap([['Mailbox/set', { destroy: [folderId] }, '0']], mailbox);
     if (!responses) return false;
     const destroyed = this.named(responses, 'Mailbox/set')?.destroyed;
     return Array.isArray(destroyed) && destroyed.includes(folderId);
@@ -1827,8 +1950,7 @@ export class JamesClient extends StalwartPort {
       .map((m: any) => ({
         threadId: typeof m?.threadId === 'string' ? m.threadId : '',
         messageId: typeof m?.id === 'string' ? m.id : null,
-        fromAddress:
-          Array.isArray(m?.from) && m.from[0]?.email ? String(m.from[0].email) : null,
+        fromAddress: Array.isArray(m?.from) && m.from[0]?.email ? String(m.from[0].email) : null,
         // The REAL To recipients — rules' 'to' conditions match against these.
         toAddresses: Array.isArray(m?.to)
           ? m.to.map((a: any) => (a?.email ? String(a.email) : '')).filter(Boolean)
@@ -1836,9 +1958,7 @@ export class JamesClient extends StalwartPort {
         subject: typeof m?.subject === 'string' ? m.subject : null,
         receivedAt: typeof m?.receivedAt === 'string' ? m.receivedAt : '',
         messageIdHeader:
-          Array.isArray(m?.messageId) && typeof m.messageId[0] === 'string'
-            ? m.messageId[0]
-            : null,
+          Array.isArray(m?.messageId) && typeof m.messageId[0] === 'string' ? m.messageId[0] : null,
         forwardedFrom:
           typeof m?.['header:X-Email-Ops-Forwarded-From:asText'] === 'string' &&
           m['header:X-Email-Ops-Forwarded-From:asText'].trim() !== ''
@@ -1852,7 +1972,10 @@ export class JamesClient extends StalwartPort {
       .filter((r) => r.threadId && r.receivedAt);
 
     // JMAP receivedAt is UTC ISO-8601 ('…Z') → lexical compare == chronological.
-    const maxCursor = refs.reduce((mx, r) => (r.receivedAt > mx ? r.receivedAt : mx), sinceIso ?? '');
+    const maxCursor = refs.reduce(
+      (mx, r) => (r.receivedAt > mx ? r.receivedAt : mx),
+      sinceIso ?? '',
+    );
 
     // First poll baselines: capture the cursor, process no backlog. An EMPTY inbox
     // has no message receivedAt to anchor on — stamp NOW so the cursor is non-null

@@ -20,9 +20,22 @@ import { DeviceConfigService } from './device-config.service';
  * call it. PrismaService is global.
  */
 @Module({
-  imports: [AuthModule, WorkspaceModule, ProvisioningModule, MailProviderModule, MailEngineAdminModule, StalwartModule],
+  imports: [
+    AuthModule,
+    WorkspaceModule,
+    ProvisioningModule,
+    MailProviderModule,
+    MailEngineAdminModule,
+    StalwartModule,
+  ],
   controllers: [MailboxAccountsController, MailAutoconfigController],
-  providers: [MailboxAccountsService, MailSignaturesService, MailContactsService, DeviceConfigService, MailVacationService],
+  providers: [
+    MailboxAccountsService,
+    MailSignaturesService,
+    MailContactsService,
+    DeviceConfigService,
+    MailVacationService,
+  ],
   exports: [MailboxAccountsService],
 })
 export class MailboxAccountsModule {}
