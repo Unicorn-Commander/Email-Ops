@@ -176,6 +176,32 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
   let connectedAccounts: ConnectedAccountsService;
   let service: EmailService;
 
+  /** An EmailService whose MailProviderPort handles gmail boxes via jest mocks. */
+  function externalService(overrides: Record<string, unknown> = {}) {
+    const mailProvider = {
+      handles: (mb: { provider: string }) => mb.provider === 'gmail',
+      listInbox: async () => [],
+      listThreadMessages: async () => [],
+      send: async () => ({
+        accepted: false,
+        providerMessageId: null,
+        threadId: null,
+        reason: 'test',
+      }),
+      archiveThread: jest.fn().mockResolvedValue(false),
+      trashThread: jest.fn().mockResolvedValue(false),
+      spamThread: jest.fn().mockResolvedValue(false),
+      restoreThreadToInbox: jest.fn().mockResolvedValue(false),
+      setThreadRead: jest.fn().mockResolvedValue(false),
+      resolveOwnAddress: async () => null,
+      ...overrides,
+    };
+    return {
+      mailProvider,
+      service: new EmailService(prisma, stalwart, connectedAccounts, mailProvider as any),
+    };
+  }
+
   // A dedicated workspace per run so reruns don't collide.
   const WS = `0190a000-7e57-7000-8000-0000${Math.floor(Math.random() * 0xffffff)
     .toString(16)
@@ -1056,7 +1082,11 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
     it('finds an approved item older than 200 newer approved items by message id', async () => {
       const old = await seedItems(1, AgentInboxState.APPROVED);
       await seedItems(200, AgentInboxState.APPROVED, 'legal-ops', createdAt.getTime() + 1000);
-      const recent = await service.listAgentInbox(lookupWorkspace, UC_UID, AgentInboxState.APPROVED);
+      const recent = await service.listAgentInbox(
+        lookupWorkspace,
+        UC_UID,
+        AgentInboxState.APPROVED,
+      );
       expect(recent).toHaveLength(200);
       expect(recent.map((item) => item.id)).not.toContain(old.items[0].id);
       const found = await service.listAgentInbox(lookupWorkspace, UC_UID, undefined, {
@@ -1274,32 +1304,6 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         },
       });
     });
-
-    /** An EmailService whose MailProviderPort handles gmail boxes via jest mocks. */
-    function externalService(overrides: Record<string, unknown> = {}) {
-      const mailProvider = {
-        handles: (mb: { provider: string }) => mb.provider === 'gmail',
-        listInbox: async () => [],
-        listThreadMessages: async () => [],
-        send: async () => ({
-          accepted: false,
-          providerMessageId: null,
-          threadId: null,
-          reason: 'test',
-        }),
-        archiveThread: jest.fn().mockResolvedValue(false),
-        trashThread: jest.fn().mockResolvedValue(false),
-        spamThread: jest.fn().mockResolvedValue(false),
-        restoreThreadToInbox: jest.fn().mockResolvedValue(false),
-        setThreadRead: jest.fn().mockResolvedValue(false),
-        resolveOwnAddress: async () => null,
-        ...overrides,
-      };
-      return {
-        mailProvider,
-        service: new EmailService(prisma, stalwart, connectedAccounts, mailProvider as any),
-      };
-    }
 
     it('SPAM reconciles the REAL external mailbox (spamThread) and writes the overlay', async () => {
       const threadId = `ext-spam-${Date.now()}`;
@@ -1651,7 +1655,9 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         externalRef: ref,
         stagedByCredential: credential,
       });
-      const item = await prisma.agentInboxItem.findUniqueOrThrow({ where: { messageId: draft.id } });
+      const item = await prisma.agentInboxItem.findUniqueOrThrow({
+        where: { messageId: draft.id },
+      });
       expect(item.state).toBe(AgentInboxState.PENDING);
       expect(item.stagedByCredential).toBe(credential);
       return { draft, item };
@@ -1661,7 +1667,14 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       const ref = `invitation-${randomUUID()}`;
       const { draft, item } = await stage(ref);
 
-      const result = await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref, 'Signer signed');
+      const result = await service.withdrawAgentInboxDraft(
+        WS,
+        USER,
+        LEGAL_PAT,
+        'legal-ops',
+        ref,
+        'Signer signed',
+      );
 
       expect(result).toMatchObject({
         withdrawn: true,
@@ -1687,7 +1700,6 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       });
       expect(rejected).toEqual([]);
       const withdrawn = await service.listAgentInbox(WS, USER, AgentInboxState.WITHDRAWN, {
-
         messageIds: [draft.id],
       });
       expect(withdrawn).toHaveLength(1);
@@ -1700,7 +1712,9 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       });
 
       // A person can no longer approve it, and nothing leaves.
-      const approved = await service.approveAgentInboxItem(WS, 'uc-approver', item.id, { note: 'ok' });
+      const approved = await service.approveAgentInboxItem(WS, 'uc-approver', item.id, {
+        note: 'ok',
+      });
       expect(approved?.inbox.state).toBe('withdrawn');
       expect(stalwart.sendCalls).toHaveLength(0);
       // Nor reject it into a person's decision.
@@ -1750,8 +1764,12 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         service.withdrawAgentInboxDraft(WS, USER, null, 'legal-ops', ref),
       ).resolves.toBeNull();
       // And the read is fenced the same way.
-      await expect(service.getAgentInboxDraft(WS, USER, OTHER_PAT, 'legal-ops', ref)).resolves.toBeNull();
-      await expect(service.getAgentInboxDraft(WS, USER, null, 'legal-ops', ref)).resolves.toBeNull();
+      await expect(
+        service.getAgentInboxDraft(WS, USER, OTHER_PAT, 'legal-ops', ref),
+      ).resolves.toBeNull();
+      await expect(
+        service.getAgentInboxDraft(WS, USER, null, 'legal-ops', ref),
+      ).resolves.toBeNull();
 
       const still = await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: item.id } });
       expect(still.state).toBe(AgentInboxState.PENDING);
@@ -1863,7 +1881,13 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       const a = await stage(approvedRef);
       await service.approveAgentInboxItem(WS, 'uc-approver', a.item.id, { note: 'send it' });
       expect(stalwart.sendCalls).toHaveLength(1);
-      const afterApprove = await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', approvedRef);
+      const afterApprove = await service.withdrawAgentInboxDraft(
+        WS,
+        USER,
+        LEGAL_PAT,
+        'legal-ops',
+        approvedRef,
+      );
 
       expect(afterApprove).toMatchObject({
         withdrawn: false,
@@ -1875,7 +1899,13 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       const rejectedRef = `invitation-${randomUUID()}`;
       const r = await stage(rejectedRef);
       await service.rejectAgentInboxItem(WS, 'uc-approver', r.item.id, 'not now');
-      const afterReject = await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', rejectedRef);
+      const afterReject = await service.withdrawAgentInboxDraft(
+        WS,
+        USER,
+        LEGAL_PAT,
+        'legal-ops',
+        rejectedRef,
+      );
 
       expect(afterReject).toMatchObject({
         withdrawn: false,
@@ -1890,7 +1920,9 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
     it('reads one draft state by reference without a compose call', async () => {
       const ref = `invitation-${randomUUID()}`;
       const { draft, item } = await stage(ref);
-      await expect(service.getAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref)).resolves.toMatchObject({
+      await expect(
+        service.getAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref),
+      ).resolves.toMatchObject({
         item_id: item.id,
         message_id: draft.id,
         state: 'pending',
@@ -1898,7 +1930,9 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         reviewed_at: null,
       });
       await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref);
-      await expect(service.getAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref)).resolves.toMatchObject({
+      await expect(
+        service.getAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref),
+      ).resolves.toMatchObject({
         state: 'withdrawn',
         message_status: 'withdrawn',
       });
@@ -1908,7 +1942,9 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
 
       // The read never composes: still exactly one message for the reference.
       await expect(
-        prisma.emailMessage.count({ where: { workspaceId: WS, externalSource: 'legal-ops', externalRef: ref } }),
+        prisma.emailMessage.count({
+          where: { workspaceId: WS, externalSource: 'legal-ops', externalRef: ref },
+        }),
       ).resolves.toBe(1);
     });
   });
