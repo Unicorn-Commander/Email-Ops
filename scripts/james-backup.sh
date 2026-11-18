@@ -56,11 +56,19 @@ PGF="${DUMP_ENCRYPTED_ARTIFACT}"
 log "pg dump OK: ${PGF} ($(du -h "${PGF}" | cut -f1))"
 
 # 2. Config (Sieve scripts, keystores, mailetcontainer, etc.) - muut-owned bind mount
+# Written to a hidden .partial name and gzip-verified (tar -tzf) before the
+# rename, so a failed/interrupted tar can never leave a james-conf_<TS>.tar.gz
+# for the off-device rsync below to ship. The dot-prefixed partial also cannot
+# match the rsync glob (james-*_"${TS}".*) or the rotation find (-name 'james-*').
 CFGF="${DIR}/james-conf_${TS}.tar.gz"
-if tar czf "${CFGF}" --ignore-failed-read --exclude=jmxremote.password --exclude=jmxremote.access -C /home/deploy james-dev/conf 2>/dev/null; then
+CFGF_PARTIAL="${DIR}/.james-conf_${TS}.tar.gz.partial"
+if tar czf "${CFGF_PARTIAL}" --ignore-failed-read --exclude=jmxremote.password --exclude=jmxremote.access -C /home/deploy james-dev/conf 2>/dev/null \
+   && tar -tzf "${CFGF_PARTIAL}" >/dev/null 2>&1; then
+  mv "${CFGF_PARTIAL}" "${CFGF}"
   log "conf tar OK ($(du -h "${CFGF}" | cut -f1))"
 else
-  log "WARN: conf tar skipped"
+  rm -f "${CFGF_PARTIAL}"
+  log "WARN: conf tar skipped (partial removed, never shipped)"
 fi
 
 # 3. Runtime data volume (sovereign mailbox store: message bodies + attachments).
@@ -78,7 +86,7 @@ fi
 # 4. Off-DEVICE push to your-prod-host. Rotation is gated on this succeeding: a local
 # backup is only eligible for deletion once a copy is confirmed off-device.
 if ssh -o BatchMode=yes -o ConnectTimeout=10 "${OFFSITE_SSH}" "mkdir -p '${OFFSITE_DIR}'" 2>/dev/null \
-   && rsync -aq -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "${DIR}"/james-*_"${TS}".* "${OFFSITE_SSH}:${OFFSITE_DIR}/" 2>/dev/null; then
+   && rsync -aq --exclude='*.partial' -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "${DIR}"/james-*_"${TS}".* "${OFFSITE_SSH}:${OFFSITE_DIR}/" 2>/dev/null; then
   log "off-device push OK -> ${OFFSITE_SSH}:${OFFSITE_DIR}/"
 else
   fail "off-device push failed (local backups retained; rotation skipped)"
