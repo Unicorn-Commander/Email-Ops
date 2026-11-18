@@ -2910,12 +2910,13 @@ export class EmailService {
 
     if (!probe) return null;
     if (!this.withdrawable(probe.item.state, probe.message.status)) {
-      return { withdrawn: false, draft: this.draftView(probe.item, probe.message) };
+      return {
+        withdrawn: false,
+        mirrorCleanup: 'none',
+        draft: this.draftView(probe.item, probe.message),
+      };
     }
-    // A withdrawn draft must not survive as a mirrored copy in the user's real
-    // Drafts folder. Best-effort, outside the tx, a no-op without a mirror.
-    await this.reconcileMirroredDraft(workspaceId, ucUid, probe.item.id, 'rejected');
-    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+    const result = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       // Conditional claim: only a still-PENDING row flips, so a person's
       // approve or reject racing this call wins or loses atomically.
       const claimed = await tx.agentInboxItem.updateMany({
@@ -2939,7 +2940,11 @@ export class EmailService {
         );
 
         return current
-          ? { withdrawn: false, draft: this.draftView(current.item, current.message) }
+          ? {
+              withdrawn: false,
+              mirrorCleanup: 'none' as 'ok' | 'failed' | 'none',
+              draft: this.draftView(current.item, current.message),
+            }
           : null;
       }
       // The message follows only from the pure staged state; a FAILED attempt
@@ -2962,8 +2967,25 @@ export class EmailService {
         where: { id: probe.item.id },
         include: { message: true },
       });
-      return { withdrawn: true, draft: this.draftView(fresh, fresh.message ?? probe.message) };
+      return {
+        withdrawn: true,
+        mirrorCleanup: 'none' as 'ok' | 'failed' | 'none',
+        draft: this.draftView(fresh, fresh.message ?? probe.message),
+      };
     });
+    // Only the caller that WON the claim tidies the mirrored Drafts copy, so a
+    // racing approve (which already sent) never has its mirror touched here.
+    // Best-effort and outside the tx; `mirrorCleanup` tells the caller whether
+    // a copy may remain in the user's Drafts folder.
+    if (result?.withdrawn) {
+      result.mirrorCleanup = await this.reconcileMirroredDraft(
+        workspaceId,
+        ucUid,
+        probe.item.id,
+        'rejected',
+      );
+    }
+    return result;
   }
 
   private withdrawable(state: AgentInboxState, status: EmailMessageStatus): boolean {
@@ -6116,7 +6138,7 @@ export class EmailService {
     ucUid: string | null,
     itemId: string,
     outcome: 'approved' | 'rejected',
-  ): Promise<void> {
+  ): Promise<'ok' | 'failed' | 'none'> {
     try {
       const row = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
         tx.agentInboxItem.findFirst({
@@ -6125,22 +6147,24 @@ export class EmailService {
         }),
       );
       const ref = this.providerDraftRefOf(row?.payload);
-      if (!ref) return;
+      if (!ref) return 'none';
 
       const mailbox = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
         tx.mailboxAccount.findFirst({ where: { id: ref.mailboxAccountId, workspaceId } }),
       );
-      if (!mailbox) return;
+      if (!mailbox) return 'failed';
 
       const ok = await this.mailProvider.deleteDraft(mailbox, ref.draftId);
       this.logger.log(
         `agent-inbox item ${itemId} ${outcome}: mirrored ${mailbox.provider} draft cleanup ` +
           `${ok ? 'OK' : 'FAILED (left in Drafts)'}`,
       );
+      return ok ? 'ok' : 'failed';
     } catch (err) {
       this.logger.warn(
         `agent-inbox item ${itemId} ${outcome}: mirrored draft cleanup failed: ${(err as Error).message}`,
       );
+      return 'failed';
     }
   }
 

@@ -1781,6 +1781,62 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       ).resolves.toMatchObject({ withdrawn: true });
     });
 
+    describe('mirrored Drafts cleanup (mirrorCleanup)', () => {
+      async function stageMirrored(deleteDraft: jest.Mock) {
+        const ref = `invitation-${randomUUID()}`;
+        const { item } = await stage(ref);
+        const mb = await prisma.mailboxAccount.create({
+          data: {
+            workspaceId: WS,
+            emailAddress: `mirror-${randomUUID()}@example.com`,
+            isDefault: false,
+            provider: 'gmail',
+          } as any,
+        });
+        await prisma.agentInboxItem.update({
+          where: { id: item.id },
+          data: { payload: { providerDraft: { mailboxAccountId: mb.id, draftId: 'd-1' } } },
+        });
+        const { service: svc } = externalService({ deleteDraft });
+        return { ref, item, svc };
+      }
+
+      it('reports failed when the mirror delete fails, but still withdraws', async () => {
+        const deleteDraft = jest.fn().mockResolvedValue(false);
+        const { ref, item, svc } = await stageMirrored(deleteDraft);
+        const res = await svc.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref);
+        expect(res).toMatchObject({ withdrawn: true, mirrorCleanup: 'failed' });
+        expect(deleteDraft).toHaveBeenCalledTimes(1);
+        expect(
+          (await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: item.id } })).state,
+        ).toBe(AgentInboxState.WITHDRAWN);
+      });
+
+      it('reports ok when the mirror delete succeeds, none without a mirror', async () => {
+        const { ref, svc } = await stageMirrored(jest.fn().mockResolvedValue(true));
+        await expect(
+          svc.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref),
+        ).resolves.toMatchObject({ withdrawn: true, mirrorCleanup: 'ok' });
+        const plainRef = `invitation-${randomUUID()}`;
+        await stage(plainRef);
+        await expect(
+          service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', plainRef),
+        ).resolves.toMatchObject({ withdrawn: true, mirrorCleanup: 'none' });
+      });
+
+      it('a racing approve wins: no withdraw, and the mirror is not touched', async () => {
+        const deleteDraft = jest.fn().mockResolvedValue(true);
+        const { ref, item, svc } = await stageMirrored(deleteDraft);
+        await prisma.agentInboxItem.update({
+          where: { id: item.id },
+          data: { state: AgentInboxState.APPROVED },
+        });
+        const res = await svc.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref);
+        expect(res).toMatchObject({ withdrawn: false, mirrorCleanup: 'none' });
+        expect(deleteDraft).not.toHaveBeenCalled();
+      });
+    });
+
     it('cannot withdraw a draft staged without a credential identity (rows from before the column)', async () => {
       const ref = `invitation-${randomUUID()}`;
       const { item } = await stage(ref, 'legal-ops', null);
