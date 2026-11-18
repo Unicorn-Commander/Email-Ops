@@ -173,7 +173,9 @@ function parseComposePayload(body: ComposeMailDto) {
     .map((a) => a.trim())
     .filter(Boolean);
   if (!toAddresses.length || toAddresses.some((a) => !ADDRESS_RE.test(a))) {
-    throw new BadRequestException('to_address must be one or more comma-separated email addresses.');
+    throw new BadRequestException(
+      'to_address must be one or more comma-separated email addresses.',
+    );
   }
   const attachments = (body.attachments ?? []).map((a) => {
     if (!a || typeof a !== 'object') {
@@ -190,7 +192,9 @@ function parseComposePayload(body: ComposeMailDto) {
       );
     }
     if (documentId && (blobId || contentBase64)) {
-      throw new BadRequestException('an attachment must use documentId or inline content, not both.');
+      throw new BadRequestException(
+        'an attachment must use documentId or inline content, not both.',
+      );
     }
     if (contentBase64 && (!filename || !contentType)) {
       throw new BadRequestException('inline attachments need filename and contentType.');
@@ -216,7 +220,10 @@ export class MailController {
 
   @Get('threads/aggregate')
   @ApiOperation({ summary: 'The unified inbox: every workspace mailbox merged, newest-first.' })
-  @ApiResponse({ status: 200, description: 'The merged threads (each carries mailbox_id + mailbox_address) + count + folder.' })
+  @ApiResponse({
+    status: 200,
+    description: 'The merged threads (each carries mailbox_id + mailbox_address) + count + folder.',
+  })
   async aggregate(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -246,7 +253,9 @@ export class MailController {
   }
 
   @Get('counts')
-  @ApiOperation({ summary: 'Inbox unread/total per workspace mailbox (a failing account = zeros + error:true).' })
+  @ApiOperation({
+    summary: 'Inbox unread/total per workspace mailbox (a failing account = zeros + error:true).',
+  })
   @ApiResponse({ status: 200, description: 'The per-mailbox counts.' })
   async counts(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
     const mailboxes = await this.email.getWorkspaceMailCounts(
@@ -257,8 +266,13 @@ export class MailController {
   }
 
   @Post('threads/bulk')
-  @ApiOperation({ summary: 'Bulk thread actions: archive/trash/spam/inbox (disposition) or read/unread ($seen).' })
-  @ApiResponse({ status: 201, description: '{ succeeded: string[], failed: string[] } (thread ids).' })
+  @ApiOperation({
+    summary: 'Bulk thread actions: archive/trash/spam/inbox (disposition) or read/unread ($seen).',
+  })
+  @ApiResponse({
+    status: 201,
+    description: '{ succeeded: string[], failed: string[] } (thread ids).',
+  })
   async bulk(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -278,7 +292,12 @@ export class MailController {
           // succeeded means the thread actually moved or the overlay governs
           // what this workspace sees — an external thread whose provider move
           // failed lands in failed[], never in succeeded[].
-          const view = await this.email.applyThreadDisposition(workspaceId, ucUid, threadId, target);
+          const view = await this.email.applyThreadDisposition(
+            workspaceId,
+            ucUid,
+            threadId,
+            target,
+          );
           return view.moved || view.viewEffective;
         }
         // read/unread — the same $seen keyword logic as PUT .../threads/:id/read,
@@ -306,7 +325,10 @@ export class MailController {
       "A mailbox's recent threads for a folder (the client inbox list); q = full-text search. " +
       'Sovereign mailboxes page by offset; external (Gmail/Graph) page by opaque page_token.',
   })
-  @ApiResponse({ status: 200, description: 'The threads + count + folder + honest paging metadata.' })
+  @ApiResponse({
+    status: 200,
+    description: 'The threads + count + folder + honest paging metadata.',
+  })
   async threads(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -343,7 +365,9 @@ export class MailController {
   }
 
   @Get(':mailboxId/threads/:threadId')
-  @ApiOperation({ summary: 'The messages in a thread (full bodies + attachments when the engine serves them).' })
+  @ApiOperation({
+    summary: 'The messages in a thread (full bodies + attachments when the engine serves them).',
+  })
   @ApiResponse({ status: 200, description: 'The messages + count.' })
   async thread(
     @ResolvedWorkspace() workspaceId: string,
@@ -362,7 +386,10 @@ export class MailController {
 
   @Put(':mailboxId/threads/:threadId/read')
   @ApiOperation({ summary: 'Set/clear the $seen keyword on every message in the thread.' })
-  @ApiResponse({ status: 200, description: '{ thread_id, read, updated } — updated:false = the engine could not apply it.' })
+  @ApiResponse({
+    status: 200,
+    description: '{ thread_id, read, updated } — updated:false = the engine could not apply it.',
+  })
   async setRead(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -380,8 +407,14 @@ export class MailController {
   }
 
   @Put(':mailboxId/threads/:threadId/move')
-  @ApiOperation({ summary: 'Move a thread INTO a custom folder (by folder_id from GET .../folders).' })
-  @ApiResponse({ status: 200, description: '{ moved } — moved:false = unknown target/thread, external mailbox, or dormant engine.' })
+  @ApiOperation({
+    summary: 'Move a thread INTO a custom folder (by folder_id from GET .../folders).',
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      '{ moved } — moved:false = unknown target/thread, external mailbox, or dormant engine.',
+  })
   async moveThread(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -445,8 +478,15 @@ export class MailController {
   }
 
   @Get(':mailboxId/folders')
-  @ApiOperation({ summary: 'List every folder (system role + custom) under the mailbox — the folder rail / move-to menu.' })
-  @ApiResponse({ status: 200, description: '{ folders: [{ id, name, role, parentId, unread? }] }. [] when the engine is dormant or external.' })
+  @ApiOperation({
+    summary:
+      'List every folder (system role + custom) under the mailbox — the folder rail / move-to menu.',
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      '{ folders: [{ id, name, role, parentId, unread? }] }. [] when the engine is dormant or external.',
+  })
   async listFolders(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -463,7 +503,10 @@ export class MailController {
   @Post(':mailboxId/folders')
   @ApiOperation({ summary: 'Create a custom folder (optionally nested under parent_id).' })
   @ApiResponse({ status: 201, description: '{ id } of the new folder.' })
-  @ApiResponse({ status: 501, description: 'The mail engine cannot create folders (dormant or external mailbox).' })
+  @ApiResponse({
+    status: 501,
+    description: 'The mail engine cannot create folders (dormant or external mailbox).',
+  })
   async createFolder(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -488,8 +531,13 @@ export class MailController {
   }
 
   @Get(':mailboxId/folders/:folderId/threads')
-  @ApiOperation({ summary: "A custom folder's threads (live JMAP; q = full-text search, offset = paging)." })
-  @ApiResponse({ status: 200, description: 'The threads + count. [] when the engine is dormant or the mailbox is external.' })
+  @ApiOperation({
+    summary: "A custom folder's threads (live JMAP; q = full-text search, offset = paging).",
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The threads + count. [] when the engine is dormant or the mailbox is external.',
+  })
   async customFolderThreads(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -513,7 +561,10 @@ export class MailController {
 
   @Patch(':mailboxId/folders/:folderId')
   @ApiOperation({ summary: 'Rename a custom folder.' })
-  @ApiResponse({ status: 200, description: '{ updated } — updated:false = the engine could not apply it.' })
+  @ApiResponse({
+    status: 200,
+    description: '{ updated } — updated:false = the engine could not apply it.',
+  })
   async renameFolder(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -533,8 +584,15 @@ export class MailController {
   }
 
   @Delete(':mailboxId/folders/:folderId')
-  @ApiOperation({ summary: 'Delete a CUSTOM folder. System/role folders (Inbox/Sent/Archive/Trash/Junk/Drafts) are never deletable.' })
-  @ApiResponse({ status: 200, description: '{ deleted } — deleted:false = a role folder was refused, or it is unknown/external/dormant.' })
+  @ApiOperation({
+    summary:
+      'Delete a CUSTOM folder. System/role folders (Inbox/Sent/Archive/Trash/Junk/Drafts) are never deletable.',
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      '{ deleted } — deleted:false = a role folder was refused, or it is unknown/external/dormant.',
+  })
   async deleteFolder(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -550,9 +608,17 @@ export class MailController {
   }
 
   @Get(':mailboxId/blobs/:blobId')
-  @ApiOperation({ summary: 'Download one attachment blob (server-side engine auth; plain Bearer for the client).' })
-  @ApiResponse({ status: 200, description: 'The blob bytes (Content-Type/-Disposition from the query params).' })
-  @ApiResponse({ status: 404, description: 'Unknown blob, unreachable mailbox, or the engine cannot serve blobs.' })
+  @ApiOperation({
+    summary: 'Download one attachment blob (server-side engine auth; plain Bearer for the client).',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The blob bytes (Content-Type/-Disposition from the query params).',
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'Unknown blob, unreachable mailbox, or the engine cannot serve blobs.',
+  })
   async downloadBlob(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -568,7 +634,10 @@ export class MailController {
       mailboxId,
       blobId,
     );
-    if (!blob) throw new NotFoundException('Attachment blob not found (or the mail engine cannot serve it).');
+    if (!blob)
+      throw new NotFoundException(
+        'Attachment blob not found (or the mail engine cannot serve it).',
+      );
     const contentType = (type && type.trim()) || blob.contentType || 'application/octet-stream';
     // RFC 5987 filename* so any unicode name survives; a plain fallback too.
     const safeName = (name && name.trim()) || 'attachment';
@@ -582,11 +651,22 @@ export class MailController {
   }
 
   @Post(':mailboxId/attachments')
-  @ApiOperation({ summary: 'Upload a compose attachment (multipart `file`, policy-capped) to the mail engine blob store.' })
+  @ApiOperation({
+    summary:
+      'Upload a compose attachment (multipart `file`, policy-capped) to the mail engine blob store.',
+  })
   @ApiConsumes('multipart/form-data')
-  @ApiResponse({ status: 201, description: '{ blob_id, name, type, size } — reference it from compose.attachments.' })
-  @ApiResponse({ status: 501, description: 'The mail engine cannot accept uploads (dormant or non-JMAP).' })
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: composeAttachmentPolicy().maxFileBytes } }))
+  @ApiResponse({
+    status: 201,
+    description: '{ blob_id, name, type, size } — reference it from compose.attachments.',
+  })
+  @ApiResponse({
+    status: 501,
+    description: 'The mail engine cannot accept uploads (dormant or non-JMAP).',
+  })
+  @UseInterceptors(
+    FileInterceptor('file', { limits: { fileSize: composeAttachmentPolicy().maxFileBytes } }),
+  )
   async uploadAttachment(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -595,14 +675,17 @@ export class MailController {
   ) {
     if (!file?.buffer) throw new BadRequestException('Multipart field `file` is required.');
     try {
-      validateComposeAttachments([
-        {
-          blob_id: 'upload-validation',
-          filename: file.originalname || 'attachment',
-          content_type: file.mimetype || 'application/octet-stream',
-          size: file.buffer.length,
-        },
-      ], composeAttachmentPolicy());
+      validateComposeAttachments(
+        [
+          {
+            blob_id: 'upload-validation',
+            filename: file.originalname || 'attachment',
+            content_type: file.mimetype || 'application/octet-stream',
+            size: file.buffer.length,
+          },
+        ],
+        composeAttachmentPolicy(),
+      );
     } catch (error) {
       throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
     }
@@ -631,25 +714,31 @@ export class MailController {
     @Body() body: ComposeMailDto,
   ) {
     const { toAddresses, attachments } = parseComposePayload(body);
-    return this.email.saveOrUpdateDraft(workspaceId, ucUidOf(user as WithWorkspaceClaim), mailboxId, null, {
-      toAddress: toAddresses[0],
-      toAddresses: toAddresses.length > 1 ? toAddresses : undefined,
-      subject: body.subject ?? '',
-      body: body.body ?? '',
-      bodyHtml: body.body_html ? normalizeComposeHtml(body.body_html) : null,
-      cc: body.cc?.length ? body.cc : undefined,
-      bcc: body.bcc?.length ? body.bcc : undefined,
-      attachments: attachments.length
-        ? attachments
-            .filter((a) => a.blob_id ?? a.blobId)
-            .map((a) => ({
-              blobId: (a.blob_id ?? a.blobId)!,
-              name: a.name ?? a.filename ?? 'attachment',
-              type: a.type ?? a.content_type ?? a.contentType ?? 'application/octet-stream',
-            }))
-        : undefined,
-      inReplyToMessageId: body.in_reply_to ?? null,
-    });
+    return this.email.saveOrUpdateDraft(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      mailboxId,
+      null,
+      {
+        toAddress: toAddresses[0],
+        toAddresses: toAddresses.length > 1 ? toAddresses : undefined,
+        subject: body.subject ?? '',
+        body: body.body ?? '',
+        bodyHtml: body.body_html ? normalizeComposeHtml(body.body_html) : null,
+        cc: body.cc?.length ? body.cc : undefined,
+        bcc: body.bcc?.length ? body.bcc : undefined,
+        attachments: attachments.length
+          ? attachments
+              .filter((a) => a.blob_id ?? a.blobId)
+              .map((a) => ({
+                blobId: (a.blob_id ?? a.blobId)!,
+                name: a.name ?? a.filename ?? 'attachment',
+                type: a.type ?? a.content_type ?? a.contentType ?? 'application/octet-stream',
+              }))
+          : undefined,
+        inReplyToMessageId: body.in_reply_to ?? null,
+      },
+    );
   }
 
   @Put(':mailboxId/drafts/:draftId')
@@ -662,25 +751,31 @@ export class MailController {
     @Body() body: ComposeMailDto,
   ) {
     const { toAddresses, attachments } = parseComposePayload(body);
-    return this.email.saveOrUpdateDraft(workspaceId, ucUidOf(user as WithWorkspaceClaim), mailboxId, draftId, {
-      toAddress: toAddresses[0],
-      toAddresses: toAddresses.length > 1 ? toAddresses : undefined,
-      subject: body.subject ?? '',
-      body: body.body ?? '',
-      bodyHtml: body.body_html ? normalizeComposeHtml(body.body_html) : null,
-      cc: body.cc?.length ? body.cc : undefined,
-      bcc: body.bcc?.length ? body.bcc : undefined,
-      attachments: attachments.length
-        ? attachments
-            .filter((a) => a.blob_id ?? a.blobId)
-            .map((a) => ({
-              blobId: (a.blob_id ?? a.blobId)!,
-              name: a.name ?? a.filename ?? 'attachment',
-              type: a.type ?? a.content_type ?? a.contentType ?? 'application/octet-stream',
-            }))
-        : undefined,
-      inReplyToMessageId: body.in_reply_to ?? null,
-    });
+    return this.email.saveOrUpdateDraft(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      mailboxId,
+      draftId,
+      {
+        toAddress: toAddresses[0],
+        toAddresses: toAddresses.length > 1 ? toAddresses : undefined,
+        subject: body.subject ?? '',
+        body: body.body ?? '',
+        bodyHtml: body.body_html ? normalizeComposeHtml(body.body_html) : null,
+        cc: body.cc?.length ? body.cc : undefined,
+        bcc: body.bcc?.length ? body.bcc : undefined,
+        attachments: attachments.length
+          ? attachments
+              .filter((a) => a.blob_id ?? a.blobId)
+              .map((a) => ({
+                blobId: (a.blob_id ?? a.blobId)!,
+                name: a.name ?? a.filename ?? 'attachment',
+                type: a.type ?? a.content_type ?? a.contentType ?? 'application/octet-stream',
+              }))
+          : undefined,
+        inReplyToMessageId: body.in_reply_to ?? null,
+      },
+    );
   }
 
   @Delete(':mailboxId/drafts/:draftId')
@@ -691,11 +786,19 @@ export class MailController {
     @Param('mailboxId') mailboxId: string,
     @Param('draftId') draftId: string,
   ) {
-    return this.email.deleteDraft(workspaceId, ucUidOf(user as WithWorkspaceClaim), mailboxId, draftId);
+    return this.email.deleteDraft(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      mailboxId,
+      draftId,
+    );
   }
 
   @Post(':mailboxId/compose')
-  @ApiOperation({ summary: 'Send an email AS the given mailbox (reply when in_reply_to_thread_id; threading headers resolved from in_reply_to).' })
+  @ApiOperation({
+    summary:
+      'Send an email AS the given mailbox (reply when in_reply_to_thread_id; threading headers resolved from in_reply_to).',
+  })
   @ApiResponse({ status: 201, description: 'The composed message (queued/sent/failed-clean).' })
   async compose(
     @ResolvedWorkspace() workspaceId: string,

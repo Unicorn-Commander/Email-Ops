@@ -1,4 +1,13 @@
-import { BadRequestException, Controller, Get, Header, Post, Query, Req, Res } from '@nestjs/common';
+import {
+  BadRequestException,
+  Controller,
+  Get,
+  Header,
+  Post,
+  Query,
+  Req,
+  Res,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
@@ -53,7 +62,10 @@ export class MailAutoconfigController {
     if (!email) throw new BadRequestException('Autodiscover request must include EMailAddress.');
     await this.assertHostedDomain(domainOf(email));
     const xml = this.deviceConfig.buildAutodiscoverXml(email);
-    res.set({ 'Content-Type': 'text/xml; charset=utf-8', 'Content-Length': String(Buffer.byteLength(xml)) });
+    res.set({
+      'Content-Type': 'text/xml; charset=utf-8',
+      'Content-Length': String(Buffer.byteLength(xml)),
+    });
     res.send(xml);
   }
 

@@ -65,7 +65,8 @@ import { EmailService, type ApproveAgentInboxItemOptions } from '../email/email.
 import { checkComposeEntitlement } from '../email/entitlement';
 import { checkCleanerEntitlement } from '../connected-accounts/entitlement';
 import { resolveEffectiveEntitlements } from '../connected-accounts/entitlement-resolver';
-import { isAgentPrincipal } from '../approvals/human-approval';
+import { scopeSatisfies } from '../auth/pat-scope';
+import { assertPersonSignedIn, isAgentPrincipal } from '../approvals/human-approval';
 import type { Request, Response } from 'express';
 
 const SAFE_INLINE_TYPES = new Set([
@@ -212,6 +213,25 @@ class BulkApproveDto extends ApproveBodyDto {
   item_ids!: string[];
 }
 
+/**
+ * Approve / reject: a PAT or federation actor keeps its existing scoped,
+ * agentPrincipal path; every OTHER credential (a client-credentials token, an
+ * azp-only token, anything unmarked) needs positive human evidence.
+ */
+function requireApproverEvidence(user: User): void {
+  const id = user as any;
+  const plainPat = id.__patAuth && !id.__isFederationActor && !id.__isFederationAuth;
+  if (plainPat) {
+    // Same rule MCP applies: a PAT must hold agent-inbox:approve.
+    if (!scopeSatisfies(id.__patAuth.scopes ?? [], 'agent-inbox:approve')) {
+      throw new ForbiddenException('this token cannot approve');
+    }
+    return;
+  }
+  if (id.__patAuth || id.__isFederationActor || id.__isFederationAuth) return;
+  assertPersonSignedIn(user);
+}
+
 @ApiTags('agent-inbox')
 @ApiBearerAuth()
 @Controller('workspaces/:workspaceId/agent-inbox')
@@ -230,13 +250,7 @@ export class AgentInboxController {
     @CurrentUser() user: User,
     @Body() body: ApproveSendKitDto,
   ) {
-    if (
-      (user as any).__patAuth ||
-      (user as any).__isFederationActor ||
-      (user as any).__isFederationAuth
-    ) {
-      throw new ForbiddenException('Only a signed-in human may approve a send kit.');
-    }
+    assertPersonSignedIn(user);
     await this.membership.assertCanReviewInbox(user, workspaceId);
     return this.email.approveSendKit(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
       kitId: body.kit_id,
@@ -317,13 +331,7 @@ export class AgentInboxController {
     @Param('kitId') kitId: string,
     @Body() body: ApproveSendKitHashDto,
   ) {
-    if (
-      (user as any).__patAuth ||
-      (user as any).__isFederationActor ||
-      (user as any).__isFederationAuth
-    ) {
-      throw new ForbiddenException('Only a signed-in human may approve a send kit.');
-    }
+    assertPersonSignedIn(user);
     await this.membership.assertCanReviewInbox(user, workspaceId);
     return this.email.approveSendKit(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
       kitId,
@@ -340,13 +348,7 @@ export class AgentInboxController {
     @Param('kitId') kitId: string,
     @Body() body: RejectSendKitDto,
   ) {
-    if (
-      (user as any).__patAuth ||
-      (user as any).__isFederationActor ||
-      (user as any).__isFederationAuth
-    ) {
-      throw new ForbiddenException('Only a signed-in human may reject a send kit.');
-    }
+    assertPersonSignedIn(user);
     await this.membership.assertCanReviewInbox(user, workspaceId);
     return this.email.rejectSendKit(
       workspaceId,
@@ -398,6 +400,7 @@ export class AgentInboxController {
     ) {
       throw new ForbiddenException('only a human approver can edit the body');
     }
+    requireApproverEvidence(user);
     await this.membership.assertCanReviewInbox(user, workspaceId);
     // Match the single-approve gate before the bulk service does any writes.
     // Missing/foreign ids remain per-item not_found results from the service;
@@ -536,6 +539,7 @@ export class AgentInboxController {
     ) {
       throw new ForbiddenException('only a human approver can edit the body');
     }
+    requireApproverEvidence(user);
     await this.membership.assertCanReviewInbox(user, workspaceId);
     // Gate BY KIND (defense-in-depth, re-derived off the verified token; mirrors
     // the MCP approve tool). Peek first: a missing/foreign id 404s before any
@@ -611,6 +615,7 @@ export class AgentInboxController {
     @Param('id') id: string,
     @Body() body: ReviewBodyDto,
   ) {
+    requireApproverEvidence(user);
     await this.membership.assertCanReviewInbox(user, workspaceId);
     const res = await this.email.rejectAgentInboxItem(
       workspaceId,

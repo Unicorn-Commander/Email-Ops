@@ -72,7 +72,12 @@ export class MailSignaturesService {
       await this.assertSignature(tx, workspaceId, mailboxId, signatureId);
       if (input.isDefault) {
         await tx.mailSignature.updateMany({
-          where: { workspaceId, mailboxAccountId: mailboxId, isDefault: true, NOT: { id: signatureId } },
+          where: {
+            workspaceId,
+            mailboxAccountId: mailboxId,
+            isDefault: true,
+            NOT: { id: signatureId },
+          },
           data: { isDefault: false },
         });
       }

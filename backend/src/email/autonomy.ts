@@ -52,7 +52,10 @@ export function parseRecipientPolicy(raw: unknown): RecipientPolicy {
         .map((d) => d.trim().toLowerCase().replace(/^@/, ''))
         .filter(Boolean)
     : [];
-  return { requireApprovalForExternal: obj.requireApprovalForExternal === true, internalDomains: domains };
+  return {
+    requireApprovalForExternal: obj.requireApprovalForExternal === true,
+    internalDomains: domains,
+  };
 }
 
 /**
@@ -61,7 +64,13 @@ export function parseRecipientPolicy(raw: unknown): RecipientPolicy {
  */
 export function isExternalRecipient(toAddress: string, internalDomains: string[]): boolean {
   const at = (toAddress ?? '').lastIndexOf('@');
-  const domain = at >= 0 ? toAddress.slice(at + 1).trim().toLowerCase() : '';
+  const domain =
+    at >= 0
+      ? toAddress
+          .slice(at + 1)
+          .trim()
+          .toLowerCase()
+      : '';
   if (!domain) return true;
   if (internalDomains.length === 0) return true;
   return !internalDomains.includes(domain);
@@ -218,7 +227,12 @@ export function decideAgentComposeMode(args: {
 
   if (agent.autonomyLevel === AgentAutonomyLevel.L0_DRAFT_ONLY) {
     return hold(
-      [{ code: 'l0-draft-only', message: 'This agent is draft-only (L0) — every send needs a human approval.' }],
+      [
+        {
+          code: 'l0-draft-only',
+          message: 'This agent is draft-only (L0) — every send needs a human approval.',
+        },
+      ],
       'L0_DRAFT_ONLY-requires-approval',
     );
   }
@@ -267,7 +281,8 @@ export function decideAgentComposeMode(args: {
   if (!agentContext.autonomousSendEnabled) {
     reasons.push({
       code: 'autonomous-send-disabled',
-      message: 'Autonomous agent sends are globally disabled (AGENT_AUTONOMOUS_SEND_ENABLED=false).',
+      message:
+        'Autonomous agent sends are globally disabled (AGENT_AUTONOMOUS_SEND_ENABLED=false).',
     });
   }
   if (!agentContext.isInThreadReplyToInbound) {
@@ -349,13 +364,15 @@ export function decideComposeMode(args: {
     // Unregistered provenance. Draft requests always stage. A 'send' is honored
     // ONLY from a trusted first-party source; an unknown source is fail-safed to
     // a draft so prompt-injection / a spoofed external_source cannot auto-send.
-    if (requestedMode === 'draft') return { mode: 'draft', coerced: false, reason: 'requested-draft' };
+    if (requestedMode === 'draft')
+      return { mode: 'draft', coerced: false, reason: 'requested-draft' };
     if (trustedUnregisteredSend) {
       return { mode: 'send', coerced: false, reason: 'unregistered-trusted-source' };
     }
     return { mode: 'draft', coerced: true, reason: 'unregistered-untrusted-source-fail-safe' };
   }
-  if (requestedMode === 'draft') return { mode: 'draft', coerced: false, reason: 'requested-draft' };
+  if (requestedMode === 'draft')
+    return { mode: 'draft', coerced: false, reason: 'requested-draft' };
 
   if (agent.autonomyLevel !== AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT) {
     // L0_DRAFT_ONLY and L1_APPROVE_TO_SEND both stage for human approval.

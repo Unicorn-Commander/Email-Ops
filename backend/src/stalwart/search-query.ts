@@ -26,7 +26,10 @@ function extractTokens(input: string): string[] {
   const tokens: string[] = [];
   let i = 0;
   while (i < input.length) {
-    if (/\s/.test(input[i])) { i++; continue; }
+    if (/\s/.test(input[i])) {
+      i++;
+      continue;
+    }
     // Read one whitespace-delimited token, but a double-quote opens a span that
     // swallows whitespace until its closing quote — so both `"a b"` and
     // `subject:"a b"` stay a SINGLE token (the operator's quoted value keeps its
@@ -36,8 +39,14 @@ function extractTokens(input: string): string[] {
       if (input[i] === '"') {
         token += '"';
         i++;
-        while (i < input.length && input[i] !== '"') { token += input[i]; i++; }
-        if (i < input.length) { token += '"'; i++; }
+        while (i < input.length && input[i] !== '"') {
+          token += input[i];
+          i++;
+        }
+        if (i < input.length) {
+          token += '"';
+          i++;
+        }
       } else {
         token += input[i];
         i++;
@@ -122,7 +131,7 @@ export function parseSearchQuery(q: string | null | undefined): ParsedSearch {
 
 export function buildJmapFilter(
   parsed: ParsedSearch,
-  inMailboxId?: string | null
+  inMailboxId?: string | null,
 ): Record<string, unknown> {
   const conditions: Record<string, unknown>[] = [];
   if (parsed.text) conditions.push({ text: parsed.text });

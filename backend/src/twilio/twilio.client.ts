@@ -63,7 +63,12 @@ export class TwilioClient extends TwilioPort {
       return { accepted: false, providerMessageId: null, lane: null, reason: 'not-configured' };
     }
     if (!request.fromPhoneNumber || !request.toPhoneNumber || !request.body) {
-      return { accepted: false, providerMessageId: null, lane: 'twilio', reason: 'invalid request' };
+      return {
+        accepted: false,
+        providerMessageId: null,
+        lane: 'twilio',
+        reason: 'invalid request',
+      };
     }
 
     const url = `${this.baseUrl}/2010-04-01/Accounts/${this.accountSid}/Messages.json`;
@@ -86,13 +91,23 @@ export class TwilioClient extends TwilioPort {
       });
     } catch (err) {
       this.logger.warn(`Twilio send transport error: ${(err as Error).message}`);
-      return { accepted: false, providerMessageId: null, lane: 'twilio', reason: (err as Error).message };
+      return {
+        accepted: false,
+        providerMessageId: null,
+        lane: 'twilio',
+        reason: (err as Error).message,
+      };
     }
 
     const text = await res.text();
     if (!res.ok) {
       this.logger.warn(`Twilio send HTTP ${res.status}: ${text.slice(0, 200)}`);
-      return { accepted: false, providerMessageId: null, lane: 'twilio', reason: `http ${res.status}` };
+      return {
+        accepted: false,
+        providerMessageId: null,
+        lane: 'twilio',
+        reason: `http ${res.status}`,
+      };
     }
     let sid: string | null = null;
     try {

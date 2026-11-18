@@ -47,7 +47,9 @@ export interface CleanupTargets {
 
 /** Human-case the destructive verb from an action/mode token. */
 export function cleanupVerb(action: string | null | undefined): string {
-  const a = String(action ?? '').trim().toUpperCase();
+  const a = String(action ?? '')
+    .trim()
+    .toUpperCase();
   if (a === 'DELETE' || a === 'ARCHIVE_PURGE') return 'Permanently delete';
   if (a === 'ARCHIVE' || a === 'ORGANIZE' || a === 'LABEL') return 'Archive';
   return 'Move to Trash';

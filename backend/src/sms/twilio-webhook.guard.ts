@@ -38,7 +38,9 @@ export class TwilioWebhookGuard implements CanActivate {
     const req = context.switchToHttp().getRequest<Request>();
 
     if (!this.enabled()) {
-      this.logger.warn('Twilio webhook hit while SMS_WEBHOOKS_ENABLED is off — 503 (receiver disabled).');
+      this.logger.warn(
+        'Twilio webhook hit while SMS_WEBHOOKS_ENABLED is off — 503 (receiver disabled).',
+      );
       throw new ServiceUnavailableException('Email-Ops SMS webhook receiver is disabled.');
     }
 
@@ -52,7 +54,9 @@ export class TwilioWebhookGuard implements CanActivate {
 
     const presented = this.extractPresentedSecret(req);
     if (!presented || !TwilioWebhookGuard.secretsMatch(presented, secret)) {
-      this.logger.warn(`Rejected Twilio webhook: ${presented ? 'secret mismatch' : 'no credential presented'} (401).`);
+      this.logger.warn(
+        `Rejected Twilio webhook: ${presented ? 'secret mismatch' : 'no credential presented'} (401).`,
+      );
       throw new UnauthorizedException('Invalid webhook credential.');
     }
     return true;

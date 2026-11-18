@@ -40,10 +40,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ConnectedAccountsEnginePort } from '../connected-accounts/connected-accounts.port';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
-import {
-  cleanupTargetsFromPlan,
-  type CleanupTargets,
-} from '../connected-accounts/cleanup-targets';
+import { cleanupTargetsFromPlan, type CleanupTargets } from '../connected-accounts/cleanup-targets';
 import type {
   CleanupPlanResult,
   CleanupWriteMode,
@@ -304,7 +301,9 @@ export class AssistantStreamController {
     a: RawAction,
     threadIds: string[],
   ): Promise<StagedCleanup> {
-    const rawAction = String(a.action ?? 'ARCHIVE').trim().toUpperCase();
+    const rawAction = String(a.action ?? 'ARCHIVE')
+      .trim()
+      .toUpperCase();
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     // Native has no permanent-delete: DELETE→Trash, and anything not TRASH or
     // UNSUBSCRIBE maps to Archive (the safe default).
@@ -334,7 +333,9 @@ export class AssistantStreamController {
         if (!staged.view) {
           const noHeaderOnly =
             staged.skipped.length > 0 &&
-            staged.skipped.every((row) => row.reason === 'no List-Unsubscribe header; nothing staged');
+            staged.skipped.every(
+              (row) => row.reason === 'no List-Unsubscribe header; nothing staged',
+            );
           return fail(
             noHeaderOnly
               ? 'No unsubscribe header; nothing staged.'
@@ -419,7 +420,9 @@ export class AssistantStreamController {
     a: RawAction,
   ): Promise<StagedCleanup> {
     void workspaceId; // the service re-resolves the workspace from the user claim
-    const rawAction = String(a.action ?? 'TRASH').trim().toUpperCase();
+    const rawAction = String(a.action ?? 'TRASH')
+      .trim()
+      .toUpperCase();
     const verbMap: Record<
       string,
       { mode: CleanupWriteMode; action: CleanupActionKind } | undefined
@@ -450,9 +453,7 @@ export class AssistantStreamController {
     }
 
     const criteria =
-      a.criteria && typeof a.criteria === 'object'
-        ? (a.criteria as Record<string, unknown>)
-        : {};
+      a.criteria && typeof a.criteria === 'object' ? (a.criteria as Record<string, unknown>) : {};
 
     // Cleanup targets a connected Gmail/Microsoft mailbox — resolve the linked one.
     let provider: ConnectedProvider | null = null;
@@ -514,11 +515,7 @@ export class AssistantStreamController {
   }
 
   /** One-line human summary of what a staged cleanup batch would do. */
-  private cleanupPreview(
-    action: string,
-    provider: string,
-    plan?: CleanupPlanResult,
-  ): string {
+  private cleanupPreview(action: string, provider: string, plan?: CleanupPlanResult): string {
     const n = plan?.counts?.safe ?? 0;
     const bytes = plan?.freesBytes ?? 0;
     const verb =

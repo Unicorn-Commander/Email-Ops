@@ -64,7 +64,9 @@ export class McpManifestController {
       manifest.mcp_endpoint = this.resolveMcpEndpoint(req);
     } catch (err) {
       // Never fail discovery: fall back to the static catalog's own endpoint.
-      this.logger.warn(`manifest endpoint resolve failed, serving bundled default: ${(err as Error).message}`);
+      this.logger.warn(
+        `manifest endpoint resolve failed, serving bundled default: ${(err as Error).message}`,
+      );
     }
     res.set('Content-Type', 'application/json; charset=utf-8');
     // Per-environment payload — a shared cache must not pin one stack's host.

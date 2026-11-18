@@ -34,7 +34,11 @@ export class MailVacationService {
     private readonly stalwart: StalwartPort,
   ) {}
 
-  async get(workspaceId: string, ucUid: string, mailboxId: string): Promise<MailVacationSettingsView | null> {
+  async get(
+    workspaceId: string,
+    ucUid: string,
+    mailboxId: string,
+  ): Promise<MailVacationSettingsView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const mailbox = await this.assertMailbox(tx, workspaceId, mailboxId, ucUid);
       if (!mailbox) throw new NotFoundException('Mailbox not found in this workspace.');
@@ -97,7 +101,9 @@ export class MailVacationService {
         toDate: input.endsAt ? input.endsAt.toISOString() : null,
       });
       if (!ok) {
-        this.logger.warn(`VacationResponse unsupported or unavailable for ${mailbox} — persisted locally only.`);
+        this.logger.warn(
+          `VacationResponse unsupported or unavailable for ${mailbox} — persisted locally only.`,
+        );
       }
     } catch (err) {
       this.logger.warn(

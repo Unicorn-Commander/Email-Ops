@@ -230,7 +230,11 @@ export class FederationPrincipalCheck implements OnApplicationBootstrap {
       for (const actor of actors) {
         for (const ws of workspaces) {
           if (requiredKeys.has(`${actor}|${ws.id}`)) continue;
-          if (byPair.get(`${FEDERATION_PRINCIPAL_PREFIX}${actor}|${ws.id}`) === MembershipStatus.ACTIVE) continue;
+          if (
+            byPair.get(`${FEDERATION_PRINCIPAL_PREFIX}${actor}|${ws.id}`) ===
+            MembershipStatus.ACTIVE
+          )
+            continue;
           base.absentOptional.push({ actor, workspaceSlug: ws.slug });
         }
       }

@@ -16,10 +16,7 @@ export function currentMailboxPrincipalScope(): MailboxPrincipalScope | undefine
 }
 
 /** Injectable seam for unit tests and non-HTTP callers that need request parity. */
-export function withMailboxPrincipalScope<T>(
-  mailboxIds: readonly string[],
-  callback: () => T,
-): T {
+export function withMailboxPrincipalScope<T>(mailboxIds: readonly string[], callback: () => T): T {
   return mailboxPrincipalStorage.run({ mailboxIds }, callback);
 }
 
@@ -46,8 +43,6 @@ export class MailboxPrincipalInterceptor implements NestInterceptor {
     // Nest subscribes to the returned observable after interceptors have run;
     // defer ensures the handler and all of its awaited service calls are created
     // inside the AsyncLocalStorage context.
-    return defer(() =>
-      mailboxPrincipalStorage.run({ mailboxIds }, () => next.handle()),
-    );
+    return defer(() => mailboxPrincipalStorage.run({ mailboxIds }, () => next.handle()));
   }
 }

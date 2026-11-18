@@ -32,7 +32,15 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
-import { IsBoolean, IsEnum, IsISO8601, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import {
+  IsBoolean,
+  IsEnum,
+  IsISO8601,
+  IsIn,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
 import { MailboxOwnerKind, User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
@@ -140,15 +148,26 @@ export class MailboxAccountsController {
   @Get()
   @ApiOperation({ summary: 'List the workspace mailboxes (human / agent / shared).' })
   async list(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
-    const items = await this.mailboxes.listMailboxes(workspaceId, ucUidOf(user as WithWorkspaceClaim));
+    const items = await this.mailboxes.listMailboxes(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+    );
     return { items, count: items.length };
   }
 
   @Get(':id')
   @ApiOperation({ summary: 'Fetch one mailbox.' })
   @ApiResponse({ status: 404, description: 'No such mailbox in this workspace.' })
-  async get(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User, @Param('id') id: string) {
-    const mb = await this.mailboxes.getMailbox(workspaceId, ucUidOf(user as WithWorkspaceClaim), id);
+  async get(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Param('id') id: string,
+  ) {
+    const mb = await this.mailboxes.getMailbox(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      id,
+    );
     if (!mb) throw new NotFoundException('Mailbox not found in this workspace.');
     return mb;
   }
@@ -182,7 +201,12 @@ export class MailboxAccountsController {
     @Param('id') id: string,
     @Query('q') q?: string,
   ) {
-    const items = await this.contacts.search(workspaceId, ucUidOf(user as WithWorkspaceClaim), id, q ?? null);
+    const items = await this.contacts.search(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      id,
+      q ?? null,
+    );
     return { items, count: items.length };
   }
 
@@ -214,11 +238,17 @@ export class MailboxAccountsController {
     if (body.name !== undefined && !body.name.trim()) {
       throw new BadRequestException('Signature name is required.');
     }
-    return this.signatures.update(workspaceId, ucUidOf(user as WithWorkspaceClaim), id, signatureId, {
-      ...(body.name !== undefined ? { name: body.name.trim() } : {}),
-      ...(body.html !== undefined ? { html: normalizeHtml(body.html) } : {}),
-      ...(body.is_default !== undefined ? { isDefault: body.is_default } : {}),
-    });
+    return this.signatures.update(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      id,
+      signatureId,
+      {
+        ...(body.name !== undefined ? { name: body.name.trim() } : {}),
+        ...(body.html !== undefined ? { html: normalizeHtml(body.html) } : {}),
+        ...(body.is_default !== undefined ? { isDefault: body.is_default } : {}),
+      },
+    );
   }
 
   @Put(':id/vacation')
@@ -261,7 +291,12 @@ export class MailboxAccountsController {
     @Param('id') id: string,
     @Param('signatureId') signatureId: string,
   ) {
-    return this.signatures.setDefault(workspaceId, ucUidOf(user as WithWorkspaceClaim), id, signatureId);
+    return this.signatures.setDefault(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      id,
+      signatureId,
+    );
   }
 
   @Delete(':id/signatures/:signatureId')
@@ -272,7 +307,12 @@ export class MailboxAccountsController {
     @Param('id') id: string,
     @Param('signatureId') signatureId: string,
   ) {
-    return this.signatures.delete(workspaceId, ucUidOf(user as WithWorkspaceClaim), id, signatureId);
+    return this.signatures.delete(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      id,
+      signatureId,
+    );
   }
 
   @Get(':id/connection')
@@ -349,8 +389,10 @@ export class MailboxAccountsController {
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     this.mailboxes.assertValidAddress(body.email_address);
     const ownerKind = body.owner_kind ?? MailboxOwnerKind.SHARED;
-    const action = ownerKind === MailboxOwnerKind.AGENT ? 'agentMailbox.create' : 'humanMailbox.create';
-    const isSelfOwnMailbox = ownerKind === MailboxOwnerKind.HUMAN && !!ucUid && body.owner_key === ucUid;
+    const action =
+      ownerKind === MailboxOwnerKind.AGENT ? 'agentMailbox.create' : 'humanMailbox.create';
+    const isSelfOwnMailbox =
+      ownerKind === MailboxOwnerKind.HUMAN && !!ucUid && body.owner_key === ucUid;
     const input: CreateMailboxInput = {
       emailAddress: body.email_address,
       displayName: body.display_name ?? null,
@@ -371,7 +413,9 @@ export class MailboxAccountsController {
     });
     if (!hosting.allowed) throw new ForbiddenException(hosting.reason);
 
-    const decision = await this.policy.authorize(workspaceId, ucUid, role, action, { isSelfOwnMailbox });
+    const decision = await this.policy.authorize(workspaceId, ucUid, role, action, {
+      isSelfOwnMailbox,
+    });
     if (decision === 'requires_approval') {
       // APPROVAL mode: file a request instead of applying; an approver replays it.
       const filed = await this.policy.fileRequest(workspaceId, ucUid, {
@@ -473,7 +517,10 @@ export class MailboxAccountsController {
   @Delete(':id')
   @ApiOperation({ summary: 'Delete an unreferenced mailbox registry row (OWNER-only).' })
   @ApiResponse({ status: 403, description: 'Only a workspace owner may delete a mailbox.' })
-  @ApiResponse({ status: 409, description: 'The mailbox is still referenced by mail or agent state.' })
+  @ApiResponse({
+    status: 409,
+    description: 'The mailbox is still referenced by mail or agent state.',
+  })
   @ApiResponse({ status: 404, description: 'No such mailbox in this workspace.' })
   async remove(
     @ResolvedWorkspace() workspaceId: string,

@@ -218,10 +218,7 @@ export class PatService {
     return normalized;
   }
 
-  private static normalizeExpiry(
-    expiresAt: Date | null | undefined,
-    now: Date = new Date(),
-  ): Date {
+  private static normalizeExpiry(expiresAt: Date | null | undefined, now: Date = new Date()): Date {
     // A live credential that reaches a real mailbox is never permanent.
     if (expiresAt == null) {
       throw new BadRequestException(

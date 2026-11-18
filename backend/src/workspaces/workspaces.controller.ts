@@ -30,7 +30,15 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
-import { IsEmail, IsIn, IsOptional, IsString, MaxLength, Matches, MinLength } from 'class-validator';
+import {
+  IsEmail,
+  IsIn,
+  IsOptional,
+  IsString,
+  MaxLength,
+  Matches,
+  MinLength,
+} from 'class-validator';
 import { User } from '@prisma/client';
 import { InvitationSessionGuard } from '../auth/guards/invitation-session.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -64,7 +72,9 @@ class CreateOrgDto {
   @IsOptional()
   @IsString()
   @MaxLength(48)
-  @Matches(/^[a-z0-9-]+$/, { message: 'slug may contain only lowercase letters, digits, and hyphens.' })
+  @Matches(/^[a-z0-9-]+$/, {
+    message: 'slug may contain only lowercase letters, digits, and hyphens.',
+  })
   slug?: string;
 }
 
@@ -159,7 +169,10 @@ export class WorkspacesController {
   @ApiOperation({ summary: 'Update workspace settings.' })
   @ApiResponse({ status: 200, description: 'The updated workspace settings.' })
   @ApiResponse({ status: 400, description: 'The setting is invalid.' })
-  @ApiResponse({ status: 403, description: 'Operator switch disabled or caller is not the workspace owner.' })
+  @ApiResponse({
+    status: 403,
+    description: 'Operator switch disabled or caller is not the workspace owner.',
+  })
   async updateSettings(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
@@ -196,7 +209,8 @@ export class WorkspacesController {
     const patch: UpdateMemberInput = {};
     if (body.role !== undefined) patch.role = roleFromWire(body.role);
     if (body.status !== undefined) patch.status = statusFromWire(body.status);
-    if (body.mailbox_scope !== undefined) patch.mailboxScope = mailboxScopeFromWire(body.mailbox_scope);
+    if (body.mailbox_scope !== undefined)
+      patch.mailboxScope = mailboxScopeFromWire(body.mailbox_scope);
     const updated = await this.workspaces.updateMember(workspaceId, user, userKey, patch);
     if (!updated) throw new NotFoundException('No such member in this organization.');
     return updated;

@@ -32,7 +32,10 @@ export class TimeoutError extends Error {
 export function withTimeout<T>(work: Promise<T>, ms: number, label = 'operation'): Promise<T> {
   if (!(ms > 0)) return work;
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new TimeoutError(`${label} timed out after ${ms}ms`)), ms);
+    const timer = setTimeout(
+      () => reject(new TimeoutError(`${label} timed out after ${ms}ms`)),
+      ms,
+    );
     work.then(
       (value) => {
         clearTimeout(timer);

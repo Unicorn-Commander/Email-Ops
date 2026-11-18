@@ -13,7 +13,14 @@ import { InboundWatcherService } from './inbound-watcher.service';
  * module only wires the service + its deps. Gated OFF by INBOUND_WATCHER_ENABLED.
  */
 @Module({
-  imports: [PrismaModule, StalwartModule, MailProviderModule, MailTriageModule, MailRulesModule, AgentReplyModule],
+  imports: [
+    PrismaModule,
+    StalwartModule,
+    MailProviderModule,
+    MailTriageModule,
+    MailRulesModule,
+    AgentReplyModule,
+  ],
   providers: [InboundWatcherService],
   exports: [InboundWatcherService],
 })

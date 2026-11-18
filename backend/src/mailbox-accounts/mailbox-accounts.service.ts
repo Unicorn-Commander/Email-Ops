@@ -34,7 +34,11 @@ import {
   resolveMailboxScope,
 } from '../common/mailbox/mailbox-scope';
 import { MailEngineAdminPort } from '../mail-engine-admin/mail-engine-admin.port';
-import { DeviceConfigService, DeviceConnectionSettings, ManualClientSettings } from './device-config.service';
+import {
+  DeviceConfigService,
+  DeviceConnectionSettings,
+  ManualClientSettings,
+} from './device-config.service';
 import { CreateMailboxInput, MailboxView, UpdateMailboxInput } from './mailbox-accounts.types';
 
 @Injectable()
@@ -75,7 +79,11 @@ export class MailboxAccountsService {
     );
   }
 
-  async getMailbox(workspaceId: string, ucUid: string | null, id: string): Promise<MailboxView | null> {
+  async getMailbox(
+    workspaceId: string,
+    ucUid: string | null,
+    id: string,
+  ): Promise<MailboxView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
       const mb = await tx.mailboxAccount.findFirst({ where: { id, workspaceId } });
@@ -100,7 +108,9 @@ export class MailboxAccountsService {
       this.assertOwnHumanMailbox(mb, ucUid);
       return this.deviceConfig.buildConnectionSettings(mb);
     });
-    return settings ? { ...settings, manual: this.deviceConfig.buildManualSettings(settings) } : null;
+    return settings
+      ? { ...settings, manual: this.deviceConfig.buildManualSettings(settings) }
+      : null;
   }
 
   async buildOwnAppleMobileconfig(
@@ -140,7 +150,13 @@ export class MailboxAccountsService {
       throw new ServiceUnavailableException('Could not reset the mailbox password.');
     }
     await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      await this.recordAction(tx, workspaceId, AgentActionKind.MAILBOX_UPDATED, ucUid, `${email} app-password reset`);
+      await this.recordAction(
+        tx,
+        workspaceId,
+        AgentActionKind.MAILBOX_UPDATED,
+        ucUid,
+        `${email} app-password reset`,
+      );
     });
     this.logger.log(`Mail app-password reset for ${email} by ${ucUid ?? 'unknown'}`);
     return { password };
@@ -188,7 +204,13 @@ export class MailboxAccountsService {
             // provisionState defaults REGISTERED; active defaults true.
           },
         });
-        await this.recordAction(tx, workspaceId, AgentActionKind.MAILBOX_CREATED, ucUid, row.emailAddress);
+        await this.recordAction(
+          tx,
+          workspaceId,
+          AgentActionKind.MAILBOX_CREATED,
+          ucUid,
+          row.emailAddress,
+        );
         return row;
       } catch (err) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
@@ -363,9 +385,12 @@ export class MailboxAccountsService {
         }
         if (
           membership &&
-          (membership.status !== MembershipStatus.ACTIVE || !roleAtLeast(membership.role, WorkspaceRole.ADMIN))
+          (membership.status !== MembershipStatus.ACTIVE ||
+            !roleAtLeast(membership.role, WorkspaceRole.ADMIN))
         ) {
-          throw new ForbiddenException('Only a workspace admin or owner may change mailbox ownership.');
+          throw new ForbiddenException(
+            'Only a workspace admin or owner may change mailbox ownership.',
+          );
         }
       }
 
@@ -422,7 +447,13 @@ export class MailboxAccountsService {
       }
 
       const updated = await tx.mailboxAccount.update({ where: { id: existing.id }, data });
-      await this.recordAction(tx, workspaceId, AgentActionKind.MAILBOX_UPDATED, ucUid, updated.emailAddress);
+      await this.recordAction(
+        tx,
+        workspaceId,
+        AgentActionKind.MAILBOX_UPDATED,
+        ucUid,
+        updated.emailAddress,
+      );
       return this.toViewOne(tx, updated);
     });
   }
@@ -449,7 +480,9 @@ export class MailboxAccountsService {
       const blockers: Record<string, number> = {};
       if (messages.length) blockers.messages = messages.length;
       const threadCount = new Set(
-        messages.map((message) => message.threadId).filter((threadId): threadId is string => !!threadId),
+        messages
+          .map((message) => message.threadId)
+          .filter((threadId): threadId is string => !!threadId),
       ).size;
       if (threadCount) blockers.threads = threadCount;
 

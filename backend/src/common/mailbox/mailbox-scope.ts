@@ -36,12 +36,15 @@ export class MailboxOutOfScopeException extends ForbiddenException {
  */
 export async function resolveMailboxScope(
   db: {
-    membership?: { findUnique: (args: any) => Promise<any>; findFirst?: (args: any) => Promise<any> };
+    membership?: {
+      findUnique: (args: any) => Promise<any>;
+      findFirst?: (args: any) => Promise<any>;
+    };
     user?: { findFirst: (args: any) => Promise<{ id: string; keycloakId: string | null } | null> };
     mailboxAccount?: {
-      findMany?: (args: any) => Promise<
-        Array<{ id: string; ownerKind?: string; ownerKey?: string | null }> | undefined
-      >;
+      findMany?: (
+        args: any,
+      ) => Promise<Array<{ id: string; ownerKind?: string; ownerKey?: string | null }> | undefined>;
     };
   },
   workspaceId: string,
@@ -60,9 +63,7 @@ export async function resolveMailboxScope(
     const currentlyUsable = new Set(
       rows
         .filter(
-          (row) =>
-            row.ownerKind !== 'HUMAN' ||
-            (!!row.ownerKey && callerKeys.has(row.ownerKey)),
+          (row) => row.ownerKind !== 'HUMAN' || (!!row.ownerKey && callerKeys.has(row.ownerKey)),
         )
         .map((row) => row.id),
     );
@@ -100,17 +101,17 @@ export async function resolveMailboxScope(
   }
 
   const all = async () => {
-    const rows = (await db.mailboxAccount?.findMany?.({
-      where: { workspaceId },
-      select: { id: true },
-    })) ?? [];
+    const rows =
+      (await db.mailboxAccount?.findMany?.({
+        where: { workspaceId },
+        select: { id: true },
+      })) ?? [];
     return rows.map((row) => row.id);
   };
 
   // No membership is an auth-layer concern. Keep the old single-tenant service
   // behavior here; a guarded tenancy-on request never reaches this fallback.
-  if (!membership)
-    return narrowToPat({ ids: await all(), governed: false, unrestricted: true });
+  if (!membership) return narrowToPat({ ids: await all(), governed: false, unrestricted: true });
   if (membership.status !== MembershipStatus.ACTIVE) {
     return narrowToPat({ ids: [], governed: true, unrestricted: false });
   }
@@ -133,14 +134,15 @@ export async function resolveMailboxScope(
   // AgentKey is an agent-to-agent org-chart link, not a membership/user link,
   // so OWNED intentionally returns HUMAN mailboxes only until such a relation
   // exists.
-  const owned = (await db.mailboxAccount?.findMany?.({
-    where: {
-      workspaceId,
-      ownerKind: 'HUMAN',
-      ownerKey: { in: [...keys] },
-    },
-    select: { id: true },
-  })) ?? [];
+  const owned =
+    (await db.mailboxAccount?.findMany?.({
+      where: {
+        workspaceId,
+        ownerKind: 'HUMAN',
+        ownerKey: { in: [...keys] },
+      },
+      select: { id: true },
+    })) ?? [];
   return narrowToPat({ ids: owned.map((row) => row.id), governed: true, unrestricted: false });
 }
 

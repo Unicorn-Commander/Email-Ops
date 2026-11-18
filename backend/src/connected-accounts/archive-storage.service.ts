@@ -37,7 +37,9 @@ export class ArchiveStorageService {
     const accessKeyId = this.config.get<string>('GARAGE_S3_ACCESS_KEY')?.trim();
     const secretAccessKey = this.config.get<string>('GARAGE_S3_SECRET_KEY')?.trim();
     if (!endpoint || !accessKeyId || !secretAccessKey) {
-      this.logger.warn('Garage/S3 archive storage is not configured; archive download/expiry are unavailable.');
+      this.logger.warn(
+        'Garage/S3 archive storage is not configured; archive download/expiry are unavailable.',
+      );
       return null;
     }
 

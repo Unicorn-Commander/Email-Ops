@@ -88,7 +88,10 @@ export abstract class StalwartPort {
    * Thread/get answers notFound (measured 2026-10-20 for a message that
    * carried no Message-ID header), while Email/get by id still works.
    */
-  async getMessageDetail(_mailbox: string, _messageId: string): Promise<StalwartMessageDetail | null> {
+  async getMessageDetail(
+    _mailbox: string,
+    _messageId: string,
+  ): Promise<StalwartMessageDetail | null> {
     return null;
   }
 
@@ -180,7 +183,10 @@ export abstract class StalwartPort {
    * configured / unknown / the call fails (degrade-clean; the composer then
    * sends WITHOUT proper threading headers rather than failing outright).
    */
-  abstract getMessageHeaders(mailbox: string, messageId: string): Promise<StalwartMessageHeaders | null>;
+  abstract getMessageHeaders(
+    mailbox: string,
+    messageId: string,
+  ): Promise<StalwartMessageHeaders | null>;
 
   /**
    * Upload a blob (an attachment) to the engine's blob store, scoped to the
@@ -221,7 +227,11 @@ export abstract class StalwartPort {
    * nested under `parentId`. Returns the created folder's id, or null when not
    * configured / the create fails (degrade-clean; never throws).
    */
-  abstract createFolder(mailbox: string, name: string, parentId?: string | null): Promise<{ id: string } | null>;
+  abstract createFolder(
+    mailbox: string,
+    name: string,
+    parentId?: string | null,
+  ): Promise<{ id: string } | null>;
 
   /**
    * Rename a folder. Returns true iff the engine reports the id updated; false

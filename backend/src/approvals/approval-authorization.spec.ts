@@ -14,6 +14,7 @@ import { assertHumanApproval } from './human-approval';
 
 const human: any = {
   id: 'human-1',
+  __humanSession: true,
   keycloakId: 'human-sub',
   email: 'reviewer@example.com',
   isActive: true,

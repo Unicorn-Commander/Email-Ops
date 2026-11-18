@@ -363,7 +363,7 @@ describe('agent-inbox approval evidence', () => {
 });
 
 describe('approval feedback REST and MCP contracts', () => {
-  const user = { __ucUid: UID, __entitlements: ['customer-ops', 'email-ops'] } as any;
+  const user = { __ucUid: UID, __humanSession: true, __entitlements: ['customer-ops', 'email-ops'] } as any;
   function fronts() {
     const { service, rows } = harness();
     const membership = {

@@ -43,8 +43,13 @@ export class ProvisioningPolicyController {
   constructor(private readonly policy: ProvisioningPolicyService) {}
 
   @Get()
-  @ApiOperation({ summary: 'Read the workspace provisioning policy (who may create mailboxes/agents).' })
-  @ApiResponse({ status: 200, description: 'The effective policy (a row, or the Balanced default).' })
+  @ApiOperation({
+    summary: 'Read the workspace provisioning policy (who may create mailboxes/agents).',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The effective policy (a row, or the Balanced default).',
+  })
   async get(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
     return this.policy.getView(workspaceId, ucUidOf(user as WithWorkspaceClaim));
   }
@@ -63,10 +68,14 @@ export class ProvisioningPolicyController {
       throw new ForbiddenException('Editing the provisioning policy requires ADMIN.');
     }
     const patch: UpdatePolicyInput = {};
-    if (body.human_mailbox_create_mode !== undefined) patch.humanMailboxCreateMode = body.human_mailbox_create_mode;
-    if (body.human_mailbox_edit_mode !== undefined) patch.humanMailboxEditMode = body.human_mailbox_edit_mode;
-    if (body.agent_mailbox_create_mode !== undefined) patch.agentMailboxCreateMode = body.agent_mailbox_create_mode;
-    if (body.agent_mailbox_edit_mode !== undefined) patch.agentMailboxEditMode = body.agent_mailbox_edit_mode;
+    if (body.human_mailbox_create_mode !== undefined)
+      patch.humanMailboxCreateMode = body.human_mailbox_create_mode;
+    if (body.human_mailbox_edit_mode !== undefined)
+      patch.humanMailboxEditMode = body.human_mailbox_edit_mode;
+    if (body.agent_mailbox_create_mode !== undefined)
+      patch.agentMailboxCreateMode = body.agent_mailbox_create_mode;
+    if (body.agent_mailbox_edit_mode !== undefined)
+      patch.agentMailboxEditMode = body.agent_mailbox_edit_mode;
     if (body.agent_create_mode !== undefined) patch.agentCreateMode = body.agent_create_mode;
     if (body.agent_edit_mode !== undefined) patch.agentEditMode = body.agent_edit_mode;
     if (body.approver_min_role !== undefined) patch.approverMinRole = body.approver_min_role;

@@ -33,7 +33,12 @@ function cleanHost(raw: string | null | undefined): string | null {
   try {
     return new URL(raw.trim()).hostname || null;
   } catch {
-    return raw.trim().replace(/^https?:\/\//, '').split('/')[0] || null;
+    return (
+      raw
+        .trim()
+        .replace(/^https?:\/\//, '')
+        .split('/')[0] || null
+    );
   }
 }
 
@@ -68,7 +73,8 @@ export class DeviceConfigService {
   constructor(private readonly config: ConfigService) {}
 
   canonicalSettings() {
-    const jmapUrl = this.config.get<string>('JAMES_JMAP_URL')?.trim() || 'https://mail.unicorncommander.ai/jmap';
+    const jmapUrl =
+      this.config.get<string>('JAMES_JMAP_URL')?.trim() || 'https://mail.unicorncommander.ai/jmap';
     const jmapHost = cleanHost(jmapUrl) ?? 'mail.unicorncommander.ai';
     const imapHost = cleanHost(this.config.get<string>('JAMES_IMAP_HOST')) ?? jmapHost;
     const smtpHost = cleanHost(this.config.get<string>('JAMES_SMTP_HOST')) ?? imapHost;

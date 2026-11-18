@@ -31,7 +31,10 @@ export class SenderPolicyService {
     if (!address) return null;
     const at = address.lastIndexOf('@');
     if (at < 0 || at === address.length - 1) return null;
-    return address.slice(at + 1).trim().toLowerCase();
+    return address
+      .slice(at + 1)
+      .trim()
+      .toLowerCase();
   }
 
   /**

@@ -51,7 +51,9 @@ export class ArchiveRetentionService {
         });
         this.logger.log(`Expired cleanup archive batch=${row.id} workspace=${row.workspaceId}`);
       } catch (err) {
-        this.logger.warn(`Failed expiring cleanup archive batch=${row.id}: ${(err as Error).message}`);
+        this.logger.warn(
+          `Failed expiring cleanup archive batch=${row.id}: ${(err as Error).message}`,
+        );
       }
     }
   }

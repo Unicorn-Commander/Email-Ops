@@ -319,6 +319,13 @@ export interface AgentInboxDraftView {
 /** withdraw_agent_inbox_draft: `withdrawn` is false when the draft was left as it was. */
 export interface AgentInboxWithdrawResult {
   withdrawn: boolean;
+  /**
+   * Mirrored provider-Drafts cleanup after the claim: 'ok' deleted, 'failed' a
+   * copy may remain in the user's Drafts, 'none' no mirror (or not withdrawn).
+   */
+  mirrorCleanup: 'ok' | 'failed' | 'none';
+  /** Set when withdrawn is false because the send may have left (UNKNOWN_OUTCOME). */
+  reason?: 'send_outcome_unknown';
   draft: AgentInboxDraftView;
 }
 

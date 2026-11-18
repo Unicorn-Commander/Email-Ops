@@ -52,7 +52,8 @@ export function smtpMessage(
   const to = (req.toAddresses?.length ? req.toAddresses : [req.to]).map(smtpAddress);
   const cc = (req.cc ?? []).map(smtpAddress);
   const bcc = (req.bcc ?? []).map(smtpAddress);
-  const suppliedId = (req as MailProviderSendRequest & { outboundMessageId?: string }).outboundMessageId;
+  const suppliedId = (req as MailProviderSendRequest & { outboundMessageId?: string })
+    .outboundMessageId;
   const id = suppliedId ?? `<${randomUUID()}@${from.split('@')[1]}>`;
   if (!/^<[^<>\s\x00-\x1f\x7f-\uffff]+>$/.test(id) || id.length > 900)
     throw new Error('Invalid Message-ID');

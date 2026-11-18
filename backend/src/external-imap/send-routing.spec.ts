@@ -89,7 +89,7 @@ describe('external IMAP existing send routing authorization', () => {
     },
   );
 
-  it.each([{ __patAuth: {} }, { __isFederationActor: true }, { __isFederationAuth: true }])(
+  it.each([{ __patAuth: { scopes: ['agent-inbox:approve'] } }, { __isFederationActor: true }, { __isFederationAuth: true }])(
     'REST single and bulk approvals propagate non-human identity to the send guard',
     async (identity) => {
       const approveAgentInboxItem = jest.fn().mockResolvedValue({});
@@ -105,6 +105,7 @@ describe('external IMAP existing send routing authorization', () => {
       );
       const user = {
         id: 'owner-one',
+        __humanSession: true,
         __ucUid: 'owner-one',
         __entitlements: ['email-ops', 'customer-ops'],
         ...identity,

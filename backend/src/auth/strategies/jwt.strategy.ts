@@ -401,6 +401,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         __ucUid?: string | null;
         __entitlements?: string[] | null;
         __clientId?: string | null;
+        __humanSession?: boolean;
       };
 
       augmented.__workspaceClaim = payload?.workspace_id ?? payload?.tenant_id ?? null;
@@ -422,8 +423,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       // person's token (local session, or a verified human realm token) carries
       // none: a person is a reviewer, not an application.
       augmented.__clientId = JwtStrategy.readClientId(payload);
+      augmented.__humanSession = JwtStrategy.isHumanSessionPayload(
+        payload,
+        issuer,
+        this.brigadeTrustedIssuers,
+      );
       return user;
-
     } catch (error) {
       this.logger.warn(`JWT validation failed: ${(error as Error).message ?? 'unknown'}`);
       // Preserve an explicit audience rejection as-is; collapse the rest.
@@ -446,9 +451,20 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   /**
+   * Positive human evidence: a verified human realm token (verified email, no
+   * client marker) or a LOCAL session JWT (no realm / federation issuer, no
+   * actor or client claim). A realm token without a verified email is not one.
+   */
+  static isHumanSessionPayload(payload: any, issuer: string | null, brigade: Set<string>): boolean {
+    if (!payload || payload.act || payload.client_id || payload.clientId) return false;
+    if (issuer && brigade.has(issuer)) return false;
+    if (issuer && issuer.includes('/realms/')) return AuthService.isHumanRealmToken(payload);
+    return !JwtStrategy.readClientId(payload);
+  }
+
+  /**
    * The client id of a service-account token: `act.client_id` (an actor), then
-   * `client_id` / `clientId`, then `azp` (Keycloak client-credentials grants set
-   * azp to the client). Null for a human realm token (verified email, no actor
+   * `client_id` / `clientId`, then `azp` for a `service-account-*` preferred_username. Null for a human realm token (verified email, no actor
    * or client claim) and for a local session token (no issuer, no client claim):
    * their `azp`, when present, names the web client the PERSON signed in with,
    * not an application credential.
@@ -461,10 +477,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (actor) return actor;
     const explicit = pick(payload?.client_id) ?? pick(payload?.clientId);
     if (explicit) return explicit;
-    // azp alone counts only for a token that is clearly not a person's: no
-    // email at all (a service account's token carries none).
-    const hasEmail = typeof payload?.email === 'string' && payload.email.trim() !== '';
-    return hasEmail ? null : pick(payload?.azp);
+    // azp counts only for a token that is clearly a service account's
+    // (Keycloak names its user service-account-<client>). A person's token
+    // without an email is still a person session, not an application.
+    const username = pick(payload?.preferred_username);
+    return username?.startsWith('service-account-') ? pick(payload?.azp) : null;
   }
 }
-

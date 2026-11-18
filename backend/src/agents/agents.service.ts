@@ -119,7 +119,12 @@ export class AgentsService {
       );
 
       const fresh = await tx.agent.findFirstOrThrow({ where: { id: created.id } });
-      return this.toViewOne(tx, workspaceId, fresh, await resolveMailboxScope(tx, workspaceId, ucUid));
+      return this.toViewOne(
+        tx,
+        workspaceId,
+        fresh,
+        await resolveMailboxScope(tx, workspaceId, ucUid),
+      );
     });
   }
 
@@ -173,7 +178,12 @@ export class AgentsService {
       await this.recordAgentAction(tx, workspaceId, auditKind, existing.key, ucUid, null);
 
       const updated = await tx.agent.findFirstOrThrow({ where: { id: existing.id } });
-      return this.toViewOne(tx, workspaceId, updated, await resolveMailboxScope(tx, workspaceId, ucUid));
+      return this.toViewOne(
+        tx,
+        workspaceId,
+        updated,
+        await resolveMailboxScope(tx, workspaceId, ucUid),
+      );
     });
   }
 
@@ -201,7 +211,12 @@ export class AgentsService {
       }
 
       const updated = await tx.agent.findFirstOrThrow({ where: { id: existing.id } });
-      return this.toViewOne(tx, workspaceId, updated, await resolveMailboxScope(tx, workspaceId, ucUid));
+      return this.toViewOne(
+        tx,
+        workspaceId,
+        updated,
+        await resolveMailboxScope(tx, workspaceId, ucUid),
+      );
     });
   }
 
@@ -249,7 +264,12 @@ export class AgentsService {
         `${input.mailboxAccountId}${input.isPrimary ? ' (primary)' : ''}`,
       );
       const fresh = await tx.agent.findFirstOrThrow({ where: { id: agentId } });
-      return this.toViewOne(tx, workspaceId, fresh, await resolveMailboxScope(tx, workspaceId, ucUid));
+      return this.toViewOne(
+        tx,
+        workspaceId,
+        fresh,
+        await resolveMailboxScope(tx, workspaceId, ucUid),
+      );
     });
   }
 
@@ -282,7 +302,12 @@ export class AgentsService {
         );
       }
       const fresh = await tx.agent.findFirstOrThrow({ where: { id: agentId } });
-      return this.toViewOne(tx, workspaceId, fresh, await resolveMailboxScope(tx, workspaceId, ucUid));
+      return this.toViewOne(
+        tx,
+        workspaceId,
+        fresh,
+        await resolveMailboxScope(tx, workspaceId, ucUid),
+      );
     });
   }
 
@@ -421,7 +446,12 @@ export class AgentsService {
         state: AgentInboxState.PENDING,
         draftedBy: { in: keys },
         ...(visibleMailboxIds
-          ? { OR: [{ messageId: null }, { message: { is: { mailboxAccountId: { in: [...visibleMailboxIds] } } } }] }
+          ? {
+              OR: [
+                { messageId: null },
+                { message: { is: { mailboxAccountId: { in: [...visibleMailboxIds] } } } },
+              ],
+            }
           : {}),
       },
       _count: { _all: true },
@@ -463,7 +493,8 @@ export class AgentsService {
     const mailboxIds = [
       ...new Set([
         ...visibleBindings.map((b) => b.mailboxAccountId),
-        ...(agent.mailboxAccountId && (!visibleMailboxIds || visibleMailboxIds.has(agent.mailboxAccountId))
+        ...(agent.mailboxAccountId &&
+        (!visibleMailboxIds || visibleMailboxIds.has(agent.mailboxAccountId))
           ? [agent.mailboxAccountId]
           : []),
       ]),
@@ -481,7 +512,12 @@ export class AgentsService {
         state: AgentInboxState.PENDING,
         draftedBy: agent.key,
         ...(visibleMailboxIds
-          ? { OR: [{ messageId: null }, { message: { is: { mailboxAccountId: { in: [...visibleMailboxIds] } } } }] }
+          ? {
+              OR: [
+                { messageId: null },
+                { message: { is: { mailboxAccountId: { in: [...visibleMailboxIds] } } } },
+              ],
+            }
           : {}),
       },
     });
@@ -496,7 +532,8 @@ export class AgentsService {
     visibleMailboxIds: Set<string> | null = null,
   ): AgentView {
     const visiblePrimaryMailboxId =
-      agent.mailboxAccountId && (!visibleMailboxIds || visibleMailboxIds.has(agent.mailboxAccountId))
+      agent.mailboxAccountId &&
+      (!visibleMailboxIds || visibleMailboxIds.has(agent.mailboxAccountId))
         ? agent.mailboxAccountId
         : null;
     const mailboxes: AgentMailboxView[] = bindings.map((b) => ({
@@ -512,7 +549,9 @@ export class AgentsService {
       description: agent.description,
       avatar_url: agent.avatarUrl,
       mailbox_account_id: visiblePrimaryMailboxId,
-      mailbox_address: visiblePrimaryMailboxId ? (addrById.get(visiblePrimaryMailboxId) ?? null) : null,
+      mailbox_address: visiblePrimaryMailboxId
+        ? (addrById.get(visiblePrimaryMailboxId) ?? null)
+        : null,
       mailboxes,
       autonomy_level: agent.autonomyLevel,
       recipient_policy: (agent.recipientPolicy as Record<string, unknown> | null) ?? null,

@@ -110,7 +110,8 @@ export class StaleApprovalSweepService {
     this.running = true;
     try {
       const reminded = await this.runSweep();
-      if (reminded > 0) this.logger.log(`stale-approval sweep: reminded on ${reminded} pending item(s)`);
+      if (reminded > 0)
+        this.logger.log(`stale-approval sweep: reminded on ${reminded} pending item(s)`);
     } catch (err) {
       this.logger.warn(`stale-approval sweep failed: ${(err as Error).message}`);
     } finally {

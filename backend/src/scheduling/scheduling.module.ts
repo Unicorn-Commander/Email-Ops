@@ -10,7 +10,14 @@ import { SchedulingService } from './scheduling.service';
 import { SchedulingWorker } from './scheduling.worker';
 
 @Module({
-  imports: [AuthModule, WorkspaceModule, StalwartModule, MailProviderModule, EmailModule, ExternalImapModule],
+  imports: [
+    AuthModule,
+    WorkspaceModule,
+    StalwartModule,
+    MailProviderModule,
+    EmailModule,
+    ExternalImapModule,
+  ],
   controllers: [SchedulingController],
   providers: [SchedulingService, SchedulingWorker],
   exports: [SchedulingService],

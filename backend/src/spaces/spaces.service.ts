@@ -18,7 +18,12 @@
  *     (any member sees + edits them, v1).
  */
 
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { Prisma, Space, SpaceVisibility } from '@prisma/client';
 import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
@@ -146,7 +151,12 @@ export class SpacesService {
 
       const ids = [...new Set(mailboxIds)];
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      await this.assertMailboxesInWorkspace(tx, workspaceId, ids, scope.governed ? new Set(scope.ids) : null);
+      await this.assertMailboxesInWorkspace(
+        tx,
+        workspaceId,
+        ids,
+        scope.governed ? new Set(scope.ids) : null,
+      );
       await tx.spaceMailbox.deleteMany({ where: { spaceId: id } });
       if (ids.length) {
         await tx.spaceMailbox.createMany({
@@ -192,7 +202,10 @@ export class SpacesService {
    * caller by EITHER identity so a legitimate owner is never falsely fenced out.
    * The users table is global (not RLS-fenced), so this read is safe inside the tx.
    */
-  private async resolveCaller(tx: WorkspaceTxClient, ucUid: string | null): Promise<ResolvedCaller> {
+  private async resolveCaller(
+    tx: WorkspaceTxClient,
+    ucUid: string | null,
+  ): Promise<ResolvedCaller> {
     const ids = new Set<string>();
     let canonicalKey: string | null = null;
     if (ucUid && ucUid.trim()) {
@@ -280,12 +293,22 @@ export class SpacesService {
       tx.spaceMailbox.findMany({ where: { spaceId: { in: ids } } }),
       tx.spaceAgent.findMany({ where: { spaceId: { in: ids } } }),
     ]);
-    const mbBy = this.groupBy(mbLinks, (l) => l.spaceId, (l) => l.mailboxAccountId);
-    const agBy = this.groupBy(agLinks, (l) => l.spaceId, (l) => l.agentId);
+    const mbBy = this.groupBy(
+      mbLinks,
+      (l) => l.spaceId,
+      (l) => l.mailboxAccountId,
+    );
+    const agBy = this.groupBy(
+      agLinks,
+      (l) => l.spaceId,
+      (l) => l.agentId,
+    );
     return spaces.map((s) =>
       this.toView(
         s,
-        (mbBy.get(s.id) ?? []).filter((mailboxId) => !visibleMailboxIds || visibleMailboxIds.has(mailboxId)),
+        (mbBy.get(s.id) ?? []).filter(
+          (mailboxId) => !visibleMailboxIds || visibleMailboxIds.has(mailboxId),
+        ),
         agBy.get(s.id) ?? [],
       ),
     );
@@ -322,7 +345,11 @@ export class SpacesService {
     };
   }
 
-  private groupBy<T>(rows: T[], key: (r: T) => string, val: (r: T) => string): Map<string, string[]> {
+  private groupBy<T>(
+    rows: T[],
+    key: (r: T) => string,
+    val: (r: T) => string,
+  ): Map<string, string[]> {
     const m = new Map<string, string[]>();
     for (const r of rows) {
       const k = key(r);

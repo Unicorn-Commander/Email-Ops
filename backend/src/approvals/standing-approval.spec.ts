@@ -357,7 +357,7 @@ describe('human campaign lifecycle', () => {
   afterEach(() => jest.useRealTimers());
 
   function lifecycle() {
-    const user: any = { id: 'human-1', keycloakId: 'reviewer-sub', isActive: true };
+    const user: any = { id: 'human-1', keycloakId: 'reviewer-sub', isActive: true, __humanSession: true };
     const row = approval({ approvedAt: null });
     const tx: any = {
       $executeRaw: jest.fn().mockResolvedValue(1),
