@@ -1197,6 +1197,23 @@ describe('EmailOpsTools approvals need positive human evidence (MCP door)', () =
     expect(email.rejectSendKit).not.toHaveBeenCalled();
   });
 
+  it('refuses a credential with no client marker and no human evidence (same as REST)', async () => {
+    const { t, email } = build();
+    const unclassified = { __ucUid: 'u1', azp: 'some-app' } as any;
+    await expect(t.approveAgentInboxItem(unclassified, { item_id: 'i1' })).rejects.toThrow(
+      ForbiddenException,
+    );
+    await expect(
+      t.bulkApproveAgentInboxItems(unclassified, { item_ids: ['i1'] }),
+    ).rejects.toThrow(ForbiddenException);
+    await expect(t.rejectAgentInboxItem(unclassified, { item_id: 'i1' })).rejects.toThrow(
+      ForbiddenException,
+    );
+    expect(email.approveAgentInboxItem).not.toHaveBeenCalled();
+    expect(email.bulkApproveAgentInboxItems).not.toHaveBeenCalled();
+    expect(email.rejectAgentInboxItem).not.toHaveBeenCalled();
+  });
+
   it('refuses a PAT without the reviewer scope', async () => {
     const { t } = build();
     const bare = { __ucUid: 'u1', __patAuth: { id: 'p2', scopes: ['mail:read'] } } as any;

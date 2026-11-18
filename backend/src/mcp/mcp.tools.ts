@@ -83,6 +83,7 @@ import { TrustedCorrespondentView } from '../email/email.types';
 import { StandingApprovalsService, StandingRequest } from '../approvals/standing-approvals.service';
 import {
   assertHumanApproval,
+  assertPersonSignedIn,
   isAgentPrincipal,
   PERSON_SIGN_IN_REQUIRED,
 } from '../approvals/human-approval';
@@ -117,10 +118,14 @@ const NOT_OWN_DRAFT = 'agent-inbox draft not found for this credential and refer
 /**
  * Approve / reject / bulk-approve over MCP: a PAT holding agent-inbox:approve
  * keeps its scoped path; any other agent principal (client-credentials token,
- * federation actor, PAT without the scope) is refused. A person is unchanged.
+ * federation actor, PAT without the scope) is refused. A non-agent credential
+ * needs positive human evidence (same as REST); absence of a marker is not enough.
  */
 function requireApproverCredential(user: User): void {
-  if (!isAgentPrincipal(user)) return;
+  if (!isAgentPrincipal(user)) {
+    assertPersonSignedIn(user);
+    return;
+  }
   const pat = (user as any).__patAuth;
   const isPlainPat =
     !!pat && !(user as any).__isFederationActor && !(user as any).__isFederationAuth;
