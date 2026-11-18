@@ -447,8 +447,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
   /**
    * The client id of a service-account token: `act.client_id` (an actor), then
-   * `client_id` / `clientId`, then `azp` (Keycloak client-credentials grants set
-   * azp to the client). Null for a human realm token (verified email, no actor
+   * `client_id` / `clientId`, then `azp` for a `service-account-*` preferred_username. Null for a human realm token (verified email, no actor
    * or client claim) and for a local session token (no issuer, no client claim):
    * their `azp`, when present, names the web client the PERSON signed in with,
    * not an application credential.
@@ -461,10 +460,11 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (actor) return actor;
     const explicit = pick(payload?.client_id) ?? pick(payload?.clientId);
     if (explicit) return explicit;
-    // azp alone counts only for a token that is clearly not a person's: no
-    // email at all (a service account's token carries none).
-    const hasEmail = typeof payload?.email === 'string' && payload.email.trim() !== '';
-    return hasEmail ? null : pick(payload?.azp);
+    // azp counts only for a token that is clearly a service account's
+    // (Keycloak names its user service-account-<client>). A person's token
+    // without an email is still a person session, not an application.
+    const username = pick(payload?.preferred_username);
+    return username?.startsWith('service-account-') ? pick(payload?.azp) : null;
   }
 }
 

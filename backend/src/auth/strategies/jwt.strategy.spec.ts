@@ -129,5 +129,17 @@ describe('JwtStrategy.validate ucUid resolution', () => {
     });
     expect((byAzp as any).__clientId).toBe('legal-ops-service');
   });
+
+  it('gives a person token with no email claim no credential identity, even with azp', async () => {
+    const strategy = makeStrategy({ id: 'person-user', keycloakId: 'kc-2' });
+    const noEmail = await strategy.validate({
+      sub: 'kc-2',
+      azp: 'email-ops-web',
+      preferred_username: 'pat.example',
+    });
+    expect((noEmail as any).__clientId).toBeNull();
+    const bare = await strategy.validate({ sub: 'kc-2', azp: 'email-ops-web' });
+    expect((bare as any).__clientId).toBeNull();
+  });
 });
 
