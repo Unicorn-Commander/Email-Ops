@@ -1047,8 +1047,8 @@ export class EmailOpsTools {
     user: User,
     args: { workspace_id?: string; item_id: string; note?: string },
   ): Promise<unknown> {
-    requireApproverCredential(user);
     const workspaceId = await this.membership.assertCanReviewInbox(user, args.workspace_id);
+    requireApproverCredential(user);
     const res = await this.email.rejectAgentInboxItem(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),

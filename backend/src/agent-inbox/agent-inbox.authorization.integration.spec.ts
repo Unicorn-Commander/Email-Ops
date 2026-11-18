@@ -22,6 +22,8 @@ describe('agent inbox decision workspace roles', () => {
  let app: INestApplication, origin: string, tools: EmailOpsTools;
   const ws = randomUUID(), foreign = randomUUID(), userId = randomUUID();
   let user: any;
+  // What JwtStrategy yields for a local session JWT: a person.
+  let human: any;
   // An item that lives in `ws` only: the mock reproduces the service's
   // workspaceId fence, so it is invisible (null / not_found) from `foreign`.
   const ITEM_A = '00000000-0000-0000-0000-0000000000aa';
@@ -51,6 +53,7 @@ describe('agent inbox decision workspace roles', () => {
   auth=new AuthService(new JwtService({secret:'isolated-role-tests-only'}),prisma);
   for(const id of [ws,foreign])await prisma.workspace.create({data:{id,slug:id,displayName:'Synthetic role-test workspace'}});
   user=await prisma.user.create({data:{id:userId,email:userId+'@role-test.example',username:userId,keycloakId:randomUUID()}});
+  human={...user,__humanSession:true};
   await prisma.membership.createMany({data:[{userKey:user.keycloakId,workspaceId:ws,role:WorkspaceRole.VIEWER,status:MembershipStatus.ACTIVE},{userKey:user.keycloakId,workspaceId:foreign,role:WorkspaceRole.OWNER,status:MembershipStatus.ACTIVE}]});
   const mod=await Test.createTestingModule({controllers:[AgentInboxController],providers:[JwtStrategy,JwtAuthGuard,
    {provide:ConfigService,useValue:config},{provide:AuthService,useValue:auth},
@@ -72,7 +75,7 @@ describe('agent inbox decision workspace roles', () => {
  });
   it('MCP viewer denies approve, reject and bulk-approve before item lookup',async()=>{
    for(const method of ['approveAgentInboxItem','rejectAgentInboxItem'] as const)await expect(tools[method](user,{workspace_id:ws,item_id:'absent'})).rejects.toThrow('MEMBER');
-   await expect(tools.bulkApproveAgentInboxItems(user,{workspace_id:ws,item_ids:['absent']})).rejects.toThrow('MEMBER');
+   await expect(tools.bulkApproveAgentInboxItems(human,{workspace_id:ws,item_ids:['absent']})).rejects.toThrow('MEMBER');
    expect(mail.peekAgentInboxKind).not.toHaveBeenCalled();expect(mail.approveAgentInboxItem).not.toHaveBeenCalled();expect(mail.rejectAgentInboxItem).not.toHaveBeenCalled();expect(mail.bulkApproveAgentInboxItems).not.toHaveBeenCalled();
   });
   it('anonymous callers get 401 on list, approve, reject and bulk-approve',async()=>{
@@ -84,7 +87,7 @@ describe('agent inbox decision workspace roles', () => {
   });
  it.each([WorkspaceRole.MEMBER,WorkspaceRole.MANAGER,WorkspaceRole.ADMIN,WorkspaceRole.OWNER])('preserves %s approval/rejection contracts with inert transport',async role=>{
   await patch({role});expect((await request('approve')).status).toBe(201);expect((await request('reject')).status).toBe(201);
-  await tools.approveAgentInboxItem(user,{workspace_id:ws,item_id:'synthetic'});await tools.rejectAgentInboxItem(user,{workspace_id:ws,item_id:'synthetic'});
+  await tools.approveAgentInboxItem(human,{workspace_id:ws,item_id:'synthetic'});await tools.rejectAgentInboxItem(human,{workspace_id:ws,item_id:'synthetic'});
   expect(mail.approveAgentInboxItem).toHaveBeenCalledTimes(2);expect(mail.rejectAgentInboxItem).toHaveBeenCalledTimes(2);
  });
   it('a foreign-workspace caller cannot act on A items by id, singly or inside a mixed bulk approve',async()=>{
@@ -100,9 +103,29 @@ describe('agent inbox decision workspace roles', () => {
    expect(mail.bulkApproveAgentInboxItems.mock.calls[0][0]).toBe(foreign);
   });
   it('same MCP object immediately loses authority after demotion/suspension',async()=>{
-  await patch({role:WorkspaceRole.VIEWER});await expect(tools.rejectAgentInboxItem(user,{workspace_id:ws,item_id:'absent'})).rejects.toThrow('MEMBER');
+  await patch({role:WorkspaceRole.VIEWER});await expect(tools.rejectAgentInboxItem(human,{workspace_id:ws,item_id:'absent'})).rejects.toThrow('MEMBER');
   await patch({role:WorkspaceRole.MEMBER,status:MembershipStatus.SUSPENDED});expect((await request('reject')).status).toBe(403);
-  await expect(tools.approveAgentInboxItem(user,{workspace_id:ws,item_id:'absent'})).rejects.toThrow();expect(mail.peekAgentInboxKind).not.toHaveBeenCalled();
+  await expect(tools.approveAgentInboxItem(human,{workspace_id:ws,item_id:'absent'})).rejects.toThrow();expect(mail.peekAgentInboxKind).not.toHaveBeenCalled();
+ });
+ it('MCP with a bare user (no person evidence) is refused 403 on approve, reject and bulk',async()=>{
+  await patch({role:WorkspaceRole.OWNER,status:MembershipStatus.ACTIVE});
+  for(const method of ['approveAgentInboxItem','rejectAgentInboxItem'] as const)await expect(tools[method](user,{workspace_id:ws,item_id:'x'})).rejects.toThrow("approvals need a person's sign-in");
+  await expect(tools.bulkApproveAgentInboxItems(user,{workspace_id:ws,item_ids:['x']})).rejects.toThrow("approvals need a person's sign-in");
+  expect(mail.approveAgentInboxItem).not.toHaveBeenCalled();expect(mail.rejectAgentInboxItem).not.toHaveBeenCalled();expect(mail.bulkApproveAgentInboxItems).not.toHaveBeenCalled();
+ });
+ it('REST: PAT without agent-inbox:approve is refused; with it, or a person session, is allowed',async()=>{
+  await patch({role:WorkspaceRole.MEMBER,status:MembershipStatus.ACTIVE});
+  const pats=new PatService(prisma);const exp=PatService.defaultExpiry();
+  const weak=(await pats.createPat(userId,'weak',{scopes:['mail:read','mail:write'],expiresAt:exp} as any)).token;
+  const strong=(await pats.createPat(userId,'strong',{scopes:['mail:read','agent-inbox:approve'],expiresAt:exp} as any)).token;
+  const person=(await auth.generateTokenForUser(user)).access_token;
+  const call=(token:string,path:string,body:unknown={})=>fetch(`${origin}/workspaces/${ws}/agent-inbox${path}`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  expect((await call(weak,`/${ITEM_A}/approve`)).status).toBe(403);
+  expect((await call(weak,`/${ITEM_A}/reject`)).status).toBe(403);
+  expect((await call(weak,'/bulk-approve',{item_ids:[ITEM_A]})).status).toBe(403);
+  expect(mail.approveAgentInboxItem).not.toHaveBeenCalled();expect(mail.rejectAgentInboxItem).not.toHaveBeenCalled();expect(mail.bulkApproveAgentInboxItems).not.toHaveBeenCalled();
+  for(const t of [strong,person]){expect((await call(t,`/${ITEM_A}/approve`)).status).toBe(201);expect((await call(t,`/${ITEM_A}/reject`)).status).toBe(201);}
+  await prisma.personalAccessToken.deleteMany({where:{userId}});
  });
  it('inactive workspace and unknown target refuse; explicit legacy flag-off preserves old behavior',async()=>{
   await patch({status:MembershipStatus.ACTIVE,role:WorkspaceRole.OWNER});await prisma.workspace.update({where:{id:ws},data:{status:'suspended'}});
