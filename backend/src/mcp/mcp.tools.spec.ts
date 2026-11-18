@@ -175,15 +175,13 @@ describe('EmailOpsTools', () => {
     it('passes approval tier and matched reason through list_agent_inbox', async () => {
       const membership = { resolveAndAuthorize: jest.fn().mockResolvedValue('ws-1') } as any;
       const email = {
-        listAgentInbox: jest
-          .fn()
-          .mockResolvedValue([
-            {
-              id: 'item-1',
-              approval_tier: 'owner_admin',
-              approval_reason: 'currency amount: $900',
-            },
-          ]),
+        listAgentInbox: jest.fn().mockResolvedValue([
+          {
+            id: 'item-1',
+            approval_tier: 'owner_admin',
+            approval_reason: 'currency amount: $900',
+          },
+        ]),
         countAgentInboxPending: jest.fn().mockResolvedValue(1),
       } as any;
       const t = new EmailOpsTools(
@@ -261,7 +259,10 @@ describe('EmailOpsTools', () => {
     });
 
     it('preserves the entire unfiltered response including the pending count', async () => {
-      expect(await t.listAgentInbox({ __ucUid: 'uid-1' } as any, {})).toEqual({ items, count: 250 });
+      expect(await t.listAgentInbox({ __ucUid: 'uid-1' } as any, {})).toEqual({
+        items,
+        count: 250,
+      });
       expect(email.countAgentInboxPending).toHaveBeenCalledWith('ws-1', 'uid-1');
     });
 
@@ -924,7 +925,6 @@ describe('EmailOpsTools', () => {
     });
 
     it('forwards direct attachments, deferred send_at, and kit_id', async () => {
-
       const composeEmail = jest.fn().mockResolvedValue({ id: 'm1' });
       const t = toolsWith({ composeEmail } as any);
       const sendAt = new Date(Date.now() + 10 * 60_000).toISOString();
@@ -965,7 +965,9 @@ describe('EmailOpsTools', () => {
     beforeEach(() => {
       membership = {
         resolveAndAuthorize: jest.fn().mockResolvedValue('ws-1'),
-        assertCanReviewInbox: jest.fn().mockRejectedValue(new Error('reviewer authority must not be required')),
+        assertCanReviewInbox: jest
+          .fn()
+          .mockRejectedValue(new Error('reviewer authority must not be required')),
       };
       email = {
         withdrawAgentInboxDraft: jest.fn().mockResolvedValue({ withdrawn: true, draft }),
@@ -1013,7 +1015,10 @@ describe('EmailOpsTools', () => {
         note: 'signer signed',
       });
       expect(result).toEqual({ ok: true, withdrawn: true, draft });
-      expect(membership.resolveAndAuthorize).toHaveBeenCalledWith(expect.anything(), 'requested-ws');
+      expect(membership.resolveAndAuthorize).toHaveBeenCalledWith(
+        expect.anything(),
+        'requested-ws',
+      );
       expect(membership.assertCanReviewInbox).not.toHaveBeenCalled();
       expect(email.withdrawAgentInboxDraft).toHaveBeenCalledWith(
         'ws-1',
@@ -1060,7 +1065,7 @@ describe('EmailOpsTools', () => {
       expect(email.withdrawAgentInboxDraft).not.toHaveBeenCalled();
     });
 
-    it("a second PAT of the same user carries its own identity, so the service answers not found (no leak)", async () => {
+    it('a second PAT of the same user carries its own identity, so the service answers not found (no leak)', async () => {
       email.withdrawAgentInboxDraft.mockResolvedValue(null);
       const result = await t.withdrawAgentInboxDraft(stagingPat('pat-other-2'), {
         external_source: 'legal-ops',
@@ -1120,7 +1125,6 @@ describe('EmailOpsTools', () => {
       expect(email.withdrawAgentInboxDraft).not.toHaveBeenCalled();
     });
 
-
     it('lists the withdrawn slice of the queue', async () => {
       const list = { listAgentInbox: jest.fn().mockResolvedValue([]) };
       const lister = new EmailOpsTools(
@@ -1140,6 +1144,88 @@ describe('EmailOpsTools', () => {
         messageIds: undefined,
         externalSource: undefined,
       });
+    });
+  });
+});
+
+describe('EmailOpsTools approvals need positive human evidence (MCP door)', () => {
+  const ws = 'ws-1';
+  function build() {
+    const membership = {
+      assertCanReviewInbox: jest.fn().mockResolvedValue(ws),
+      resolveWithRole: jest.fn().mockResolvedValue({ workspaceId: ws, role: WorkspaceRole.ADMIN }),
+    } as any;
+    const email = {
+      peekAgentInboxKind: jest.fn().mockResolvedValue(null),
+      approveAgentInboxItem: jest.fn().mockResolvedValue({ approved: true }),
+      bulkApproveAgentInboxItems: jest.fn().mockResolvedValue({ approved: 1 }),
+      rejectAgentInboxItem: jest.fn().mockResolvedValue({ rejected: true }),
+      approveSendKit: jest.fn().mockResolvedValue({ approved: true }),
+      rejectSendKit: jest.fn().mockResolvedValue({ rejected: true }),
+    } as any;
+    const t = new EmailOpsTools(
+      membership,
+      email,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+    return { t, email };
+  }
+  const client = { __ucUid: 'u1', __clientId: 'svc-app' } as any;
+  const pat = { __ucUid: 'u1', __patAuth: { id: 'p1', scopes: ['agent-inbox:approve'] } } as any;
+  const person = { __ucUid: 'u1', __humanSession: true } as any;
+  const kit = { kit_id: 'k1', template_sha256: 'x'.repeat(64) };
+
+  it('refuses a client-credentials token on every approve/reject door', async () => {
+    const { t, email } = build();
+    const msg = "approvals need a person's sign-in";
+    await expect(t.approveAgentInboxItem(client, { item_id: 'i1' })).rejects.toThrow(msg);
+    await expect(t.bulkApproveAgentInboxItems(client, { item_ids: ['i1'] })).rejects.toThrow(msg);
+    await expect(t.rejectAgentInboxItem(client, { item_id: 'i1' })).rejects.toThrow(msg);
+    await expect(t.approveSendKit(client, kit)).rejects.toThrow(ForbiddenException);
+    await expect(t.rejectSendKit(client, { kit_id: 'k1' })).rejects.toThrow(ForbiddenException);
+    expect(email.approveAgentInboxItem).not.toHaveBeenCalled();
+    expect(email.bulkApproveAgentInboxItems).not.toHaveBeenCalled();
+    expect(email.rejectAgentInboxItem).not.toHaveBeenCalled();
+    expect(email.approveSendKit).not.toHaveBeenCalled();
+    expect(email.rejectSendKit).not.toHaveBeenCalled();
+  });
+
+  it('refuses a PAT without the reviewer scope', async () => {
+    const { t } = build();
+    const bare = { __ucUid: 'u1', __patAuth: { id: 'p2', scopes: ['mail:read'] } } as any;
+    await expect(t.rejectAgentInboxItem(bare, { item_id: 'i1' })).rejects.toThrow(
+      ForbiddenException,
+    );
+  });
+
+  it('leaves a PAT holding agent-inbox:approve unchanged', async () => {
+    const { t, email } = build();
+    await expect(t.rejectAgentInboxItem(pat, { item_id: 'i1' })).resolves.toMatchObject({
+      ok: true,
+    });
+    await expect(t.bulkApproveAgentInboxItems(pat, { item_ids: ['i1'] })).resolves.toBeDefined();
+    expect(email.bulkApproveAgentInboxItems.mock.calls[0][5]).toBe(true);
+    await expect(t.approveSendKit(pat, kit)).rejects.toThrow(ForbiddenException);
+  });
+
+  it('leaves a verified person session unchanged', async () => {
+    const { t, email } = build();
+    await expect(t.rejectAgentInboxItem(person, { item_id: 'i1' })).resolves.toMatchObject({
+      ok: true,
+    });
+    await expect(t.bulkApproveAgentInboxItems(person, { item_ids: ['i1'] })).resolves.toBeDefined();
+    expect(email.bulkApproveAgentInboxItems.mock.calls[0][5]).toBe(false);
+    await expect(t.approveSendKit(person, kit)).resolves.toBeDefined();
+    await expect(t.rejectSendKit(person, { kit_id: 'k1' })).resolves.toBeDefined();
+    await expect(t.approveAgentInboxItem(person, { item_id: 'i1' })).resolves.toMatchObject({
+      ok: false,
     });
   });
 });

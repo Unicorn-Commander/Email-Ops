@@ -81,7 +81,12 @@ import { MailRuleView } from '../mail-rules/mail-rules.types';
 import { TrustedCorrespondentsService } from '../trusted-correspondents/trusted-correspondents.service';
 import { TrustedCorrespondentView } from '../email/email.types';
 import { StandingApprovalsService, StandingRequest } from '../approvals/standing-approvals.service';
-import { assertHumanApproval, isAgentPrincipal } from '../approvals/human-approval';
+import {
+  assertHumanApproval,
+  isAgentPrincipal,
+  PERSON_SIGN_IN_REQUIRED,
+} from '../approvals/human-approval';
+import { scopeSatisfies } from '../auth/pat-scope';
 import { credentialIdentityOf, isReviewerCredential } from '../auth/credential-identity';
 
 import {
@@ -108,6 +113,20 @@ export const BULK_DISPOSITION_CONCURRENCY = 5;
 
 /** One answer for "not yours, or not there": no probing across credentials. */
 const NOT_OWN_DRAFT = 'agent-inbox draft not found for this credential and reference';
+
+/**
+ * Approve / reject / bulk-approve over MCP: a PAT holding agent-inbox:approve
+ * keeps its scoped path; any other agent principal (client-credentials token,
+ * federation actor, PAT without the scope) is refused. A person is unchanged.
+ */
+function requireApproverCredential(user: User): void {
+  if (!isAgentPrincipal(user)) return;
+  const pat = (user as any).__patAuth;
+  const isPlainPat =
+    !!pat && !(user as any).__isFederationActor && !(user as any).__isFederationAuth;
+  if (isPlainPat && scopeSatisfies(pat.scopes ?? [], 'agent-inbox:approve')) return;
+  throw new ForbiddenException(PERSON_SIGN_IN_REQUIRED);
+}
 
 export class EmailOpsTools {
   constructor(
@@ -928,10 +947,9 @@ export class EmailOpsTools {
     },
   ): Promise<unknown> {
     const workspaceId = await this.membership.assertCanReviewInbox(user, args.workspace_id);
+    requireApproverCredential(user);
     const agentPrincipal =
-      !!(user as any).__isFederationActor ||
-      !!(user as any).__patAuth ||
-      (externalImapSendEnabled(workspaceId) && !isHumanMailSession(user));
+      isAgentPrincipal(user) || (externalImapSendEnabled(workspaceId) && !isHumanMailSession(user));
     if (args.body !== undefined && agentPrincipal) {
       return { ok: false, reason: 'only a human approver can edit the body' };
     }
@@ -989,10 +1007,9 @@ export class EmailOpsTools {
       throw new BadRequestException('item_ids must contain between 1 and 200 items.');
     }
     const workspaceId = await this.membership.assertCanReviewInbox(user, args.workspace_id);
+    requireApproverCredential(user);
     const agentPrincipal =
-      !!(user as any).__isFederationActor ||
-      !!(user as any).__patAuth ||
-      (externalImapSendEnabled(workspaceId) && !isHumanMailSession(user));
+      isAgentPrincipal(user) || (externalImapSendEnabled(workspaceId) && !isHumanMailSession(user));
     const { role } = await this.membership.resolveWithRole(user, args.workspace_id);
     const uid = ucUidOf(user as WithWorkspaceClaim);
     const kinds = await Promise.all(
@@ -1025,6 +1042,7 @@ export class EmailOpsTools {
     user: User,
     args: { workspace_id?: string; item_id: string; note?: string },
   ): Promise<unknown> {
+    requireApproverCredential(user);
     const workspaceId = await this.membership.assertCanReviewInbox(user, args.workspace_id);
     const res = await this.email.rejectAgentInboxItem(
       workspaceId,
@@ -1200,13 +1218,7 @@ export class EmailOpsTools {
       expires_at?: string;
     },
   ): Promise<unknown> {
-    if (
-      (user as any).__patAuth ||
-      (user as any).__isFederationActor ||
-      (user as any).__isFederationAuth
-    ) {
-      throw new ForbiddenException('Only a signed-in human may approve a send kit.');
-    }
+    assertHumanApproval(user);
     const workspaceId = await this.membership.assertCanReviewInbox(user, args.workspace_id);
     return this.email.approveSendKit(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
       kitId: args.kit_id,
@@ -1226,13 +1238,7 @@ export class EmailOpsTools {
     user: User,
     args: { workspace_id?: string; kit_id: string; note?: string },
   ): Promise<unknown> {
-    if (
-      (user as any).__patAuth ||
-      (user as any).__isFederationActor ||
-      (user as any).__isFederationAuth
-    ) {
-      throw new ForbiddenException('Only a signed-in human may reject a send kit.');
-    }
+    assertHumanApproval(user);
     const workspaceId = await this.membership.assertCanReviewInbox(user, args.workspace_id);
     return this.email.rejectSendKit(
       workspaceId,
