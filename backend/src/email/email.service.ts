@@ -2918,6 +2918,7 @@ export class EmailService {
       return {
         withdrawn: false,
         mirrorCleanup: 'none',
+        ...this.sendUnknownReason(probe.message.status),
         draft: this.draftView(probe.item, probe.message),
       };
     }
@@ -2925,7 +2926,18 @@ export class EmailService {
       // Conditional claim: only a still-PENDING row flips, so a person's
       // approve or reject racing this call wins or loses atomically.
       const claimed = await tx.agentInboxItem.updateMany({
-        where: { id: probe.item.id, workspaceId, state: AgentInboxState.PENDING },
+        where: {
+          id: probe.item.id,
+          workspaceId,
+          state: AgentInboxState.PENDING,
+          // A send that ended UNKNOWN_OUTCOME resets the item to PENDING; the
+          // message status must gate the claim too, atomically.
+          message: {
+            is: {
+              status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+            },
+          },
+        },
         data: {
           state: AgentInboxState.WITHDRAWN,
           // Not a person's decision: no reviewer attribution, only the note.
@@ -2948,6 +2960,7 @@ export class EmailService {
           ? {
               withdrawn: false,
               mirrorCleanup: 'none' as 'ok' | 'failed' | 'none',
+              ...this.sendUnknownReason(current.message.status),
               draft: this.draftView(current.item, current.message),
             }
           : null;
@@ -2991,6 +3004,10 @@ export class EmailService {
       );
     }
     return result;
+  }
+
+  private sendUnknownReason(status: EmailMessageStatus): { reason?: 'send_outcome_unknown' } {
+    return status === EmailMessageStatus.UNKNOWN_OUTCOME ? { reason: 'send_outcome_unknown' } : {};
   }
 
   private withdrawable(state: AgentInboxState, status: EmailMessageStatus): boolean {

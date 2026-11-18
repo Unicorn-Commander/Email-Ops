@@ -324,6 +324,8 @@ export interface AgentInboxWithdrawResult {
    * copy may remain in the user's Drafts, 'none' no mirror (or not withdrawn).
    */
   mirrorCleanup: 'ok' | 'failed' | 'none';
+  /** Set when withdrawn is false because the send may have left (UNKNOWN_OUTCOME). */
+  reason?: 'send_outcome_unknown';
   draft: AgentInboxDraftView;
 }
 

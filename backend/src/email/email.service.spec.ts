@@ -22,6 +22,7 @@ import { EmailService } from './email.service';
 import {
   AgentAutonomyLevel,
   AgentInboxKind,
+  EmailMessageStatus,
   AgentInboxState,
   MessageDisposition,
   WorkspaceRole,
@@ -1854,6 +1855,27 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         expect(deleteDraft).not.toHaveBeenCalled();
       });
     });
+
+    it.each([EmailMessageStatus.UNKNOWN_OUTCOME])(
+      'refuses to withdraw a PENDING item whose message is %s (the mail may have left)',
+      async (status) => {
+        const ref = `invitation-${randomUUID()}`;
+        const { draft, item } = await stage(ref);
+        await prisma.emailMessage.update({ where: { id: draft.id }, data: { status } });
+        const res = await service.withdrawAgentInboxDraft(WS, USER, LEGAL_PAT, 'legal-ops', ref);
+        expect(res).toMatchObject({
+          withdrawn: false,
+          reason: 'send_outcome_unknown',
+          mirrorCleanup: 'none',
+        });
+        expect(
+          (await prisma.agentInboxItem.findUniqueOrThrow({ where: { id: item.id } })).state,
+        ).toBe(AgentInboxState.PENDING);
+        expect(
+          (await prisma.emailMessage.findUniqueOrThrow({ where: { id: draft.id } })).status,
+        ).toBe(status);
+      },
+    );
 
     it('cannot withdraw a draft staged without a credential identity (rows from before the column)', async () => {
       const ref = `invitation-${randomUUID()}`;
