@@ -65,6 +65,7 @@ import { EmailService, type ApproveAgentInboxItemOptions } from '../email/email.
 import { checkComposeEntitlement } from '../email/entitlement';
 import { checkCleanerEntitlement } from '../connected-accounts/entitlement';
 import { resolveEffectiveEntitlements } from '../connected-accounts/entitlement-resolver';
+import { scopeSatisfies } from '../auth/pat-scope';
 import { assertPersonSignedIn, isAgentPrincipal } from '../approvals/human-approval';
 import type { Request, Response } from 'express';
 
@@ -219,6 +220,14 @@ class BulkApproveDto extends ApproveBodyDto {
  */
 function requireApproverEvidence(user: User): void {
   const id = user as any;
+  const plainPat = id.__patAuth && !id.__isFederationActor && !id.__isFederationAuth;
+  if (plainPat) {
+    // Same rule MCP applies: a PAT must hold agent-inbox:approve.
+    if (!scopeSatisfies(id.__patAuth.scopes ?? [], 'agent-inbox:approve')) {
+      throw new ForbiddenException('this token cannot approve');
+    }
+    return;
+  }
   if (id.__patAuth || id.__isFederationActor || id.__isFederationAuth) return;
   assertPersonSignedIn(user);
 }
