@@ -60,11 +60,22 @@ log "pg dump OK: ${PGF} ($(du -h "${PGF}" | cut -f1))"
 # rename, so a failed/interrupted tar can never leave a james-conf_<TS>.tar.gz
 # for the off-device rsync below to ship. The dot-prefixed partial also cannot
 # match the rsync glob (james-*_"${TS}".*) or the rotation find (-name 'james-*').
+# An EXIT/INT/TERM trap removes the .partial if the script dies any other way
+# (failed rename under set -e, SIGTERM mid-tar), so no orphan can persist
+# forever past rotation.
 CFGF="${DIR}/james-conf_${TS}.tar.gz"
 CFGF_PARTIAL="${DIR}/.james-conf_${TS}.tar.gz.partial"
+conf_partial_cleanup(){ [ -z "${CFGF_PARTIAL:-}" ] || rm -f "${CFGF_PARTIAL}"; return 0; }
+trap conf_partial_cleanup EXIT
+trap 'conf_partial_cleanup; exit 130' INT
+trap 'conf_partial_cleanup; exit 143' TERM
 if tar czf "${CFGF_PARTIAL}" --ignore-failed-read --exclude=jmxremote.password --exclude=jmxremote.access -C /home/deploy james-dev/conf 2>/dev/null \
    && tar -tzf "${CFGF_PARTIAL}" >/dev/null 2>&1; then
+  # set -e: a failed rename exits non-zero here and the EXIT trap removes the
+  # .partial, same as any other death; CFGF_PARTIAL is cleared only once the
+  # rename has actually landed.
   mv "${CFGF_PARTIAL}" "${CFGF}"
+  CFGF_PARTIAL=""
   log "conf tar OK ($(du -h "${CFGF}" | cut -f1))"
 else
   rm -f "${CFGF_PARTIAL}"
