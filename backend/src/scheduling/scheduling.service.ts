@@ -14,6 +14,7 @@ import { EmailService } from '../email/email.service';
 import { ExternalImapProvider } from '../external-imap/external-imap.provider';
 import { businessDayWindow } from '../common/business-time';
 import { ComposeInput } from '../email/email.types';
+import { composeCallerFromUser } from '../email/reserved-compose-source';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
@@ -21,6 +22,7 @@ import { ucUidOf } from '../common/workspace/workspace.util';
 import { mayActThroughMailbox } from '../common/mailbox/mailbox-fence';
 import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import {
+  ScheduleCreatorPrincipal,
   ScheduledSendPayload,
   ScheduledSendView,
   SchedulingUser,
@@ -29,6 +31,8 @@ import {
 } from './scheduling.types';
 
 const SCHEDULER_SOURCE = 'email-ops-client';
+/** Not in the trusted compose set, so an agent replay cannot skip the send gate. */
+const SCHEDULER_AGENT_SOURCE = 'scheduled-agent';
 
 @Injectable()
 export class SchedulingService {
@@ -334,7 +338,17 @@ export class SchedulingService {
     );
     if (!mailbox || !this.stalwart.isConfigured()) return { scheduled: false, item: null };
 
-    const payload = this.normalizePayload(input.payload);
+    const caller = composeCallerFromUser(user);
+    const payload = this.normalizePayload({
+      ...input.payload,
+      creatorPrincipal:
+        caller.kind === 'federation'
+          ? 'federation'
+          : caller.kind === 'agent'
+            ? 'agent'
+            : 'human-web',
+      creatorActor: caller.kind === 'federation' ? caller.actor : null,
+    });
     if (!payload) return { scheduled: false, item: null };
     const attachmentBytes = (payload.attachments ?? []).reduce(
       (sum, a) => sum + (a.content_base64 ? Buffer.from(a.content_base64, 'base64').length : 0),
@@ -515,17 +529,23 @@ export class SchedulingService {
           continue;
         }
 
-        const result = await this.email.composeEmail(
-          row.workspaceId,
-          row.createdBy,
-          this.composeInput(row, payload),
-        );
-        if (result.status === 'failed') {
+        const compose = this.replayInput(row, payload);
+        if (!compose) {
           await this.markScheduledSend(row, ScheduledSendState.FAILED);
           continue;
         }
-        await this.markScheduledSend(row, ScheduledSendState.SENT, new Date());
-        sent += 1;
+        const result = await this.email.composeEmail(row.workspaceId, row.createdBy, compose);
+        // A hold (pending_approval / draft) is not delivery. Only a real send
+        // marks the row SENT; anything else is terminal so a claimed row is
+        // not retried as if it had left.
+        const delivered =
+          result.status === 'sent' || result.status === 'queued' || result.status === 'delivered';
+        if (delivered) {
+          await this.markScheduledSend(row, ScheduledSendState.SENT, new Date());
+          sent += 1;
+          continue;
+        }
+        await this.markScheduledSend(row, ScheduledSendState.FAILED);
       } catch (err) {
         this.logger.warn(`scheduled send failed row=${row.id}: ${(err as Error).message}`);
         await this.markScheduledSend(row, ScheduledSendState.FAILED).catch(() => undefined);
@@ -687,6 +707,33 @@ export class SchedulingService {
     });
   }
 
+  /**
+   * Human-web and legacy rows keep today's trusted client replay (no caller).
+   * An agent or PAT row is an unregistered send under a non-reserved source, so
+   * compose applies the same fail-safe draft as an immediate unregistered send.
+   * A federation row replays as that verified actor.
+   */
+  private replayInput(row: ScheduledSend, payload: ScheduledSendPayload): ComposeInput | null {
+    const base = this.composeInput(row, payload);
+    const principal = payload.creatorPrincipal ?? 'human-web';
+    if (principal === 'human-web') return base;
+    if (principal === 'agent') {
+      return {
+        ...base,
+        externalSource: SCHEDULER_AGENT_SOURCE,
+        draftedBy: null,
+        composeCaller: { kind: 'agent' },
+      };
+    }
+    if (!payload.creatorActor) return null;
+    return {
+      ...base,
+      externalSource: payload.creatorActor,
+      draftedBy: payload.creatorActor,
+      composeCaller: { kind: 'federation', actor: payload.creatorActor },
+    };
+  }
+
   private composeInput(row: ScheduledSend, payload: ScheduledSendPayload): ComposeInput {
     return {
       contactId: null,
@@ -764,6 +811,26 @@ export class SchedulingService {
         typeof obj.inReplyToMessageId === 'string' ? obj.inReplyToMessageId : null,
       references: this.stringArray(obj.references),
       draftId: typeof obj.draftId === 'string' ? obj.draftId : null,
+      ...this.creatorStamp(obj),
+    };
+  }
+
+  private creatorStamp(obj: Record<string, unknown>): Pick<
+    ScheduledSendPayload,
+    'creatorPrincipal' | 'creatorActor'
+  > {
+    const principal = obj.creatorPrincipal;
+    const creatorPrincipal: ScheduleCreatorPrincipal | undefined =
+      principal === 'human-web' || principal === 'agent' || principal === 'federation'
+        ? principal
+        : undefined;
+    const creatorActor =
+      typeof obj.creatorActor === 'string' && obj.creatorActor.trim()
+        ? obj.creatorActor.trim()
+        : null;
+    return {
+      ...(creatorPrincipal ? { creatorPrincipal } : {}),
+      creatorActor: creatorPrincipal ? creatorActor : null,
     };
   }
 

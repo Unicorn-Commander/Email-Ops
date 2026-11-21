@@ -4,7 +4,16 @@ export interface SchedulingUser {
   id?: string;
   keycloakId?: string | null;
   __ucUid?: string | null;
+  /** Verified credential markers. Never taken from the schedule payload. */
+  __patAuth?: unknown;
+  __isFederationActor?: boolean;
+  __isFederationAuth?: boolean;
+  __federationActor?: string | null;
+  __clientId?: string | null;
 }
+
+/** Who created a scheduled send. Missing on a stored row means a legacy human replay. */
+export type ScheduleCreatorPrincipal = 'human-web' | 'agent' | 'federation';
 
 export interface SnoozeThreadInput {
   workspaceId: string;
@@ -48,6 +57,13 @@ export interface ScheduledSendPayload {
   inReplyToMessageId?: string | null;
   references?: string[];
   draftId?: string | null;
+  /**
+   * Creating principal, stored in the existing payload JSON (no new column).
+   * Absent on rows written before this field means human-web.
+   */
+  creatorPrincipal?: ScheduleCreatorPrincipal;
+  /** Federation actor id when creatorPrincipal is federation. */
+  creatorActor?: string | null;
 }
 
 export interface ScheduledSendView {
