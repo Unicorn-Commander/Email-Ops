@@ -326,6 +326,7 @@ type ApprovePrep =
   | { kind: 'null' }
   | { kind: 'result'; value: { inbox: AgentInboxView; message: MessageComposeView | null } }
   | { kind: 'suppressed'; inbox: AgentInboxView }
+  | { kind: 'body-mismatch' }
   | {
       kind: 'native-cleanup';
       itemId: string;
@@ -2698,6 +2699,50 @@ export class EmailService {
     };
   }
 
+  /** A staged hash is checked only when one was recorded. Legacy rows stay unchecked. */
+  private stagedBodyWasTampered(item: {
+    kind: AgentInboxKind;
+    bodySha256: string | null;
+    message: { body: string | null } | null;
+  }): boolean {
+    if (item.kind !== AgentInboxKind.EMAIL || !item.message) return false;
+    if (typeof item.bodySha256 !== 'string' || item.bodySha256.length === 0) return false;
+    return plainTextBodySha256(item.message.body ?? '') !== item.bodySha256;
+  }
+
+  /**
+   * Commit the refusal inside the caller's transaction, then the caller throws.
+   * sendAttempts is exhausted and sendAt is cleared so the worker cannot deliver it.
+   */
+  private async markBodyHashMismatch(
+    tx: WorkspaceTxClient,
+    itemId: string,
+    rawPayload: unknown,
+    messageId: string,
+  ): Promise<void> {
+    await tx.emailMessage.update({
+      where: { id: messageId },
+      data: {
+        status: EmailMessageStatus.FAILED,
+        sendFailureReason: 'body_sha256_mismatch',
+        sendAt: null,
+        sendAttempts: 3,
+      },
+    });
+    const payload =
+      rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+        ? { ...(rawPayload as Record<string, unknown>) }
+        : {};
+    delete payload.sends_at;
+    await tx.agentInboxItem.update({
+      where: { id: itemId },
+      data: {
+        approvalReason: 'body_sha256_mismatch',
+        payload: payload as Prisma.InputJsonValue,
+      },
+    });
+  }
+
   private suppressionInboxData(
     summary: string | null,
     rawPayload: unknown,
@@ -3970,6 +4015,16 @@ export class EmailService {
           }
         }
 
+        if (this.stagedBodyWasTampered(row)) {
+          await this.markBodyHashMismatch(tx, id, row.payload, row.message.id);
+          resultById.set(id, {
+            item_id: id,
+            status: 'refused',
+            reason: 'body_sha256_mismatch',
+          });
+          continue;
+        }
+
         const mailbox = row.message.mailboxAccountId
           ? await tx.mailboxAccount.findFirst({
               where: { id: row.message.mailboxAccountId, workspaceId },
@@ -4397,6 +4452,11 @@ export class EmailService {
           }
         }
 
+        if (item.message && this.stagedBodyWasTampered(item)) {
+          await this.markBodyHashMismatch(tx, itemId, item.payload, item.message.id);
+          return { kind: 'body-mismatch' };
+        }
+
         if (sendAt) {
           const claimed = await tx.agentInboxItem.updateMany({
             where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
@@ -4446,6 +4506,9 @@ export class EmailService {
               reviewedAt: new Date(),
               reviewNote: note ?? null,
               ...feedback,
+              ...(approvedBody !== undefined
+                ? { bodySha256: plainTextBodySha256(approvedBody) }
+                : {}),
               payload: payload as Prisma.InputJsonValue,
             },
             include: { message: true },
@@ -4770,6 +4833,13 @@ export class EmailService {
       throw new ForbiddenException({
         reason: RECIPIENT_SUPPRESSED,
         message: RECIPIENT_SUPPRESSED_MESSAGE,
+      });
+    }
+    if (prep.kind === 'body-mismatch') {
+      throw new ForbiddenException({
+        reason: 'body_sha256_mismatch',
+        message:
+          'The staged message body no longer matches the hash recorded when it was staged. The send was refused.',
       });
     }
     if (prep.kind === 'result') return prep.value;
