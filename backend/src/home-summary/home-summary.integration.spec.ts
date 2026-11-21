@@ -8,7 +8,7 @@
  * certs endpoint refuses an unknown key id; a token signed by a foreign key
  * fails signature verification just like in production.
  */
-import { createHash, generateKeyPairSync, randomUUID } from 'crypto';
+import { createHash, generateKeyPairSync, randomUUID, KeyObject } from 'crypto';
 import { Test } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { INestApplication, Logger } from '@nestjs/common';
@@ -60,7 +60,7 @@ const config = {
 
 function serviceToken(
   overrides: Record<string, unknown> = {},
-  opts: { key?: any; expiresIn?: string; azp?: string } = {},
+  opts: { key?: string | Buffer | KeyObject; expiresIn?: string; azp?: string } = {},
 ): string {
   return jwt.sign(
     {
@@ -72,7 +72,7 @@ function serviceToken(
       ...overrides,
     },
     opts.key ?? realmKey.privateKey,
-    { algorithm: 'RS256', keyid: 'synthetic-home-key', expiresIn: opts.expiresIn ?? '5m' },
+    { algorithm: 'RS256', keyid: 'synthetic-home-key', expiresIn: opts.expiresIn ?? '5m' } as jwt.SignOptions,
   );
 }
 
@@ -138,7 +138,7 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
     const member = await seedUser(memberEmail);
     const viewer = await seedUser(viewerEmail);
     await seedUser(outsiderEmail);
-    await seedUser(ghostEmail, false);
+    const ghost = await seedUser(ghostEmail, false);
     const dupA = await seedUser(dupAEmail);
     await seedUser(dupBEmail);
     const memberB = await seedUser(memberBEmail);
