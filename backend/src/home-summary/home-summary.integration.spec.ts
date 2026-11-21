@@ -349,6 +349,36 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
     expect((await home(okParams(), token)).status).toBe(401);
   });
 
+  it('measured client_credentials token (azp + client_id + service-account user, no email, no act) -> 200', async () => {
+    const token = serviceToken({ client_id: 'ops-center-home' });
+    const { status, body } = await home(okParams(), token);
+    expect(status).toBe(200);
+    expect(body.state).toBe('ok');
+  });
+
+  it('measured token plus act { client_id } -> 401 (actor claim is never the home caller)', async () => {
+    const token = serviceToken({
+      client_id: 'ops-center-home',
+      act: { client_id: 'ops-center-home' },
+    });
+    const { status, body } = await home(okParams(), token);
+    expect(status).toBe(401);
+    expect(body.error).toBe('caller_not_allowed');
+  });
+
+  it('verified-email person token with home azp + act.client_id -> 401', async () => {
+    const token = serviceToken({
+      preferred_username: 'someone',
+      email: 'someone@example.test',
+      email_verified: true,
+      azp: 'ops-center-home',
+      act: { client_id: 'ops-center-home', sub: 'someone-sub' },
+    });
+    const { status, body } = await home(okParams(), token);
+    expect(status).toBe(401);
+    expect(body.error).toBe('caller_not_allowed');
+  });
+
   it('another client (correct service-account shape) -> 401', async () => {
     const token = serviceToken(
       { preferred_username: 'service-account-other-client' },

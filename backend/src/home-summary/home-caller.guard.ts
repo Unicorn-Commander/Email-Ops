@@ -113,12 +113,21 @@ export class HomeCallerGuard implements CanActivate {
     const payload = verified;
 
     const expectedClient = this.config.get<string>('HOME_CALLER_CLIENT_ID') || 'ops-center-home';
+    // A token carrying an actor claim (`act.client_id` / `act.sub`) is a
+    // delegated/on-behalf-of token, never the plain client_credentials service
+    // token this route accepts. Reject it up front (FINISHER-78 review): the
+    // checks below must NOT rely on readClientId's actor branch, and a person
+    // token that smuggles an `act` (which also clears isHumanRealmToken) is
+    // refused here. Fail CLOSED on any `act`.
+    if ((payload as { act?: unknown }).act) throw denied();
     // azp must be the home caller client.
     if (payload.azp !== expectedClient) throw denied();
     // A person's realm token (verified email, no client marker) is never a caller,
     // even if it carries the home client's azp.
     if (AuthService.isHumanRealmToken(payload)) throw denied();
-    // And it must read as a service-account credential for that exact client.
+    // And it must read as a service-account credential for that exact client
+    // (client_id, or azp only for a service-account-* principal; no `act`
+    // reaches here).
     if (JwtStrategy.readClientId(payload) !== expectedClient) throw denied();
 
     return { azp: expectedClient };
