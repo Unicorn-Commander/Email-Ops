@@ -218,6 +218,17 @@ class BulkApproveDto extends ApproveBodyDto {
  * agentPrincipal path; every OTHER credential (a client-credentials token, an
  * azp-only token, anything unmarked) needs positive human evidence.
  */
+/**
+ * Same agent-principal rule as MCP approve: a PAT, federation actor, or OAuth
+ * client is an agent even when external IMAP send is off. The IMAP flag only
+ * adds that lane for a non-human mail session that is not already an agent.
+ */
+function restAgentPrincipal(user: User, workspaceId: string): boolean {
+  return (
+    isAgentPrincipal(user) || (externalImapSendEnabled(workspaceId) && !isHumanMailSession(user))
+  );
+}
+
 function requireApproverEvidence(user: User): void {
   const id = user as any;
   const plainPat = id.__patAuth && !id.__isFederationActor && !id.__isFederationAuth;
@@ -427,7 +438,7 @@ export class AgentInboxController {
       body.item_ids,
       body.note ?? null,
       body.trustRecipients,
-      externalImapSendEnabled(workspaceId) && !isHumanMailSession(user),
+      restAgentPrincipal(user, workspaceId),
       role,
       ...(body.factual_correction === undefined ? [] : [body.factual_correction]),
     );
@@ -567,7 +578,7 @@ export class AgentInboxController {
     if (sendAt && (!Number.isFinite(sendAt.getTime()) || sendAt.getTime() <= Date.now())) {
       throw new BadRequestException('send_at must be in the future.');
     }
-    const agentPrincipal = externalImapSendEnabled(workspaceId) && !isHumanMailSession(user);
+    const agentPrincipal = restAgentPrincipal(user, workspaceId);
     const approvalAgentPrincipal =
       kind === AgentInboxKind.NOTICE && isAgentPrincipal(user) ? true : agentPrincipal;
     const calendarIncoming =

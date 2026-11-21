@@ -16,6 +16,7 @@
  */
 
 import { MessageDisposition } from '@prisma/client';
+import type { ComposeCaller } from './reserved-compose-source';
 
 /**
  * The stable provenance slug of the agent-reply runtime (Wave 7). Defined here
@@ -246,6 +247,13 @@ export interface ComposeInput {
    * Drafts a human approves keep just the normal signature (never appended).
    */
   transparencyFooter?: { text: string; html: string } | null;
+  /**
+   * INTERNAL. Set by a credential boundary (REST human compose, MCP, scheduler)
+   * from the verified principal. Omitted by in-process callers, which keep the
+   * historical name-based trust for first-party sources. A PAT, MCP agent, or
+   * other agent principal that names a reserved source is refused.
+   */
+  composeCaller?: ComposeCaller;
 }
 
 /** An agent-inbox item view (the approval queue surface). */

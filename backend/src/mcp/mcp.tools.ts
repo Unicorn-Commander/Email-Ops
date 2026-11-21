@@ -52,6 +52,11 @@ import { tenancyEnabled } from '../common/workspace/feature-flags';
 import { entitlementsOf, ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { EmailService } from '../email/email.service';
 import { AttachmentView, MailFolder } from '../email/email.types';
+import {
+  composeCallerFromUser,
+  readTrustedComposeSources,
+  reservedComposeRefusal,
+} from '../email/reserved-compose-source';
 import { checkComposeEntitlement } from '../email/entitlement';
 import { AgentsService } from '../agents/agents.service';
 import { EmailHealthService } from '../email-health/email-health.service';
@@ -486,6 +491,28 @@ export class EmailOpsTools {
       throw new ForbiddenException(gate.reason);
     }
 
+    // Reserved first-party sources are not a caller-supplied capability. The
+    // human web lane is REST (the server sets email-ops-client). On MCP only the
+    // federation actor whose id equals the source may name it. humanWebSession
+    // is false here so a human token on MCP cannot borrow the web client's source.
+    const caller = composeCallerFromUser(user);
+    const reservedRefusal = reservedComposeRefusal(
+      args.external_source,
+      caller,
+      false,
+      readTrustedComposeSources(),
+    );
+    if (reservedRefusal) throw new ForbiddenException(reservedRefusal);
+
+    // Provenance for a reserved source is the verified federation actor, never
+    // args alone. A non-reserved source stays the caller's agent key so the
+    // autonomy matrix still runs. Do not stamp a federation actor onto a
+    // different source — that would make the actor the trusted agent key.
+    const verifiedSource =
+      caller.kind === 'federation' && caller.actor === args.external_source
+        ? caller.actor
+        : args.external_source;
+
     return this.email.composeEmail(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
       contactId: args.contact_id ?? null,
       toAddress: args.to_address ?? args.to_addresses?.[0] ?? '',
@@ -501,9 +528,10 @@ export class EmailOpsTools {
       // may later withdraw the draft (withdraw_agent_inbox_draft).
       stagedByCredential: credentialIdentityOf(user),
 
-      externalSource: args.external_source,
+      externalSource: verifiedSource,
       externalRef: args.external_ref,
-      draftedBy: args.external_source,
+      draftedBy: verifiedSource,
+      composeCaller: caller,
       // Explicit send identity. The service resolves it through the routing rule
       // (Graph for M365, James for the sovereign domains) and applies the SAME
       // send-as authorization as the web client: a HUMAN mailbox may only be used

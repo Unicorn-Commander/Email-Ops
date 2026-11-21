@@ -280,9 +280,17 @@ describe('agent-inbox approval evidence', () => {
       WorkspaceRole.MEMBER,
       false,
     );
-    expect(out.approved_count).toBe(3);
-    expect(rows.map((row) => row.editedBeforeSend)).toEqual([false, true, null]);
-    for (const [index, row] of rows.entries()) {
+    // A stored body that no longer matches the staged hash is refused, not sent.
+    expect(out.approved_count).toBe(2);
+    expect(out.items.find((item) => item.item_id === rows[1].id)).toMatchObject({
+      status: 'refused',
+      reason: 'body_sha256_mismatch',
+    });
+    expect(rows[1].message.status).toBe(EmailMessageStatus.FAILED);
+    expect(rows[1].state).toBe(AgentInboxState.PENDING);
+    const scheduled = [rows[0], rows[2]];
+    expect(scheduled.map((row) => row.editedBeforeSend)).toEqual([false, null]);
+    for (const [index, row] of scheduled.entries()) {
       expect(row.sentBodySha256).toBe(hash(row.message.body));
       expect(row.factualCorrection).toBe(false);
       expect(JSON.parse(tx.agentActionEvent.create.mock.calls[index][0].data.detail)).toMatchObject(
@@ -305,15 +313,15 @@ describe('agent-inbox approval evidence', () => {
       WorkspaceRole.MEMBER,
       true,
     );
-    expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(3);
-    rows[1].message.sendAt = new Date(Date.now() - 1000);
-    await service.approveAgentInboxItem(WS, UID, rows[1].id);
-    expect(rows[1]).toMatchObject({
+    expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(2);
+    rows[0].message.sendAt = new Date(Date.now() - 1000);
+    await service.approveAgentInboxItem(WS, UID, rows[0].id);
+    expect(rows[0]).toMatchObject({
       factualCorrection: false,
-      editedBeforeSend: true,
+      editedBeforeSend: false,
       reviewNote: 'Reviewed batch',
     });
-    expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(3);
+    expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(2);
   });
 
   it('concurrent bulk approvals schedule and audit a pending item once', async () => {
