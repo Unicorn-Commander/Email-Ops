@@ -69,6 +69,11 @@ import {
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
 import { MAX_TARGET_ROWS } from '../connected-accounts/cleanup-targets';
 import { isAgentOrigin } from '../common/agent-origin';
+import {
+  readTrustedComposeSources,
+  reservedComposeRefusal,
+  reservedSourceGranted,
+} from './reserved-compose-source';
 import { externalImapSendEnabled } from '../external-imap/smtp-connection';
 import {
   approvalFeedback,
@@ -490,13 +495,10 @@ export class EmailService {
    * client and known first-party federation partners. Any other unregistered
    * source that requests 'send' is fail-safed to a staged draft (see autonomy.ts).
    * Override/extend via EMAIL_OPS_TRUSTED_COMPOSE_SOURCES (comma-separated).
+   * A declared caller may use a name in this set only when reservedSourceGranted
+   * says so; an omitted caller keeps the historical in-process grant.
    */
-  private readonly trustedComposeSources = new Set(
-    (process.env.EMAIL_OPS_TRUSTED_COMPOSE_SOURCES ?? 'email-ops-client,customer-ops')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
+  private readonly trustedComposeSources = readTrustedComposeSources();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -2070,6 +2072,18 @@ export class EmailService {
     input: ComposeInput,
     humanSend = false,
   ): Promise<MessageComposeView> {
+    // Before any recipient lookup or SoR write: a PAT, MCP agent, or other
+    // agent principal that names a reserved source queues nothing. In-process
+    // callers omit composeCaller and keep the historical grant.
+    for (const source of [input.externalSource, input.draftedBy]) {
+      const refusal = reservedComposeRefusal(
+        source,
+        input.composeCaller,
+        humanSend,
+        this.trustedComposeSources,
+      );
+      if (refusal) throw new ForbiddenException(refusal);
+    }
     input = {
       ...input,
       attachments: this.normalizeComposeAttachments(input.attachments),
@@ -2278,7 +2292,15 @@ export class EmailService {
         // takes the base gate with ZERO context queries — byte-identical to the
         // pre-wave behavior.
         const trustedUnregisteredSend =
-          !agent && (agentKey == null || this.trustedComposeSources.has(agentKey));
+          !agent &&
+          (agentKey == null ||
+            (this.trustedComposeSources.has(agentKey) &&
+              reservedSourceGranted(
+                agentKey,
+                this.trustedComposeSources,
+                input.composeCaller,
+                humanSend,
+              )));
         const requestedMode: 'send' | 'draft' = input.mode === 'draft' ? 'draft' : 'send';
         const agentContext =
           agent && requestedMode === 'send'
