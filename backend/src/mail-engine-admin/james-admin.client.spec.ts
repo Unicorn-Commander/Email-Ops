@@ -128,6 +128,54 @@ describe('JamesAdminClient', () => {
       expect(urls.some((u) => /authorizedUsers|mailboxes|quota/.test(u))).toBe(false);
     });
 
+    it('AUD-EO-2: ensureAccount({ mustCreate }) never PUTs a domain when the user PUT 409s', async () => {
+      const fetchSpy = jest.fn(async (url: string, init: RequestInit) =>
+        /\/users\/[^/]+$/.test(url) && init.method === 'PUT' ? statusResponse(409) : statusResponse(204),
+      );
+      global.fetch = fetchSpy as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+
+      await expect(
+        client.ensureAccount('ceo@Org-A.Example.', { mustCreate: true }),
+      ).resolves.toMatchObject({ provisioned: false, existed: true });
+      const urls = fetchSpy.mock.calls.map((c) => c[0] as string);
+      expect(urls.some((u) => u.includes('/domains/'))).toBe(false);
+    });
+
+    it('AUD-EO-2: the engine only ever learns the CANONICAL domain spelling', async () => {
+      // First user PUT rejected (unknown domain), then the canonical domain is
+      // ensured and the create retried.
+      let userPuts = 0;
+      const fetchSpy = jest.fn(async (url: string, init: RequestInit) => {
+        if (/\/users\/[^/]+$/.test(url) && init.method === 'PUT') {
+          userPuts += 1;
+          return statusResponse(userPuts === 1 ? 400 : 204);
+        }
+        return statusResponse(204);
+      });
+      global.fetch = fetchSpy as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+
+      await expect(
+        client.ensureAccount('new.hire@Org-A.Example.', { mustCreate: true }),
+      ).resolves.toMatchObject({ provisioned: true });
+      const domainUrls = fetchSpy.mock.calls
+        .map((c) => c[0] as string)
+        .filter((u) => u.includes('/domains/'));
+      expect(domainUrls).toEqual(['http://james.test:8000/domains/org-a.example']);
+    });
+
+    it('ensureAccount without mustCreate PUTs the canonical domain too', async () => {
+      const fetchSpy = jest.fn().mockResolvedValue(statusResponse(204));
+      global.fetch = fetchSpy as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      await client.ensureAccount('alice@ACME.Test');
+      const domainUrls = fetchSpy.mock.calls
+        .map((c) => c[0] as string)
+        .filter((u) => u.includes('/domains/'));
+      expect(domainUrls.every((u) => u.endsWith('/domains/acme.test'))).toBe(true);
+    });
+
     it('ensureAccount without mustCreate still treats a 409 as idempotent success', async () => {
       global.fetch = jest.fn().mockResolvedValue(statusResponse(409)) as any;
       const client = new JamesAdminClient(makeConfig(CONFIGURED));
