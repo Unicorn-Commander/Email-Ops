@@ -25,6 +25,12 @@ export interface EngineProvisionResult {
   provisioned: boolean;
   /** A human reason when not provisioned (logged); null on success. */
   reason: string | null;
+  /**
+   * Set only by ensureAccount({ mustCreate: true }) when the engine already
+   * held the login. The caller did NOT create it and must not adopt it: on the
+   * shared engine it may be another workspace's live mailbox (AUD-EO-2).
+   */
+  existed?: boolean;
 }
 
 /** A domain the engine serves. */
@@ -64,10 +70,14 @@ export abstract class MailEngineAdminPort {
    * and applies the size quota (5 GiB by default; explicit null opts out of
    * quota application). Idempotent — re-running a provisioned address is a
    * no-op that still reports `provisioned:true`.
+   *
+   * `mustCreate: true` (a fresh mailbox create) turns an already-existing login
+   * into `{ provisioned: false, existed: true }` and stops before any delegation
+   * grant, folder or quota change touches that account.
    */
   abstract ensureAccount(
     address: string,
-    opts?: { password?: string | null; quotaBytes?: number | null },
+    opts?: { password?: string | null; quotaBytes?: number | null; mustCreate?: boolean },
   ): Promise<EngineProvisionResult>;
 
   /**

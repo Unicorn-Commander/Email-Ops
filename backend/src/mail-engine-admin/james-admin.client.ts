@@ -207,7 +207,7 @@ export class JamesAdminClient extends MailEngineAdminPort {
 
   async ensureAccount(
     address: string,
-    opts?: { password?: string | null; quotaBytes?: number | null },
+    opts?: { password?: string | null; quotaBytes?: number | null; mustCreate?: boolean },
   ): Promise<EngineProvisionResult> {
     if (!this.isConfigured()) return { provisioned: false, reason: 'james admin not configured' };
     const domain = this.domainOf(address);
@@ -219,6 +219,13 @@ export class JamesAdminClient extends MailEngineAdminPort {
 
     const password = opts?.password ?? this.genPassword();
     const userRes = await this.req('PUT', `/users/${this.seg(address)}`, { password });
+    // A fresh create must never adopt a login that already exists: on the
+    // shared engine it may be another workspace's live mailbox (AUD-EO-2).
+    if (opts?.mustCreate && userRes?.status === 409) {
+      const reason = `ensureAccount(${address}) → HTTP 409 (account already exists)`;
+      this.logger.warn(`James admin: ${reason}; refusing to adopt it`);
+      return { provisioned: false, reason, existed: true };
+    }
     const userResult = this.result(userRes, `ensureAccount(${address})`, true);
     if (!userResult.provisioned) return userResult;
 

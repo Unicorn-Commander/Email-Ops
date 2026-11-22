@@ -63,6 +63,8 @@ describe('MailboxAccountsController provisioning is_default', () => {
 
   function harness(workspaceDefault: MailboxAccount | null) {
     const tx = {
+      // AUD-EO-2: createMailbox requires a verified binding for the domain.
+      mailDomain: { findFirst: jest.fn().mockResolvedValue({ id: 'domain-1' }) },
       mailboxAccount: {
         findFirst: jest.fn(async () => workspaceDefault),
         count: jest.fn().mockResolvedValue(workspaceDefault ? 1 : 0),
@@ -97,6 +99,20 @@ describe('MailboxAccountsController provisioning is_default', () => {
     );
     return { controller, tx, policy };
   }
+
+  it('AUD-EO-2: refuses an address on a domain not bound+verified to the caller workspace', async () => {
+    const { controller, tx } = harness(null);
+    tx.mailDomain.findFirst.mockResolvedValue(null);
+
+    await expect(
+      controller.create(WS, caller(), WorkspaceRole.OWNER, { email_address: 'ceo@org-a.example' }),
+    ).rejects.toThrow(/not bound and verified for this workspace/);
+    expect(tx.mailDomain.findFirst).toHaveBeenCalledWith({
+      where: { workspaceId: WS, domain: 'org-a.example', verified: true },
+      select: { id: true },
+    });
+    expect(tx.mailboxAccount.create).not.toHaveBeenCalled();
+  });
 
   it('is_default true demotes the previous default before the new mailbox is created', async () => {
     const held = row({ id: 'mb-old', emailAddress: 'old@example.com', isDefault: true });

@@ -17,6 +17,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomBytes } from 'crypto';
+import { domainToASCII } from 'url';
 import {
   AgentActionKind,
   MailboxAccount,
@@ -174,7 +175,21 @@ export class MailboxAccountsService {
     ucUid: string | null,
     input: CreateMailboxInput,
   ): Promise<MailboxView> {
+    const domain = this.canonicalDomainOf(input.emailAddress);
     const created = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      // AUD-EO-2: a sovereign mailbox lives on the SHARED engine, so the
+      // address's domain must be bound to AND DNS-verified for this workspace
+      // (RLS + the explicit workspaceId keep another tenant's binding invisible).
+      const binding = await tx.mailDomain.findFirst({
+        where: { workspaceId, domain, verified: true },
+        select: { id: true },
+      });
+      if (!binding) {
+        throw new ForbiddenException(
+          `Mail domain "${domain}" is not bound and verified for this workspace; ` +
+            'bind it and complete DNS verification before creating mailboxes on it.',
+        );
+      }
       const ownerKind = input.ownerKind ?? MailboxOwnerKind.SHARED;
       const existingDefault = await tx.mailboxAccount.findFirst({
         where: { workspaceId, isDefault: true },
@@ -211,7 +226,7 @@ export class MailboxAccountsService {
           ucUid,
           row.emailAddress,
         );
-        return row;
+        return { row, previousDefaultId: makeDefault ? (existingDefault?.id ?? null) : null };
       } catch (err) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
           throw new ConflictException(
@@ -222,7 +237,23 @@ export class MailboxAccountsService {
       }
     });
 
-    return this.mintOnEngine(workspaceId, ucUid, created);
+    return this.mintOnEngine(workspaceId, ucUid, created.row, created.previousDefaultId);
+  }
+
+  /** Lower-cased, IDNA-ascii domain of an address (matches MailDomain.domain). */
+  private canonicalDomainOf(emailAddress: string): string {
+    const at = emailAddress.lastIndexOf('@');
+    const raw =
+      at > 0
+        ? emailAddress
+            .slice(at + 1)
+            .trim()
+            .replace(/\.+$/, '')
+            .toLowerCase()
+        : '';
+    const domain = raw ? domainToASCII(raw).toLowerCase() : '';
+    if (!domain) throw new BadRequestException('email_address must be a valid email address.');
+    return domain;
   }
 
   /**
@@ -245,6 +276,7 @@ export class MailboxAccountsService {
     workspaceId: string,
     ucUid: string | null,
     created: MailboxAccount,
+    previousDefaultId: string | null = null,
   ): Promise<MailboxView> {
     const isExternal =
       !!created.provider && created.provider !== 'stalwart' && created.provider !== 'james';
@@ -252,7 +284,28 @@ export class MailboxAccountsService {
       return this.prisma.withWorkspace(workspaceId, ucUid, (tx) => this.toViewOne(tx, created));
     }
 
-    const res = await this.admin.ensureAccount(created.emailAddress);
+    const res = await this.admin.ensureAccount(created.emailAddress, { mustCreate: true });
+    if (res.existed) {
+      // AUD-EO-2: James already holds this login. A 409 is NOT success for a
+      // fresh create: the account may be another workspace's live mailbox, so
+      // the SoR row is withdrawn (and the prior default restored) instead of
+      // being bound to it.
+      await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+        await tx.mailboxAccount.deleteMany({ where: { id: created.id, workspaceId } });
+        if (created.isDefault && previousDefaultId) {
+          await tx.mailboxAccount.update({
+            where: { id: previousDefaultId },
+            data: { isDefault: true },
+          });
+        }
+      });
+      this.logger.warn(
+        `Mailbox ${created.emailAddress} refused: engine account already exists (not adopted)`,
+      );
+      throw new ConflictException(
+        `A mail account "${created.emailAddress}" already exists on the mail engine.`,
+      );
+    }
     if (!res.provisioned) {
       this.logger.warn(
         `Mailbox ${created.emailAddress} REGISTERED but engine provisioning failed: ${res.reason}`,

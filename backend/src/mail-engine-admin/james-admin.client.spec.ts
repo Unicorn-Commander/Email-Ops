@@ -114,6 +114,28 @@ describe('JamesAdminClient', () => {
       expect(quotaCall?.[1].body).toBe(String(DEFAULT_MAILBOX_QUOTA_BYTES));
     });
 
+    it('ensureAccount({ mustCreate }) refuses an existing login (409) without touching it', async () => {
+      const fetchSpy = jest.fn(async (url: string, init: RequestInit) =>
+        /\/users\/[^/]+$/.test(url) && init.method === 'PUT' ? statusResponse(409) : statusResponse(204),
+      );
+      global.fetch = fetchSpy as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+
+      await expect(
+        client.ensureAccount('ceo@acme.test', { mustCreate: true }),
+      ).resolves.toMatchObject({ provisioned: false, existed: true });
+      const urls = fetchSpy.mock.calls.map((c) => c[0] as string);
+      expect(urls.some((u) => /authorizedUsers|mailboxes|quota/.test(u))).toBe(false);
+    });
+
+    it('ensureAccount without mustCreate still treats a 409 as idempotent success', async () => {
+      global.fetch = jest.fn().mockResolvedValue(statusResponse(409)) as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      await expect(client.ensureAccount('ceo@acme.test')).resolves.toMatchObject({
+        provisioned: true,
+      });
+    });
+
     it('listDomains maps the string array', async () => {
       global.fetch = jest.fn().mockResolvedValue(statusResponse(200, ['a.test', 'b.test'])) as any;
       const client = new JamesAdminClient(makeConfig(CONFIGURED));

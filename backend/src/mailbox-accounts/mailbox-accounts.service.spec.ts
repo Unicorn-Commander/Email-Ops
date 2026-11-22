@@ -36,6 +36,8 @@ describe('MailboxAccountsService (workspace default mailbox)', () => {
     const workspaceDefault = options.workspaceDefault ?? null;
     const replacement = options.replacement ?? null;
     const tx = {
+      // AUD-EO-2: createMailbox requires a verified binding for the domain.
+      mailDomain: { findFirst: jest.fn().mockResolvedValue({ id: 'domain-1' }) },
       mailboxAccount: {
         findFirst: jest.fn(async ({ where }: { where: Record<string, unknown> }) => {
           if (where.id && typeof where.id === 'object') return replacement;
