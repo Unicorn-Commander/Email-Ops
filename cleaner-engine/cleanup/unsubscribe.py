@@ -224,7 +224,7 @@ def unsubscribe_sender(provider: Any, sender: str) -> SenderUnsubscribeResult:
             status=STATUS_UNAVAILABLE,
             method="filter",
             detail=(
-                "no recent message found for this sender — no List-Unsubscribe header "
+                "no recent message found for this sender: no List-Unsubscribe header "
                 "to act on; block or filter this sender instead"
             ),
         )
@@ -293,7 +293,7 @@ def unsubscribe_sender(provider: Any, sender: str) -> SenderUnsubscribeResult:
             method="link",
             url=link,
             detail=(
-                "sender offers only a browser unsubscribe link — open it yourself; "
+                "sender offers only a browser unsubscribe link: open it yourself; "
                 "Email-Ops will not auto-fetch arbitrary GET links"
             ),
             message_id=msg_id,
@@ -305,8 +305,7 @@ def unsubscribe_sender(provider: Any, sender: str) -> SenderUnsubscribeResult:
         status=STATUS_UNAVAILABLE,
         method="filter",
         detail=(
-            "no unsubscribe available on recent mail from this sender — "
-            "block or filter instead"
+            "no unsubscribe available on recent mail from this sender: block or filter instead"
         ),
         message_id=msg_id,
     )
