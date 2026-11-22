@@ -119,7 +119,10 @@ describe('EmailOpsTools', () => {
         workspaceId: 'ws-1',
         role: WorkspaceRole.OWNER,
       });
-      (mailDomains.bindDomain as jest.Mock).mockResolvedValue({ domain: 'example.com' });
+      (mailDomains.bindDomain as jest.Mock).mockResolvedValue({
+        domain: 'example.com',
+        verified: true,
+      });
       (admin.isConfigured as jest.Mock).mockReturnValue(true);
       (admin.ensureDomain as jest.Mock).mockResolvedValue({ provisioned: true });
 
@@ -1203,9 +1206,9 @@ describe('EmailOpsTools approvals need positive human evidence (MCP door)', () =
     await expect(t.approveAgentInboxItem(unclassified, { item_id: 'i1' })).rejects.toThrow(
       ForbiddenException,
     );
-    await expect(
-      t.bulkApproveAgentInboxItems(unclassified, { item_ids: ['i1'] }),
-    ).rejects.toThrow(ForbiddenException);
+    await expect(t.bulkApproveAgentInboxItems(unclassified, { item_ids: ['i1'] })).rejects.toThrow(
+      ForbiddenException,
+    );
     await expect(t.rejectAgentInboxItem(unclassified, { item_id: 'i1' })).rejects.toThrow(
       ForbiddenException,
     );

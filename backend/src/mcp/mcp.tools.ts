@@ -1439,6 +1439,15 @@ export class EmailOpsTools {
       ucUidOf(user as WithWorkspaceClaim),
       args.domain,
     );
+    // AUD-EO-6: the shared engine learns a domain only after this workspace
+    // proved it with the DNS TXT challenge; until then James must not treat
+    // the domain as local for any tenant.
+    if (binding.verified !== true) {
+      return {
+        status: 'verification_required',
+        result: this.mailDomains.verificationView(binding),
+      };
+    }
     if (!this.admin.isConfigured()) return { status: 'engine_not_configured' };
     const result = await this.admin.ensureDomain(binding.domain);
     return { status: result.provisioned ? 'ok' : 'failed', result };

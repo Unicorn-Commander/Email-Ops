@@ -61,12 +61,14 @@ describe('MailDomainService', () => {
           .filter((row) => row.workspaceId === where.workspaceId)
           .sort((a, b) => a.domain.localeCompare(b.domain)),
       ),
-      update: jest.fn(async ({ where, data }: { where: { id: string }; data: Partial<MailDomain> }) => {
-        const row = rows.find((candidate) => candidate.id === where.id);
-        if (!row) throw new Error('row not found');
-        Object.assign(row, data);
-        return row;
-      }),
+      update: jest.fn(
+        async ({ where, data }: { where: { id: string }; data: Partial<MailDomain> }) => {
+          const row = rows.find((candidate) => candidate.id === where.id);
+          if (!row) throw new Error('row not found');
+          Object.assign(row, data);
+          return row;
+        },
+      ),
       delete: jest.fn(async ({ where }: { where: { id: string } }) => {
         const index = rows.findIndex((candidate) => candidate.id === where.id);
         if (index < 0) throw new Error('row not found');
@@ -89,10 +91,34 @@ describe('MailDomainService', () => {
       async (_workspaceId: string, _ucUid: string | null, fn: (client: typeof tx) => unknown) =>
         fn(tx),
     ),
+    // AUD-EO-6: systemClient is used ONLY to release another workspace's
+    // stale unverified claim; it honours the same column filters as the DB.
     systemClient: {
+      mailboxAccount: {
+        count: jest.fn(async () => mailboxAddresses.length),
+      },
       mailDomain: {
-        findFirst: jest.fn(() => {
-          throw new Error('MailDomainService must not use systemClient');
+        findFirst: jest.fn(async ({ where }: { where: any }) => {
+          return (
+            rows.find(
+              (row) =>
+                row.domain === where.domain &&
+                row.verified === where.verified &&
+                row.createdAt < where.createdAt.lt &&
+                row.workspaceId !== where.workspaceId.not,
+            ) ?? null
+          );
+        }),
+        deleteMany: jest.fn(async ({ where }: { where: any }) => {
+          const index = rows.findIndex(
+            (row) =>
+              row.id === where.id &&
+              row.verified === where.verified &&
+              row.createdAt < where.createdAt.lt,
+          );
+          if (index < 0) return { count: 0 };
+          rows.splice(index, 1);
+          return { count: 1 };
         }),
         findMany: jest.fn(async () =>
           rows
@@ -128,9 +154,49 @@ describe('MailDomainService', () => {
   it('returns a clear conflict when another workspace already claimed the domain', async () => {
     await service.bindDomain('ws-a', 'uc-a', 'shared.test');
 
-    await expect(service.bindDomain('ws-b', 'uc-b', 'shared.test')).rejects.toThrow(
+    // A fresh claim (same hour as the fixture create time) still blocks.
+    const fresh = new Date('2026-07-17T13:00:00.000Z');
+    await expect(service.bindDomain('ws-b', 'uc-b', 'shared.test', fresh)).rejects.toThrow(
       new ConflictException('Mail domain "shared.test" is already bound to another workspace.'),
     );
+  });
+
+  describe('stale unverified claims (AUD-EO-6)', () => {
+    const CLAIMED = new Date('2026-07-17T12:00:00.000Z'); // the create() fixture time
+    const hours = (h: number) => new Date(CLAIMED.getTime() + h * 3_600_000);
+
+    it('an unverified claim older than the TTL no longer blocks the real owner', async () => {
+      await service.bindDomain('ws-squatter', 'uc-s', 'contested.test');
+      const bound = await service.bindDomain('ws-owner', 'uc-o', 'contested.test', hours(73));
+      expect(bound.workspaceId).toBe('ws-owner');
+      expect(rows.map((r) => r.workspaceId)).toEqual(['ws-owner']);
+    });
+
+    it('a fresh unverified claim still refuses with 409', async () => {
+      await service.bindDomain('ws-squatter', 'uc-s', 'contested.test');
+      await expect(
+        service.bindDomain('ws-owner', 'uc-o', 'contested.test', hours(1)),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(rows.map((r) => r.workspaceId)).toEqual(['ws-squatter']);
+    });
+
+    it('a VERIFIED claim is never released, however old', async () => {
+      await service.bindDomain('ws-a', 'uc-a', 'proved.test');
+      rows[0].verified = true;
+      await expect(
+        service.bindDomain('ws-b', 'uc-b', 'proved.test', hours(10_000)),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(rows.map((r) => r.workspaceId)).toEqual(['ws-a']);
+    });
+
+    it('a stale unverified claim with a mailbox on it is not released', async () => {
+      await service.bindDomain('ws-squatter', 'uc-s', 'contested.test');
+      mailboxAddresses.push('someone@contested.test');
+      await expect(
+        service.bindDomain('ws-owner', 'uc-o', 'contested.test', hours(73)),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(rows.map((r) => r.workspaceId)).toEqual(['ws-squatter']);
+    });
   });
 
   it('asserts ownership and forbids a workspace that cannot see the binding', async () => {
@@ -219,7 +285,12 @@ describe('MailDomainService', () => {
 
   it.each([
     ['a matching TXT record', [['emailops-verify=token']] as string[][], true, null],
-    ['a mismatching TXT record', [['emailops-verify=other']] as string[][], false, /did not contain/],
+    [
+      'a mismatching TXT record',
+      [['emailops-verify=other']] as string[][],
+      false,
+      /did not contain/,
+    ],
     ['no TXT record', [] as string[][], false, /did not contain/],
   ])('%s updates verification state', async (_label, records, verified, error) => {
     const row = await service.bindDomain('ws-a', 'uc-a', 'dns.test');
@@ -227,9 +298,7 @@ describe('MailDomainService', () => {
     resolver.resolveTxt.mockResolvedValue(
       records.map((record) =>
         record.map((part) =>
-          part === 'emailops-verify=token'
-            ? `emailops-verify=${rows[0].verificationToken}`
-            : part,
+          part === 'emailops-verify=token' ? `emailops-verify=${rows[0].verificationToken}` : part,
         ),
       ),
     );
@@ -280,9 +349,9 @@ describe('MailDomainService', () => {
     rows[0].verified = true;
     resolver.resolveTxt.mockResolvedValue([]);
 
-    await expect(
-      service.runVerificationSweep(new Date('2026-10-12T01:00:00.000Z')),
-    ).resolves.toBe(1);
+    await expect(service.runVerificationSweep(new Date('2026-10-12T01:00:00.000Z'))).resolves.toBe(
+      1,
+    );
 
     expect(rows[0].verified).toBe(true);
     expect(rows[0].lastVerificationError).toMatch(/did not contain/);

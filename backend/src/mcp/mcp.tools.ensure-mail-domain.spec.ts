@@ -10,7 +10,8 @@ import { EmailOpsTools } from './mcp.tools';
  * AUD-EO-6: ensure_mail_domain through the REAL MailDomainService (in-memory
  * rows, globally unique `domain` like the DB, RLS-scoped reads): a domain
  * already bound to another workspace is refused (409) and the shared James
- * engine is never touched. Regression lock only: main already behaves so.
+ * engine is never touched; and an UNVERIFIED binding of the caller's own
+ * workspace is never added to the shared engine (TXT proof first).
  */
 describe('ensure_mail_domain cross-workspace + (AUD-EO-6)', () => {
   const WS_A = '0190a000-7e57-7000-8000-00000000a601';
@@ -52,6 +53,9 @@ describe('ensure_mail_domain cross-workspace + (AUD-EO-6)', () => {
       withWorkspace: jest.fn((ws: string, _u: string | null, fn: (t: unknown) => unknown) =>
         fn(txFor(ws)),
       ),
+      // Only the stale-unverified release reads across workspaces; these
+      // fixtures hold no stale claim, so it finds nothing to release.
+      systemClient: { mailDomain: { findFirst: jest.fn().mockResolvedValue(null) } },
     } as unknown as PrismaService;
     const mailDomains = new MailDomainService(prisma, { resolveTxt: jest.fn() });
     const admin = {
@@ -109,5 +113,17 @@ describe('ensure_mail_domain cross-workspace + (AUD-EO-6)', () => {
       h.toolsFor(WS_A).ensureMailDomain(h.owner(WS_A), { domain: 'org-a.example' }),
     ).resolves.toMatchObject({ status: 'ok' });
     expect(h.admin.ensureDomain).toHaveBeenCalledWith('org-a.example');
+  });
+
+  it('an unverified binding (fresh claim) is NOT added to the shared engine', async () => {
+    const h = harness();
+    await expect(
+      h.toolsFor(WS_A).ensureMailDomain(h.owner(WS_A), { domain: 'Org-A.Example' }),
+    ).resolves.toMatchObject({
+      status: 'verification_required',
+      result: { domain: 'org-a.example', verified: false },
+    });
+    expect(h.rows).toEqual([expect.objectContaining({ workspaceId: WS_A, verified: false })]);
+    expect(h.admin.ensureDomain).not.toHaveBeenCalled();
   });
 });

@@ -17,19 +17,19 @@ describe('EmailOpsTools mail-engine admin tenancy', () => {
 
   const membership = {
     resolveAndAuthorize: jest.fn().mockResolvedValue('ws-1'),
-    resolveWithRole: jest.fn().mockResolvedValue({ workspaceId: 'ws-1', role: WorkspaceRole.OWNER }),
+    resolveWithRole: jest
+      .fn()
+      .mockResolvedValue({ workspaceId: 'ws-1', role: WorkspaceRole.OWNER }),
   } as unknown as MembershipService;
 
   const admin = {
     isConfigured: jest.fn().mockReturnValue(true),
-    listDomains: jest.fn().mockResolvedValue([
-      { domain: 'owned.test' },
-      { domain: 'foreign.test' },
-    ]),
-    listAccounts: jest.fn().mockResolvedValue([
-      { address: 'alice@owned.test' },
-      { address: 'mallory@foreign.test' },
-    ]),
+    listDomains: jest
+      .fn()
+      .mockResolvedValue([{ domain: 'owned.test' }, { domain: 'foreign.test' }]),
+    listAccounts: jest
+      .fn()
+      .mockResolvedValue([{ address: 'alice@owned.test' }, { address: 'mallory@foreign.test' }]),
     ensureDomain: jest.fn().mockResolvedValue({ provisioned: true, reason: null }),
     removeDomain: jest.fn().mockResolvedValue({ provisioned: true, reason: null }),
     setQuota: jest.fn().mockResolvedValue({ provisioned: true, reason: null }),
@@ -68,7 +68,9 @@ describe('EmailOpsTools mail-engine admin tenancy', () => {
       recordType: 'TXT',
       recordValue: 'emailops-verify=token',
     }),
-    domainOf: jest.fn((address: string) => address.slice(address.lastIndexOf('@') + 1).toLowerCase()),
+    domainOf: jest.fn((address: string) =>
+      address.slice(address.lastIndexOf('@') + 1).toLowerCase(),
+    ),
     canonicalDomain: jest.fn((domain: string) => domain.trim().replace(/\.$/, '').toLowerCase()),
   } as unknown as MailDomainService;
 
@@ -125,6 +127,7 @@ describe('EmailOpsTools mail-engine admin tenancy', () => {
   });
 
   it('binds ensure_mail_domain before provisioning the canonical domain', async () => {
+    (mailDomains.bindDomain as jest.Mock).mockResolvedValue({ ...binding, verified: true });
     await expect(
       makeTools().ensureMailDomain(user, { domain: 'OWNED.test.' }),
     ).resolves.toMatchObject({ status: 'ok' });
@@ -138,13 +141,15 @@ describe('EmailOpsTools mail-engine admin tenancy', () => {
 
   it('returns only bound domains and accounts from global engine list responses', async () => {
     await expect(makeTools().listMailDomains(user, {})).resolves.toEqual({
-      domains: [{
-        domain: 'owned.test',
-        id: 'domain-1',
-        verified: false,
-        verifiedAt: null,
-        lastVerificationCheckAt: null,
-      }],
+      domains: [
+        {
+          domain: 'owned.test',
+          id: 'domain-1',
+          verified: false,
+          verifiedAt: null,
+          lastVerificationCheckAt: null,
+        },
+      ],
     });
     await expect(makeTools().listMailAccounts(user, {})).resolves.toEqual({
       accounts: [
@@ -192,15 +197,14 @@ describe('EmailOpsTools mail-engine admin tenancy', () => {
       recordName: '_emailops-verify.owned.test',
       recordValue: 'emailops-verify=token',
     });
-    expect(mailDomains.getDomainVerification).toHaveBeenCalledWith(
-      'ws-1',
-      'uc-user-1',
-      'domain-1',
-    );
+    expect(mailDomains.getDomainVerification).toHaveBeenCalledWith('ws-1', 'uc-user-1', 'domain-1');
   });
 
   it.each([
-    ['remove_mail_domain', (tools: EmailOpsTools) => tools.removeMailDomain(user, { domain: 'foreign.test' })],
+    [
+      'remove_mail_domain',
+      (tools: EmailOpsTools) => tools.removeMailDomain(user, { domain: 'foreign.test' }),
+    ],
     [
       'set_mailbox_quota',
       (tools: EmailOpsTools) => tools.setMailboxQuota(user, { address: 'user@foreign.test' }),
@@ -227,10 +231,7 @@ describe('EmailOpsTools mail-engine admin tenancy', () => {
       'uc-user-1',
       'owned.test',
     );
-    expect(admin.setQuota).toHaveBeenCalledWith(
-      'user@owned.test',
-      DEFAULT_MAILBOX_QUOTA_BYTES,
-    );
+    expect(admin.setQuota).toHaveBeenCalledWith('user@owned.test', DEFAULT_MAILBOX_QUOTA_BYTES);
 
     await makeTools().setMailboxQuota(user, {
       address: 'user@owned.test',
@@ -239,8 +240,22 @@ describe('EmailOpsTools mail-engine admin tenancy', () => {
     expect(admin.setQuota).toHaveBeenLastCalledWith('user@owned.test', null);
   });
 
+  it('AUD-EO-6: an unverified binding is NOT added to the shared engine', async () => {
+    (mailDomains as unknown as { verificationView: jest.Mock }).verificationView = jest.fn(() => ({
+      domain: 'owned.test',
+      verified: false,
+    }));
+    await expect(makeTools().ensureMailDomain(user, { domain: 'owned.test' })).resolves.toEqual({
+      status: 'verification_required',
+      result: { domain: 'owned.test', verified: false },
+    });
+    expect(mailDomains.bindDomain).toHaveBeenCalled();
+    expect(admin.ensureDomain).not.toHaveBeenCalled();
+  });
+
   it('keeps domain bindings even when James is dormant', async () => {
     (admin.isConfigured as jest.Mock).mockReturnValue(false);
+    (mailDomains.bindDomain as jest.Mock).mockResolvedValue({ ...binding, verified: true });
 
     await expect(makeTools().ensureMailDomain(user, { domain: 'owned.test' })).resolves.toEqual({
       status: 'engine_not_configured',
