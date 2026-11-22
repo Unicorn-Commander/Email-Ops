@@ -162,7 +162,7 @@ export class PatService {
     // an omitted / null scope list is refused rather than upgraded to `*`.
     if (scopes == null) {
       throw new BadRequestException(
-        'PAT scopes are required — pass an explicit scope list (use ["*"] only if you deliberately want full reach)',
+        'PAT scopes are required: pass an explicit scope list (use ["*"] only if you deliberately want full reach)',
       );
     }
     if (!Array.isArray(scopes)) {
@@ -192,7 +192,7 @@ export class PatService {
     // whose reach is decided elsewhere.
     if (normalized.length === 0) {
       throw new BadRequestException(
-        'PAT scopes must not be empty — pass at least one scope (use ["*"] only if you deliberately want full reach)',
+        'PAT scopes must not be empty: pass at least one scope (use ["*"] only if you deliberately want full reach)',
       );
     }
 
@@ -222,7 +222,7 @@ export class PatService {
     // A live credential that reaches a real mailbox is never permanent.
     if (expiresAt == null) {
       throw new BadRequestException(
-        `PAT expiry is required — a never-expiring token cannot be minted (default ${PAT_DEFAULT_EXPIRY_DAYS} days, maximum ${PAT_MAX_EXPIRY_DAYS})`,
+        `PAT expiry is required: a never-expiring token cannot be minted (default ${PAT_DEFAULT_EXPIRY_DAYS} days, maximum ${PAT_MAX_EXPIRY_DAYS})`,
       );
     }
     if (!(expiresAt instanceof Date) || !Number.isFinite(expiresAt.getTime())) {

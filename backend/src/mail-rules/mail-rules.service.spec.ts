@@ -310,7 +310,7 @@ describe('MailRulesService', () => {
         match: { all: [{ any: [{ all: [{ field: 'from', op: 'contains', value: 'a' }] }] }] },
         actions: [{ type: 'ARCHIVE' }],
       }),
-    ).rejects.toThrow('match groups nest one level deep — a group may contain only conditions');
+    ).rejects.toThrow('match groups nest one level deep: a group may contain only conditions');
 
     // An empty group beside a real condition is a rule that can NEVER match
     // (empty ANY matches nothing) — refuse it loudly instead of storing it.

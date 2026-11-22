@@ -157,7 +157,7 @@ export class ConnectedAccountsService {
     const url = await this.broker.buildAccountLinkUrl(user, this.aliasFor(provider), redirectUri);
     if (!url) {
       throw new ForbiddenException(
-        'Could not start account linking — your SSO session may have expired. Sign out and back in, then try again.',
+        'Could not start account linking: your SSO session may have expired. Sign out and back in, then try again.',
       );
     }
     return { url };
@@ -246,7 +246,7 @@ export class ConnectedAccountsService {
       return {
         available: false,
         provider,
-        reason: `no linked ${provider} account — sign in via ${provider} first`,
+        reason: `no linked ${provider} account: sign in via ${provider} first`,
       };
     }
 
@@ -276,7 +276,7 @@ export class ConnectedAccountsService {
       return {
         available: false,
         provider,
-        reason: `no linked ${provider} account — sign in via ${provider} first`,
+        reason: `no linked ${provider} account: sign in via ${provider} first`,
       };
     }
 
@@ -310,7 +310,7 @@ export class ConnectedAccountsService {
 
     const accessToken = await this.safeBrokerToken(user, provider);
     if (!accessToken) {
-      throw new ForbiddenException(`no linked ${provider} account — sign in via ${provider} first`);
+      throw new ForbiddenException(`no linked ${provider} account: sign in via ${provider} first`);
     }
 
     const fetched = await this.collectMessages(provider, accessToken, criteria);
@@ -354,7 +354,7 @@ export class ConnectedAccountsService {
 
     const accessToken = await this.safeBrokerToken(user, provider);
     if (!accessToken) {
-      throw new ForbiddenException(`no linked ${provider} account — sign in via ${provider} first`);
+      throw new ForbiddenException(`no linked ${provider} account: sign in via ${provider} first`);
     }
 
     // REST parity with MCP/chat: destructive batches STAGE for human approval by
@@ -769,7 +769,7 @@ export class ConnectedAccountsService {
     await this.assertAgentWriteAllowed(workspaceId, requestedByUcUid, CLEANUP_AGENT_KEY);
     const accessToken = await this.safeBrokerToken(user, provider);
     if (!accessToken) {
-      throw new ForbiddenException(`no linked ${provider} account — sign in via ${provider} first`);
+      throw new ForbiddenException(`no linked ${provider} account: sign in via ${provider} first`);
     }
 
     const plan = await this.planCleanup(user, provider, criteria);
@@ -937,7 +937,7 @@ export class ConnectedAccountsService {
     const accessToken = await this.safeBrokerToken(user, batch.provider as ConnectedProvider);
     if (!accessToken) {
       throw new ForbiddenException(
-        `no linked ${batch.provider} account — sign in via ${batch.provider} first`,
+        `no linked ${batch.provider} account: sign in via ${batch.provider} first`,
       );
     }
     let result: CleanupExecutionResult;
@@ -1098,7 +1098,7 @@ export class ConnectedAccountsService {
   private assertEngineApplied(result: { count: number } | null, action: string): { count: number } {
     if (result === null) {
       throw new BadGatewayException(
-        `The mail provider did not confirm the ${action} — it may be rate-limited or the sign-in ` +
+        `The mail provider did not confirm the ${action}; it may be rate-limited or the sign-in ` +
           `may have expired. Nothing was recorded as done; try again.`,
       );
     }
@@ -1201,7 +1201,7 @@ export class ConnectedAccountsService {
       );
       if (!engineResult) {
         throw new BadGatewayException(
-          'The mail provider did not confirm the unsubscribe — nothing was recorded as done.',
+          'The mail provider did not confirm the unsubscribe: nothing was recorded as done.',
         );
       }
       const results = Array.isArray(engineResult.results) ? engineResult.results : [];
@@ -1227,7 +1227,7 @@ export class ConnectedAccountsService {
       };
     } else {
       throw new BadRequestException(
-        `"${mode}" cleanup is not implemented — no messages were changed.`,
+        `"${mode}" cleanup is not implemented: no messages were changed.`,
       );
     }
     // NOTE: The engine returns a single count for batch operations, not per-ID failures.
@@ -1498,7 +1498,7 @@ export class ConnectedAccountsService {
         // A null LATER page degrades to the partial preview already collected.
         if (page === 0) {
           throw new ServiceUnavailableException(
-            `Cleaner Engine could not list ${provider} messages for query "${query}" — cleanup plan aborted (a failed listing must never read as "nothing matched").`,
+            `Cleaner Engine could not list ${provider} messages for query "${query}"; cleanup plan aborted (a failed listing must never read as "nothing matched").`,
           );
         }
         break;
@@ -1782,7 +1782,7 @@ export class ConnectedAccountsService {
   private async requireAccessToken(user: User, provider: ConnectedProvider): Promise<string> {
     const accessToken = await this.safeBrokerToken(user, provider);
     if (!accessToken) {
-      throw new ForbiddenException(`no linked ${provider} account — sign in via ${provider} first`);
+      throw new ForbiddenException(`no linked ${provider} account: sign in via ${provider} first`);
     }
     return accessToken;
   }

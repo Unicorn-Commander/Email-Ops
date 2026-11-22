@@ -646,7 +646,7 @@ export class EmailOpsTools {
     );
     if (!blob) {
       throw new NotFoundException(
-        'Attachment not found — check mailbox_id + blob_id (use the blob_id from get_thread), or the mail engine cannot serve it.',
+        'Attachment not found: check mailbox_id + blob_id (use the blob_id from get_thread), or the mail engine cannot serve it.',
       );
     }
     if (blob.data.length > MCP_ATTACHMENT_MAX_BYTES) {

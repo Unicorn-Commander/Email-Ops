@@ -277,7 +277,7 @@ class MicrosoftGraphProvider(EmailProvider):
             odata = self._thread_search_filter(user_q)
             if odata is None:
                 raise ValueError(
-                    f"microsoft search not supported for query {user_q!r} — "
+                    f"microsoft search not supported for query {user_q!r}: "
                     "refusing unfiltered results"
                 )
             if odata:
@@ -464,7 +464,7 @@ class MicrosoftGraphProvider(EmailProvider):
                 odata = self._thread_search_filter(user_q)
                 if odata is None:
                     raise ValueError(
-                        f"microsoft search not supported for query {user_q!r} — "
+                        f"microsoft search not supported for query {user_q!r}: "
                         "refusing unfiltered results"
                     )
                 if odata:
