@@ -1,4 +1,5 @@
 import { InvitationStatus, MembershipStatus, WorkspaceRole } from '@prisma/client';
+import { __resetAccessListCacheForTests } from '../../auth/access-list';
 import { pruneForeignBootstrapMemberships } from './bootstrap-membership-prune';
 
 /**
@@ -10,11 +11,33 @@ import { pruneForeignBootstrapMemberships } from './bootstrap-membership-prune';
 describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
   const BOOT = '0190a000-7e57-7000-8000-00000000e001';
   const OTHER = '0190a000-7e57-7000-8000-00000000e0b1';
+  const savedAccessList = process.env.EMAIL_OPS_ACCESS_LIST;
+
+  beforeEach(() => {
+    // The operator owner outside the operator domain is on the access list
+    // (shape of the migration-seeded connect@... owner); customers are not.
+    process.env.EMAIL_OPS_ACCESS_LIST =
+      'ops@operator.example.com:OWNER,founder@founder-personal.example:OWNER';
+    __resetAccessListCacheForTests();
+  });
+
+  afterAll(() => {
+    if (savedAccessList === undefined) delete process.env.EMAIL_OPS_ACCESS_LIST;
+    else process.env.EMAIL_OPS_ACCESS_LIST = savedAccessList;
+    __resetAccessListCacheForTests();
+  });
 
   function fake() {
     const memberships = [
       {
         userKey: 'kc-op',
+        workspaceId: BOOT,
+        role: WorkspaceRole.OWNER,
+        status: MembershipStatus.ACTIVE,
+        isDefault: true,
+      },
+      {
+        userKey: 'kc-founder',
         workspaceId: BOOT,
         role: WorkspaceRole.OWNER,
         status: MembershipStatus.ACTIVE,
@@ -58,6 +81,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
     ];
     const users = [
       { id: 'u-op', keycloakId: 'kc-op', email: 'ops@operator.example.com' },
+      { id: 'u-f', keycloakId: 'kc-founder', email: 'founder@founder-personal.example' },
       { id: 'u-a', keycloakId: 'kc-a', email: 'ceo@org-a.example.com' },
       { id: 'u-b', keycloakId: 'kc-b', email: 'cfo@org-b.example.com' },
       { id: 'u-i', keycloakId: 'kc-invited', email: 'guest@org-c.example.com' },
@@ -144,7 +168,21 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         m.role === WorkspaceRole.OWNER &&
         m.status === MembershipStatus.ACTIVE,
     );
-    expect(activeOwners.map((m) => m.userKey)).toEqual(['kc-op']);
+    expect(activeOwners.map((m) => m.userKey)).toEqual(['kc-op', 'kc-founder']);
+  });
+
+  it('keeps an exact access-list OWNER whose domain is outside the operator domains', async () => {
+    const { prisma, memberships } = fake();
+    const result = await pruneForeignBootstrapMemberships(prisma as any, {
+      bootstrapWorkspaceId: BOOT,
+      bootstrapDomains: 'operator.example.com',
+      apply: true,
+    });
+    const founder = memberships.find((m) => m.userKey === 'kc-founder' && m.workspaceId === BOOT)!;
+    expect(founder.status).toBe(MembershipStatus.ACTIVE);
+    expect(founder.isDefault).toBe(true);
+    expect(result.revoke.map((r) => r.userKey)).not.toContain('kc-founder');
+    expect(result.kept.find((k) => k.userKey === 'kc-founder')?.reason).toMatch(/access list/);
   });
 
   it('refuses to run with an empty EMAIL_OPS_BOOTSTRAP_DOMAINS', async () => {

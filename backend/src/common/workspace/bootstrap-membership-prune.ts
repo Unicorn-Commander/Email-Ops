@@ -1,4 +1,5 @@
 import { InvitationStatus, MembershipStatus, PrismaClient } from '@prisma/client';
+import { resolveUserAccess } from '../../auth/access-list';
 
 /**
  * AUD-EO-1 one-time cleanup: before the seed was limited to the operator's
@@ -11,7 +12,12 @@ import { InvitationStatus, MembershipStatus, PrismaClient } from '@prisma/client
  *  - its key resolves to a User whose email domain is NOT in
  *    EMAIL_OPS_BOOTSTRAP_DOMAINS;
  *  - that person did not join through an ACCEPTED invitation into the
- *    bootstrap workspace (an explicit invite is a legitimate membership).
+ *    bootstrap workspace (an explicit invite is a legitimate membership);
+ *  - EMAIL_OPS_ACCESS_LIST (as seen by THIS process, via resolveUserAccess)
+ *    does not admit that email: the operator owners seeded by migration
+ *    20260603230300 sit outside the operator domains but are on the list.
+ *    Run the prune with the access list trimmed to the operator entries so a
+ *    customer entry does not shield a customer membership.
  * Service principals (`federation:*`) and keys with no User row are kept and
  * reported. An empty / unset domain list refuses to run (it would revoke the
  * operator too).
@@ -108,6 +114,11 @@ export async function pruneForeignBootstrapMemberships(
     }
     if (invited.has(m.userKey)) {
       result.kept.push({ userKey: m.userKey, reason: 'accepted invitation' });
+      continue;
+    }
+    const access = resolveUserAccess(user.email);
+    if (access.allowed) {
+      result.kept.push({ userKey: m.userKey, reason: `access list admits (${access.reason})` });
       continue;
     }
     result.revoke.push({ userKey: m.userKey, email: user.email, role: String(m.role) });
