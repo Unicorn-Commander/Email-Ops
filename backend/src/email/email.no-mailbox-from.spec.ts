@@ -144,7 +144,6 @@ function makeTransport() {
   return { stalwart, sendCalls };
 }
 
-
 function setup(mailboxes: FakeMailbox[]) {
   const { tx, emailMessages, agentInboxItems } = makeFakeDb(mailboxes);
   const { stalwart, sendCalls } = makeTransport();
@@ -189,6 +188,9 @@ describe('send with no mailbox (AUD-EO-9)', () => {
     await service.composeEmail(WS_A, UC_UID, { ...send, mode: 'draft' as const });
     expect(emailMessages).toHaveLength(1);
     expect(emailMessages[0].fromAddress).toBeNull();
+    // The Message-ID never borrows the recipient's domain; it is minted from
+    // the real From at approve time.
+    expect(emailMessages[0].outboundMessageId).toBeNull();
     expect(sendCalls).toHaveLength(0);
   });
 
@@ -238,5 +240,99 @@ describe('send with no mailbox (AUD-EO-9)', () => {
     expect(sendCalls).toHaveLength(0);
     expect(tx.agentInboxItem.updateMany).not.toHaveBeenCalled();
     expect(item.state).toBe(AgentInboxState.PENDING);
+  });
+
+  it('bulk approve: a mailbox-less item is refused BEFORE it is stamped APPROVED', async () => {
+    const message = (id: string, fromAddress: string | null) => ({
+      id: `msg-${id}`,
+      mailboxAccountId: null,
+      kitId: null,
+      sendAt: null,
+      fromAddress,
+      toAddress: `${id}@recipient.example.test`,
+      toAddresses: [`${id}@recipient.example.test`],
+      ccAddresses: [],
+      bccAddresses: [],
+      subject: 'Following up',
+      body: 'Hi',
+      bodyHtml: null,
+      attachments: null,
+    });
+    const item = (id: string, fromAddress: string | null) => ({
+      id,
+      workspaceId: WS_A,
+      messageId: `msg-${id}`,
+      kind: AgentInboxKind.EMAIL,
+      approvalTier: 'MAILBOX_OWNER',
+      payload: null,
+      bodySha256: null,
+      state: AgentInboxState.PENDING,
+      summary: 'Fictional item',
+      message: message(id, fromAddress),
+    });
+    // Org B's mailbox exists but must never be borrowed for org A.
+    const otherOrgMailbox = mailbox(WS_B, 'mb-b', 'desk-b@example.test');
+    const rows = [item('no-box', null), item('has-from', 'desk-a@example.test')];
+    const tx: any = {
+      mailboxAccount: {
+        findMany: jest.fn(async ({ where }: { where?: Row }) =>
+          [otherOrgMailbox].filter(
+            (m) => !where?.workspaceId || m.workspaceId === where.workspaceId,
+          ),
+        ),
+        findFirst: jest.fn(async ({ where }: { where?: Row }) =>
+          where?.workspaceId === WS_B ? otherOrgMailbox : null,
+        ),
+      },
+      agentSendKit: { findMany: jest.fn().mockResolvedValue([]) },
+      emailMessage: {
+        count: jest.fn(),
+        update: jest.fn(async ({ where, data }: { where: Row; data: Row }) => {
+          const row = rows.find((r) => r.message.id === where.id);
+          if (row) Object.assign(row.message, data);
+          return row?.message;
+        }),
+      },
+      agentInboxItem: {
+        findMany: jest.fn(async () => rows),
+        updateMany: jest.fn(async ({ where, data }: { where: Row; data: Row }) => {
+          const row = rows.find((r) => r.id === where.id && r.state === where.state);
+          if (!row) return { count: 0 };
+          Object.assign(row, data);
+          return { count: 1 };
+        }),
+        update: jest.fn(async ({ where, data }: { where: Row; data: Row }) => {
+          const row = rows.find((r) => r.id === where.id);
+          if (row) Object.assign(row, data);
+          return row;
+        }),
+      },
+      agentActionEvent: { create: jest.fn().mockResolvedValue({}) },
+    };
+    const prisma: any = {
+      withWorkspace: jest.fn(
+        async (_ws: string, _uid: string | null, fn: (t: unknown) => unknown) => fn(tx),
+      ),
+    };
+    const service = new EmailService(prisma, {} as never, {} as never, {} as never);
+
+    const result = await service.bulkApproveAgentInboxItems(
+      WS_A,
+      'human-reviewer',
+      ['no-box', 'has-from'],
+      null,
+      false,
+      false,
+    );
+
+    const byId = new Map(result.items.map((r: any) => [r.item_id, r]));
+    expect(byId.get('no-box')).toMatchObject({ status: 'refused' });
+    expect(String((byId.get('no-box') as any).reason)).toMatch(/connect a mailbox/i);
+    expect(rows[0].state).toBe(AgentInboxState.PENDING);
+    expect(
+      tx.agentInboxItem.updateMany.mock.calls.some(([arg]: any[]) => arg.where.id === 'no-box'),
+    ).toBe(false);
+    // The item with a real From still schedules.
+    expect(rows[1].state).toBe(AgentInboxState.APPROVED);
   });
 });

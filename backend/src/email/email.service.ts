@@ -2355,7 +2355,12 @@ export class EmailService {
               externalRef: input.externalRef,
               mode: EmailMode.DRAFT,
               status: EmailMessageStatus.PENDING_APPROVAL,
-              outboundMessageId: `<${randomUUID()}@${(fromAddress ?? input.toAddress).split('@')[1] ?? 'example.com'}>`,
+              // AUD-EO-9: the Message-ID host is the sending mailbox's domain,
+              // never the recipient's. With no mailbox it stays unset; approve
+              // mints it from the real From once a mailbox exists.
+              outboundMessageId: fromAddress
+                ? `<${randomUUID()}@${fromAddress.split('@')[1] ?? 'example.com'}>`
+                : null,
               direction: EmailDirection.DRAFT,
               fromAddress,
               toAddress: input.toAddress,
@@ -4045,6 +4050,13 @@ export class EmailService {
           resultById.set(id, { item_id: id, status: 'refused', reason: 'mailbox_owner_required' });
           continue;
         }
+        // AUD-EO-9: refuse a mailbox-less item BEFORE it is claimed APPROVED;
+        // the recipient is never the sender (nor the pacing label).
+        const sendFrom = normalizeAddress(row.message.fromAddress ?? mailbox?.emailAddress ?? '');
+        if (!sendFrom) {
+          resultById.set(id, { item_id: id, status: 'refused', reason: NO_MAILBOX_TO_SEND_FROM });
+          continue;
+        }
 
         const payload = payloadOf(row.payload);
         const kitId = kitIdOf(row);
@@ -4115,10 +4127,7 @@ export class EmailService {
         const paceRaw = payload.approval_seconds_between ?? payload.approvalSecondsBetween;
         const approvalSecondsBetween =
           typeof paceRaw === 'number' && Number.isFinite(paceRaw) ? paceRaw : null;
-        const sender =
-          normalizeAddress(
-            row.message.fromAddress ?? mailbox?.emailAddress ?? row.message.toAddress ?? '',
-          ) || '(unknown sender)';
+        const sender = sendFrom;
         const candidate: AgentInboxScheduleCandidate = {
           itemId: id,
           sender,
