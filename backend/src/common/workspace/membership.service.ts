@@ -85,7 +85,8 @@ export class MembershipService {
    *  - Flag OFF (default): returns the requested/default workspace WITHOUT a
    *    membership check (today's single-tenant behavior, never throws).
    *  - Flag ON: the user must have an active membership; an allow-listed user
-   *    with no membership is seeded JIT into the bootstrap workspace; anyone
+   *    on an operator domain (EMAIL_OPS_BOOTSTRAP_DOMAINS) with no membership
+   *    is seeded JIT into the bootstrap workspace; anyone
    *    else gets a 403. The requested workspace (path/header/claim) must be one
    *    the user actually belongs to, else 403.
    *
@@ -199,8 +200,9 @@ export class MembershipService {
   }
 
   /**
-   * If `user` is on the SSO allow-list but has no membership yet, seed one into
-   * the bootstrap workspace at the role mapped from their access-list role.
+   * If `user` is on the SSO allow-list, on an operator domain
+   * (EMAIL_OPS_BOOTSTRAP_DOMAINS), and has no membership yet, seed one into the
+   * bootstrap workspace at the role mapped from their access-list role.
    * Idempotent. Only runs when tenancy is enabled.
    */
   async ensureSeededMembership(user: User): Promise<void> {
@@ -212,6 +214,20 @@ export class MembershipService {
 
     const access = resolveUserAccess(user.email);
     if (!access.allowed) return; // not allow-listed -> no seed; gate will 403.
+
+    // AUD-EO-1: the bootstrap workspace belongs to the OPERATOR's org. The
+    // allow-list only says "may sign in"; it says nothing about which org a
+    // person is in, so seeding every allow-listed email here made two
+    // customers co-OWNERs of one workspace. Seed only emails on a domain the
+    // operator explicitly declared as theirs; everyone else must arrive via
+    // entitlement provisioning (their own org workspace) or an invitation.
+    // Unset/empty == seed nobody (fail closed).
+    if (!this.isBootstrapDomain(user.email)) {
+      this.logger.warn(
+        `Not seeding ${user.email} into bootstrap workspace: domain not in EMAIL_OPS_BOOTSTRAP_DOMAINS`,
+      );
+      return;
+    }
 
     const workspaceId = this.bootstrapWorkspaceId;
     // Only seed if the bootstrap workspace actually exists locally.
@@ -237,6 +253,29 @@ export class MembershipService {
     });
     this.logger.log(
       `Seeded ${role} membership for ${user.email} in workspace ${workspaceId} (allow-list)`,
+    );
+  }
+
+  /**
+   * True iff `email`'s domain is one the operator declared as belonging to the
+   * bootstrap workspace's org (EMAIL_OPS_BOOTSTRAP_DOMAINS, comma-separated).
+   */
+  private isBootstrapDomain(email: string | null | undefined): boolean {
+    const raw = this.config.get<string>('EMAIL_OPS_BOOTSTRAP_DOMAINS') ?? '';
+    const domains = new Set(
+      raw
+        .split(',')
+        .map((d) => d.trim().toLowerCase().replace(/^\*?@/, ''))
+        .filter((d) => d.length > 0),
+    );
+    if (domains.size === 0 || typeof email !== 'string') return false;
+    const at = email.lastIndexOf('@');
+    if (at < 0) return false;
+    return domains.has(
+      email
+        .slice(at + 1)
+        .trim()
+        .toLowerCase(),
     );
   }
 

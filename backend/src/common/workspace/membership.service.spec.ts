@@ -72,7 +72,11 @@ describe('MembershipService', () => {
   });
 
   describe('flag ON', () => {
-    const ON = { EMAIL_OPS_TENANCY_ENABLED: 'true', DEFAULT_WORKSPACE_ID: BOOTSTRAP };
+    const ON = {
+      EMAIL_OPS_TENANCY_ENABLED: 'true',
+      DEFAULT_WORKSPACE_ID: BOOTSTRAP,
+      EMAIL_OPS_BOOTSTRAP_DOMAINS: 'magicunicorn.tech',
+    };
 
     it('403s a user with no active membership (non-allow-listed, no seed)', async () => {
       const prisma = {
@@ -147,6 +151,85 @@ describe('MembershipService', () => {
       };
       const svc = make(ON, prisma);
       await expect(svc.resolveAndAuthorize(aaron, BOOTSTRAP)).resolves.toBe(BOOTSTRAP);
+    });
+  });
+
+  // AUD-EO-1: two customers of two different orgs, entitlements OFF (the prod
+  // template default), both on the allow-list. Neither may be seeded into the
+  // bootstrap workspace, and they must never share a membership.
+  describe('AUD-EO-1: allow-listed customers of different orgs', () => {
+    const custA = { id: 'la', email: 'owner@org-a.example.com', keycloakId: 'kc-a' } as User;
+    const custB = { id: 'lb', email: 'owner@org-b.example.com', keycloakId: 'kc-b' } as User;
+
+    function fakePrisma() {
+      const rows: any[] = [];
+      return {
+        rows,
+        membership: {
+          findFirst: jest.fn(
+            async ({ where }: any) => rows.find((r) => r.userKey === where.userKey) ?? null,
+          ),
+          findMany: jest.fn(async ({ where }: any) =>
+            rows.filter((r) => r.userKey === where.userKey && r.status === MembershipStatus.ACTIVE),
+          ),
+          upsert: jest.fn(async ({ create }: any) => {
+            rows.push(create);
+            return create;
+          }),
+        },
+        workspace: { findUnique: jest.fn().mockResolvedValue({ id: BOOTSTRAP }) },
+      };
+    }
+
+    beforeEach(() => {
+      process.env.EMAIL_OPS_ACCESS_LIST =
+        'owner@org-a.example.com:OWNER,owner@org-b.example.com:OWNER,admin@ops.example.com:OWNER';
+      __resetAccessListCacheForTests();
+    });
+
+    it.each([
+      ['unset', undefined],
+      ['empty', ''],
+      ['operator-only', 'ops.example.com'],
+    ])(
+      'never seeds either customer into the bootstrap workspace (bootstrap domains %s)',
+      async (_label, domains) => {
+        const prisma = fakePrisma();
+        const env: Record<string, string | undefined> = {
+          EMAIL_OPS_TENANCY_ENABLED: 'true',
+          DEFAULT_WORKSPACE_ID: BOOTSTRAP,
+          EMAIL_OPS_ENTITLEMENTS_ENABLED: 'false',
+        };
+        if (domains !== undefined) env.EMAIL_OPS_BOOTSTRAP_DOMAINS = domains;
+        const svc = make(env, prisma);
+
+        await expect(svc.resolveAndAuthorize(custA, null)).rejects.toThrow(ForbiddenException);
+        await expect(svc.resolveAndAuthorize(custB, null)).rejects.toThrow(ForbiddenException);
+
+        expect(prisma.membership.upsert).not.toHaveBeenCalled();
+        const wsA = prisma.rows.filter((r) => r.userKey === 'kc-a').map((r) => r.workspaceId);
+        const wsB = prisma.rows.filter((r) => r.userKey === 'kc-b').map((r) => r.workspaceId);
+        expect(wsA.filter((w) => wsB.includes(w))).toEqual([]);
+        expect(
+          prisma.rows.some((r) => r.workspaceId === BOOTSTRAP && r.role === WorkspaceRole.OWNER),
+        ).toBe(false);
+      },
+    );
+
+    it('still seeds an operator-domain user when the operator declared that domain', async () => {
+      const prisma = fakePrisma();
+      const svc = make(
+        {
+          EMAIL_OPS_TENANCY_ENABLED: 'true',
+          DEFAULT_WORKSPACE_ID: BOOTSTRAP,
+          EMAIL_OPS_BOOTSTRAP_DOMAINS: 'ops.example.com',
+        },
+        prisma,
+      );
+      const op = { id: 'lo', email: 'admin@ops.example.com', keycloakId: 'kc-op' } as User;
+      await expect(svc.resolveAndAuthorize(op, null)).resolves.toBe(BOOTSTRAP);
+      await expect(svc.resolveAndAuthorize(custA, null)).rejects.toThrow(ForbiddenException);
+      expect(prisma.rows.map((r) => r.userKey)).toEqual(['kc-op']);
     });
   });
 
