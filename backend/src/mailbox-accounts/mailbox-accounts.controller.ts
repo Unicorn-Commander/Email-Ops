@@ -461,7 +461,7 @@ export class MailboxAccountsController {
     const emailAddress = resolved ?? body.email_address;
     if (!emailAddress) {
       throw new BadRequestException(
-        'Could not determine the account address — re-link the account, then try again.',
+        'Could not determine the account address: re-link the account, then try again.',
       );
     }
     this.mailboxes.assertValidAddress(emailAddress);
