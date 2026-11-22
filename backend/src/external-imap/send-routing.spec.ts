@@ -118,9 +118,12 @@ describe('external IMAP existing send routing authorization', () => {
       expect(bulkApproveAgentInboxItems.mock.calls[0][5]).toBe(true);
       delete process.env.EXTERNAL_IMAP_SEND_ENABLED;
       await controller.approve('workspace-one', user, 'item-one', {});
+      // A PAT or federation actor stays an agent principal when IMAP send is off.
       expect(approveAgentInboxItem.mock.calls[1][3]).toEqual(
-        expect.objectContaining({ agentPrincipal: false }),
+        expect.objectContaining({ agentPrincipal: true }),
       );
+      await controller.bulkApprove('workspace-one', user, { item_ids: ['item-one'] });
+      expect(bulkApproveAgentInboxItems.mock.calls[1][5]).toBe(true);
     },
   );
 

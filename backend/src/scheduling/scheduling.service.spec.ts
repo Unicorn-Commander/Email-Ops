@@ -1,9 +1,11 @@
+import { ForbiddenException } from '@nestjs/common';
 import {
   AgentInboxState,
   EmailMessageStatus,
   ScheduledSendState,
   SnoozedThreadState,
 } from '@prisma/client';
+import { RECIPIENT_SUPPRESSED } from '../unsubscribe/suppression.service';
 import { EmailService } from '../email/email.service';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService } from '../prisma/prisma.service';
@@ -386,6 +388,156 @@ describe('SchedulingService', () => {
       externalRef: 'scheduled-send:sch-1',
       fromMailboxAccountId: 'mb-1',
     }));
+  });
+
+  const later = new Date('2030-07-18T10:00:00.000Z');
+  const dueAt = new Date('2026-07-18T10:00:00.000Z');
+  const patUser = {
+    id: 'local-pat',
+    __ucUid: 'pat-uc',
+    __patAuth: { id: 'pat-1', scopes: ['agent-inbox:approve'], expiresAt: null, revokedAt: null },
+  };
+  const federationUser = {
+    __ucUid: 'federation:customer-ops',
+    __isFederationActor: true,
+    __federationActor: 'customer-ops',
+  };
+
+  function dueClient(row: ReturnType<typeof scheduled>) {
+    return {
+      scheduledSend: {
+        findMany: jest.fn().mockResolvedValue([row]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+    };
+  }
+
+  it('records a human web schedule as human-web and replays the trusted client', async () => {
+    const { service, tx, email, systemClient } = make();
+    await service.scheduleSend(user, {
+      workspaceId: WS,
+      mailboxId: 'mb-1',
+      sendAt: later,
+      payload: { toAddress: 'you@acme.test', subject: 'Later', body: 'Body' },
+    });
+    const stored = tx.scheduledSend.create.mock.calls[0][0].data.payload;
+    expect(stored.creatorPrincipal).toBe('human-web');
+    systemClient.scheduledSend.findMany.mockResolvedValue([
+      scheduled({ payload: stored }),
+    ]);
+    systemClient.scheduledSend.updateMany.mockResolvedValue({ count: 1 });
+    systemClient.mailboxAccount.findFirst.mockResolvedValue({ id: 'mb-1' });
+
+    expect(await service.fireDueScheduledSends(dueAt)).toBe(1);
+    const call = email.composeEmail.mock.calls[0];
+    expect(call).toHaveLength(3);
+    expect(call[2].externalSource).toBe('email-ops-client');
+    expect(call[2].composeCaller).toBeUndefined();
+    expect(call[2].draftedBy).toBeNull();
+  });
+
+  it('replays an agent or PAT schedule through the same send gate, not the trusted client', async () => {
+    const { service, tx, email, systemClient } = make();
+    await service.scheduleSend(patUser, {
+      workspaceId: WS,
+      mailboxId: 'mb-1',
+      sendAt: later,
+      payload: { toAddress: 'person@example.com', subject: 'Later', body: 'Body' },
+    });
+    const stored = tx.scheduledSend.create.mock.calls[0][0].data.payload;
+    expect(stored.creatorPrincipal).toBe('agent');
+    email.composeEmail.mockResolvedValue({ id: 'msg-1', status: 'pending_approval', mode: 'draft' });
+    systemClient.scheduledSend.findMany.mockResolvedValue([
+      scheduled({ createdBy: 'pat-uc', payload: stored }),
+    ]);
+    systemClient.scheduledSend.updateMany.mockResolvedValue({ count: 1 });
+    systemClient.mailboxAccount.findFirst.mockResolvedValue({ id: 'mb-1' });
+
+    expect(await service.fireDueScheduledSends(dueAt)).toBe(0);
+    expect(email.composeEmail).toHaveBeenCalledWith(
+      WS,
+      'pat-uc',
+      expect.objectContaining({
+        mode: 'send',
+        externalSource: 'scheduled-agent',
+        draftedBy: null,
+        composeCaller: { kind: 'agent' },
+      }),
+    );
+    expect(email.composeEmail.mock.calls[0][2].externalSource).not.toBe('email-ops-client');
+    expect(systemClient.scheduledSend.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ state: ScheduledSendState.FAILED }),
+      }),
+    );
+  });
+
+  it('replays a customer-ops federation schedule as that verified actor', async () => {
+    const { service, tx, email, systemClient } = make();
+    await service.scheduleSend(federationUser, {
+      workspaceId: WS,
+      mailboxId: 'mb-1',
+      sendAt: later,
+      payload: { toAddress: 'person@example.com', subject: 'Later', body: 'Body' },
+    });
+    const stored = tx.scheduledSend.create.mock.calls[0][0].data.payload;
+    expect(stored).toEqual(
+      expect.objectContaining({ creatorPrincipal: 'federation', creatorActor: 'customer-ops' }),
+    );
+    systemClient.scheduledSend.findMany.mockResolvedValue([
+      scheduled({ createdBy: 'federation:customer-ops', payload: stored }),
+    ]);
+    systemClient.scheduledSend.updateMany.mockResolvedValue({ count: 1 });
+    systemClient.mailboxAccount.findFirst.mockResolvedValue({ id: 'mb-1' });
+
+    expect(await service.fireDueScheduledSends(dueAt)).toBe(1);
+    expect(email.composeEmail).toHaveBeenCalledWith(
+      WS,
+      'federation:customer-ops',
+      expect.objectContaining({
+        externalSource: 'customer-ops',
+        draftedBy: 'customer-ops',
+        composeCaller: { kind: 'federation', actor: 'customer-ops' },
+      }),
+    );
+  });
+
+  it.each([
+    ['human-web', user, undefined],
+    ['agent', patUser, 'agent' as const],
+  ])('honours suppression for a %s scheduled send and does not mark it sent', async (_label, principal, kind) => {
+    const { service, email, systemClient } = make();
+    const payload = {
+      toAddress: 'person@example.com',
+      subject: 'Later',
+      body: 'Body',
+      ...(kind ? { creatorPrincipal: kind } : { creatorPrincipal: 'human-web' as const }),
+    };
+    const row = scheduled({
+      createdBy: principal.__ucUid,
+      payload,
+    });
+    const client = dueClient(row);
+    systemClient.scheduledSend.findMany = client.scheduledSend.findMany;
+    systemClient.scheduledSend.updateMany = client.scheduledSend.updateMany;
+    systemClient.mailboxAccount.findFirst = client.mailboxAccount.findFirst;
+    email.composeEmail.mockRejectedValue(new ForbiddenException(RECIPIENT_SUPPRESSED));
+
+    expect(await service.fireDueScheduledSends(dueAt)).toBe(0);
+    expect(email.composeEmail).toHaveBeenCalledTimes(1);
+    if (kind === 'agent') {
+      expect(email.composeEmail.mock.calls[0][2].externalSource).toBe('scheduled-agent');
+      expect(email.composeEmail.mock.calls[0][2].composeCaller).toEqual({ kind: 'agent' });
+    } else {
+      expect(email.composeEmail.mock.calls[0][2].externalSource).toBe('email-ops-client');
+      expect(email.composeEmail.mock.calls[0][2].composeCaller).toBeUndefined();
+    }
+    expect(client.scheduledSend.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ state: ScheduledSendState.FAILED }),
+      }),
+    );
   });
 
   it('wakes a snoozed thread by restoring it to Inbox', async () => {

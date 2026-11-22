@@ -67,6 +67,7 @@ import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util'
 import { credentialIdentityOf } from '../auth/credential-identity';
 
 import { EmailService } from '../email/email.service';
+import { composeCallerFromUser } from '../email/reserved-compose-source';
 import { composeAttachmentPolicy, validateComposeAttachments } from '../email/compose-attachments';
 import { BulkThreadAction, ComposeInput, MailFolder } from '../email/email.types';
 
@@ -819,6 +820,7 @@ export class MailController {
       externalSource: 'email-ops-client',
       externalRef: randomUUID(),
       draftedBy: null,
+      composeCaller: composeCallerFromUser(user),
       stagedByCredential: credentialIdentityOf(user),
       fromMailboxAccountId: mailboxId,
 
