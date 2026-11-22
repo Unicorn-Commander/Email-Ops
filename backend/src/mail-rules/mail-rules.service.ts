@@ -102,7 +102,7 @@ export class MailRulesService {
       // silent no-op. ARCHIVE / TRASH / MARK_READ all map to provider triage verbs.
       if (mbx.provider !== 'stalwart' && actions.some((a) => a.type === 'MOVE_TO_FOLDER')) {
         throw new BadRequestException(
-          'Move-to-folder rules are not supported on connected Gmail/Microsoft mailboxes — use Archive, Trash, or Mark-read.',
+          'Move-to-folder rules are not supported on connected Gmail/Microsoft mailboxes: use Archive, Trash, or Mark-read.',
         );
       }
       await this.validateActionPolicy(tx, workspaceId, mbx, actions);
@@ -683,7 +683,7 @@ export class MailRulesService {
     // the caller which has the action list.) List/update/delete stay permissive.
     if (opts?.requireActive && !mailbox.active) {
       throw new BadRequestException(
-        'Mail rules run only on active mailboxes — this mailbox is inactive.',
+        'Mail rules run only on active mailboxes: this mailbox is inactive.',
       );
     }
     return { id: mailbox.id, provider: mailbox.provider, active: mailbox.active };
@@ -723,7 +723,7 @@ export class MailRulesService {
   private assertMatchShape(node: MatchNode): void {
     if (node.all && node.any) {
       throw new BadRequestException(
-        'match node must use either "all" or "any", not both — put the other list in a nested group',
+          'match node must use either "all" or "any", not both: put the other list in a nested group',
       );
     }
     const children = node.all ?? node.any ?? [];
@@ -739,13 +739,13 @@ export class MailRulesService {
     for (const group of groups) {
       if (group.all && group.any) {
         throw new BadRequestException(
-          'match node must use either "all" or "any", not both — put the other list in a nested group',
+        'match node must use either "all" or "any", not both: put the other list in a nested group',
         );
       }
       const inner = group.all ?? group.any ?? [];
       if (inner.some((child) => !('field' in child))) {
         throw new BadRequestException(
-          'match groups nest one level deep — a group may contain only conditions',
+          'match groups nest one level deep: a group may contain only conditions',
         );
       }
       if (inner.length === 0) {
