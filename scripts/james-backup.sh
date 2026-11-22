@@ -56,30 +56,11 @@ PGF="${DUMP_ENCRYPTED_ARTIFACT}"
 log "pg dump OK: ${PGF} ($(du -h "${PGF}" | cut -f1))"
 
 # 2. Config (Sieve scripts, keystores, mailetcontainer, etc.) - muut-owned bind mount
-# Written to a hidden .partial name and gzip-verified (tar -tzf) before the
-# rename, so a failed/interrupted tar can never leave a james-conf_<TS>.tar.gz
-# for the off-device rsync below to ship. The dot-prefixed partial also cannot
-# match the rsync glob (james-*_"${TS}".*) or the rotation find (-name 'james-*').
-# An EXIT/INT/TERM trap removes the .partial if the script dies any other way
-# (failed rename under set -e, SIGTERM mid-tar), so no orphan can persist
-# forever past rotation.
 CFGF="${DIR}/james-conf_${TS}.tar.gz"
-CFGF_PARTIAL="${DIR}/.james-conf_${TS}.tar.gz.partial"
-conf_partial_cleanup(){ [ -z "${CFGF_PARTIAL:-}" ] || rm -f "${CFGF_PARTIAL}"; return 0; }
-trap conf_partial_cleanup EXIT
-trap 'conf_partial_cleanup; exit 130' INT
-trap 'conf_partial_cleanup; exit 143' TERM
-if tar czf "${CFGF_PARTIAL}" --ignore-failed-read --exclude=jmxremote.password --exclude=jmxremote.access -C /home/deploy james-dev/conf 2>/dev/null \
-   && tar -tzf "${CFGF_PARTIAL}" >/dev/null 2>&1; then
-  # set -e: a failed rename exits non-zero here and the EXIT trap removes the
-  # .partial, same as any other death; CFGF_PARTIAL is cleared only once the
-  # rename has actually landed.
-  mv "${CFGF_PARTIAL}" "${CFGF}"
-  CFGF_PARTIAL=""
+if tar czf "${CFGF}" --ignore-failed-read --exclude=jmxremote.password --exclude=jmxremote.access -C /home/deploy james-dev/conf 2>/dev/null; then
   log "conf tar OK ($(du -h "${CFGF}" | cut -f1))"
 else
-  rm -f "${CFGF_PARTIAL}"
-  log "WARN: conf tar skipped (partial removed, never shipped)"
+  log "WARN: conf tar skipped"
 fi
 
 # 3. Runtime data volume (sovereign mailbox store: message bodies + attachments).
@@ -97,7 +78,7 @@ fi
 # 4. Off-DEVICE push to your-prod-host. Rotation is gated on this succeeding: a local
 # backup is only eligible for deletion once a copy is confirmed off-device.
 if ssh -o BatchMode=yes -o ConnectTimeout=10 "${OFFSITE_SSH}" "mkdir -p '${OFFSITE_DIR}'" 2>/dev/null \
-   && rsync -aq --exclude='*.partial' -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "${DIR}"/james-*_"${TS}".* "${OFFSITE_SSH}:${OFFSITE_DIR}/" 2>/dev/null; then
+   && rsync -aq -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "${DIR}"/james-*_"${TS}".* "${OFFSITE_SSH}:${OFFSITE_DIR}/" 2>/dev/null; then
   log "off-device push OK -> ${OFFSITE_SSH}:${OFFSITE_DIR}/"
 else
   fail "off-device push failed (local backups retained; rotation skipped)"
