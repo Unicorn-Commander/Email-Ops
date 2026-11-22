@@ -21,15 +21,34 @@ import { resolveUserAccess } from '../../auth/access-list';
  * Service principals (`federation:*`) and keys with no User row are kept and
  * reported. An empty / unset domain list refuses to run (it would revoke the
  * operator too).
+ *
+ * Way back: with `apply`, `writeRevertRecord` is REQUIRED and is awaited with
+ * every affected row's prior status and isDefault BEFORE any row changes (a
+ * failed write aborts the prune). `revertBootstrapPrune` restores exactly
+ * those rows from that record.
  */
+export interface BootstrapPruneRevertRecord {
+  kind: 'bootstrap-membership-prune';
+  workspaceId: string;
+  rows: Array<{ userKey: string; priorStatus: MembershipStatus; priorIsDefault: boolean }>;
+}
+
 export interface BootstrapPruneOptions {
   bootstrapWorkspaceId: string;
   bootstrapDomains: string | undefined;
   apply: boolean;
+  /** Durably store the revert record; awaited before any update. Required with apply. */
+  writeRevertRecord?: (record: BootstrapPruneRevertRecord) => Promise<void> | void;
 }
 
 export interface BootstrapPruneResult {
-  revoke: Array<{ userKey: string; email: string; role: string }>;
+  revoke: Array<{
+    userKey: string;
+    email: string;
+    role: string;
+    priorStatus: MembershipStatus;
+    priorIsDefault: boolean;
+  }>;
   kept: Array<{ userKey: string; reason: string }>;
   applied: boolean;
 }
@@ -71,7 +90,7 @@ export async function pruneForeignBootstrapMemberships(
 
   const memberships = await prisma.membership.findMany({
     where: { workspaceId, status: { not: MembershipStatus.REVOKED } },
-    select: { userKey: true, role: true },
+    select: { userKey: true, role: true, status: true, isDefault: true },
   });
   const keys = memberships.map((m) => m.userKey).filter((k) => !k.startsWith('federation:'));
   const users = keys.length
@@ -121,19 +140,89 @@ export async function pruneForeignBootstrapMemberships(
       result.kept.push({ userKey: m.userKey, reason: `access list admits (${access.reason})` });
       continue;
     }
-    result.revoke.push({ userKey: m.userKey, email: user.email, role: String(m.role) });
+    result.revoke.push({
+      userKey: m.userKey,
+      email: user.email,
+      role: String(m.role),
+      priorStatus: m.status,
+      priorIsDefault: m.isDefault,
+    });
   }
 
   if (options.apply && result.revoke.length > 0) {
-    await prisma.membership.updateMany({
-      where: {
-        workspaceId,
-        userKey: { in: result.revoke.map((r) => r.userKey) },
-        status: { not: MembershipStatus.REVOKED },
-      },
-      data: { status: MembershipStatus.REVOKED, isDefault: false },
+    if (!options.writeRevertRecord) {
+      throw new Error('Refusing to apply without a revert record writer.');
+    }
+    await options.writeRevertRecord({
+      kind: 'bootstrap-membership-prune',
+      workspaceId,
+      rows: result.revoke.map((r) => ({
+        userKey: r.userKey,
+        priorStatus: r.priorStatus,
+        priorIsDefault: r.priorIsDefault,
+      })),
     });
+    for (const r of result.revoke) {
+      // Only a row still in the recorded state changes, so the record stays exact.
+      await prisma.membership.updateMany({
+        where: { workspaceId, userKey: r.userKey, status: r.priorStatus },
+        data: { status: MembershipStatus.REVOKED, isDefault: false },
+      });
+    }
     result.applied = true;
   }
   return result;
+}
+
+const RESTORABLE = new Set<string>([MembershipStatus.ACTIVE, MembershipStatus.SUSPENDED]);
+
+function parseRevertRecord(raw: unknown): BootstrapPruneRevertRecord {
+  const rec = raw as Partial<BootstrapPruneRevertRecord> | null;
+  if (
+    !rec ||
+    rec.kind !== 'bootstrap-membership-prune' ||
+    typeof rec.workspaceId !== 'string' ||
+    !rec.workspaceId ||
+    !Array.isArray(rec.rows)
+  ) {
+    throw new Error('Not a bootstrap-membership-prune revert record.');
+  }
+  for (const row of rec.rows) {
+    if (
+      !row ||
+      typeof row.userKey !== 'string' ||
+      !row.userKey ||
+      !RESTORABLE.has(row.priorStatus as string) ||
+      typeof row.priorIsDefault !== 'boolean'
+    ) {
+      throw new Error('Revert record has a malformed row; nothing restored.');
+    }
+  }
+  return rec as BootstrapPruneRevertRecord;
+}
+
+/**
+ * Restore exactly the rows a prune revoked, from its revert record. A row is
+ * restored only if it is still REVOKED (a later deliberate change is left
+ * alone and reported as skipped).
+ */
+export async function revertBootstrapPrune(
+  prisma: Pick<PrismaClient, 'membership'>,
+  rawRecord: unknown,
+): Promise<{ restored: string[]; skipped: string[] }> {
+  const record = parseRevertRecord(rawRecord);
+  const restored: string[] = [];
+  const skipped: string[] = [];
+  for (const row of record.rows) {
+    const { count } = await prisma.membership.updateMany({
+      where: {
+        workspaceId: record.workspaceId,
+        userKey: row.userKey,
+        status: MembershipStatus.REVOKED,
+      },
+      data: { status: row.priorStatus, isDefault: row.priorIsDefault },
+    });
+    (count > 0 ? restored : skipped).push(row.userKey);
+  }
+  return { restored, skipped };
 }
