@@ -135,7 +135,7 @@ export default function CleanupPage() {
       // outcome that did not happen — say what actually occurred instead.
       if (result.staged || result.status === 'pending') {
         setMessage(
-          `Staged for your approval — nothing has been moved yet. ${selectedSafe.length} message${selectedSafe.length === 1 ? '' : 's'} are waiting in your Agent Inbox; approve there to move them to Trash.`,
+          `Staged for your approval: nothing has been moved yet. ${selectedSafe.length} message${selectedSafe.length === 1 ? '' : 's'} are waiting in your Agent Inbox; approve there to move them to Trash.`,
         );
         await refreshActivity();
         return;
@@ -176,7 +176,7 @@ export default function CleanupPage() {
       // collected again at approval time, where the purge actually runs.
       if (result.staged || result.status === 'pending') {
         setMessage(
-          `Staged for your approval — nothing has been deleted. ${selectedSafe.length} message${selectedSafe.length === 1 ? '' : 's'} are waiting in your Agent Inbox; the verified archive is built and the purge runs only after you approve there.`,
+          `Staged for your approval: nothing has been deleted. ${selectedSafe.length} message${selectedSafe.length === 1 ? '' : 's'} are waiting in your Agent Inbox; the verified archive is built and the purge runs only after you approve there.`,
         );
         await refreshActivity();
         return;
@@ -221,7 +221,7 @@ export default function CleanupPage() {
       });
       if (result.staged || result.status === 'pending') {
         setMessage(
-          `Staged for your approval — nothing has been moved yet. Approve it in your Agent Inbox to archive the ${selectedSafe.length} selected message${selectedSafe.length === 1 ? '' : 's'}.`,
+          `Staged for your approval: nothing has been moved yet. Approve it in your Agent Inbox to archive the ${selectedSafe.length} selected message${selectedSafe.length === 1 ? '' : 's'}.`,
         );
       }
       await refreshActivity();
@@ -242,7 +242,7 @@ export default function CleanupPage() {
       // tell the user that plainly rather than implying it already happened.
       setMessage(
         result.staged || result.status === 'pending'
-          ? `Staged for your approval — no unsubscribe has been sent yet. ${senderGroup.length} sender${senderGroup.length === 1 ? '' : 's'} are waiting in your Agent Inbox. Approving will contact them on your behalf.`
+          ? `Staged for your approval: no unsubscribe has been sent yet. ${senderGroup.length} sender${senderGroup.length === 1 ? '' : 's'} are waiting in your Agent Inbox. Approving will contact them on your behalf.`
           : `Unsubscribe finished for ${senderGroup.length} sender${senderGroup.length === 1 ? '' : 's'}.`,
       );
       await refreshActivity();
@@ -315,7 +315,7 @@ export default function CleanupPage() {
               <p className="font-medium text-primary">Connect {meta.label} to start cleaning.</p>
               <p className="mt-1 text-sm text-tertiary">
                 The cleaner runs on a linked Gmail or Microsoft&nbsp;365 mailbox. Nothing is scanned
-                until you connect that account and grant consent — your own inbox stays private.
+                 until you connect that account and grant consent. Your own inbox stays private.
               </p>
             </div>
             <Button onClick={() => router.push('/accounts')}>Connect {meta.shortLabel}</Button>
