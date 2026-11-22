@@ -42,6 +42,7 @@ import { TrustedCorrespondentsModule } from './trusted-correspondents/trusted-co
 import { NotifyModule } from './notify/notify.module';
 import { CalendarModule } from './calendar/calendar.module';
 import { UnsubscribeModule } from './unsubscribe/unsubscribe.module';
+import { HomeSummaryModule } from './home-summary/home-summary.module';
 import { MailboxPrincipalInterceptor } from './common/mailbox/mailbox-principal';
 
 @Module({
@@ -146,6 +147,10 @@ import { MailboxPrincipalInterceptor } from './common/mailbox/mailbox-principal'
     NotifyModule,
     CalendarModule,
     UnsubscribeModule,
+    // The read-only Home summary the Ops-Center Home reads (GET /api/v1/home-summary).
+    // Feature-flagged OFF by default (HOME_SUMMARY_ENABLED); its own caller guard
+    // verifies the ops-center-home service token and resolves no app user.
+    HomeSummaryModule,
     // MCP last so it can consume the contract + agent-inbox + ui_* tools.
     McpModule,
   ],
