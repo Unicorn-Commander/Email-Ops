@@ -29,11 +29,17 @@ describe('Customer-Ops federation principal into a fresh workspace (AUD-EO-5)', 
     isDefault: boolean;
   }
 
-  function fakePrisma(seed: Row[] = []) {
+  const stored = (orgId: string, entitlements: string[]) => ({
+    orgId,
+    entitlements,
+    syncedAt: '2026-11-21T00:00:00.000Z',
+  });
+
+  function fakePrisma(seed: Row[] = [], cache: Record<string, unknown> = {}) {
     const rows: Row[] = [...seed];
     const workspaces = new Map([
-      [WS_A, { id: WS_A, opsCenterOrgId: ORG_A, status: 'active' }],
-      [WS_B, { id: WS_B, opsCenterOrgId: ORG_B, status: 'active' }],
+      [WS_A, { id: WS_A, opsCenterOrgId: ORG_A, status: 'active', entitlementCache: cache[WS_A] ?? null }],
+      [WS_B, { id: WS_B, opsCenterOrgId: ORG_B, status: 'active', entitlementCache: cache[WS_B] ?? null }],
     ]);
     return {
       rows,
@@ -81,11 +87,15 @@ describe('Customer-Ops federation principal into a fresh workspace (AUD-EO-5)', 
     return new MembershipService(prisma as unknown as PrismaService, config);
   }
 
-  function customerOps(org: string | null, workspace: string): User {
+  function customerOps(
+    org: string | null,
+    workspace: string,
+    claim: string[] = ['customer-ops', 'email-ops'],
+  ): User {
     const p = AuthService.buildFederationPrincipal('customer-ops') as User & Record<string, unknown>;
     p.__isFederationAuth = true;
     p.__workspaceClaim = workspace;
-    p.__entitlements = ['customer-ops', 'email-ops'];
+    p.__entitlements = claim;
     if (org) p.__orgClaim = org;
     return p;
   }
@@ -213,6 +223,72 @@ describe('Customer-Ops federation principal into a fresh workspace (AUD-EO-5)', 
       const composeEmail = jest.fn();
       await expect(
         tools(fakePrisma(), composeEmail).composeEmail(customerOps(ORG_A, WS_B), args(WS_B)),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(composeEmail).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('org entitlements enabled: SKUs come from the stored workspace row', () => {
+    const args = (ws: string) => ({
+      workspace_id: ws,
+      to_address: 'pat@example.com',
+      subject: 'Renewal',
+      body: 'Hello',
+      mode: 'draft' as const,
+      external_source: 'customer-ops',
+      external_ref: 'co-ref-2',
+    });
+    const ENV_ON: Record<string, string> = {
+      UC_ENTITLEMENT_MODE: 'enforce',
+      EMAIL_OPS_FEDERATION_ACTORS: 'customer-ops',
+      EMAIL_OPS_ENTITLEMENTS_ENABLED: 'true',
+      UC_ENTITLEMENTS_URL: 'https://ops.example.com/api/v1/entitlements',
+    };
+    const saved: Record<string, string | undefined> = {};
+    beforeAll(() => {
+      for (const [k, v] of Object.entries(ENV_ON)) {
+        saved[k] = process.env[k];
+        process.env[k] = v;
+      }
+    });
+    afterAll(() => {
+      for (const k of Object.keys(ENV_ON)) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    });
+
+    function tools(prisma: ReturnType<typeof fakePrisma>, composeEmail: jest.Mock) {
+      const blank = {} as never;
+      return new EmailOpsTools(
+        service(prisma),
+        { composeEmail } as never,
+        blank, blank, blank, blank, blank, blank, blank, blank,
+      );
+    }
+
+    it('same org, EMPTY token claim, entitled stored row -> compose reaches EmailService', async () => {
+      const prisma = fakePrisma([], {
+        [WS_A]: stored(ORG_A, ['email_ops_access', 'customer_ops_access']),
+      });
+      const composeEmail = jest.fn().mockResolvedValue({ id: 'm2', mode: 'draft' });
+      await tools(prisma, composeEmail).composeEmail(customerOps(ORG_A, WS_A, []), args(WS_A));
+      expect(composeEmail).toHaveBeenCalledWith(WS_A, expect.anything(), expect.anything());
+    });
+
+    it('same org, positive claim, stored row lacks customer-ops -> 403', async () => {
+      const prisma = fakePrisma([], { [WS_A]: stored(ORG_A, ['email_ops_access']) });
+      const composeEmail = jest.fn();
+      await expect(
+        tools(prisma, composeEmail).composeEmail(customerOps(ORG_A, WS_A), args(WS_A)),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(composeEmail).not.toHaveBeenCalled();
+    });
+
+    it('same org, no stored row -> 403 even with a positive claim', async () => {
+      const composeEmail = jest.fn();
+      await expect(
+        tools(fakePrisma(), composeEmail).composeEmail(customerOps(ORG_A, WS_A), args(WS_A)),
       ).rejects.toBeInstanceOf(ForbiddenException);
       expect(composeEmail).not.toHaveBeenCalled();
     });

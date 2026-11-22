@@ -237,6 +237,25 @@ describe('effective Email-Ops entitlement resolver', () => {
       expect(skus).toEqual([]);
     });
 
+    it('AUD-EO-5: a federation actor gets the row only when its org claim matches the workspace', async () => {
+      const actor = (orgClaim: string | null) =>
+        ({
+          id: 'federation:customer-ops',
+          __isFederationActor: true,
+          __isFederationAuth: true,
+          __orgClaim: orgClaim,
+          __entitlements: [],
+        }) as any;
+      const entitled = store(row(['email_ops_access', 'customer_ops_access']));
+      expect(
+        (await resolveComposeEntitlements(actor(ORG), 'ws', entitled, { getEnv })).sort(),
+      ).toEqual(['customer-ops', 'email-ops']);
+      expect(
+        await resolveComposeEntitlements(actor('org-other-example'), 'ws', entitled, { getEnv }),
+      ).toEqual([]);
+      expect(await resolveComposeEntitlements(actor(null), 'ws', entitled, { getEnv })).toEqual([]);
+    });
+
     it('with org entitlements off the token claims decide, as before', async () => {
       const skus = await resolveComposeEntitlements(cookie(['email-ops']), 'ws', store(null), {
         getEnv: () => undefined,

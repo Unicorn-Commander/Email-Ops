@@ -29,6 +29,7 @@ export type EntitlementPrincipal = Partial<WithWorkspaceClaim> & {
   __patAuth?: unknown;
   __isFederationActor?: boolean;
   __isFederationAuth?: boolean;
+  __orgClaim?: string | null;
 };
 
 export interface EffectiveEntitlementsOptions {
@@ -214,6 +215,8 @@ function hasCustomerOpsFeature(entitlements: readonly string[]): boolean {
  *    (the cookie session path carries none);
  *  - a missing / malformed row, a row for a different org than the
  *    workspace's `opsCenterOrgId`, or a failed read grants neither.
+ * A federation actor gets the row's SKUs only when its verified `org_id`
+ * equals the workspace's `opsCenterOrgId` (AUD-EO-5).
  * With the feature off there is no org system of record and the token claims
  * decide, exactly as before.
  */
@@ -225,7 +228,7 @@ export async function resolveComposeEntitlements(
 ): Promise<string[]> {
   const claims = claimSkus(user);
   const getEnv = options.getEnv ?? ((key: string) => process.env[key]);
-  if (!emailOpsEntitlementsEnabled(getEnv) || user.__isFederationActor) {
+  if (!emailOpsEntitlementsEnabled(getEnv)) {
     return [...claims];
   }
   let row: StoredOrgEntitlementRow | null = null;
@@ -237,7 +240,14 @@ export async function resolveComposeEntitlements(
       row = null; // a read failure grants nothing
     }
   }
-  const features = storedFeatures(row);
+  let features = storedFeatures(row);
+  // AUD-EO-5: a verified federation actor (Customer-Ops) reads the same row,
+  // but only for a workspace mapped to the org its token names. No org claim,
+  // or a different org, grants nothing.
+  if (user.__isFederationActor) {
+    const orgClaim = typeof user.__orgClaim === 'string' ? user.__orgClaim.trim() : '';
+    if (!orgClaim || orgClaim !== row?.opsCenterOrgId?.trim()) features = null;
+  }
   const out = [...claims].filter((sku) => sku !== SKU_EMAIL_OPS && sku !== SKU_CUSTOMER_OPS);
   if (features && hasEmailOpsAccessFeature(features, getEnv)) out.push(SKU_EMAIL_OPS);
   if (features && hasCustomerOpsFeature(features)) out.push(SKU_CUSTOMER_OPS);
