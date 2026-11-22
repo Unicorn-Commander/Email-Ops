@@ -1,5 +1,6 @@
 import {
   clearEffectiveEntitlementsCacheForTests,
+  resolveComposeEntitlements,
   resolveEffectiveEntitlements,
 } from './entitlement-resolver';
 import {
@@ -160,5 +161,35 @@ describe('effective Email-Ops entitlement resolver', () => {
 
     expect(effective.entitlements).toEqual([]);
     expect(resolve).not.toHaveBeenCalled();
+  });
+
+  describe('resolveComposeEntitlements (AUD-EO-4)', () => {
+    it('the org snapshot revokes an email-ops token claim the org does not hold', async () => {
+      const skus = await resolveComposeEntitlements(user(['email-ops', 'customer-ops']), 'ws', {
+        accessToken: 'fixture-human-bearer',
+        getEnv,
+        resolveOrgEntitlement: jest.fn().mockResolvedValue(org(['calendar_access'], false)),
+      });
+      expect(skus).not.toContain('email-ops');
+      expect(skus).toContain('customer-ops');
+    });
+
+    it('an entitled org grants email-ops to a token with no entitlements claim', async () => {
+      const skus = await resolveComposeEntitlements(user(), 'ws', {
+        accessToken: 'fixture-human-bearer',
+        getEnv,
+        resolveOrgEntitlement: jest.fn().mockResolvedValue(org(['email_ops_access'])),
+      });
+      expect(skus).toEqual(['email-ops']);
+    });
+
+    it('with no snapshot (lookup failed) the token claims decide, never more', async () => {
+      const skus = await resolveComposeEntitlements(user(['email-ops']), 'ws', {
+        accessToken: 'fixture-human-bearer',
+        getEnv,
+        resolveOrgEntitlement: jest.fn().mockRejectedValue(new Error('down')),
+      });
+      expect(skus).toEqual(['email-ops']);
+    });
   });
 });

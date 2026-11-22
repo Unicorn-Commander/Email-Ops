@@ -144,13 +144,47 @@ export async function resolveEffectiveEntitlements(
   workspaceId?: string,
   options: EffectiveEntitlementsOptions = {},
 ): Promise<EffectiveEntitlements> {
+  return (await resolveWithSnapshot(user, workspaceId, options)).effective;
+}
+
+/**
+ * AUD-EO-4: the entitlement set for the COMPOSE / APPROVE-SEND gates.
+ *
+ * When a verified Ops-Center org snapshot exists for the caller, it is the
+ * system of record for the email-ops SKU: a token claim cannot grant email-ops
+ * the org does not hold, and an entitled org grants it even when the token has
+ * no entitlements claim. With no snapshot (feature off, PAT / federation
+ * credential, lookup failed) the token claims decide, exactly as before.
+ */
+export async function resolveComposeEntitlements(
+  user: EntitlementPrincipal,
+  workspaceId?: string,
+  options: EffectiveEntitlementsOptions = {},
+): Promise<string[]> {
+  const { effective, snapshot } = await resolveWithSnapshot(user, workspaceId, options);
+  if (!snapshot) return effective.entitlements;
+  const getEnv = options.getEnv ?? ((key: string) => process.env[key]);
+  const orgHasEmailOps = hasEmailOpsAccessFeature(snapshot.entitlements, getEnv);
+  const out = effective.entitlements.filter((sku) => sku !== SKU_EMAIL_OPS);
+  if (orgHasEmailOps) out.push(SKU_EMAIL_OPS);
+  return out;
+}
+
+async function resolveWithSnapshot(
+  user: EntitlementPrincipal,
+  workspaceId: string | undefined,
+  options: EffectiveEntitlementsOptions,
+): Promise<{ effective: EffectiveEntitlements; snapshot: OrgEntitlement | null }> {
   const claims = claimSkus(user);
   const getEnv = options.getEnv ?? ((key: string) => process.env[key]);
   const now = options.now ?? Date.now;
   const currentHostedMailboxes = Math.max(0, options.currentHostedMailboxes ?? 0);
 
   if (!emailOpsEntitlementsEnabled(getEnv) || isNonHumanCredential(user)) {
-    return { entitlements: [...claims], mailboxLimit: null, orgId: null };
+    return {
+      effective: { entitlements: [...claims], mailboxLimit: null, orgId: null },
+      snapshot: null,
+    };
   }
 
   const subject = subjectOf(user);
@@ -194,9 +228,12 @@ export async function resolveEffectiveEntitlements(
   }
 
   return {
-    entitlements: [...effective],
-    mailboxLimit,
-    orgId: snapshot?.orgId ?? null,
+    effective: {
+      entitlements: [...effective],
+      mailboxLimit,
+      orgId: snapshot?.orgId ?? null,
+    },
+    snapshot: snapshot ?? null,
   };
 }
 

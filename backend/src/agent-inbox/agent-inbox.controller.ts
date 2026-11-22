@@ -60,11 +60,14 @@ import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membersh
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator';
-import { entitlementsOf, ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
+import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { EmailService, type ApproveAgentInboxItemOptions } from '../email/email.service';
 import { checkComposeEntitlement } from '../email/entitlement';
 import { checkCleanerEntitlement } from '../connected-accounts/entitlement';
-import { resolveEffectiveEntitlements } from '../connected-accounts/entitlement-resolver';
+import {
+  resolveComposeEntitlements,
+  resolveEffectiveEntitlements,
+} from '../connected-accounts/entitlement-resolver';
 import { scopeSatisfies } from '../auth/pat-scope';
 import { assertPersonSignedIn, isAgentPrincipal } from '../approvals/human-approval';
 import type { Request, Response } from 'express';
@@ -284,7 +287,10 @@ export class AgentInboxController {
     @CurrentUser() user: User,
     @Body() body: ProposeSendKitDto,
   ) {
-    const gate = checkComposeEntitlement(entitlementsOf(user as WithWorkspaceClaim), workspaceId);
+    const gate = checkComposeEntitlement(
+      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+      workspaceId,
+    );
     if (!gate.allowed) throw new ForbiddenException(gate.reason);
     return this.email.proposeSendKit(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
       kitId: body.kit_id,
@@ -429,7 +435,10 @@ export class AgentInboxController {
           ? checkCleanerEntitlement(effective.entitlements, workspaceId)
           : kind === AgentInboxKind.NOTICE
             ? { allowed: true as const, reason: '' }
-            : checkComposeEntitlement(entitlementsOf(user as WithWorkspaceClaim), workspaceId);
+            : checkComposeEntitlement(
+                await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+                workspaceId,
+              );
       if (!gate.allowed) throw new ForbiddenException(gate.reason);
     }
     return this.email.bulkApproveAgentInboxItems(
@@ -570,7 +579,10 @@ export class AgentInboxController {
         ? checkCleanerEntitlement(effective.entitlements, workspaceId)
         : kind === AgentInboxKind.NOTICE
           ? { allowed: true as const, reason: '' }
-          : checkComposeEntitlement(entitlementsOf(user as WithWorkspaceClaim), workspaceId);
+          : checkComposeEntitlement(
+              await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+              workspaceId,
+            );
     if (!gate.allowed) {
       throw new ForbiddenException(gate.reason);
     }
