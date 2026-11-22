@@ -485,7 +485,7 @@ export class EmailOpsTools {
     // external_source decides whether the CROSS-APP dual-SKU rule applies — a
     // person sending their own mail needs only email-ops.
     const gate = checkComposeEntitlement(
-      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId, this.membership),
       workspaceId,
       undefined,
       args.external_source,
@@ -1007,7 +1007,11 @@ export class EmailOpsTools {
         : kind === AgentInboxKind.NOTICE
           ? { allowed: true as const, reason: '' }
           : checkComposeEntitlement(
-              await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+              await resolveComposeEntitlements(
+                user as WithWorkspaceClaim,
+                workspaceId,
+                this.membership,
+              ),
               workspaceId,
             );
     if (!gate.allowed) {
@@ -1063,7 +1067,11 @@ export class EmailOpsTools {
           : kind === AgentInboxKind.NOTICE
             ? { allowed: true as const, reason: '' }
             : checkComposeEntitlement(
-                await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+                await resolveComposeEntitlements(
+                  user as WithWorkspaceClaim,
+                  workspaceId,
+                  this.membership,
+                ),
                 workspaceId,
               );
       if (!gate.allowed) throw new ForbiddenException(gate.reason);
@@ -1201,7 +1209,7 @@ export class EmailOpsTools {
   ): Promise<unknown> {
     const workspaceId = await this.resolve(user, args.workspace_id);
     const gate = checkComposeEntitlement(
-      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId, this.membership),
       workspaceId,
     );
     if (!gate.allowed) throw new ForbiddenException(gate.reason);

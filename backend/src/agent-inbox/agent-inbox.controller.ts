@@ -288,7 +288,7 @@ export class AgentInboxController {
     @Body() body: ProposeSendKitDto,
   ) {
     const gate = checkComposeEntitlement(
-      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId, this.membership),
       workspaceId,
     );
     if (!gate.allowed) throw new ForbiddenException(gate.reason);
@@ -436,7 +436,11 @@ export class AgentInboxController {
           : kind === AgentInboxKind.NOTICE
             ? { allowed: true as const, reason: '' }
             : checkComposeEntitlement(
-                await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+                await resolveComposeEntitlements(
+                  user as WithWorkspaceClaim,
+                  workspaceId,
+                  this.membership,
+                ),
                 workspaceId,
               );
       if (!gate.allowed) throw new ForbiddenException(gate.reason);
@@ -580,7 +584,11 @@ export class AgentInboxController {
         : kind === AgentInboxKind.NOTICE
           ? { allowed: true as const, reason: '' }
           : checkComposeEntitlement(
-              await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId),
+              await resolveComposeEntitlements(
+                user as WithWorkspaceClaim,
+                workspaceId,
+                this.membership,
+              ),
               workspaceId,
             );
     if (!gate.allowed) {

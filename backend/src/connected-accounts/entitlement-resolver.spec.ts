@@ -163,31 +163,83 @@ describe('effective Email-Ops entitlement resolver', () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  describe('resolveComposeEntitlements (AUD-EO-4)', () => {
-    it('the org snapshot revokes an email-ops token claim the org does not hold', async () => {
-      const skus = await resolveComposeEntitlements(user(['email-ops', 'customer-ops']), 'ws', {
-        accessToken: 'fixture-human-bearer',
-        getEnv,
-        resolveOrgEntitlement: jest.fn().mockResolvedValue(org(['calendar_access'], false)),
-      });
+  describe('resolveComposeEntitlements (AUD-EO-4, stored row)', () => {
+    const ORG = 'org-lantern-harbor';
+    const store = (row: unknown) => ({
+      storedOrgEntitlements: jest.fn().mockResolvedValue(row),
+    });
+    const row = (entitlements: string[], orgId = ORG, cacheOrg = orgId) => ({
+      opsCenterOrgId: orgId,
+      entitlementCache: { orgId: cacheOrg, entitlements, syncedAt: '2026-11-21T00:00:00.000Z' },
+    });
+    // A cookie-session person: no __entitlementBearer, no claim refresh.
+    const cookie = (entitlements: string[] = []) => {
+      const u = user(entitlements);
+      delete u.__entitlementBearer;
+      return u;
+    };
+
+    it('the stored row revokes an email-ops / customer-ops claim the org does not hold', async () => {
+      const skus = await resolveComposeEntitlements(
+        cookie(['email-ops', 'customer-ops']),
+        'ws',
+        store(row(['calendar_access'])),
+        { getEnv },
+      );
       expect(skus).not.toContain('email-ops');
-      expect(skus).toContain('customer-ops');
+      expect(skus).not.toContain('customer-ops');
     });
 
-    it('an entitled org grants email-ops to a token with no entitlements claim', async () => {
-      const skus = await resolveComposeEntitlements(user(), 'ws', {
-        accessToken: 'fixture-human-bearer',
-        getEnv,
-        resolveOrgEntitlement: jest.fn().mockResolvedValue(org(['email_ops_access'])),
-      });
+    it('an entitled stored row grants email-ops to a cookie session with no claim', async () => {
+      const skus = await resolveComposeEntitlements(
+        cookie(),
+        'ws',
+        store(row(['email_ops_access'])),
+        {
+          getEnv,
+        },
+      );
       expect(skus).toEqual(['email-ops']);
     });
 
-    it('with no snapshot (lookup failed) the token claims decide, never more', async () => {
-      const skus = await resolveComposeEntitlements(user(['email-ops']), 'ws', {
-        accessToken: 'fixture-human-bearer',
+    it('customer-ops comes from the stored row too', async () => {
+      const skus = await resolveComposeEntitlements(
+        cookie(),
+        'ws',
+        store(row(['email_ops_access', 'customer_ops_access'])),
+        { getEnv },
+      );
+      expect(skus.sort()).toEqual(['customer-ops', 'email-ops']);
+    });
+
+    it('a failed row read drops a positive email-ops claim', async () => {
+      const failing = { storedOrgEntitlements: jest.fn().mockRejectedValue(new Error('down')) };
+      const skus = await resolveComposeEntitlements(cookie(['email-ops']), 'ws', failing, {
         getEnv,
-        resolveOrgEntitlement: jest.fn().mockRejectedValue(new Error('down')),
+      });
+      expect(skus).toEqual([]);
+    });
+
+    it('a missing row drops a positive email-ops claim', async () => {
+      const skus = await resolveComposeEntitlements(cookie(['email-ops']), 'ws', store(null), {
+        getEnv,
+      });
+      expect(skus).toEqual([]);
+    });
+
+    it('a row written for a different org than the workspace mapping grants nothing', async () => {
+      const skus = await resolveComposeEntitlements(
+        cookie(),
+        'ws',
+        store(row(['email_ops_access'], ORG, 'org-other-example')),
+        { getEnv },
+      );
+      expect(skus).toEqual([]);
+    });
+
+    it('with org entitlements off the token claims decide, as before', async () => {
+      const skus = await resolveComposeEntitlements(cookie(['email-ops']), 'ws', store(null), {
+        getEnv: () => undefined,
       });
       expect(skus).toEqual(['email-ops']);
     });

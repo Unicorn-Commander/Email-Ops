@@ -261,6 +261,19 @@ export class MembershipService {
   }
 
   /**
+   * AUD-EO-4: the workspace's stored Ops-Center org entitlement row, the
+   * system of record for the compose / approve-send SKU gates.
+   */
+  async storedOrgEntitlements(
+    workspaceId: string,
+  ): Promise<{ opsCenterOrgId: string | null; entitlementCache: unknown } | null> {
+    return this.prisma.workspace.findUnique({
+      where: { id: workspaceId },
+      select: { opsCenterOrgId: true, entitlementCache: true },
+    });
+  }
+
+  /**
    * AUD-EO-5: declare the Customer-Ops federation principal in a workspace on
    * its first verified call, so a freshly provisioned org does not 403 until
    * someone hand-INSERTs `federation:customer-ops`.

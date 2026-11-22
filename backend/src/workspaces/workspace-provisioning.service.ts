@@ -10,6 +10,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
 import { roleRank } from '../common/workspace/role-rank';
+import { storedSnapshotOf } from '../connected-accounts/entitlement-resolver';
 
 export interface EntitledWorkspaceEntitlement {
   orgId: string;
@@ -74,6 +75,7 @@ export class WorkspaceProvisioningService {
             displayName,
             userKey,
             desiredRole,
+            entitlements: request.entitlement.entitlements,
           }),
         );
       } catch (error) {
@@ -92,6 +94,7 @@ export class WorkspaceProvisioningService {
       displayName: string;
       userKey: string;
       desiredRole: WorkspaceRole;
+      entitlements?: string[];
     },
   ): Promise<EnsureEntitledWorkspaceResult> {
     const mapped = await tx.workspace.findUnique({
@@ -105,14 +108,23 @@ export class WorkspaceProvisioningService {
     }
 
     const slug = existing?.slug ?? (await this.uniqueSlug(tx, fields.baseSlug));
+    // AUD-EO-4: persist the verified org snapshot as the workspace's stored
+    // entitlement row; the compose / approve-send gates read only this row.
+    const stored = Array.isArray(fields.entitlements)
+      ? (storedSnapshotOf({
+          orgId: fields.orgId,
+          entitlements: fields.entitlements,
+        }) as unknown as Prisma.InputJsonValue)
+      : undefined;
     const workspace = await tx.workspace.upsert({
       where: { id: existing?.id ?? fields.orgId },
-      update: { opsCenterOrgId: fields.orgId },
+      update: { opsCenterOrgId: fields.orgId, ...(stored ? { entitlementCache: stored } : {}) },
       create: {
         id: fields.orgId,
         slug,
         displayName: fields.displayName,
         opsCenterOrgId: fields.orgId,
+        ...(stored ? { entitlementCache: stored } : {}),
       },
     });
     const workspaceId = workspace.id;
@@ -173,6 +185,29 @@ export class WorkspaceProvisioningService {
         `and membership ${fields.userKey} (${membership.role})`,
     );
     return { workspaceId, workspace, membership };
+  }
+
+  /**
+   * AUD-EO-4: refresh the stored entitlement row of the workspace already
+   * mapped to this org (never creates one, never touches another org's row).
+   * Called on every verified sign-in snapshot, entitled or not, so a revoked
+   * feature stops granting compose at the next sign-in.
+   */
+  async recordOrgEntitlements(entitlement: {
+    orgId: string;
+    entitlements: string[];
+  }): Promise<void> {
+    const orgId = entitlement.orgId?.trim();
+    if (!orgId || !Array.isArray(entitlement.entitlements)) return;
+    await this.prisma.workspace.updateMany({
+      where: { opsCenterOrgId: orgId },
+      data: {
+        entitlementCache: storedSnapshotOf({
+          orgId,
+          entitlements: entitlement.entitlements,
+        }) as unknown as Prisma.InputJsonValue,
+      },
+    });
   }
 
   private async uniqueSlug(tx: Prisma.TransactionClient, base: string): Promise<string> {
