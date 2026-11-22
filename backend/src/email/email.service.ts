@@ -4660,7 +4660,7 @@ export class EmailService {
           // PENDING for a retry or reject (confirm-on-success-only).
           if (!executed.ok || (executed.status !== 'completed' && executed.status !== 'undone')) {
             throw new BadRequestException(
-              executed.reason ?? 'The cleanup batch could not be executed — nothing was changed.',
+              executed.reason ?? 'The cleanup batch could not be executed: nothing was changed.',
             );
           }
 
@@ -5036,7 +5036,7 @@ export class EmailService {
         result.unknownOutcome
           ? 'This message may have been sent. Check Sent before retrying.'
           : (result.reason ??
-              'The message could not be sent — nothing was approved. Try again or reject.'),
+              'The message could not be sent: nothing was approved. Try again or reject.'),
       );
     }
 
