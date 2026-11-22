@@ -355,7 +355,7 @@ export class WorkspacesService {
         throw new BadRequestException(
           member.status === MembershipStatus.ACTIVE
             ? 'That person is already a member of this organization.'
-            : 'That person already has a suspended/revoked membership — reactivate them in the members list instead of re-inviting.',
+            : 'That person already has a suspended/revoked membership: reactivate them in the members list instead of re-inviting.',
         );
       }
     }
