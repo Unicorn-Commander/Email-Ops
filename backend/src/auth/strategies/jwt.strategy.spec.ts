@@ -109,6 +109,14 @@ describe('JwtStrategy.validate ucUid resolution', () => {
     expect((human as any).__clientId).toBeNull();
   });
 
+  it('surfaces the verified org_id claim as __orgClaim (AUD-EO-5), null when absent', async () => {
+    const strategy = makeStrategy({ id: 'federation:customer-ops', keycloakId: null });
+    const withOrg = await strategy.validate({ act: { client_id: 'customer-ops' }, org_id: ' org-a ' });
+    expect((withOrg as any).__orgClaim).toBe('org-a');
+    const without = await strategy.validate({ act: { client_id: 'customer-ops' } });
+    expect((without as any).__orgClaim).toBeNull();
+  });
+
   it('surfaces the client id of a service-account (client credentials) token', async () => {
     const strategy = makeStrategy({ id: 'svc-user', keycloakId: 'svc-sub' });
     const byClaim = await strategy.validate({

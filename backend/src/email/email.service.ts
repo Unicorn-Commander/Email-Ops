@@ -239,6 +239,10 @@ interface SendReq {
   headers?: { name: string; value: string }[];
 }
 
+/** AUD-EO-9: the actionable refusal when there is no mailbox to send from. */
+export const NO_MAILBOX_TO_SEND_FROM =
+  'No mailbox to send from: connect a mailbox to this workspace first, then send again.';
+
 /**
  * Wave 7: the header stamped on every runtime auto-reply send. The runtime
  * suppresses drafting a reply to any inbound that carries it (loop protection).
@@ -2260,7 +2264,7 @@ export class EmailService {
         const mailbox =
           explicitFrom ?? (await this.resolveSendMailbox(tx, workspaceId, agent, ucUid));
         if (mailboxScope.governed && !mailbox) {
-          throw new NotFoundException('Mailbox not found.');
+          throw new NotFoundException(`Mailbox not found. ${NO_MAILBOX_TO_SEND_FROM}`);
         }
         const fromAddress = mailbox?.emailAddress ?? null;
 
@@ -2351,7 +2355,12 @@ export class EmailService {
               externalRef: input.externalRef,
               mode: EmailMode.DRAFT,
               status: EmailMessageStatus.PENDING_APPROVAL,
-              outboundMessageId: `<${randomUUID()}@${(fromAddress ?? input.toAddress).split('@')[1] ?? 'example.com'}>`,
+              // AUD-EO-9: the Message-ID host is the sending mailbox's domain,
+              // never the recipient's. With no mailbox it stays unset; approve
+              // mints it from the real From once a mailbox exists.
+              outboundMessageId: fromAddress
+                ? `<${randomUUID()}@${fromAddress.split('@')[1] ?? 'example.com'}>`
+                : null,
               direction: EmailDirection.DRAFT,
               fromAddress,
               toAddress: input.toAddress,
@@ -2492,9 +2501,16 @@ export class EmailService {
           }
         }
 
+        // AUD-EO-9: a send needs a real sending identity. With no mailbox the
+        // old code fell back to the RECIPIENT as From; refuse instead (nothing
+        // is recorded: this throws inside the staging tx).
+        if (!fromAddress) {
+          throw new BadRequestException(NO_MAILBOX_TO_SEND_FROM);
+        }
+
         // mode=send — record the SoR row QUEUED now; the external hand-off is
         // phase 2 (outside this tx). The row is durable the instant we commit.
-        const outboundMessageId = `<${randomUUID()}@${(fromAddress ?? input.toAddress).split('@')[1] ?? 'example.com'}>`;
+        const outboundMessageId = `<${randomUUID()}@${fromAddress.split('@')[1] ?? 'example.com'}>`;
         const msg = await tx.emailMessage.create({
           data: {
             workspaceId,
@@ -2533,7 +2549,7 @@ export class EmailService {
             input.toAddress,
             input.kitId,
             msg.id,
-            fromAddress ?? input.toAddress,
+            fromAddress,
           );
         }
         if (mailbox) {
@@ -2553,7 +2569,7 @@ export class EmailService {
             subject: input.subject ?? null,
             kitId: input.kitId ?? null,
             req: {
-              fromAddress: fromAddress ?? input.toAddress, // engine requires a From; degrade-safe
+              fromAddress, // never the recipient: refused above when absent (AUD-EO-9)
               fromName: mailbox?.displayName ?? null,
               toAddress: input.toAddress,
               toAddresses: input.toAddresses?.length ? input.toAddresses : undefined,
@@ -4034,6 +4050,13 @@ export class EmailService {
           resultById.set(id, { item_id: id, status: 'refused', reason: 'mailbox_owner_required' });
           continue;
         }
+        // AUD-EO-9: refuse a mailbox-less item BEFORE it is claimed APPROVED;
+        // the recipient is never the sender (nor the pacing label).
+        const sendFrom = normalizeAddress(row.message.fromAddress ?? mailbox?.emailAddress ?? '');
+        if (!sendFrom) {
+          resultById.set(id, { item_id: id, status: 'refused', reason: NO_MAILBOX_TO_SEND_FROM });
+          continue;
+        }
 
         const payload = payloadOf(row.payload);
         const kitId = kitIdOf(row);
@@ -4104,10 +4127,7 @@ export class EmailService {
         const paceRaw = payload.approval_seconds_between ?? payload.approvalSecondsBetween;
         const approvalSecondsBetween =
           typeof paceRaw === 'number' && Number.isFinite(paceRaw) ? paceRaw : null;
-        const sender =
-          normalizeAddress(
-            row.message.fromAddress ?? mailbox?.emailAddress ?? row.message.toAddress ?? '',
-          ) || '(unknown sender)';
+        const sender = sendFrom;
         const candidate: AgentInboxScheduleCandidate = {
           itemId: id,
           sender,
@@ -4699,8 +4719,12 @@ export class EmailService {
           );
         }
 
-        const sendFromAddress =
-          item.message.fromAddress ?? mailbox?.emailAddress ?? item.message.toAddress!;
+        // AUD-EO-9: never fall back to the recipient as From. A draft staged
+        // with no mailbox and no From cannot be sent until one is connected.
+        const sendFromAddress = item.message.fromAddress ?? mailbox?.emailAddress ?? null;
+        if (!sendFromAddress) {
+          throw new BadRequestException(NO_MAILBOX_TO_SEND_FROM);
+        }
         let kitHeaders: { name: string; value: string }[] = [];
         if (item.message.kitId && this.suppressions) {
           kitHeaders = await this.suppressions.prepareKitHeaders(

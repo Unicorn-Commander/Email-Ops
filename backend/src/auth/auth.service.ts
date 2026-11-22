@@ -341,11 +341,23 @@ export class AuthService implements OnModuleInit {
       !profile?.clientId;
     if (mayResolveOrgEntitlement && emailOpsEntitlementsEnabled()) {
       try {
-        orgEntitlement = await resolveOrgEntitlement(bearer, {
+        // requireFeature:false so a verified org WITHOUT the feature still
+        // refreshes the stored entitlement row (AUD-EO-4); admission below
+        // keeps using only an entitled snapshot, exactly as before.
+        const snapshot = await resolveOrgEntitlement(bearer, {
           subject: keycloakId,
           exp: options?.tokenExp,
           cache: options?.cacheEntitlement === true,
+          requireFeature: false,
         });
+        if (snapshot && this.provisioning) {
+          try {
+            await this.provisioning.recordOrgEntitlements(snapshot);
+          } catch {
+            this.logger.warn('Could not refresh the stored org entitlement row');
+          }
+        }
+        orgEntitlement = snapshot?.entitled ? snapshot : null;
       } catch {
         // The client is deliberately fail-closed and non-throwing. Keep this
         // boundary defensive so a future client change cannot alter login.

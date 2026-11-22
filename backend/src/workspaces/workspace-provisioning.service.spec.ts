@@ -268,3 +268,43 @@ describe('WorkspaceProvisioningService.ensureEntitledWorkspace', () => {
     });
   });
 });
+
+describe('stored org entitlement row (AUD-EO-4)', () => {
+  const orgId = '0190a000-7e57-7000-8000-00000000e404';
+
+  it('ensureEntitledWorkspace persists the verified snapshot on Workspace.entitlementCache', async () => {
+    const { prisma, workspaces } = makePrisma();
+    const service = new WorkspaceProvisioningService(prisma);
+    await service.ensureEntitledWorkspace({
+      user: user('fixture-owner', 'fixture-owner-sub'),
+      entitlement: { orgId, role: 'owner', entitlements: ['email_ops_access'] },
+    });
+    expect(workspaces.get(orgId).entitlementCache).toMatchObject({
+      orgId,
+      entitlements: ['email_ops_access'],
+    });
+  });
+
+  it('recordOrgEntitlements rewrites only the workspace mapped to that org', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const service = new WorkspaceProvisioningService({
+      workspace: { updateMany },
+    } as unknown as PrismaService);
+    await service.recordOrgEntitlements({ orgId, entitlements: ['calendar_access'] });
+    expect(updateMany).toHaveBeenCalledWith({
+      where: { opsCenterOrgId: orgId },
+      data: {
+        entitlementCache: expect.objectContaining({ orgId, entitlements: ['calendar_access'] }),
+      },
+    });
+  });
+
+  it('recordOrgEntitlements writes nothing without an org id', async () => {
+    const updateMany = jest.fn();
+    const service = new WorkspaceProvisioningService({
+      workspace: { updateMany },
+    } as unknown as PrismaService);
+    await service.recordOrgEntitlements({ orgId: ' ', entitlements: [] });
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+});

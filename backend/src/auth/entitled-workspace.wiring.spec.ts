@@ -86,6 +86,18 @@ function makeStore() {
       }),
     },
     invitation: { findFirst: jest.fn().mockResolvedValue(null) },
+    workspace: {
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        let count = 0;
+        for (const row of workspaces.values()) {
+          if (row.opsCenterOrgId === where.opsCenterOrgId) {
+            Object.assign(row, data);
+            count += 1;
+          }
+        }
+        return { count };
+      }),
+    },
     $transaction: jest.fn(async (callback: (client: any) => unknown) => callback(tx)),
   } as unknown as PrismaService;
   return { prisma, workspaces, memberships, tx, setUser: (next: User) => (user = next) };
@@ -215,6 +227,63 @@ describe('entitled workspace auth wiring', () => {
       role: WorkspaceRole.OWNER,
       status: 'ACTIVE',
     });
+  });
+
+  it('AUD-EO-4: a verified org without the feature overwrites the stored row at sign-in', async () => {
+    const orgId = '0190a000-7e57-7000-8000-00000000e4a4';
+    const store = makeStore();
+    store.workspaces.set(orgId, {
+      id: orgId,
+      slug: 'org-0190a000',
+      opsCenterOrgId: orgId,
+      status: 'active',
+      entitlementCache: { orgId, entitlements: ['email_ops_access'], syncedAt: 'earlier' },
+    });
+    const existing = {
+      id: 'fixture-local-user',
+      keycloakId: 'fixture-human-sub',
+      email: 'human@lantern-harbor.example',
+      username: 'human',
+      isActive: true,
+    } as User;
+    store.setUser(existing);
+    global.fetch = jest.fn(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            org_id: orgId,
+            org_name: 'Lantern Harbor Advisory',
+            tier: 'shared',
+            role: 'owner',
+            entitlements: ['calendar_access'],
+          }),
+        }) as Response,
+    ) as unknown as typeof fetch;
+    const auth = new AuthService(
+      {} as any,
+      store.prisma,
+      new WorkspaceProvisioningService(store.prisma),
+    );
+
+    await makeStrategy(auth).validate(
+      { headers: { authorization: 'Bearer fixture-human-bearer' } } as any,
+      {
+        iss: 'https://auth.example.test/realms/uchub',
+        sub: 'fixture-human-sub',
+        email: existing.email,
+        email_verified: true,
+        exp: Math.floor(Date.now() / 1000) + 300,
+      },
+    );
+
+    expect(store.workspaces.get(orgId).entitlementCache).toMatchObject({
+      orgId,
+      entitlements: ['calendar_access'],
+    });
+    // Not entitled: no membership is provisioned from this snapshot.
+    expect(store.memberships.size).toBe(0);
   });
 
   it('does not forward a PAT-shaped bearer to the entitlement client', async () => {

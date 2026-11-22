@@ -41,6 +41,8 @@ export interface MailDomainVerificationView {
 }
 
 const MAX_VERIFICATION_ERROR_LENGTH = 500;
+/** AUD-EO-6: an unverified domain claim stops blocking other workspaces after this. */
+export const DEFAULT_UNVERIFIED_DOMAIN_TTL_HOURS = 72;
 const verificationDnsResolver: MailDomainDnsResolver = {
   resolveTxt: (hostname) => dns.resolveTxt(hostname),
 };
@@ -60,25 +62,87 @@ export class MailDomainService {
    * Claim a canonical domain for a workspace. The insert is globally unique;
    * on a uniqueness failure, the follow-up lookup remains workspace-scoped so
    * the competing tenant's row is never read or disclosed.
+   *
+   * AUD-EO-6: an UNVERIFIED claim held by another workspace for longer than
+   * the unverified-claim TTL (no TXT proof, no mailbox on it) is released and
+   * the insert retried once, so a squatter cannot block the real owner. A
+   * verified claim, or a fresh unverified one, still refuses with 409.
    */
-  async bindDomain(workspaceId: string, ucUid: string | null, domain: string): Promise<MailDomain> {
+  async bindDomain(
+    workspaceId: string,
+    ucUid: string | null,
+    domain: string,
+    now = new Date(),
+  ): Promise<MailDomain> {
     const canonical = this.canonicalDomain(domain);
-    try {
-      return await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-        tx.mailDomain.create({ data: { workspaceId, domain: canonical } }),
-      );
-    } catch (error) {
-      if (!this.isDomainUniqueConflict(error)) throw error;
-    }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+          tx.mailDomain.create({ data: { workspaceId, domain: canonical } }),
+        );
+      } catch (error) {
+        if (!this.isDomainUniqueConflict(error)) throw error;
+      }
 
-    const owned = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-      tx.mailDomain.findFirst({ where: { workspaceId, domain: canonical } }),
-    );
-    if (owned) return owned;
+      const owned = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        tx.mailDomain.findFirst({ where: { workspaceId, domain: canonical } }),
+      );
+      if (owned) return owned;
+      if (attempt > 0 || !(await this.releaseStaleUnverifiedClaim(workspaceId, canonical, now))) {
+        break;
+      }
+    }
 
     throw new ConflictException(
       `Mail domain "${canonical}" is already bound to another workspace.`,
     );
+  }
+
+  /** Hours an unverified claim may block other workspaces (AUD-EO-6). */
+  unverifiedClaimTtlHours(): number {
+    const raw = Number(process.env.EMAIL_OPS_UNVERIFIED_DOMAIN_TTL_HOURS);
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_UNVERIFIED_DOMAIN_TTL_HOURS;
+  }
+
+  /**
+   * Delete ANOTHER workspace's claim on `canonical` only when it is still
+   * unverified, older than the TTL, and no mailbox of that workspace uses the
+   * domain. The delete is conditional on those columns, so a claim verified
+   * in between is never removed. Returns true when a row was released.
+   */
+  private async releaseStaleUnverifiedClaim(
+    requesterWorkspaceId: string,
+    canonical: string,
+    now: Date,
+  ): Promise<boolean> {
+    const system = this.prisma.systemClient;
+    const cutoff = new Date(now.getTime() - this.unverifiedClaimTtlHours() * 3_600_000);
+    const stale = await system.mailDomain.findFirst({
+      where: {
+        domain: canonical,
+        verified: false,
+        createdAt: { lt: cutoff },
+        workspaceId: { not: requesterWorkspaceId },
+      },
+      select: { id: true, workspaceId: true },
+    });
+    if (!stale) return false;
+    const mailboxes = await system.mailboxAccount.count({
+      where: {
+        workspaceId: stale.workspaceId,
+        emailAddress: { endsWith: `@${canonical}`, mode: 'insensitive' },
+      },
+    });
+    if (mailboxes > 0) return false;
+    const released = await system.mailDomain.deleteMany({
+      where: { id: stale.id, verified: false, createdAt: { lt: cutoff } },
+    });
+    if (released.count > 0) {
+      this.logger.warn(
+        `Released stale unverified claim on ${canonical} (workspace ${stale.workspaceId})`,
+      );
+    }
+    return released.count > 0;
   }
 
   /** List only this workspace's domain bindings. */

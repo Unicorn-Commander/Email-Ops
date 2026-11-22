@@ -398,6 +398,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       }
       const augmented = user as User & {
         __workspaceClaim?: string | null;
+        __orgClaim?: string | null;
         __ucUid?: string | null;
         __entitlements?: string[] | null;
         __clientId?: string | null;
@@ -405,6 +406,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       };
 
       augmented.__workspaceClaim = payload?.workspace_id ?? payload?.tenant_id ?? null;
+      // The verified Ops-Center org of the token (AUD-EO-5: a federation actor
+      // may only be declared into a workspace mapped to this same org).
+      augmented.__orgClaim =
+        typeof payload?.org_id === 'string' && payload.org_id.trim() ? payload.org_id.trim() : null;
       // Local session tokens use the local User.id as `sub`, while MCP and
       // Keycloak identities use the stable Keycloak subject. New local tokens
       // carry that subject explicitly; for older local tokens, the resolved

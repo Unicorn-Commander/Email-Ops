@@ -49,7 +49,7 @@ import {
 import { MembershipService } from '../common/workspace/membership.service';
 import { listMyWorkspaces, MyWorkspace } from '../common/workspace/list-my-workspaces';
 import { tenancyEnabled } from '../common/workspace/feature-flags';
-import { entitlementsOf, ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
+import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { EmailService } from '../email/email.service';
 import { AttachmentView, MailFolder } from '../email/email.types';
 import {
@@ -69,7 +69,10 @@ import {
   checkCleanerEntitlement,
   checkMailboxHostingEntitlement,
 } from '../connected-accounts/entitlement';
-import { resolveEffectiveEntitlements } from '../connected-accounts/entitlement-resolver';
+import {
+  resolveComposeEntitlements,
+  resolveEffectiveEntitlements,
+} from '../connected-accounts/entitlement-resolver';
 import {
   CleanupExecutionResult,
   CleanupPlanResult,
@@ -482,7 +485,7 @@ export class EmailOpsTools {
     // external_source decides whether the CROSS-APP dual-SKU rule applies — a
     // person sending their own mail needs only email-ops.
     const gate = checkComposeEntitlement(
-      entitlementsOf(user as WithWorkspaceClaim),
+      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId, this.membership),
       workspaceId,
       undefined,
       args.external_source,
@@ -1003,7 +1006,14 @@ export class EmailOpsTools {
         ? checkCleanerEntitlement(effective.entitlements, workspaceId)
         : kind === AgentInboxKind.NOTICE
           ? { allowed: true as const, reason: '' }
-          : checkComposeEntitlement(entitlementsOf(user as WithWorkspaceClaim), workspaceId);
+          : checkComposeEntitlement(
+              await resolveComposeEntitlements(
+                user as WithWorkspaceClaim,
+                workspaceId,
+                this.membership,
+              ),
+              workspaceId,
+            );
     if (!gate.allowed) {
       throw new ForbiddenException(gate.reason);
     }
@@ -1056,7 +1066,14 @@ export class EmailOpsTools {
           ? checkCleanerEntitlement(effective.entitlements, workspaceId)
           : kind === AgentInboxKind.NOTICE
             ? { allowed: true as const, reason: '' }
-            : checkComposeEntitlement(entitlementsOf(user as WithWorkspaceClaim), workspaceId);
+            : checkComposeEntitlement(
+                await resolveComposeEntitlements(
+                  user as WithWorkspaceClaim,
+                  workspaceId,
+                  this.membership,
+                ),
+                workspaceId,
+              );
       if (!gate.allowed) throw new ForbiddenException(gate.reason);
     }
     return this.email.bulkApproveAgentInboxItems(
@@ -1191,7 +1208,10 @@ export class EmailOpsTools {
     },
   ): Promise<unknown> {
     const workspaceId = await this.resolve(user, args.workspace_id);
-    const gate = checkComposeEntitlement(entitlementsOf(user as WithWorkspaceClaim), workspaceId);
+    const gate = checkComposeEntitlement(
+      await resolveComposeEntitlements(user as WithWorkspaceClaim, workspaceId, this.membership),
+      workspaceId,
+    );
     if (!gate.allowed) throw new ForbiddenException(gate.reason);
     return this.email.proposeSendKit(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
       kitId: args.kit_id,
@@ -1419,6 +1439,15 @@ export class EmailOpsTools {
       ucUidOf(user as WithWorkspaceClaim),
       args.domain,
     );
+    // AUD-EO-6: the shared engine learns a domain only after this workspace
+    // proved it with the DNS TXT challenge; until then James must not treat
+    // the domain as local for any tenant.
+    if (binding.verified !== true) {
+      return {
+        status: 'verification_required',
+        result: this.mailDomains.verificationView(binding),
+      };
+    }
     if (!this.admin.isConfigured()) return { status: 'engine_not_configured' };
     const result = await this.admin.ensureDomain(binding.domain);
     return { status: result.provisioned ? 'ok' : 'failed', result };

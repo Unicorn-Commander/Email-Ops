@@ -26,6 +26,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomBytes } from 'crypto';
+import { domainToASCII } from 'url';
 import {
   EngineAccountInfo,
   EngineDomainInfo,
@@ -169,10 +170,21 @@ export class JamesAdminClient extends MailEngineAdminPort {
     return encodeURIComponent(s);
   }
 
+  /**
+   * AUD-EO-2: the CANONICAL domain of an address (trimmed, trailing dots
+   * dropped, lower-cased, IDNA ascii), the same key MailDomain.domain uses, so
+   * the shared engine never learns a second spelling of a bound domain.
+   */
   private domainOf(address: string): string | null {
     const at = address.lastIndexOf('@');
     if (at <= 0 || at === address.length - 1) return null;
-    return address.slice(at + 1);
+    const raw = address
+      .slice(at + 1)
+      .trim()
+      .replace(/\.+$/, '')
+      .toLowerCase();
+    const domain = raw ? domainToASCII(raw).toLowerCase() : '';
+    return domain || null;
   }
 
   private genPassword(): string {
@@ -207,18 +219,41 @@ export class JamesAdminClient extends MailEngineAdminPort {
 
   async ensureAccount(
     address: string,
-    opts?: { password?: string | null; quotaBytes?: number | null },
+    opts?: { password?: string | null; quotaBytes?: number | null; mustCreate?: boolean },
   ): Promise<EngineProvisionResult> {
     if (!this.isConfigured()) return { provisioned: false, reason: 'james admin not configured' };
     const domain = this.domainOf(address);
     if (!domain) return { provisioned: false, reason: `invalid address "${address}"` };
 
-    // Best-effort: ensure the domain exists first (James rejects users on an
-    // unknown domain). A domain failure surfaces as the account failure below.
-    await this.ensureDomain(domain);
-
     const password = opts?.password ?? this.genPassword();
-    const userRes = await this.req('PUT', `/users/${this.seg(address)}`, { password });
+    let userRes: Response | null;
+    if (opts?.mustCreate) {
+      // AUD-EO-2: try the user first. A 409 means the login already exists
+      // (possibly another workspace's live mailbox): refuse it WITHOUT touching
+      // the engine's domain list. Only when the user PUT did not succeed for
+      // another reason (e.g. James rejects an unknown domain) is the canonical
+      // domain ensured and the create retried once.
+      userRes = await this.req('PUT', `/users/${this.seg(address)}`, { password });
+      if (userRes?.status === 409) {
+        const reason = `ensureAccount(${address}) → HTTP 409 (account already exists)`;
+        this.logger.warn(`James admin: ${reason}; refusing to adopt it`);
+        return { provisioned: false, reason, existed: true };
+      }
+      if (!userRes?.ok) {
+        await this.ensureDomain(domain);
+        userRes = await this.req('PUT', `/users/${this.seg(address)}`, { password });
+        if (userRes?.status === 409) {
+          const reason = `ensureAccount(${address}) → HTTP 409 (account already exists)`;
+          this.logger.warn(`James admin: ${reason}; refusing to adopt it`);
+          return { provisioned: false, reason, existed: true };
+        }
+      }
+    } else {
+      // Best-effort: ensure the domain exists first (James rejects users on an
+      // unknown domain). A domain failure surfaces as the account failure below.
+      await this.ensureDomain(domain);
+      userRes = await this.req('PUT', `/users/${this.seg(address)}`, { password });
+    }
     const userResult = this.result(userRes, `ensureAccount(${address})`, true);
     if (!userResult.provisioned) return userResult;
 
