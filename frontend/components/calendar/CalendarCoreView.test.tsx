@@ -18,6 +18,9 @@ for (const key of ['Event', 'CustomEvent', 'MouseEvent', 'PointerEvent', 'Keyboa
   Object.defineProperty(globalThis, key, { value: dom.window[key], configurable: true, writable: true });
 }
 globalThis.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
+// React 19 reads navigator at import; Node 20 (CI) has no global navigator, so
+// expose jsdom's to keep the suite green off Node 22+ where it exists natively.
+Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true, writable: true });
 const elementProto = dom.window.HTMLElement.prototype;
 elementProto.scrollIntoView = () => undefined;
 elementProto.hasPointerCapture = () => false;

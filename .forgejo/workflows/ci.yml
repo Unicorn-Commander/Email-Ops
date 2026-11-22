@@ -4,7 +4,7 @@
 #   backend   npm ci -> prisma generate -> lint -> tsc --noEmit
 #             -> test:unit (hermetic, NO db) -> migrate deploy -> test:integration (pg)
 #   engine    pip install .[dev] -> pytest (FastAPI TestClient, in-process)
-#   frontend  npm ci -> lint -> next build
+#   frontend  npm ci -> lint -> test:components -> next build
 #
 # Containerized Forgejo jobs reach the isolated verify DB by service name.
 # Never publish service ports on the shared runner host. All 14 integration
@@ -136,6 +136,11 @@ jobs:
       - name: Lint (non-blocking)
         run: npm run lint
         continue-on-error: true
+
+      # Hermetic component tests (node:test + jsdom, no network). The explicit
+      # file list lives in frontend/package.json `test:components`.
+      - name: Component tests
+        run: npm run test:components
 
       - name: Build
         run: npm run build

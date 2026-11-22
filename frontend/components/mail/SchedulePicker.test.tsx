@@ -10,6 +10,9 @@ Object.assign(globalThis, {
   MutationObserver: dom.window.MutationObserver,
   IS_REACT_ACT_ENVIRONMENT: true,
 });
+// React 19 reads navigator at import; Node 20 (CI) has no global navigator, so
+// expose jsdom's to keep the suite green off Node 22+ where it exists natively.
+Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true, writable: true });
 
 let testing: typeof import('@testing-library/react');
 let SchedulePicker: typeof import('./SchedulePicker').SchedulePicker;
