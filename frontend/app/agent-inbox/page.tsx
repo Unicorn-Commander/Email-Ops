@@ -74,7 +74,7 @@ const TABS: Array<{ value: QueueTab; label: string; hint: string }> = [
   {
     value: 'auto-sent',
     label: 'Auto-sent',
-    hint: 'Mail policy let an agent send without per-message approval — review it after the fact, revoke trust in one click',
+    hint: 'Mail policy let an agent send without per-message approval; review it after the fact, revoke trust in one click',
   },
   {
     value: 'history',
@@ -961,7 +961,7 @@ function Hero({
             </p>
           </div>
           <div className="flex flex-col gap-2 sm:flex-row lg:items-center">
-            <Tooltip content="The allowlist behind auto-replies — who agents may answer without per-message approval">
+            <Tooltip content="The allowlist behind auto-replies: who agents may answer without per-message approval">
               <Button variant="secondary" onClick={onOpenTrusted}>
                 Trusted senders
               </Button>
@@ -1414,7 +1414,7 @@ function ReviewCard({
       {pending && noteOpen && (
         <div className="border-t border-subtle bg-surface-base/40 p-4">
           <label className="block text-[11px] font-medium text-tertiary" htmlFor={`note-${item.id}`}>
-            Review note (optional — kept on the audit record)
+            Review note (optional, kept on the audit record)
           </label>
           <textarea
             id={`note-${item.id}`}
@@ -1634,7 +1634,7 @@ function AutoSentList({
       <Card padded>
         <p className="text-sm font-medium text-primary">The auto-sent audit lane isn’t live here yet.</p>
         <p className="mt-1 text-sm text-tertiary">
-          This server doesn’t expose policy-auto-sent mail yet — it arrives with the Wave-7
+          This server doesn’t expose policy-auto-sent mail yet. It arrives with the Wave-7
           backend. Until then, nothing sends without landing in your Pending queue first.
         </p>
       </Card>
@@ -1648,8 +1648,8 @@ function AutoSentList({
       <Card padded>
         <p className="text-sm font-medium text-primary">Nothing has auto-sent.</p>
         <p className="mt-1 text-sm text-tertiary">
-          When a policy lets an agent send without per-message approval — for example to a
-          trusted correspondent — the sent email lands here for after-the-fact review.
+          When a policy lets an agent send without per-message approval (for example, to a
+          trusted correspondent) the sent email lands here for after-the-fact review.
         </p>
         <Link
           href="/help#autonomy-trust"

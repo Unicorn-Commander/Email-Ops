@@ -213,12 +213,12 @@ function Topbar({
         </div>
 
         <div className="ml-auto flex items-center gap-2">
-          <Tooltip content="Command menu — jump anywhere, run any action (⌘K on the Mail page)">
+          <Tooltip content="Command menu: jump anywhere, run any action (⌘K on the Mail page)">
             <div className="hidden rounded-token border border-subtle bg-surface-raised px-2.5 py-1.5 text-xs text-tertiary lg:block">
               Cmd+K
             </div>
           </Tooltip>
-          <Tooltip content="Help — the full guide to mail, agents, approvals, and autonomy">
+          <Tooltip content="Help: the full guide to mail, agents, approvals, and autonomy">
             <Link
               href="/help"
               aria-label="Open the help guide"
@@ -231,7 +231,7 @@ function Topbar({
           <Tooltip
             content={
               agentsPaused
-                ? 'Resume the fleet — agents can draft and (per their level) send again'
+                ? 'Resume the fleet: agents can draft and (per their level) send again'
                 : 'Workspace kill switch: stop every agent from composing or sending until resumed'
             }
           >
