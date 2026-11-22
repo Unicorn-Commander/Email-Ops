@@ -40,7 +40,7 @@ export default function DashboardPage() {
                 Overview
               </h1>
               <p className="mt-3 max-w-2xl text-sm leading-6 text-tertiary sm:text-base">
-                A read-only snapshot of your {meta.mailboxLabel.toLowerCase()} — storage, unread,
+                A read-only snapshot of your {meta.mailboxLabel.toLowerCase()}: storage, unread,
                 and the items that need you. Nothing on this screen sends or deletes; actions live
                 in Cleanup and the Agent Inbox.
               </p>
