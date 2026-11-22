@@ -6,6 +6,9 @@ import { resolveUserAccess } from '../../auth/access-list';
 import { tenancyEnabled } from './feature-flags';
 import { DEFAULT_WORKSPACE_FALLBACK } from './workspace.util';
 
+/** The one cross-app actor whose principal is declared at first verified use (AUD-EO-5). */
+export const CUSTOMER_OPS_FEDERATION_ACTOR = 'customer-ops';
+
 /**
  * Workspace membership resolution + gating (SUITE-IDENTITY §3, §D5).
  *
@@ -102,6 +105,7 @@ export class MembershipService {
 
     // Tenancy live: membership gates. Seed allow-listed users JIT.
     await this.ensureSeededMembership(user);
+    await this.ensureCustomerOpsPrincipal(user, requestedWorkspaceId);
 
     const memberships = await this.listActiveMemberships(user);
     if (memberships.length === 0) {
@@ -254,6 +258,70 @@ export class MembershipService {
     this.logger.log(
       `Seeded ${role} membership for ${user.email} in workspace ${workspaceId} (allow-list)`,
     );
+  }
+
+  /**
+   * AUD-EO-5: declare the Customer-Ops federation principal in a workspace on
+   * its first verified call, so a freshly provisioned org does not 403 until
+   * someone hand-INSERTs `federation:customer-ops`.
+   *
+   * Fail closed. ALL must hold, else nothing is written (the gate then 403s):
+   *  - the caller is the synthetic federation principal AuthService built for a
+   *    verified RFC-8693 actor (`__isFederationActor` + `__isFederationAuth`),
+   *    and that actor is `customer-ops` AND is in EMAIL_OPS_FEDERATION_ACTORS;
+   *  - the token carries an org claim (`__orgClaim`, the verified `org_id`);
+   *  - the requested workspace exists, is active, and its Ops-Center org
+   *    (`opsCenterOrgId`) equals that org claim.
+   * Idempotent; an existing row in ANY status (e.g. REVOKED) is left alone.
+   */
+  async ensureCustomerOpsPrincipal(
+    user: User,
+    requestedWorkspaceId?: string | null,
+  ): Promise<void> {
+    const identity = user as User & {
+      __isFederationActor?: boolean;
+      __isFederationAuth?: boolean;
+      __federationActor?: string | null;
+      __orgClaim?: string | null;
+    };
+    if (!identity.__isFederationActor || !identity.__isFederationAuth) return;
+    const actor = identity.__federationActor;
+    if (actor !== CUSTOMER_OPS_FEDERATION_ACTOR) return;
+    const allowed = (this.config.get<string>('EMAIL_OPS_FEDERATION_ACTORS') ?? '')
+      .split(',')
+      .map((a) => a.trim());
+    if (!allowed.includes(actor)) return;
+    const orgId = typeof identity.__orgClaim === 'string' ? identity.__orgClaim.trim() : '';
+    const workspaceId = requestedWorkspaceId?.trim();
+    if (!orgId || !workspaceId) return;
+
+    const userKey = MembershipService.membershipKey(user);
+    if (userKey !== `federation:${CUSTOMER_OPS_FEDERATION_ACTOR}`) return;
+    const existing = await this.prisma.membership.findUnique({
+      where: { userKey_workspaceId: { userKey, workspaceId } },
+    });
+    if (existing) return;
+
+    const ws = await this.prisma.workspace.findUnique({ where: { id: workspaceId } });
+    if (!ws || ws.status !== 'active' || !ws.opsCenterOrgId || ws.opsCenterOrgId !== orgId) {
+      this.logger.warn(
+        `Not declaring ${userKey} in workspace ${workspaceId}: workspace org does not match the token org`,
+      );
+      return;
+    }
+
+    await this.prisma.membership.upsert({
+      where: { userKey_workspaceId: { userKey, workspaceId } },
+      update: {},
+      create: {
+        userKey,
+        workspaceId,
+        role: WorkspaceRole.MEMBER,
+        status: MembershipStatus.ACTIVE,
+        isDefault: false,
+      },
+    });
+    this.logger.log(`Declared ${userKey} MEMBER in workspace ${workspaceId} (org ${orgId})`);
   }
 
   /**
