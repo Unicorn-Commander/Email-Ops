@@ -11,3 +11,6 @@ infrastructure/.env.your-prod-host.prod
 # self-host runtime values and local cookie jar
 .env.selfhost
 .selfhost.cookies
+
+# lane reports (agent-dispatch run dir)
+/REPORT.md
