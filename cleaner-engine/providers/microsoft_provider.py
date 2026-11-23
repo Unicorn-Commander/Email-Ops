@@ -7,6 +7,7 @@ import base64
 import logging
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple, Dict, Any
+from urllib.parse import unquote
 
 import requests
 
@@ -46,6 +47,16 @@ _GRAPH_HOST = 'graph.microsoft.com'
 _GRAPH_PAGE_PATH_PREFIX = '/v1.0/me/'
 
 
+def _fully_unquoted(path: str) -> str:
+    """Percent-decode until stable, so %2e%2e / %252e%252e cannot hide a '..'."""
+    for _ in range(10):
+        decoded = unquote(path)
+        if decoded == path:
+            return path
+        path = decoded
+    raise InvalidPageToken('page_token path is over-encoded')
+
+
 def _validated_page_token(page_token: str) -> str:
     """Return page_token if it is an https Graph nextLink for /v1.0/me/, else raise.
 
@@ -58,12 +69,15 @@ def _validated_page_token(page_token: str) -> str:
         parsed = strict_parse(page_token)
     except UnsafeURL as exc:
         raise InvalidPageToken('page_token is not a valid URL') from exc
+    path = _fully_unquoted(parsed.path)
     if (
         parsed.scheme != 'https'
         or parsed.host != _GRAPH_HOST
         or parsed.port not in (None, 443)
-        or not parsed.path.startswith(_GRAPH_PAGE_PATH_PREFIX)
-        or '..' in parsed.path.split('/')
+        or not path.startswith(_GRAPH_PAGE_PATH_PREFIX)
+        or '..' in path.split('/')
+        or '\\' in path
+        or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in path)
     ):
         raise InvalidPageToken('page_token is not a Microsoft Graph nextLink')
     return page_token

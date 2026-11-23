@@ -1467,6 +1467,15 @@ _HOSTILE_PAGE_TOKENS = [
     "https://graph.microsoft.\tcom/v1.0/me/messages",
     "https://graph.microsoft.com\t/v1.0/me/messages",
     "https://graph.microsoft.com/v1.0/me/messages\x00",
+    # R3 (review of #161): traversal / prefix escape hidden by percent-encoding
+    "https://graph.microsoft.com/v1.0/me/%2e%2e/%2e%2e/admin",
+    "https://graph.microsoft.com/v1.0/me/%2E%2E/users/other/messages",
+    "https://graph.microsoft.com/v1.0/me/%252e%252e/%252e%252e/beta/x",
+    "https://graph.microsoft.com/v1.0/me/.%2e/x",
+    "https://graph.microsoft.com/v1.0/me%2f..%2fusers/other/messages",
+    "https://graph.microsoft.com/v1.0/me/%5c..%5cx",
+    "https://graph.microsoft.com/v1.0/me/messages%0a",
+    "https://graph.microsoft.com/v1.0%2fme/messages/%2e%2e",
 ]
 
 
