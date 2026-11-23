@@ -18,6 +18,15 @@ from cleanup.unsubscribe import (
 )
 from providers.mail_client import SendResult
 
+_PUBLIC_IP = "93.184.215.14"  # a public address; never contacted (requests.post is mocked)
+
+
+@pytest.fixture(autouse=True)
+def _no_dns(monkeypatch):
+    """No network in tests: every hostname "resolves" to a public IP unless a
+    test overrides cleanup.unsubscribe._resolve_host itself."""
+    monkeypatch.setattr("cleanup.unsubscribe._resolve_host", lambda host: [_PUBLIC_IP])
+
 
 class _Msg:
     def __init__(self, mid, sender, headers):
@@ -199,3 +208,111 @@ def test_batch_per_sender_never_blanket():
     assert [r.status for r in batch.results] == [STATUS_UNSUBSCRIBED, STATUS_UNAVAILABLE]
     d = batch.to_dict()
     assert "results" in d and len(d["results"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# E2: the one-click POST target is sender-chosen, so it must be public
+# (sweep 529287be). Blocked targets make NO request.
+# ---------------------------------------------------------------------------
+
+def _one_click_msg(url):
+    return _Msg(
+        "m1",
+        "Promo <promo@shop.com>",
+        {"List-Unsubscribe": f"<{url}>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"},
+    )
+
+
+@pytest.mark.parametrize(
+    "resolved",
+    [
+        "127.0.0.1",        # loopback
+        "10.1.2.3",         # RFC 1918
+        "172.16.0.5",       # RFC 1918
+        "192.168.1.1",      # RFC 1918
+        "169.254.169.254",  # link-local / cloud metadata
+        "100.64.0.1",       # CGNAT 100.64.0.0/10
+        "192.0.0.10",       # 192.0.0.0/24 (is_global True on py3.12+)
+        "0.0.0.0",
+        "224.0.0.1",        # multicast
+        "::1",              # IPv6 loopback
+        "fd00::1",          # IPv6 ULA
+        "fe80::1",          # IPv6 link-local
+        "::ffff:127.0.0.1",  # v4-mapped loopback
+        "64:ff9b::a9fe:a9fe",  # NAT64 of 169.254.169.254
+    ],
+)
+def test_one_click_refuses_non_public_resolution(monkeypatch, resolved):
+    monkeypatch.setattr("cleanup.unsubscribe._resolve_host", lambda host: [resolved])
+    provider = _StubProvider(_one_click_msg("https://unsub.example/u"))
+    with patch("cleanup.unsubscribe.requests.post") as post:
+        result = unsubscribe_sender(provider, "promo@shop.com")
+    post.assert_not_called()
+    assert result.status == STATUS_FAILED
+    assert result.detail == "one-click URL host is not public"
+
+
+def test_one_click_refuses_when_any_resolved_address_is_private(monkeypatch):
+    monkeypatch.setattr("cleanup.unsubscribe._resolve_host", lambda host: [_PUBLIC_IP, "10.0.0.1"])
+    provider = _StubProvider(_one_click_msg("https://unsub.example/u"))
+    with patch("cleanup.unsubscribe.requests.post") as post:
+        result = unsubscribe_sender(provider, "promo@shop.com")
+    post.assert_not_called()
+    assert result.status == STATUS_FAILED
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1/u",
+        "https://[::1]/u",
+        "https://[fe80::1%25eth0]/u",
+        "http://localhost/u",
+        "http://app.localhost/u",
+    ],
+)
+def test_one_click_refuses_literal_and_localhost_hosts_without_dns(monkeypatch, url):
+    def boom(host):
+        raise AssertionError(f"must not resolve {host}")
+
+    monkeypatch.setattr("cleanup.unsubscribe._resolve_host", boom)
+    provider = _StubProvider(_one_click_msg(url))
+    with patch("cleanup.unsubscribe.requests.post") as post:
+        result = unsubscribe_sender(provider, "promo@shop.com")
+    post.assert_not_called()
+    assert result.status == STATUS_FAILED
+
+
+def test_one_click_unresolvable_host_fails_without_post(monkeypatch):
+    def nxdomain(host):
+        raise OSError("Name or service not known")
+
+    monkeypatch.setattr("cleanup.unsubscribe._resolve_host", nxdomain)
+    provider = _StubProvider(_one_click_msg("https://nope.example/u"))
+    with patch("cleanup.unsubscribe.requests.post") as post:
+        result = unsubscribe_sender(provider, "promo@shop.com")
+    post.assert_not_called()
+    assert result.status == STATUS_FAILED
+    assert "did not resolve" in result.detail
+
+
+@pytest.mark.parametrize("url", ["https://unsub.example/u?id=1", "http://unsub.example/u"])
+def test_one_click_public_host_posts_with_timeout_no_redirects(url):
+    provider = _StubProvider(_one_click_msg(url))
+    with patch("cleanup.unsubscribe.requests.post") as post:
+        post.return_value = SimpleNamespace(status_code=200)
+        result = unsubscribe_sender(provider, "promo@shop.com")
+    post.assert_called_once()
+    assert post.call_args.args[0] == url
+    assert post.call_args.kwargs["allow_redirects"] is False
+    assert post.call_args.kwargs["timeout"] == 15.0
+    assert result.status == STATUS_UNSUBSCRIBED
+
+
+def test_is_public_address_accepts_public_v4_and_v6():
+    from cleanup.unsubscribe import is_public_address
+
+    assert is_public_address("93.184.215.14") is True
+    assert is_public_address("2606:4700::1111") is True
+    assert is_public_address("not-an-ip") is False

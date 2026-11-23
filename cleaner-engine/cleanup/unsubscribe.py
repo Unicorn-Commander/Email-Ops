@@ -12,8 +12,10 @@ Safety contract (load-bearing — this is why the feature was a stub):
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
+import socket
 from dataclasses import asdict, dataclass, field
 from email.utils import parseaddr
 from typing import Any, Iterable, List, Optional
@@ -157,6 +159,77 @@ def _find_message_for_sender(provider: Any, sender: str) -> Optional[Any]:
     return None
 
 
+# Never a public destination, even where ipaddress.is_global disagrees
+# (Python 3.12+ treats 192.0.0.9/.10 as global; we refuse all of 192.0.0.0/24).
+_BLOCKED_NETWORKS = tuple(
+    ipaddress.ip_network(n)
+    for n in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.168.0.0/16",
+        "224.0.0.0/3",  # multicast + reserved + broadcast
+        "::/128",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
+)
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def is_public_address(ip: str) -> bool:
+    """Python twin of backend native-unsubscribe-http.ts isPublicAddress (stricter)."""
+    try:
+        addr = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        embedded = addr.ipv4_mapped
+        if embedded is None and addr in _NAT64:
+            embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if embedded is not None:
+            return is_public_address(str(embedded))
+    if any(addr in net for net in _BLOCKED_NETWORKS):
+        return False
+    return addr.is_global
+
+
+def _resolve_host(host: str) -> list[str]:
+    """Resolution seam (tests replace it): every address the host resolves to."""
+    return [info[4][0] for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)]
+
+
+def _public_url_refusal(url: str) -> Optional[str]:
+    """None when url is http(s) to a host whose EVERY address is public, else why not."""
+    try:
+        parsed = urlparse(url)
+        parsed.port  # noqa: B018 - raises ValueError on a malformed port
+    except ValueError:
+        return "one-click URL is invalid"
+    if parsed.scheme not in ("https", "http"):
+        return "one-click URL is not http(s)"
+    host = (parsed.hostname or "").rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return "one-click URL host is not public"
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        addresses = [host]
+    except ValueError:
+        try:
+            addresses = _resolve_host(host)
+        except (OSError, UnicodeError) as exc:
+            return f"one-click URL host did not resolve: {exc}"
+    if not addresses or not all(is_public_address(a) for a in addresses):
+        return "one-click URL host is not public"
+    return None
+
+
 def _one_click_post(url: str, timeout: float = 15.0) -> tuple[bool, str]:
     """RFC 8058 one-click: POST body List-Unsubscribe=One-Click. Never a GET.
 
@@ -166,7 +239,14 @@ def _one_click_post(url: str, timeout: float = 15.0) -> tuple[bool, str]:
     Location). A 3xx is still counted as accepted below — RFC 8058 endpoints
     commonly answer a successful one-click with a redirect to a confirmation
     page — we simply decline to follow it.
+
+    The URL comes from a sender-chosen header, so the host must resolve only to
+    public addresses (no loopback / RFC 1918 / link-local / CGNAT / IPv6 local)
+    before anything is sent.
     """
+    refusal = _public_url_refusal(url)
+    if refusal:
+        return False, refusal
     try:
         resp = requests.post(
             url,
