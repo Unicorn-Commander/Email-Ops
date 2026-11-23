@@ -9,6 +9,13 @@ from enum import Enum
 from typing import Iterable, List, Optional, Tuple, Dict, Any
 
 
+class InvalidPageToken(ValueError):
+    """A caller page_token the provider refuses before making any request.
+
+    Routes map this to HTTP 400 (never a silent empty page, never a fetch).
+    """
+
+
 class ProviderType(str, Enum):
     GMAIL = 'gmail'
     MICROSOFT = 'microsoft'

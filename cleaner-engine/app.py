@@ -19,6 +19,7 @@ from cleanup.executor import CleanupExecutor
 from cleanup.planner import CleanupPlanner
 from config import Config, load_config
 import providers.factory as provider_factory
+from providers.base import InvalidPageToken
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -270,6 +271,15 @@ def _try_authenticated_provider(provider_name: str, credentials: dict[str, Any])
         return None
 
 
+def _invalid_page_token(provider_name: str, exc: Exception) -> HTTPException:
+    """400 for a page_token the provider refused before any outbound request."""
+    logger.warning("refused page_token for %s: %s", provider_name, exc)
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=f"invalid page_token for {provider_name}",
+    )
+
+
 def _garage_s3_config() -> dict[str, str]:
     cfg = _get_config()
     return {
@@ -492,6 +502,8 @@ def messages_list(request: ListMessagesRequest) -> dict[str, Any]:
             max_results=request.max_results,
             page_token=request.page_token,
         )
+    except InvalidPageToken as exc:
+        raise _invalid_page_token(request.provider, exc) from exc
     except ValueError as exc:
         # The provider refused an unmappable query rather than silently listing
         # the unfiltered mailbox — surface that refusal, never a 500.
@@ -624,6 +636,9 @@ def mail_threads(request: MailThreadsRequest) -> dict[str, Any]:
             "reason": None,
             "status": "ok",
         }
+    except InvalidPageToken as exc:
+        # A forged cursor is a caller error, not an empty page: refuse it loudly.
+        raise _invalid_page_token(request.provider, exc) from exc
     except ValueError as exc:
         # Explicit unsupported search (e.g. Microsoft free-text) — honest empty.
         logger.info("mail/threads unsupported for %s: %s", request.provider, exc)

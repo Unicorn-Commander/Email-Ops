@@ -7,6 +7,7 @@ import base64
 import logging
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple, Dict, Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -23,6 +24,7 @@ from providers.base import (
     EmailMessage,
     EmailAttachment,
     InboxStats,
+    InvalidPageToken,
     ProviderType,
 )
 from providers.mail_client import (
@@ -38,6 +40,36 @@ from providers.mail_client import (
 )
 
 GRAPH_BASE = 'https://graph.microsoft.com/v1.0'
+# A page_token is a Graph @odata.nextLink URL. It is caller-supplied, and we
+# attach the user's bearer token to it, so it must point back at Graph.
+_GRAPH_HOST = 'graph.microsoft.com'
+_GRAPH_PAGE_PATH_PREFIX = '/v1.0/me/'
+
+
+def _validated_page_token(page_token: str) -> str:
+    """Return page_token if it is an https Graph nextLink for /v1.0/me/, else raise.
+
+    Exact host, default port, no userinfo, no path traversal: anything else
+    would send the Graph bearer token to a caller-chosen host (SSRF).
+    """
+    try:
+        parsed = urlparse(page_token)
+        port = parsed.port
+    except ValueError as exc:
+        raise InvalidPageToken('page_token is not a valid URL') from exc
+    if (
+        parsed.scheme != 'https'
+        or parsed.netloc.lower() not in (_GRAPH_HOST, f'{_GRAPH_HOST}:443')
+        or (port not in (None, 443))
+        or parsed.username is not None
+        or parsed.password is not None
+        or not parsed.path.startswith(_GRAPH_PAGE_PATH_PREFIX)
+        or '..' in parsed.path.split('/')
+        or '\\' in page_token
+        or any(c.isspace() for c in page_token)
+    ):
+        raise InvalidPageToken('page_token is not a Microsoft Graph nextLink')
+    return page_token
 SCOPES = ['Mail.ReadWrite', 'Mail.Send', 'User.Read']
 
 # Canonical folder -> Graph well-known mailFolder id.
@@ -314,7 +346,8 @@ class MicrosoftGraphProvider(EmailProvider):
         if page_token:
             # page_token is a full URL for Graph API (it carries the same query
             # options, so filter/search mode is preserved across pages).
-            resp = requests.get(page_token, headers=self._headers(), timeout=30)
+            url = _validated_page_token(page_token)
+            resp = requests.get(url, headers=self._headers(), timeout=30, allow_redirects=False)
             resp.raise_for_status()
             data = resp.json()
         else:
@@ -450,7 +483,8 @@ class MicrosoftGraphProvider(EmailProvider):
 
         # Graph page_token is a full nextLink URL.
         if page_token:
-            resp = requests.get(page_token, headers=self._headers(), timeout=30)
+            url = _validated_page_token(page_token)
+            resp = requests.get(url, headers=self._headers(), timeout=30, allow_redirects=False)
             resp.raise_for_status()
             data = resp.json()
         else:

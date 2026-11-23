@@ -1440,3 +1440,53 @@ def test_ms_graph_get_gives_up_after_bounded_retries(monkeypatch):
     with pytest.raises(Exception):
         provider._graph_get("/me/messages/m1")
     assert len(sink) == 3
+
+
+# ---------------------------------------------------------------------------
+# E1: a caller page_token must be a Graph nextLink before the bearer token is
+# attached to it (sweep 529287be). Refused tokens make NO request at all.
+# ---------------------------------------------------------------------------
+
+_HOSTILE_PAGE_TOKENS = [
+    "http://169.254.169.254/latest/meta-data/",
+    "https://evil.example/v1.0/me/messages",
+    "http://graph.microsoft.com/v1.0/me/messages?$skip=10",
+    "https://graph.microsoft.com.evil.example/v1.0/me/messages",
+    "https://evil.example@graph.microsoft.com/v1.0/me/messages",
+    "https://graph.microsoft.com:8443/v1.0/me/messages",
+    "https://graph.microsoft.com/v1.0/users/other/messages",
+    "https://graph.microsoft.com/v1.0/me/../../beta/x",
+    "https://graph.microsoft.com\\@evil.example/v1.0/me/messages",
+    "//evil.example/v1.0/me/messages",
+    "not a url",
+]
+
+
+@pytest.mark.parametrize("token", _HOSTILE_PAGE_TOKENS)
+@pytest.mark.parametrize("method", ["list_messages", "list_threads"])
+def test_ms_hostile_page_token_refused_without_request(monkeypatch, token, method):
+    from providers.base import InvalidPageToken
+
+    provider, sink = _make_ms(monkeypatch)
+    with pytest.raises(InvalidPageToken):
+        getattr(provider, method)(page_token=token)
+    assert sink == []  # the bearer token never left the process
+
+
+@pytest.mark.parametrize("method", ["list_messages", "list_threads"])
+def test_ms_real_graph_next_link_still_pages(monkeypatch, method):
+    next_link = (
+        "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages"
+        "?%24top=50&%24orderby=receivedDateTime+desc&%24skip=50"
+    )
+    seen = {}
+
+    def fake_get(url, headers=None, params=None, timeout=None, allow_redirects=True):
+        seen.update(url=url, allow_redirects=allow_redirects, auth=headers.get("Authorization"))
+        return _FakeResp(json_data={"value": [], "@odata.nextLink": next_link + "0"})
+
+    provider, _ = _make_ms(monkeypatch)
+    monkeypatch.setattr("providers.microsoft_provider.requests.get", fake_get)
+    _, nxt = getattr(provider, method)(page_token=next_link)
+    assert seen == {"url": next_link, "allow_redirects": False, "auth": "Bearer token"}
+    assert nxt == next_link + "0"
