@@ -1459,6 +1459,14 @@ _HOSTILE_PAGE_TOKENS = [
     "https://graph.microsoft.com\\@evil.example/v1.0/me/messages",
     "//evil.example/v1.0/me/messages",
     "not a url",
+    # R1 (review of #161): parser-confusion / userinfo / whitespace forms
+    "https://evil.example\\@graph.microsoft.com/v1.0/me/messages",
+    "https://graph.microsoft.com\\/v1.0/me/messages",
+    "https://user:pw@graph.microsoft.com/v1.0/me/messages",
+    "https://@graph.microsoft.com/v1.0/me/messages",
+    "https://graph.microsoft.\tcom/v1.0/me/messages",
+    "https://graph.microsoft.com\t/v1.0/me/messages",
+    "https://graph.microsoft.com/v1.0/me/messages\x00",
 ]
 
 

@@ -316,3 +316,35 @@ def test_is_public_address_accepts_public_v4_and_v6():
     assert is_public_address("93.184.215.14") is True
     assert is_public_address("2606:4700::1111") is True
     assert is_public_address("not-an-ip") is False
+
+
+# ---------------------------------------------------------------------------
+# R1 (review of #161): URLs urllib3 would read differently from urlparse, or
+# that carry userinfo / whitespace / control characters, are refused.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1\\@public.example/",  # urllib3 connects to 127.0.0.1
+        "https://unsub.example\\@evil.example/u",
+        "https://user@unsub.example/u",
+        "https://user:pw@unsub.example/u",
+        "https://@unsub.example/u",
+        "https://unsub.\texample/u",
+        "https://unsub.example\t/u",
+        "https://unsub.example/u\x00",
+        "https://unsub.example /u",
+    ],
+)
+def test_one_click_refuses_ambiguous_urls_without_request(monkeypatch, url):
+    def boom(host):
+        raise AssertionError(f"must not resolve {host}")
+
+    monkeypatch.setattr("cleanup.unsubscribe._resolve_host", boom)
+    provider = _StubProvider(_one_click_msg(url))
+    with patch("cleanup.unsubscribe.requests.post") as post:
+        result = unsubscribe_sender(provider, "promo@shop.com")
+    post.assert_not_called()
+    assert result.status == STATUS_FAILED
+    assert result.detail == "one-click URL is invalid"

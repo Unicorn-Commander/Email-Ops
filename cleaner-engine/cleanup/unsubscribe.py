@@ -19,9 +19,11 @@ import socket
 from dataclasses import asdict, dataclass, field
 from email.utils import parseaddr
 from typing import Any, Iterable, List, Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote
 
 import requests
+
+from providers.strict_url import UnsafeURL, strict_parse
 
 logger = logging.getLogger(__name__)
 
@@ -208,13 +210,12 @@ def _resolve_host(host: str) -> list[str]:
 def _public_url_refusal(url: str) -> Optional[str]:
     """None when url is http(s) to a host whose EVERY address is public, else why not."""
     try:
-        parsed = urlparse(url)
-        parsed.port  # noqa: B018 - raises ValueError on a malformed port
-    except ValueError:
+        parsed = strict_parse(url)
+    except UnsafeURL:
         return "one-click URL is invalid"
     if parsed.scheme not in ("https", "http"):
         return "one-click URL is not http(s)"
-    host = (parsed.hostname or "").rstrip(".")
+    host = parsed.host.rstrip(".")
     if not host or host == "localhost" or host.endswith(".localhost"):
         return "one-click URL host is not public"
     try:

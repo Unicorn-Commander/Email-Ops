@@ -7,7 +7,6 @@ import base64
 import logging
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple, Dict, Any
-from urllib.parse import urlparse
 
 import requests
 
@@ -27,6 +26,7 @@ from providers.base import (
     InvalidPageToken,
     ProviderType,
 )
+from providers.strict_url import UnsafeURL, strict_parse
 from providers.mail_client import (
     Address,
     DraftResult,
@@ -49,27 +49,26 @@ _GRAPH_PAGE_PATH_PREFIX = '/v1.0/me/'
 def _validated_page_token(page_token: str) -> str:
     """Return page_token if it is an https Graph nextLink for /v1.0/me/, else raise.
 
-    Exact host, default port, no userinfo, no path traversal: anything else
-    would send the Graph bearer token to a caller-chosen host (SSRF).
+    Exact host, default port, no userinfo, no backslash/whitespace/control
+    characters, urllib.parse and urllib3 agreeing on the destination, no path
+    traversal: anything else would send the Graph bearer token to a
+    caller-chosen host (SSRF).
     """
     try:
-        parsed = urlparse(page_token)
-        port = parsed.port
-    except ValueError as exc:
+        parsed = strict_parse(page_token)
+    except UnsafeURL as exc:
         raise InvalidPageToken('page_token is not a valid URL') from exc
     if (
         parsed.scheme != 'https'
-        or parsed.netloc.lower() not in (_GRAPH_HOST, f'{_GRAPH_HOST}:443')
-        or (port not in (None, 443))
-        or parsed.username is not None
-        or parsed.password is not None
+        or parsed.host != _GRAPH_HOST
+        or parsed.port not in (None, 443)
         or not parsed.path.startswith(_GRAPH_PAGE_PATH_PREFIX)
         or '..' in parsed.path.split('/')
-        or '\\' in page_token
-        or any(c.isspace() for c in page_token)
     ):
         raise InvalidPageToken('page_token is not a Microsoft Graph nextLink')
     return page_token
+
+
 SCOPES = ['Mail.ReadWrite', 'Mail.Send', 'User.Read']
 
 # Canonical folder -> Graph well-known mailFolder id.
