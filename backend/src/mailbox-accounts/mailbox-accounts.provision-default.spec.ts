@@ -75,6 +75,9 @@ describe('MailboxAccountsController provisioning is_default', () => {
       },
       agentMailbox: { count: jest.fn().mockResolvedValue(0) },
       agentActionEvent: { create: jest.fn().mockResolvedValue({}) },
+      // The shared authorizeAndCreateMailbox runs the REAL ProvisioningPolicyService
+      // over this fake tx (authorize + getEffectivePolicy both read the policy row).
+      provisioningPolicy: { findUnique: jest.fn().mockResolvedValue(null) },
     };
     const prisma = {
       withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) => fn(tx)),
@@ -160,12 +163,19 @@ describe('MailboxAccountsController provisioning is_default', () => {
 
   it('files is_default on an approval request and does not create the mailbox yet', async () => {
     const createMailbox = jest.fn();
-    const fileRequest = jest.fn().mockResolvedValue({ id: 'req-1' });
+    const authorizeAndCreateMailbox = jest
+      .fn()
+      .mockResolvedValue({ status: 'pending_approval', request: { id: 'req-1' } });
     const controller = new MailboxAccountsController(
-      { assertValidAddress: jest.fn(), countHostedMailboxes: jest.fn().mockResolvedValue(0), createMailbox } as unknown as MailboxAccountsService,
+      {
+        assertValidAddress: jest.fn(),
+        countHostedMailboxes: jest.fn().mockResolvedValue(0),
+        createMailbox,
+        authorizeAndCreateMailbox,
+      } as unknown as MailboxAccountsService,
       {
         authorize: jest.fn().mockResolvedValue('requires_approval'),
-        fileRequest,
+        fileRequest: jest.fn(),
         getEffectivePolicy: jest.fn(),
       } as unknown as ProvisioningPolicyService,
       {} as MailProviderPort,
@@ -179,15 +189,17 @@ describe('MailboxAccountsController provisioning is_default', () => {
       is_default: true,
     });
 
-    expect(createMailbox).not.toHaveBeenCalled();
-    expect(fileRequest).toHaveBeenCalledWith(
+    // The shared seam is called with the input (is_default rides the payload); the
+    // request filing + the mailbox create now live inside that one shared method.
+    expect(authorizeAndCreateMailbox).toHaveBeenCalledWith(
       WS,
       'kc-casey',
-      expect.objectContaining({
-        action: 'create',
-        payload: expect.objectContaining({ emailAddress: 'queued@example.com', isDefault: true }),
-      }),
+      WorkspaceRole.MEMBER,
+      'humanMailbox.create',
+      expect.objectContaining({ emailAddress: 'queued@example.com', isDefault: true }),
+      expect.objectContaining({ isSelfOwnMailbox: false }),
     );
+    expect(createMailbox).not.toHaveBeenCalled();
     expect(out).toEqual({ provisioning_request: { id: 'req-1' } });
   });
 });

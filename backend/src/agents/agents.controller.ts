@@ -15,7 +15,6 @@
 
 import {
   Body,
-  ConflictException,
   Controller,
   Delete,
   ForbiddenException,
@@ -222,32 +221,13 @@ export class AgentsController {
     };
     // Standing up an agent already wired to a send identity is the higher-trust
     // agentMailbox gate (ADMIN_ONLY by default) IN ADDITION to agent.create — so a
-    // MANAGER can't bypass it by binding the mailbox at create time. authorize()
-    // throws 403 on a hard deny; either gate requiring approval queues the create.
-    const d1 = await this.policy.authorize(workspaceId, ucUid, role, 'agent.create');
-    const d2 = input.mailboxAccountId
-      ? await this.policy.authorize(workspaceId, ucUid, role, 'agentMailbox.edit')
-      : 'allow';
-    if (d1 === 'requires_approval' || d2 === 'requires_approval') {
-      const filed = await this.policy.fileRequest(workspaceId, ucUid, {
-        kind: 'AGENT',
-        action: 'create',
-        payload: input,
-        summary: `Create agent ${body.key}`,
-      });
-      return { provisioning_request: filed };
-    }
-    // Enforce the per-workspace cap (soft quota; the policy persists it).
-    const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
-    if (
-      policy.maxAgentsPerWorkspace != null &&
-      (await this.agents.countAgents(workspaceId, ucUid)) >= policy.maxAgentsPerWorkspace
-    ) {
-      throw new ConflictException(
-        `This workspace has reached its agent limit (${policy.maxAgentsPerWorkspace}).`,
-      );
-    }
-    return this.agents.createAgent(workspaceId, ucUid, input);
+    // MANAGER can't bypass it by binding the mailbox at create time. The whole
+    // rule (both gates + the approval queue + the per-workspace cap) lives in the
+    // ONE shared authorizeAndCreateAgent the MCP provision_agent door also calls.
+    const outcome = await this.agents.authorizeAndCreateAgent(workspaceId, ucUid, role, input);
+    return outcome.status === 'pending_approval'
+      ? { provisioning_request: outcome.request }
+      : outcome.agent;
   }
 
   @Get(':id')
