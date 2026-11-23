@@ -348,3 +348,33 @@ def test_one_click_refuses_ambiguous_urls_without_request(monkeypatch, url):
     post.assert_not_called()
     assert result.status == STATUS_FAILED
     assert result.detail == "one-click URL is invalid"
+
+
+# R4 (review of #161): deprecated / tunnelled IPv6 forms of private space.
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "fec0::1",            # site-local fec0::/10 (is_global is True)
+        "feff:ffff::1",       # top of fec0::/10
+        "::7f00:1",           # IPv4-compatible 127.0.0.1
+        "::a9fe:a9fe",        # IPv4-compatible 169.254.169.254
+        "::5db8:d70e",        # IPv4-compatible of a public v4: ::/96 refused whole
+        "2002:7f00:1::1",     # 6to4 of 127.0.0.1
+        "2002:a00:1::1",      # 6to4 of 10.0.0.1
+        "2002:a9fe:a9fe::1",  # 6to4 of 169.254.169.254
+        "2002:c0a8:101::1",   # 6to4 of 192.168.1.1
+    ],
+)
+def test_is_public_address_refuses_deprecated_and_tunnelled_v6(ip):
+    from cleanup.unsubscribe import is_public_address
+
+    assert is_public_address(ip) is False
+
+
+def test_one_click_refuses_site_local_resolution(monkeypatch):
+    monkeypatch.setattr("cleanup.unsubscribe._resolve_host", lambda host: ["fec0::1"])
+    provider = _StubProvider(_one_click_msg("https://unsub.example/u"))
+    with patch("cleanup.unsubscribe.requests.post") as post:
+        result = unsubscribe_sender(provider, "promo@shop.com")
+    post.assert_not_called()
+    assert result.status == STATUS_FAILED

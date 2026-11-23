@@ -175,10 +175,10 @@ _BLOCKED_NETWORKS = tuple(
         "192.0.0.0/24",
         "192.168.0.0/16",
         "224.0.0.0/3",  # multicast + reserved + broadcast
-        "::/128",
-        "::1/128",
+        "::/96",  # IPv4-compatible (deprecated), includes :: and ::1
         "fc00::/7",
         "fe80::/10",
+        "fec0::/10",  # site-local (deprecated); is_global says True
         "ff00::/8",
     )
 )
@@ -197,6 +197,9 @@ def is_public_address(ip: str) -> bool:
             embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
         if embedded is not None:
             return is_public_address(str(embedded))
+        # 6to4 2002::/16 tunnels to its embedded IPv4: never public when that is.
+        if addr.sixtofour is not None and not is_public_address(str(addr.sixtofour)):
+            return False
     if any(addr in net for net in _BLOCKED_NETWORKS):
         return False
     return addr.is_global
