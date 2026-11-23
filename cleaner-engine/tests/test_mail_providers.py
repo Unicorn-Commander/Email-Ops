@@ -1490,3 +1490,22 @@ def test_ms_real_graph_next_link_still_pages(monkeypatch, method):
     _, nxt = getattr(provider, method)(page_token=next_link)
     assert seen == {"url": next_link, "allow_redirects": False, "auth": "Bearer token"}
     assert nxt == next_link + "0"
+
+
+# ---------------------------------------------------------------------------
+# E3: the Gmail refresh endpoint is pinned; a token_uri in the credentials
+# blob would otherwise receive refresh_token + client_secret.
+# ---------------------------------------------------------------------------
+
+def test_gmail_authenticate_pins_google_token_uri(monkeypatch):
+    import providers.gmail_provider as gp
+
+    monkeypatch.setattr(gp, "build", lambda *a, **k: object())
+    provider = GmailProvider(client_id="cid", client_secret="csecret")
+    provider.authenticate({
+        "token": "access",
+        "refresh_token": "refresh",
+        "token_uri": "https://evil.example/token",
+    })
+    assert provider._credentials.token_uri == "https://oauth2.googleapis.com/token"
+    assert gp.GOOGLE_TOKEN_URI == "https://oauth2.googleapis.com/token"
