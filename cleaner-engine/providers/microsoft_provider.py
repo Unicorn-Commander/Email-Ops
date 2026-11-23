@@ -7,6 +7,7 @@ import base64
 import logging
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple, Dict, Any
+from urllib.parse import unquote
 
 import requests
 
@@ -23,8 +24,10 @@ from providers.base import (
     EmailMessage,
     EmailAttachment,
     InboxStats,
+    InvalidPageToken,
     ProviderType,
 )
+from providers.strict_url import UnsafeURL, strict_parse
 from providers.mail_client import (
     Address,
     DraftResult,
@@ -38,6 +41,48 @@ from providers.mail_client import (
 )
 
 GRAPH_BASE = 'https://graph.microsoft.com/v1.0'
+# A page_token is a Graph @odata.nextLink URL. It is caller-supplied, and we
+# attach the user's bearer token to it, so it must point back at Graph.
+_GRAPH_HOST = 'graph.microsoft.com'
+_GRAPH_PAGE_PATH_PREFIX = '/v1.0/me/'
+
+
+def _fully_unquoted(path: str) -> str:
+    """Percent-decode until stable, so %2e%2e / %252e%252e cannot hide a '..'."""
+    for _ in range(10):
+        decoded = unquote(path)
+        if decoded == path:
+            return path
+        path = decoded
+    raise InvalidPageToken('page_token path is over-encoded')
+
+
+def _validated_page_token(page_token: str) -> str:
+    """Return page_token if it is an https Graph nextLink for /v1.0/me/, else raise.
+
+    Exact host, default port, no userinfo, no backslash/whitespace/control
+    characters, urllib.parse and urllib3 agreeing on the destination, no path
+    traversal: anything else would send the Graph bearer token to a
+    caller-chosen host (SSRF).
+    """
+    try:
+        parsed = strict_parse(page_token)
+    except UnsafeURL as exc:
+        raise InvalidPageToken('page_token is not a valid URL') from exc
+    path = _fully_unquoted(parsed.path)
+    if (
+        parsed.scheme != 'https'
+        or parsed.host != _GRAPH_HOST
+        or parsed.port not in (None, 443)
+        or not path.startswith(_GRAPH_PAGE_PATH_PREFIX)
+        or '..' in path.split('/')
+        or '\\' in path
+        or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in path)
+    ):
+        raise InvalidPageToken('page_token is not a Microsoft Graph nextLink')
+    return page_token
+
+
 SCOPES = ['Mail.ReadWrite', 'Mail.Send', 'User.Read']
 
 # Canonical folder -> Graph well-known mailFolder id.
@@ -314,7 +359,8 @@ class MicrosoftGraphProvider(EmailProvider):
         if page_token:
             # page_token is a full URL for Graph API (it carries the same query
             # options, so filter/search mode is preserved across pages).
-            resp = requests.get(page_token, headers=self._headers(), timeout=30)
+            url = _validated_page_token(page_token)
+            resp = requests.get(url, headers=self._headers(), timeout=30, allow_redirects=False)
             resp.raise_for_status()
             data = resp.json()
         else:
@@ -450,7 +496,8 @@ class MicrosoftGraphProvider(EmailProvider):
 
         # Graph page_token is a full nextLink URL.
         if page_token:
-            resp = requests.get(page_token, headers=self._headers(), timeout=30)
+            url = _validated_page_token(page_token)
+            resp = requests.get(url, headers=self._headers(), timeout=30, allow_redirects=False)
             resp.raise_for_status()
             data = resp.json()
         else:

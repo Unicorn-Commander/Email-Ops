@@ -1116,3 +1116,29 @@ def test_startup_quiet_when_secret_set(monkeypatch, caplog):
         with TestClient(app.app):
             pass
     assert not any("ENGINE_SHARED_SECRET is not set" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("path", ["/messages/list", "/mail/threads"])
+def test_invalid_page_token_is_400(client, monkeypatch, path):
+    # E1: a page_token the provider refuses (not a Graph nextLink) is a caller
+    # error: an explicit 400, never a 200 empty page or a 5xx.
+    from providers.base import InvalidPageToken
+
+    class RefusingProvider(FakeProvider):
+        def list_messages(self, query="", max_results=100, page_token=None, folder=None):
+            raise InvalidPageToken("page_token is not a Microsoft Graph nextLink")
+
+        def list_threads(self, folder="inbox", limit=50, query="", page_token=None):
+            raise InvalidPageToken("page_token is not a Microsoft Graph nextLink")
+
+    factory = FakeProviderFactory(provider_cls=RefusingProvider)
+    monkeypatch.setattr(app.provider_factory, "create_provider", factory.create_provider)
+
+    response = client.post(
+        path,
+        headers=_auth_headers(),
+        json={"provider": "microsoft", "credentials": {"access_token": "abc"},
+              "page_token": "https://evil.example/v1.0/me/messages"},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "invalid page_token for microsoft"

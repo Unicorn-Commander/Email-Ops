@@ -14,3 +14,6 @@ infrastructure/.env.your-prod-host.prod
 
 # lane reports (agent-dispatch run dir)
 /REPORT.md
+
+# setuptools build output (pip install . in cleaner-engine)
+cleaner-engine/build/

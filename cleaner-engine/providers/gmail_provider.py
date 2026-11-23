@@ -67,6 +67,8 @@ if not getattr(socket, '_uc_ipv4_pref', False):
     socket._uc_ipv4_pref = True
 
 
+GOOGLE_TOKEN_URI = 'https://oauth2.googleapis.com/token'
+
 SCOPES = [
     # Gmail cleanup is trash-only, so the former mail.google.com scope is no
     # longer needed. gmail.modify covers every read and label-edit call here;
@@ -132,7 +134,10 @@ class GmailProvider(EmailProvider):
         self._credentials = Credentials(
             token=credentials.get('token'),
             refresh_token=credentials.get('refresh_token'),
-            token_uri=credentials.get('token_uri', 'https://oauth2.googleapis.com/token'),
+            # Pinned: the refresh POST carries refresh_token + client_secret, so a
+            # caller-supplied token_uri would ship both to any host. The backend
+            # never sends one (credentialsFor -> {token}); ignore any it does.
+            token_uri=GOOGLE_TOKEN_URI,
             client_id=credentials.get('client_id', self.client_id),
             client_secret=credentials.get('client_secret', self.client_secret),
             scopes=credentials.get('scopes'),
@@ -176,7 +181,7 @@ class GmailProvider(EmailProvider):
                     'client_id': self.client_id,
                     'client_secret': self.client_secret,
                     'auth_uri': 'https://accounts.google.com/o/oauth2/auth',
-                    'token_uri': 'https://oauth2.googleapis.com/token',
+                    'token_uri': GOOGLE_TOKEN_URI,
                 }
             },
             scopes=SCOPES,
