@@ -7,6 +7,7 @@ import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { MailboxAccountsController } from './mailbox-accounts.controller';
+import { ProvisioningRequestsService } from '../provisioning/provisioning-requests.service';
 import { MailboxAccountsService } from './mailbox-accounts.service';
 
 /**
@@ -47,6 +48,7 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
   async function cleanup() {
     const c = admin.systemClient;
     await c.agentActionEvent.deleteMany({ where: { workspaceId: WS } });
+    await c.mailboxProvisioningRequest.deleteMany({ where: { workspaceId: WS } });
     await c.mailboxAccount.deleteMany({ where: { workspaceId: WS } });
     await c.agent.deleteMany({ where: { workspaceId: WS } });
     await c.mailDomain.deleteMany({ where: { workspaceId: WS } });
@@ -409,6 +411,40 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
           where: { workspaceId: WS, detail: { startsWith: 'connect_refused:' } },
         }),
       ).toBe(1);
+    });
+  });
+
+  describe('2b: approval replay re-checks the owner', () => {
+    it('a member suspended between filing and approval fails the request, creates nothing', async () => {
+      const policy = new ProvisioningPolicyService(app);
+      const requests = new ProvisioningRequestsService(app, policy, service, {} as never);
+      const req = await policy.fileRequest(WS, MEMBER, {
+        kind: 'HUMAN_MAILBOX',
+        action: 'create',
+        payload: {
+          emailAddress: 'late@example.com',
+          ownerKind: 'HUMAN',
+          ownerKey: MEMBER,
+        },
+        summary: 'Create human mailbox late@example.com',
+      } as never);
+      const set = (status: string) =>
+        admin.systemClient.membership.update({
+          where: { userKey_workspaceId: { userKey: MEMBER, workspaceId: WS } },
+          data: { status: status as never },
+        });
+      await set('SUSPENDED');
+      try {
+        await requests.approve(WS, ADMIN, WorkspaceRole.ADMIN, (req as { id: string }).id);
+      } finally {
+        await set('ACTIVE');
+      }
+      expect(
+        await admin.systemClient.mailboxProvisioningRequest.findUnique({
+          where: { id: (req as { id: string }).id },
+        }),
+      ).toMatchObject({ state: 'FAILED', failureReason: expect.stringContaining('active member') });
+      expect(await rowOf('late@example.com')).toBeNull();
     });
   });
 });

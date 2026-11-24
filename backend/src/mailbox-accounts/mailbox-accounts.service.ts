@@ -112,19 +112,20 @@ export class MailboxAccountsService {
    * ACTIVE member of this workspace, and only an OWNER/ADMIN may name someone else.
    * Keys may be a keycloakId or a local User.id; both spellings are matched.
    * For an AGENT mailbox the key is an Agent.key of this workspace (naming it stays
-   * OWNER/ADMIN).
+   * OWNER/ADMIN). A null callerRole skips the naming rule: the approval replay runs
+   * as the approver, so only the target is re-checked at approval time.
    */
   async assertCreateOwnerKey(
     workspaceId: string,
     ucUid: string | null,
-    callerRole: WorkspaceRole,
+    callerRole: WorkspaceRole | null,
     ownerKind: MailboxOwnerKind | null | undefined,
     ownerKey: string | null,
   ): Promise<void> {
     if (!ownerKey) return;
     await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       if (ownerKind === MailboxOwnerKind.AGENT) {
-        if (!roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
+        if (callerRole && !roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
           throw new ForbiddenException(
             'Only a workspace admin or owner may name another owner_key.',
           );
@@ -148,10 +149,14 @@ export class MailboxAccountsService {
         return keys;
       };
       const target = await keysOf(ownerKey);
-      const callerKeys = await keysOf(ucUid);
-      const isCaller = [...target].some((k) => callerKeys.has(k));
-      if (!isCaller && !roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
-        throw new ForbiddenException('Only a workspace admin or owner may name another owner_key.');
+      if (callerRole) {
+        const callerKeys = await keysOf(ucUid);
+        const isCaller = [...target].some((k) => callerKeys.has(k));
+        if (!isCaller && !roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
+          throw new ForbiddenException(
+            'Only a workspace admin or owner may name another owner_key.',
+          );
+        }
       }
       const member = await tx.membership.findFirst({
         where: { workspaceId, userKey: { in: [...target] }, status: MembershipStatus.ACTIVE },
