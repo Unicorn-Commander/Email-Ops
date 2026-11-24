@@ -1,6 +1,8 @@
 """Per-sender unsubscribe branches: one-click / mailto / link_returned / unavailable / failed."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -589,3 +591,27 @@ def test_is_public_address_keeps_public_mapped_and_nat64_forms():
 
     assert is_public_address("::ffff:93.184.215.14") is True
     assert is_public_address("64:ff9b::5db8:d70e") is True
+
+
+# EO166-R3-1: ONE address list for both one-click lanes. The backend twin
+# (backend/src/email/native-unsubscribe-http.spec.ts) reads the same file, so a
+# range that only one lane refuses fails a test instead of shipping.
+_PARITY_FIXTURE = Path(__file__).resolve().parents[2] / "test-fixtures" / "one-click-address-parity.json"
+_PARITY_ROWS = json.loads(_PARITY_FIXTURE.read_text(encoding="utf-8"))["addresses"]
+
+
+@pytest.mark.parametrize("row", _PARITY_ROWS, ids=lambda row: row["address"] or "empty")
+def test_is_public_address_matches_the_shared_parity_fixture(row):
+    from cleanup.unsubscribe import is_public_address
+
+    expected = row.get("python_public", row["public"])
+    assert is_public_address(row["address"]) is expected, row["note"]
+
+
+def test_parity_fixture_lets_python_differ_only_by_being_stricter():
+    listed = {row["address"] for row in _PARITY_ROWS}
+    assert len(_PARITY_ROWS) >= 40
+    assert {"64:ff9b:1::a00:1", "64:ff9b:1::8.8.8.8", "3fff::1", "2001:2::1", "2001:10::1"} <= listed
+    for row in _PARITY_ROWS:
+        if "python_public" in row:
+            assert row["public"] is True and row["python_public"] is False, row["address"]

@@ -10,6 +10,8 @@ import { BlockList, isIP } from 'node:net';
  * every destination that is not a public unicast address. This is the twin of
  * cleaner-engine/cleanup/unsubscribe.py is_public_address: the same range table,
  * matched on parsed address bytes (node:net BlockList), never on the text form.
+ * Both lanes read test-fixtures/one-click-address-parity.json and must give the
+ * verdict recorded there; a range added here is added there and in the twin.
  * WHATWG URL rewrites [::ffff:127.0.0.1] to ::ffff:7f00:1, so a text match on the
  * dotted form misses it.
  */
@@ -32,9 +34,14 @@ const BLOCKED_V4: ReadonlyArray<[string, number]> = [
 const BLOCKED_V6: ReadonlyArray<[string, number]> = [
   ['::', 96], // IPv4-compatible (deprecated), includes :: and ::1
   ['::ffff:0:0:0', 96], // SIIT IPv4-translated: embeds any IPv4
+  ['64:ff9b:1::', 48], // local-use NAT64 (RFC 8215): refused whole, never decoded
   ['100::', 64], // discard-only
-  ['2001::', 32], // Teredo: tunnels to an embedded IPv4
+  // IETF protocol assignments, refused whole: Teredo 2001::/32 (tunnels to an
+  // embedded IPv4), benchmarking 2001:2::/48, ORCHID 2001:10::/28 and the rest.
+  ['2001::', 23],
   ['2001:db8::', 32], // documentation
+  ['3fff::', 20], // documentation (RFC 9637)
+  ['5f00::', 16], // SRv6 SIDs (RFC 9602): not globally reachable
   ['fc00::', 7], // unique-local
   ['fe80::', 10], // link-local
   ['fec0::', 10], // site-local (deprecated)

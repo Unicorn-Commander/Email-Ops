@@ -164,6 +164,9 @@ def _find_message_for_sender(provider: Any, sender: str) -> Optional[Any]:
 
 # Never a public destination, even where ipaddress.is_global disagrees
 # (Python 3.12+ treats 192.0.0.9/.10 as global; we refuse all of 192.0.0.0/24).
+# The same table as BLOCKED_V4 / BLOCKED_V6 in the backend twin, spelled out so
+# the verdict does not depend on which Python release's is_global table runs.
+# Both lanes are held to test-fixtures/one-click-address-parity.json.
 _BLOCKED_NETWORKS = tuple(
     ipaddress.ip_network(n)
     for n in (
@@ -174,10 +177,23 @@ _BLOCKED_NETWORKS = tuple(
         "169.254.0.0/16",
         "172.16.0.0/12",
         "192.0.0.0/24",
+        "192.0.2.0/24",  # documentation
+        "192.88.99.0/24",  # 6to4 relay anycast (deprecated); is_global says True
         "192.168.0.0/16",
+        "198.18.0.0/15",  # benchmark
+        "198.51.100.0/24",  # documentation
+        "203.0.113.0/24",  # documentation
         "224.0.0.0/3",  # multicast + reserved + broadcast
         "::/96",  # IPv4-compatible (deprecated), includes :: and ::1
         "::ffff:0:0:0/96",  # SIIT IPv4-translated (RFC 2765): embeds any IPv4
+        "64:ff9b:1::/48",  # local-use NAT64 (RFC 8215): refused whole, never decoded
+        "100::/64",  # discard-only
+        # IETF protocol assignments, refused whole (is_global lets a few
+        # sub-ranges through): Teredo, benchmarking 2001:2::/48, ORCHID.
+        "2001::/23",
+        "2001:db8::/32",  # documentation
+        "3fff::/20",  # documentation (RFC 9637); not in every is_global table
+        "5f00::/16",  # SRv6 SIDs (RFC 9602); not in is_global's table
         "fc00::/7",
         "fe80::/10",
         "fec0::/10",  # site-local (deprecated); is_global says True
@@ -188,7 +204,11 @@ _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 
 def is_public_address(ip: str) -> bool:
-    """Python twin of backend native-unsubscribe-http.ts isPublicAddress (stricter)."""
+    """Python twin of backend native-unsubscribe-http.ts isPublicAddress.
+
+    Stricter in one place by design: all of 6to4 2002::/16 is refused here
+    (is_global), the backend refuses it only when the embedded IPv4 is not public.
+    """
     try:
         addr = ipaddress.ip_address(ip.split("%", 1)[0])
     except ValueError:

@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import * as https from 'node:https';
 import {
   NativeUnsubscribeHttpClient,
@@ -48,6 +50,54 @@ function dialled(call = 0): Promise<Answer> {
     ),
   );
 }
+
+/**
+ * EO166-R3-1: ONE address list for both one-click lanes. The Python twin
+ * (cleaner-engine/tests/test_unsubscribe.py) reads the same file, so a range
+ * that only one lane refuses fails a test instead of shipping.
+ */
+interface ParityRow {
+  address: string;
+  public: boolean;
+  python_public?: boolean;
+  note: string;
+}
+const parityRows = (
+  JSON.parse(
+    readFileSync(join(__dirname, '../../../test-fixtures/one-click-address-parity.json'), 'utf8'),
+  ) as { addresses: ParityRow[] }
+).addresses;
+
+describe('native unsubscribe one-click: range table parity with the Python lane', () => {
+  it.each(parityRows.map((row) => [row.address, row.public, row.note] as const))(
+    'isPublicAddress(%s) = %s (%s)',
+    (address, expected) => {
+      expect(isPublicAddress(address)).toBe(expected);
+    },
+  );
+
+  it('carries the gate list and the ranges the two lanes once disagreed on', () => {
+    const listed = new Set(parityRows.map((row) => row.address));
+    expect(parityRows.length).toBeGreaterThanOrEqual(40);
+    for (const address of [
+      '64:ff9b:1::a00:1',
+      '64:ff9b:1::8.8.8.8',
+      '3fff::1',
+      '2001:2::1',
+      '2001:10::1',
+    ]) {
+      expect(listed.has(address)).toBe(true);
+    }
+  });
+
+  it('lets the Python lane differ only by being stricter', () => {
+    for (const row of parityRows) {
+      if (row.python_public === undefined) continue;
+      expect(row.public).toBe(true);
+      expect(row.python_public).toBe(false);
+    }
+  });
+});
 
 describe('native unsubscribe one-click: destination guard', () => {
   beforeEach(() => {
