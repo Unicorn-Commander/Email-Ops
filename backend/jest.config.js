@@ -47,6 +47,7 @@ const INTEGRATION_SPECS = [
   'mailbox-accounts/mail-vacation.integration.spec.ts',
   // Batch C (EO167): scheduler cross-process lock on real Postgres.
   'scheduling/scheduling.worker.lock.integration.spec.ts',
+  'provisioning/workspace-caps.integration.spec.ts',
 ];
 
 const base = {
