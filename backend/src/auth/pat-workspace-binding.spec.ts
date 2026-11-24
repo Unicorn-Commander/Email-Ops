@@ -6,6 +6,7 @@ import { MembershipService } from '../common/workspace/membership.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreatePatDto, PatsController } from './pats.controller';
 import { PatService, PAT_DAY_MS } from './pat.service';
+import { listMyWorkspaces } from '../common/workspace/list-my-workspaces';
 
 /**
  * EO-TOK-2: a PAT binds ONE workspace at mint; every other workspace is a 403.
@@ -151,6 +152,16 @@ describe('EO-TOK-2: PAT workspace binding', () => {
       const warn = jest.spyOn((s as any).logger, 'warn').mockImplementation(() => undefined);
       await expect(s.resolveAndAuthorize(ada, WS_B)).rejects.toBeInstanceOf(ForbiddenException);
       for (const call of warn.mock.calls) expect(String(call[0])).not.toContain('@');
+    });
+
+    // EO171-R2-6 (P3-1): a bound PAT lists only its own workspace.
+    it('list_my_workspaces under a PAT shows only the bound workspace', async () => {
+      const s = svc('true');
+      (s as any).prisma.workspace.findMany = jest.fn(async () => []);
+      const viaPat = await listMyWorkspaces(s, patUser(WS_B));
+      expect(viaPat.map((w) => w.workspace_id)).toEqual([WS_B]);
+      const viaSession = await listMyWorkspaces(s, ada);
+      expect(viaSession.map((w) => w.workspace_id)).toEqual([WS_A, WS_B]);
     });
   });
 });
