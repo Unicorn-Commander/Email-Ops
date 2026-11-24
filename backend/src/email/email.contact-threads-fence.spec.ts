@@ -8,7 +8,7 @@ import {
   StalwartVacationState,
 } from '../stalwart/stalwart.types';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
-import { EmailService } from './email.service';
+import { EmailService, NO_MAILBOX_TO_SEND_FROM } from './email.service';
 
 /**
  * EO-MBX-1: list_threads_with_contact applies the per-user HUMAN-mailbox fence.
@@ -139,7 +139,7 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
   const SHARED_ADDR = 'shared@example.com';
 
   const seedRow = (mailboxAccountId: string, threadId: string, subject: string) =>
-    prisma.emailMessage.create({
+    prisma.systemClient.emailMessage.create({
       data: {
         workspaceId: WS,
         mailboxAccountId,
@@ -157,20 +157,20 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     prisma = new PrismaService();
     await prisma.$connect();
     await cleanup();
-    await prisma.workspace.create({
+    await prisma.systemClient.workspace.create({
       data: { id: WS, slug: 'ws-it-mbx1', displayName: 'ws-it-mbx1' },
     });
-    await prisma.workspace.create({
+    await prisma.systemClient.workspace.create({
       data: { id: WS2, slug: 'ws-it-mbx1c', displayName: 'ws-it-mbx1c' },
     });
-    await prisma.membership.createMany({
+    await prisma.systemClient.membership.createMany({
       data: [
         { userKey: O, workspaceId: WS, role: 'OWNER', status: 'ACTIVE', mailboxScope: 'ALL' },
         { userKey: M, workspaceId: WS, role: 'MEMBER', status: 'ACTIVE', mailboxScope: 'ALL' },
       ],
     });
     // WS2: the only mailbox is A's private HUMAN one.
-    const a2 = await prisma.mailboxAccount.create({
+    const a2 = await prisma.systemClient.mailboxAccount.create({
       data: {
         workspaceId: WS2,
         emailAddress: 'a2-private@example.com',
@@ -181,7 +181,7 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
         isDefault: true,
       },
     });
-    await prisma.emailMessage.create({
+    await prisma.systemClient.emailMessage.create({
       data: {
         workspaceId: WS2,
         mailboxAccountId: a2.id,
@@ -192,7 +192,7 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
         body: 'b',
       },
     });
-    const a = await prisma.mailboxAccount.create({
+    const a = await prisma.systemClient.mailboxAccount.create({
       data: {
         workspaceId: WS,
         emailAddress: A_ADDR,
@@ -203,7 +203,7 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
         isDefault: true,
       },
     });
-    const shared = await prisma.mailboxAccount.create({
+    const shared = await prisma.systemClient.mailboxAccount.create({
       data: {
         workspaceId: WS,
         emailAddress: SHARED_ADDR,
@@ -229,11 +229,11 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
 
   async function cleanup() {
     for (const id of [WS, WS2]) {
-      await prisma.agentInboxItem.deleteMany({ where: { workspaceId: id } });
-      await prisma.emailMessage.deleteMany({ where: { workspaceId: id } });
-      await prisma.mailboxAccount.deleteMany({ where: { workspaceId: id } });
-      await prisma.membership.deleteMany({ where: { workspaceId: id } });
-      await prisma.workspace.deleteMany({ where: { id } });
+      await prisma.systemClient.agentInboxItem.deleteMany({ where: { workspaceId: id } });
+      await prisma.systemClient.emailMessage.deleteMany({ where: { workspaceId: id } });
+      await prisma.systemClient.mailboxAccount.deleteMany({ where: { workspaceId: id } });
+      await prisma.systemClient.membership.deleteMany({ where: { workspaceId: id } });
+      await prisma.systemClient.workspace.deleteMany({ where: { id } });
     }
   }
 
@@ -294,14 +294,14 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
   });
 
   it('F4: with no active mailbox the SoR read does not return rows by thread id', async () => {
-    await prisma.mailboxAccount.updateMany({
+    await prisma.systemClient.mailboxAccount.updateMany({
       where: { workspaceId: WS2 },
       data: { active: false },
     });
     try {
       expect(await service.listThreadMessages(WS2, B, 'thr-a2')).toHaveLength(0);
     } finally {
-      await prisma.mailboxAccount.updateMany({
+      await prisma.systemClient.mailboxAccount.updateMany({
         where: { workspaceId: WS2 },
         data: { active: true },
       });
@@ -321,7 +321,7 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
 
     it('B draft falls back to the shared mailbox, not A', async () => {
       const r = await service.composeEmail(WS, B, { ...base, externalRef: 'r1', mode: 'draft' });
-      const row = await prisma.emailMessage.findUniqueOrThrow({ where: { id: r.id } });
+      const row = await prisma.systemClient.emailMessage.findUniqueOrThrow({ where: { id: r.id } });
       expect(row.fromAddress).toBe(SHARED_ADDR);
       expect(row.fromAddress).not.toBe(A_ADDR);
     });
@@ -335,10 +335,10 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     it('B has no usable mailbox: a send is refused and a draft is not staged under A', async () => {
       await expect(
         service.composeEmail(WS2, B, { ...base, externalRef: 'r3', mode: 'send' }, true),
-      ).rejects.toThrow();
+      ).rejects.toThrow(NO_MAILBOX_TO_SEND_FROM);
       expect(stalwart.sendCalls).toHaveLength(0);
       const r = await service.composeEmail(WS2, B, { ...base, externalRef: 'r4', mode: 'draft' });
-      const row = await prisma.emailMessage.findUniqueOrThrow({ where: { id: r.id } });
+      const row = await prisma.systemClient.emailMessage.findUniqueOrThrow({ where: { id: r.id } });
       expect(row.mailboxAccountId).toBeNull();
       expect(row.fromAddress).toBeNull();
     });
@@ -346,6 +346,105 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     it('A still defaults to their own HUMAN mailbox', async () => {
       await service.composeEmail(WS, A, { ...base, externalRef: 'r5', mode: 'send' }, true);
       expect(stalwart.sendCalls).toEqual([A_ADDR]);
+    });
+    it.each([
+      ['OWNER', O],
+      ['ALL-scope member', M],
+    ])('governed %s: compose falls back to shared, never A (draft and send)', async (_n, uid) => {
+      const d = await service.composeEmail(WS, uid, {
+        ...base,
+        externalRef: `gd-${uid}`,
+        mode: 'draft',
+      });
+      const row = await prisma.systemClient.emailMessage.findUniqueOrThrow({ where: { id: d.id } });
+      expect(row.fromAddress).toBe(SHARED_ADDR);
+      await service.composeEmail(
+        WS,
+        uid,
+        { ...base, externalRef: `gs-${uid}`, mode: 'send' },
+        true,
+      );
+      expect(stalwart.sendCalls).toEqual([SHARED_ADDR]);
+    });
+
+    it('OWNED-scope member with only their own mailbox composes as it', async () => {
+      await prisma.systemClient.membership.create({
+        data: {
+          userKey: A,
+          workspaceId: WS,
+          role: 'MEMBER',
+          status: 'ACTIVE',
+          mailboxScope: 'OWNED',
+        },
+      });
+      try {
+        await service.composeEmail(WS, A, { ...base, externalRef: 'ow1', mode: 'send' }, true);
+        expect(stalwart.sendCalls).toEqual([A_ADDR]);
+      } finally {
+        await prisma.systemClient.membership.deleteMany({ where: { workspaceId: WS, userKey: A } });
+      }
+    });
+
+    it('R2-1: reply_all as B with no from resolves the shared mailbox, no leak of A', async () => {
+      const r = await service.composeEmail(WS, B, {
+        ...base,
+        externalRef: 'ra1',
+        mode: 'draft',
+        replyAll: true,
+        inReplyToThreadId: 'thr-shared',
+      });
+      const row = await prisma.systemClient.emailMessage.findUniqueOrThrow({ where: { id: r.id } });
+      expect(row.fromAddress).toBe(SHARED_ADDR);
+    });
+
+    it('R2-1: reply_all as B on a workspace with only A mailbox fails without leaking A address', async () => {
+      const err = await service
+        .composeEmail(WS2, B, {
+          ...base,
+          externalRef: 'ra2',
+          mode: 'draft',
+          replyAll: true,
+          inReplyToThreadId: 'thr-a2',
+        })
+        .catch((e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).not.toContain('a2-private@example.com');
+    });
+  });
+
+  describe('R2-2: approving a mailbox-less draft never sends through the default', () => {
+    const mailboxless = async (ref: string) => {
+      const msg = await prisma.systemClient.emailMessage.create({
+        data: {
+          workspaceId: WS,
+          mailboxAccountId: null,
+          fromAddress: null,
+          threadId: `thr-${ref}`,
+          toAddress: 'customer@example.com',
+          subject: 's',
+          body: 'b',
+          status: 'PENDING_APPROVAL',
+        },
+      });
+      const item = await prisma.systemClient.agentInboxItem.create({
+        data: { workspaceId: WS, messageId: msg.id, kind: 'EMAIL', draftedBy: B },
+      });
+      return { msg, item };
+    };
+
+    it('A approving B no-mailbox draft is refused and nothing is sent', async () => {
+      const { item } = await mailboxless('r2a');
+      await expect(service.approveAgentInboxItem(WS, A, item.id)).rejects.toThrow(
+        NO_MAILBOX_TO_SEND_FROM,
+      );
+      expect(stalwart.sendCalls).toHaveLength(0);
+    });
+
+    it('bulk approve by OWNER of a no-mailbox draft is refused and nothing is sent', async () => {
+      const { item } = await mailboxless('r2b');
+      const res = await service.bulkApproveAgentInboxItems(WS, O, [item.id]);
+      expect(res.items[0]).toMatchObject({ status: 'refused', reason: NO_MAILBOX_TO_SEND_FROM });
+      expect(stalwart.sendCalls).toHaveLength(0);
     });
   });
 });
