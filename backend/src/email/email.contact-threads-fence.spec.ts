@@ -2,7 +2,11 @@ import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { StalwartDraftRequest, StalwartSendResult, StalwartVacationState } from '../stalwart/stalwart.types';
+import {
+  StalwartDraftRequest,
+  StalwartSendResult,
+  StalwartVacationState,
+} from '../stalwart/stalwart.types';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { EmailService } from './email.service';
 
@@ -10,6 +14,8 @@ import { EmailService } from './email.service';
  * EO-MBX-1: list_threads_with_contact applies the per-user HUMAN-mailbox fence.
  * The workspace default can be another member's private HUMAN mailbox; an
  * ungoverned member must not get that mailbox's live threads or its SoR rows.
+ * EO-MBX-1c: the same fence on thread open (F1, F4), the governed personas (F3),
+ * and the compose fallback (F2).
  */
 const DB_URL = TEST_DATABASE_URL;
 
@@ -105,8 +111,16 @@ class FakeStalwart extends StalwartPort {
   async setVacation(): Promise<boolean> {
     return false;
   }
-  async send(): Promise<StalwartSendResult> {
-    return { accepted: true, providerMessageId: 'x', threadId: 't1', lane: 'stalwart', reason: null };
+  readonly sendCalls: string[] = [];
+  async send(mailbox: string): Promise<StalwartSendResult> {
+    this.sendCalls.push(mailbox);
+    return {
+      accepted: true,
+      providerMessageId: 'x',
+      threadId: 't1',
+      lane: 'stalwart',
+      reason: null,
+    };
   }
 }
 
@@ -118,6 +132,9 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
   const A = 'member-a-uid';
   const B = 'member-b-uid';
   const CONTACT = 'contact-mbx1';
+  const O = 'member-owner-uid';
+  const M = 'member-all-uid';
+  const WS2 = '0190a000-7e57-7000-8000-00000000af32';
   const A_ADDR = 'a-private@example.com';
   const SHARED_ADDR = 'shared@example.com';
 
@@ -140,7 +157,41 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     prisma = new PrismaService();
     await prisma.$connect();
     await cleanup();
-    await prisma.workspace.create({ data: { id: WS, slug: 'ws-it-mbx1', displayName: 'ws-it-mbx1' } });
+    await prisma.workspace.create({
+      data: { id: WS, slug: 'ws-it-mbx1', displayName: 'ws-it-mbx1' },
+    });
+    await prisma.workspace.create({
+      data: { id: WS2, slug: 'ws-it-mbx1c', displayName: 'ws-it-mbx1c' },
+    });
+    await prisma.membership.createMany({
+      data: [
+        { userKey: O, workspaceId: WS, role: 'OWNER', status: 'ACTIVE', mailboxScope: 'ALL' },
+        { userKey: M, workspaceId: WS, role: 'MEMBER', status: 'ACTIVE', mailboxScope: 'ALL' },
+      ],
+    });
+    // WS2: the only mailbox is A's private HUMAN one.
+    const a2 = await prisma.mailboxAccount.create({
+      data: {
+        workspaceId: WS2,
+        emailAddress: 'a2-private@example.com',
+        provider: 'stalwart',
+        ownerKind: 'HUMAN',
+        ownerKey: A,
+        kind: 'human',
+        isDefault: true,
+      },
+    });
+    await prisma.emailMessage.create({
+      data: {
+        workspaceId: WS2,
+        mailboxAccountId: a2.id,
+        threadId: 'thr-a2',
+        fromAddress: 'x@example.com',
+        toAddress: 'customer@example.com',
+        subject: 'A2 private',
+        body: 'b',
+      },
+    });
     const a = await prisma.mailboxAccount.create({
       data: {
         workspaceId: WS,
@@ -168,15 +219,22 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     service = new EmailService(
       prisma,
       stalwart,
-      { approveCleanupBatch: jest.fn(), undoBatch: jest.fn() } as unknown as ConnectedAccountsService,
+      {
+        approveCleanupBatch: jest.fn(),
+        undoBatch: jest.fn(),
+      } as unknown as ConnectedAccountsService,
       { handles: () => false } as unknown as MailProviderPort,
     );
   });
 
   async function cleanup() {
-    await prisma.emailMessage.deleteMany({ where: { workspaceId: WS } });
-    await prisma.mailboxAccount.deleteMany({ where: { workspaceId: WS } });
-    await prisma.workspace.deleteMany({ where: { id: WS } });
+    for (const id of [WS, WS2]) {
+      await prisma.agentInboxItem.deleteMany({ where: { workspaceId: id } });
+      await prisma.emailMessage.deleteMany({ where: { workspaceId: id } });
+      await prisma.mailboxAccount.deleteMany({ where: { workspaceId: id } });
+      await prisma.membership.deleteMany({ where: { workspaceId: id } });
+      await prisma.workspace.deleteMany({ where: { id } });
+    }
   }
 
   afterAll(async () => {
@@ -188,6 +246,7 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
 
   beforeEach(() => {
     stalwart.listThreadsCalls.length = 0;
+    stalwart.sendCalls.length = 0;
   });
 
   it("member B never reads A's HUMAN mailbox: no live call with A's address, no A rows", async () => {
@@ -211,4 +270,15 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     expect(ids).toContain('thr-a');
     expect(ids).toContain(`live-${A_ADDR}`);
   });
+
+  it('F1: a caller can open the shared thread it can list, with no mailbox_id', async () => {
+    const open = await service.listThreadMessages(WS, B, 'thr-shared');
+    expect(open.map((m) => m.subject)).toEqual(['Shared subject']);
+    expect(await service.listThreadMessages(WS, B, 'thr-a')).toHaveLength(0);
+  });
+
+  it('F1: member A still opens their own thread with no mailbox_id', async () => {
+    expect(await service.listThreadMessages(WS, A, 'thr-a')).toHaveLength(1);
+  });
+
 });

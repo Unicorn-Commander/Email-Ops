@@ -742,7 +742,7 @@ export class EmailService {
           this.mailboxForCallerInTx(tx, workspaceId, ucUid, mailboxId),
         )
       : await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-          this.defaultMailbox(tx, workspaceId, ucUid),
+          this.defaultReadableMailbox(tx, workspaceId, ucUid),
         );
 
     // An ungoverned direct caller still gets the old empty response when it
@@ -1176,6 +1176,20 @@ export class EmailService {
       if (await this.mayActThroughMailbox(mb, ucUid)) out.push(mb);
     }
     return out;
+  }
+
+  /**
+   * The mailbox a caller falls back to when none is named: the workspace
+   * default when the caller may read it, else the first readable one, else
+   * null. Never another member's HUMAN mailbox.
+   */
+  private async defaultReadableMailbox(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+  ): Promise<MailboxAccount | null> {
+    const readable = await this.readableMailboxes(tx, workspaceId, ucUid);
+    return readable.find((m) => m.isDefault) ?? readable[0] ?? null;
   }
 
   /**
