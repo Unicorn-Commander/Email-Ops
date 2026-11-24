@@ -1176,6 +1176,9 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
       const filed = (await patch(ADMIN, box.id, { owner_key: PLAIN })) as unknown as {
         provisioning_request: { id: string; summary: string };
       };
+      expect(filed.provisioning_request.summary).toBe(
+        `Update mailbox ${box.emailAddress}: owner_key -> Pat Example <${PLAIN}@example.com>`,
+      );
       const view = await requests().approve(
         WS,
         OWNER,
@@ -1198,6 +1201,9 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
         display_name: 'Greta Example',
         postmark_lane: true,
       })) as unknown as { provisioning_request: { id: string; summary: string } };
+      expect(filed.provisioning_request.summary).toBe(
+        `Update mailbox ${box.emailAddress}: display_name -> Greta Example; postmark_lane -> true`,
+      );
       const view = await requests().approve(
         WS,
         ADMIN,

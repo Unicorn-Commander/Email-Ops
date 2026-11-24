@@ -794,8 +794,9 @@ export class MailboxAccountsService {
   }
 
   /**
-   * EO171-R5-1: run the manage-only rule at FILING time, so an
-   * approval-gated edit is refused before a request exists.
+   * EO171-R5-1 / EO171-R5-3: run the manage-only rule at FILING time (an
+   * approval-gated edit is refused before a request exists) and describe the
+   * patch for the approver ("owner_key -> Greta Example <greta@example.com>").
    */
   async prepareMailboxPatch(
     workspaceId: string,
@@ -820,9 +821,32 @@ export class MailboxAccountsService {
         patch,
         {},
       );
-      const summary = `Update mailbox ${existing.emailAddress}`;
+      const parts: string[] = [];
+      if (checked.displayName !== undefined)
+        parts.push(`display_name -> ${checked.displayName ?? '(none)'}`);
+      if (checked.ownerKind !== undefined) parts.push(`owner_kind -> ${checked.ownerKind}`);
+      if (checked.ownerKey !== undefined) {
+        parts.push(`owner_key -> ${await this.describeOwner(tx, checked.ownerKey)}`);
+      }
+      if (checked.postmarkLane !== undefined)
+        parts.push(`postmark_lane -> ${checked.postmarkLane}`);
+      if (checked.active !== undefined) parts.push(`active -> ${checked.active}`);
+      if (checked.isDefault !== undefined) parts.push(`is_default -> ${checked.isDefault}`);
+      const summary = `Update mailbox ${existing.emailAddress}${parts.length ? `: ${parts.join('; ')}` : ''}`;
       return { patch: checked, summary };
     });
+  }
+
+  /** "Greta Example <greta@example.com>" for a member key, else the key itself. */
+  private async describeOwner(tx: WorkspaceTxClient, key: string | null): Promise<string> {
+    if (!key) return '(none)';
+    const user = await tx.user.findFirst({
+      where: { OR: [{ keycloakId: key }, { id: key }] },
+      select: { email: true, firstName: true, lastName: true },
+    });
+    if (!user) return key;
+    const name = `${user.firstName} ${user.lastName}`.trim();
+    return name ? `${name} <${user.email}>` : user.email;
   }
 
   private async toViewOne(tx: WorkspaceTxClient, mailbox: MailboxAccount): Promise<MailboxView> {
