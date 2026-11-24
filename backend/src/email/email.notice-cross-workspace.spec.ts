@@ -104,12 +104,15 @@ function makeNoticeTx(opts: {
   membership?: Row | null;
   items?: FakeItem[];
   messages?: Row[];
+  /** EO-VIS-1: mailbox ids granted to the caller. */
+  grantedMailboxIds?: string[];
 }) {
   const items: FakeItem[] = opts.items ?? [];
   const messages: Row[] = opts.messages ?? [];
 
   const matches = (row: Row, where: Row = {}): boolean =>
     Object.entries(where).every(([key, want]) => {
+      if (key === 'OR') return (want as Row[]).some((clause) => matches(row, clause));
       if (want && typeof want === 'object' && !Array.isArray(want) && 'in' in (want as Record<string, unknown>)) {
         return ((want as { in: unknown[] }).in as unknown[]).includes(row[key]);
       }
@@ -128,6 +131,11 @@ function makeNoticeTx(opts: {
     membership: {
       findUnique: jest.fn().mockResolvedValue(opts.membership ?? null),
       findFirst: jest.fn().mockResolvedValue(null),
+    },
+    mailboxGrant: {
+      findMany: jest.fn(async () =>
+        (opts.grantedMailboxIds ?? []).map((mailboxAccountId) => ({ mailboxAccountId })),
+      ),
     },
     mailboxAccount: {
       findMany: jest.fn(async ({ where }: { where?: Row }) =>
@@ -439,6 +447,7 @@ describe('NOTICE item payload ids cannot cross workspace boundaries (unit)', () 
         mailboxScope: MailboxScope.ALL,
         userKey: UC_UID_B,
       },
+      grantedMailboxIds: [B_SHARED_MB.id],
     });
     const stalwart = new FakeStalwart();
     const providerCalls: { mailboxId: string; threadId: string }[] = [];

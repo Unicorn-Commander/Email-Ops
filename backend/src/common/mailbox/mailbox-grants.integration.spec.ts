@@ -1,0 +1,538 @@
+import { ForbiddenException, NotFoundException, BadRequestException } from '@nestjs/common';
+import { randomUUID } from 'crypto';
+import {
+  AgentInboxKind,
+  AgentInboxState,
+  MailboxOwnerKind,
+  MailboxScope,
+  MembershipStatus,
+  User,
+  WorkspaceRole,
+} from '@prisma/client';
+import { TEST_DATABASE_URL } from '../../../test/test-db';
+import { PrismaService } from '../../prisma/prisma.service';
+import { EmailService } from '../../email/email.service';
+import { AgentsService } from '../../agents/agents.service';
+import { EmailOpsTools } from '../../mcp/mcp.tools';
+import { SchedulingService } from '../../scheduling/scheduling.service';
+import { WorkspacesService } from '../../workspaces/workspaces.service';
+import { ConnectedAccountsService } from '../../connected-accounts/connected-accounts.service';
+import { MailProviderPort } from '../../mail-provider/mail-provider.port';
+import { StalwartPort } from '../../stalwart/stalwart.port';
+
+/**
+ * EO-VIS-1 (Aaron, 11-24): "only their own mailbox or mailboxes they have
+ * access to and the agents they have access to". Personas on real Postgres,
+ * every reader run as the NOBYPASSRLS runtime role (email_ops_app), seeding
+ * through the admin connection. REST = the service the controller calls; MCP =
+ * the EmailOpsTools method the MCP dispatcher calls.
+ *
+ *   owner    OWNER, no grants         sees only owner@ (own HUMAN)
+ *   admin    ADMIN, no grants         sees nothing
+ *   granted  MEMBER, grants desk@ + agent perry  sees granted@ (own), desk@, perry@
+ *   plain    MEMBER (legacy ALL), no grants      sees nothing
+ */
+describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () => {
+  const WS = randomUUID();
+  const WS2 = randomUUID();
+  const OWNER = `vis-owner-${WS.slice(0, 6)}`;
+  const ADMIN = `vis-admin-${WS.slice(0, 6)}`;
+  const GRANTED = `vis-granted-${WS.slice(0, 6)}`;
+  const PLAIN = `vis-plain-${WS.slice(0, 6)}`;
+  const CONTACT = `vis-contact-${WS.slice(0, 6)}`;
+
+  /** withWorkspace, but every transaction drops to the runtime role first. */
+  class RuntimeRolePrisma extends PrismaService {
+    override withWorkspace<T>(
+      workspaceId: string,
+      ucUid: string | null | undefined,
+      fn: Parameters<PrismaService['withWorkspace']>[2],
+      options?: Parameters<PrismaService['withWorkspace']>[3],
+    ): Promise<T> {
+      return super.withWorkspace(
+        workspaceId,
+        ucUid,
+        async (tx) => {
+          await tx.$executeRaw`SET LOCAL ROLE email_ops_app`;
+          return (fn as (t: typeof tx) => Promise<T>)(tx);
+        },
+        options,
+      );
+    }
+  }
+
+  let admin: PrismaService;
+  let runtime: PrismaService;
+  let email: EmailService;
+  let agents: AgentsService;
+  let mcp: EmailOpsTools;
+  let scheduling: SchedulingService;
+  let workspaces: WorkspacesService;
+  const stalwartCalls: string[] = [];
+  const mb: Record<string, string> = {};
+  const agentIds: Record<string, string> = {};
+  const drafts: Record<string, string> = {};
+
+  // A degrade-clean engine: every call returns empty; reads record the address.
+  const stalwart = new Proxy(
+    {},
+    {
+      get: (_t, prop) => {
+        if (prop === 'isConfigured') return () => true;
+        if (prop === 'listThreads' || prop === 'listFolderThreads') {
+          return async (address: string) => {
+            stalwartCalls.push(address);
+            return prop === 'listThreads' ? [] : { threads: [] };
+          };
+        }
+        if (prop === 'getMailboxCounts') {
+          return async (address: string) => {
+            stalwartCalls.push(address);
+            return null;
+          };
+        }
+        if (prop === 'send') {
+          return async () => ({
+            accepted: true,
+            providerMessageId: 'p',
+            threadId: 't',
+            lane: 'stalwart',
+            reason: null,
+          });
+        }
+        return async () => null;
+      },
+    },
+  ) as unknown as StalwartPort;
+  const provider = { handles: () => false } as unknown as MailProviderPort;
+
+  const user = (key: string) => ({ id: key, keycloakId: key, email: `${key}@example.com` }) as User;
+
+  beforeAll(async () => {
+    process.env.DATABASE_URL = TEST_DATABASE_URL;
+    admin = new PrismaService();
+    runtime = new RuntimeRolePrisma();
+    await admin.$connect();
+    await runtime.$connect();
+    for (const id of [WS, WS2]) {
+      await admin.workspace.create({
+        data: { id, slug: `vis-${id.slice(0, 8)}`, displayName: 'EO-VIS-1' },
+      });
+    }
+    for (const key of [OWNER, ADMIN, GRANTED, PLAIN]) {
+      await admin.user.create({
+        data: { id: key, keycloakId: key, email: `${key}@example.com`, username: key },
+      });
+    }
+    await admin.membership.createMany({
+      data: [
+        { userKey: OWNER, workspaceId: WS, role: WorkspaceRole.OWNER },
+        { userKey: ADMIN, workspaceId: WS, role: WorkspaceRole.ADMIN },
+        { userKey: GRANTED, workspaceId: WS, role: WorkspaceRole.MEMBER },
+        {
+          userKey: PLAIN,
+          workspaceId: WS,
+          role: WorkspaceRole.MEMBER,
+          mailboxScope: MailboxScope.ALL,
+          status: MembershipStatus.ACTIVE,
+        },
+        { userKey: GRANTED, workspaceId: WS2, role: WorkspaceRole.MEMBER },
+      ],
+    });
+    const mk = (name: string, ownerKind: MailboxOwnerKind, ownerKey: string | null) =>
+      admin.mailboxAccount.create({
+        data: {
+          workspaceId: WS,
+          emailAddress: `${name}-${WS.slice(0, 6)}@example.com`,
+          provider: 'stalwart',
+          ownerKind,
+          ownerKey,
+          kind: ownerKind.toLowerCase(),
+          isDefault: name === 'owner',
+        },
+      });
+    mb.owner = (await mk('owner', MailboxOwnerKind.HUMAN, OWNER)).id;
+    mb.granted = (await mk('granted', MailboxOwnerKind.HUMAN, GRANTED)).id;
+    mb.desk = (await mk('desk', MailboxOwnerKind.SHARED, null)).id;
+    mb.ops = (await mk('ops', MailboxOwnerKind.SHARED, null)).id;
+    mb.perry = (await mk('perry', MailboxOwnerKind.AGENT, 'perry')).id;
+    mb.zed = (await mk('zed', MailboxOwnerKind.AGENT, 'zed')).id;
+    for (const key of ['perry', 'zed']) {
+      const a = await admin.agent.create({
+        data: { workspaceId: WS, key, displayName: key, mailboxAccountId: mb[key] },
+      });
+      agentIds[key] = a.id;
+      await admin.agentMailbox.create({
+        data: { workspaceId: WS, agentId: a.id, mailboxAccountId: mb[key], isPrimary: true },
+      });
+    }
+    await admin.mailboxGrant.create({
+      data: { workspaceId: WS, memberKey: GRANTED, mailboxAccountId: mb.desk },
+    });
+    await admin.agentGrant.create({
+      data: { workspaceId: WS, memberKey: GRANTED, agentId: agentIds.perry },
+    });
+
+    // One stored thread per mailbox (contact reader) + one draft per mailbox.
+    const draft = async (name: string, mailboxAccountId: string | null, draftedBy: string) => {
+      const msg = await admin.emailMessage.create({
+        data: {
+          workspaceId: WS,
+          mailboxAccountId,
+          contactId: CONTACT,
+          threadId: `thr-${name}`,
+          fromAddress: null,
+          toAddress: 'customer@example.com',
+          subject: `subject-${name}`,
+          body: 'b',
+          status: 'PENDING_APPROVAL',
+        },
+      });
+      drafts[name] = (
+        await admin.agentInboxItem.create({
+          data: {
+            workspaceId: WS,
+            messageId: msg.id,
+            kind: AgentInboxKind.EMAIL,
+            state: AgentInboxState.PENDING,
+            draftedBy,
+          },
+        })
+      ).id;
+    };
+    await draft('owner', mb.owner, 'perry');
+    await draft('desk', mb.desk, 'perry');
+    await draft('ops', mb.ops, 'zed');
+    await draft('perry', mb.perry, 'perry');
+    await draft('zed', mb.zed, 'zed');
+    await draft('nomb-perry', null, 'perry');
+    await draft('nomb-zed', null, 'zed');
+
+    const kit = (fromAddress: string, kitId: string) =>
+      admin.agentSendKit.create({
+        data: {
+          kitId,
+          workspaceId: WS,
+          state: 'PROPOSED',
+          title: kitId,
+          templateSha256: 'x',
+          bodyTemplate: 'Hello',
+          placeholderRules: {},
+          optionalLines: [],
+          subjects: ['s'],
+          recipients: [],
+          recipientHashes: [],
+          fromAddress,
+          capPerDay: 1,
+          expiresAt: new Date(Date.now() + 86_400_000),
+        },
+      });
+    await kit(`desk-${WS.slice(0, 6)}@example.com`, `kit-desk-${WS.slice(0, 6)}`);
+    await kit(`ops-${WS.slice(0, 6)}@example.com`, `kit-ops-${WS.slice(0, 6)}`);
+
+    for (const id of [mb.desk, mb.ops]) {
+      await admin.scheduledSend.create({
+        data: {
+          workspaceId: WS,
+          mailboxId: id,
+          payload: {},
+          sendAt: new Date(Date.now() + 3_600_000),
+        },
+      });
+    }
+
+    email = new EmailService(
+      runtime,
+      stalwart,
+      {
+        approveCleanupBatch: jest.fn(),
+        undoBatch: jest.fn(),
+      } as unknown as ConnectedAccountsService,
+      provider,
+    );
+    agents = new AgentsService(runtime);
+    const membership = {
+      resolveAndAuthorize: async (_u: User, requested: string | null) => requested ?? WS,
+    };
+    mcp = new EmailOpsTools(
+      membership as never,
+      email,
+      agents,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    scheduling = new SchedulingService(runtime, stalwart, provider, email);
+    workspaces = new WorkspacesService(runtime, {} as never);
+  });
+
+  afterAll(async () => {
+    if (!admin) return;
+    try {
+      await admin.workspace.deleteMany({ where: { id: { in: [WS, WS2] } } });
+      await admin.user.deleteMany({ where: { id: { in: [OWNER, ADMIN, GRANTED, PLAIN] } } });
+    } finally {
+      await runtime.$disconnect();
+      await admin.$disconnect();
+    }
+  });
+
+  beforeEach(() => {
+    stalwartCalls.length = 0;
+  });
+
+  const addr = (name: string) => `${name}-${WS.slice(0, 6)}@example.com`;
+  const draftsSeen = (items: Array<{ id: string }>) =>
+    Object.entries(drafts)
+      .filter(([, id]) => items.some((i) => i.id === id))
+      .map(([name]) => name)
+      .sort();
+
+  const personas: Array<[string, string, string[], string[], string[]]> = [
+    // [persona, key, visible mailboxes, visible drafts, visible agents]
+    ['owner', OWNER, ['owner'], ['owner'], []],
+    ['admin', ADMIN, [], [], []],
+    [
+      'member with grants',
+      GRANTED,
+      ['desk', 'granted', 'perry'],
+      ['desk', 'nomb-perry', 'perry'],
+      ['perry'],
+    ],
+    ['member without grants', PLAIN, [], [], []],
+  ];
+
+  describe.each(personas)('%s', (_name, key, mailboxes, visibleDrafts, visibleAgents) => {
+    it('agents: REST and MCP list only granted agents', async () => {
+      const rest = await agents.listAgents(WS, key);
+      expect(rest.map((a) => a.key).sort()).toEqual(visibleAgents);
+      const viaMcp = await mcp.listAgents(user(key), { workspace_id: WS });
+      expect((viaMcp.agents as Array<{ key: string }>).map((a) => a.key).sort()).toEqual(
+        visibleAgents,
+      );
+      await expect(agents.getAgent(WS, key, agentIds.zed)).resolves.toBeNull();
+    });
+
+    it('agent inbox list: REST and MCP show only drafts of usable mailboxes and granted agents', async () => {
+      const rest = await email.listAgentInbox(WS, key, AgentInboxState.PENDING);
+      expect(draftsSeen(rest)).toEqual(visibleDrafts);
+      const viaMcp = await mcp.listAgentInbox(user(key), { workspace_id: WS, state: 'pending' });
+      expect(draftsSeen(viaMcp.items as Array<{ id: string }>)).toEqual(visibleDrafts);
+      // The pending badge counts the drafts plus the PROPOSED kits of usable mailboxes.
+      const kits = mailboxes.includes('desk') ? 1 : 0;
+      await expect(email.countAgentInboxPending(WS, key)).resolves.toBe(
+        visibleDrafts.length + kits,
+      );
+    });
+
+    it('agent inbox get/approve/reject/bulk: a foreign draft is not found and stays PENDING', async () => {
+      for (const name of ['ops', 'zed', 'nomb-zed']) {
+        await expect(email.peekAgentInboxKind(WS, key, drafts[name])).resolves.toBeNull();
+        await expect(email.approveAgentInboxItem(WS, key, drafts[name])).resolves.toBeNull();
+        await expect(email.rejectAgentInboxItem(WS, key, drafts[name])).resolves.toBeNull();
+      }
+      const bulk = await email.bulkApproveAgentInboxItems(WS, key, [drafts.ops, drafts.zed]);
+      expect(bulk.items.every((i) => i.status !== 'approved')).toBe(true);
+      const rows = await admin.agentInboxItem.findMany({
+        where: { id: { in: [drafts.ops, drafts.zed, drafts['nomb-zed']] } },
+      });
+      expect(rows.every((r) => r.state === AgentInboxState.PENDING)).toBe(true);
+    });
+
+    it('threads list + stats: REST and MCP read only usable mailboxes', async () => {
+      await email.listAggregateInbox(WS, key, 'inbox', 50);
+      await mcp.listThreads(user(key), { workspace_id: WS });
+      const counts = await email.getWorkspaceMailCounts(WS, key);
+      const expected = mailboxes.map((m) => mb[m]).sort();
+      expect(counts.map((c) => c.mailbox_id).sort()).toEqual(expected);
+      const allowed = new Set(mailboxes.map(addr));
+      expect(stalwartCalls.filter((a) => !allowed.has(a))).toEqual([]);
+    });
+
+    it('thread open + search: a coworker HUMAN or ungranted SHARED mailbox is not found', async () => {
+      for (const name of ['ops', ...(key === OWNER ? [] : ['owner'])]) {
+        await expect(
+          email.listThreadMessagesPage(WS, key, `thr-${name}`, mb[name]),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        await expect(
+          mcp.getThread(user(key), {
+            workspace_id: WS,
+            thread_id: `thr-${name}`,
+            mailbox_id: mb[name],
+          }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        await expect(
+          email.listMailboxInbox(WS, key, mb[name], 50, 'inbox', 'subject'),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      }
+    });
+
+    it('list_threads_with_contact: REST and MCP return only threads of usable mailboxes', async () => {
+      const expected = mailboxes
+        .filter((m) => ['owner', 'desk', 'perry'].includes(m))
+        .map((m) => `thr-${m}`)
+        .sort();
+      const rest = await email.listThreadsWithContact(WS, key, CONTACT);
+      expect(
+        rest
+          .map((t) => t.id)
+          .filter((id) => id.startsWith('thr-'))
+          .sort(),
+      ).toEqual(expected);
+      const viaMcp = await mcp.listThreadsWithContact(user(key), {
+        workspace_id: WS,
+        contact_id: CONTACT,
+      });
+      expect(
+        (viaMcp.threads as Array<{ id: string }>)
+          .map((t) => t.id)
+          .filter((id) => id.startsWith('thr-'))
+          .sort(),
+      ).toEqual(expected);
+    });
+
+    it('send/compose resolution: never from an ungranted mailbox or as an ungranted agent', async () => {
+      await expect(
+        email.composeEmail(WS, key, {
+          contactId: null,
+          toAddress: 'customer@example.com',
+          subject: 's',
+          body: 'b',
+          mode: 'draft',
+          externalSource: 'vis-test',
+          externalRef: randomUUID(),
+          fromMailboxAccountId: mb.ops,
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        email.composeEmail(WS, key, {
+          contactId: null,
+          toAddress: 'customer@example.com',
+          subject: 's',
+          body: 'b',
+          mode: 'draft',
+          externalSource: 'zed',
+          externalRef: randomUUID(),
+          draftedBy: 'zed',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('scheduled sends + send kits: only usable mailboxes', async () => {
+      await expect(scheduling.listScheduledSends(user(key), WS, mb.ops)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      const desk = scheduling.listScheduledSends(user(key), WS, mb.desk);
+      if (mailboxes.includes('desk')) await expect(desk).resolves.toHaveLength(1);
+      else await expect(desk).rejects.toBeInstanceOf(NotFoundException);
+      const kits = await email.listSendKits(WS, key);
+      expect(kits.map((k) => k.kit_id)).toEqual(
+        mailboxes.includes('desk') ? [`kit-desk-${WS.slice(0, 6)}`] : [],
+      );
+    });
+  });
+
+  it('a granted agent composes through its own AGENT mailbox', async () => {
+    const view = await email.composeEmail(WS, GRANTED, {
+      contactId: null,
+      toAddress: 'customer@example.com',
+      subject: 's',
+      body: 'b',
+      mode: 'draft',
+      externalSource: 'perry',
+      externalRef: randomUUID(),
+      draftedBy: 'perry',
+    });
+    expect(view.from_address).toBe(addr('perry'));
+  });
+
+  it('an agent cannot be bound to a mailbox the caller may not use (coworker HUMAN)', async () => {
+    await expect(
+      agents.bindMailbox(WS, GRANTED, agentIds.perry, { mailboxAccountId: mb.owner }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  describe('grant management (REST)', () => {
+    it('a MEMBER cannot read or change grants', async () => {
+      await expect(workspaces.getMemberGrants(WS, user(PLAIN), GRANTED)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      await expect(
+        workspaces.setMemberGrants(WS, user(GRANTED), GRANTED, {
+          mailboxIds: [mb.ops],
+          agentIds: [],
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('an ADMIN cannot grant a HUMAN mailbox, and grantables never list one', async () => {
+      await expect(
+        workspaces.setMemberGrants(WS, user(ADMIN), PLAIN, {
+          mailboxIds: [mb.owner],
+          agentIds: [],
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      const view = await workspaces.getMemberGrants(WS, user(ADMIN), GRANTED);
+      expect(view?.mailbox_ids).toEqual([mb.desk]);
+      expect(view?.agent_ids).toEqual([agentIds.perry]);
+      const grantable = view!.grantable_mailboxes.map((m) => m.id);
+      expect(grantable).not.toContain(mb.owner);
+      expect(grantable).not.toContain(mb.granted);
+    });
+
+    it('an ADMIN grant takes effect on the next read, and a replace removes it', async () => {
+      await workspaces.setMemberGrants(WS, user(ADMIN), PLAIN, {
+        mailboxIds: [mb.ops],
+        agentIds: [agentIds.zed],
+      });
+      const seen = await email.listAgentInbox(WS, PLAIN, AgentInboxState.PENDING);
+      expect(draftsSeen(seen)).toEqual(['nomb-zed', 'ops', 'zed']);
+      expect((await agents.listAgents(WS, PLAIN)).map((a) => a.key)).toEqual(['zed']);
+      await workspaces.setMemberGrants(WS, user(ADMIN), PLAIN, { mailboxIds: [], agentIds: [] });
+      expect(await email.listAgentInbox(WS, PLAIN, AgentInboxState.PENDING)).toEqual([]);
+    });
+  });
+
+  describe('RLS on the grant tables (runtime role)', () => {
+    it('enables and forces RLS on both tables', async () => {
+      const rows = await admin.$queryRaw<
+        { relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }[]
+      >`SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
+        WHERE relname IN ('mailbox_grants', 'agent_grants') ORDER BY relname`;
+      expect(rows).toEqual([
+        { relname: 'agent_grants', relrowsecurity: true, relforcerowsecurity: true },
+        { relname: 'mailbox_grants', relrowsecurity: true, relforcerowsecurity: true },
+      ]);
+    });
+
+    it('another workspace sees no grant rows and cannot write one into this workspace', async () => {
+      const seen = await runtime.withWorkspace(WS2, GRANTED, (tx) =>
+        tx.mailboxGrant.findMany({ where: { memberKey: GRANTED } }),
+      );
+      expect(seen).toEqual([]);
+      await expect(
+        runtime.withWorkspace(WS2, GRANTED, (tx) =>
+          tx.mailboxGrant.create({
+            data: { workspaceId: WS, memberKey: GRANTED, mailboxAccountId: mb.ops },
+          }),
+        ),
+      ).rejects.toThrow();
+      const own = await runtime.withWorkspace(WS, GRANTED, (tx) =>
+        tx.agentGrant.findMany({ where: { memberKey: GRANTED } }),
+      );
+      expect(own.map((g) => g.agentId)).toEqual([agentIds.perry]);
+    });
+
+    it('a read with no workspace GUC returns nothing (fail closed)', async () => {
+      const rows = await admin.$transaction(async (tx) => {
+        await tx.$executeRaw`SET LOCAL ROLE email_ops_app`;
+        return tx.mailboxGrant.findMany({ where: { workspaceId: WS } });
+      });
+      expect(rows).toEqual([]);
+    });
+  });
+});

@@ -29,6 +29,7 @@ import {
 } from '@prisma/client';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { roleAtLeast } from '../common/workspace/role-rank';
+import { grantToCreator } from '../common/mailbox/member-grants';
 import {
   assertMailboxVisible,
   MailboxOutOfScopeException,
@@ -275,6 +276,11 @@ export class MailboxAccountsService {
             isDefault: makeDefault,
             // provisionState defaults REGISTERED; active defaults true.
           },
+        });
+        // EO-VIS-1: the member who registers a SHARED/AGENT mailbox may use it.
+        await grantToCreator(tx, workspaceId, ucUid, {
+          mailboxAccountId: row.id,
+          ownerKind: row.ownerKind,
         });
         await this.recordAction(
           tx,

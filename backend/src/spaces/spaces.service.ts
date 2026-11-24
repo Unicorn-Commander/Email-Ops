@@ -25,9 +25,23 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, Space, SpaceVisibility } from '@prisma/client';
-import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import {
+  ResolvedMailboxScope,
+  agentVisibleWhere,
+  resolveMailboxScope,
+} from '../common/mailbox/mailbox-scope';
+
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { CreateSpaceInput, SpaceView, UpdateSpaceInput } from './spaces.types';
+
+type VisibleSets = { mailboxIds: Set<string> | null; agentIds: Set<string> | null };
+
+/** EO-VIS-1: the mailbox and agent ids a Space view may show to this caller. */
+function visibleSets(scope: ResolvedMailboxScope): VisibleSets {
+  return scope.governed
+    ? { mailboxIds: new Set(scope.ids), agentIds: new Set(scope.agentIds ?? []) }
+    : { mailboxIds: null, agentIds: null };
+}
 
 /** The caller's identity set: every id that can legitimately own their spaces,
  * plus the canonical keycloakId to stamp on a new PERSONAL space. */
@@ -61,7 +75,7 @@ export class SpacesService {
         orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       });
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      return this.toViews(tx, spaces, scope.governed ? new Set(scope.ids) : null);
+      return this.toViews(tx, spaces, visibleSets(scope));
     });
   }
 
@@ -87,7 +101,7 @@ export class SpacesService {
       };
       const created = await tx.space.create({ data });
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      return this.toViewOne(tx, created, scope.governed ? new Set(scope.ids) : null);
+      return this.toViewOne(tx, created, visibleSets(scope));
     });
   }
 
@@ -121,7 +135,7 @@ export class SpacesService {
       }
       const fresh = await tx.space.findFirstOrThrow({ where: { id: existing.id } });
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      return this.toViewOne(tx, fresh, scope.governed ? new Set(scope.ids) : null);
+      return this.toViewOne(tx, fresh, visibleSets(scope));
     });
   }
 
@@ -164,7 +178,7 @@ export class SpacesService {
         });
       }
       const fresh = await tx.space.findFirstOrThrow({ where: { id } });
-      return this.toViewOne(tx, fresh, scope.governed ? new Set(scope.ids) : null);
+      return this.toViewOne(tx, fresh, visibleSets(scope));
     });
   }
 
@@ -181,7 +195,8 @@ export class SpacesService {
       this.assertCanModify(space, await this.resolveCaller(tx, ucUid));
 
       const ids = [...new Set(agentIds)];
-      await this.assertAgentsInWorkspace(tx, workspaceId, ids);
+      const callerScope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      await this.assertAgentsInWorkspace(tx, workspaceId, ids, callerScope);
       await tx.spaceAgent.deleteMany({ where: { spaceId: id } });
       if (ids.length) {
         await tx.spaceAgent.createMany({
@@ -190,7 +205,7 @@ export class SpacesService {
       }
       const fresh = await tx.space.findFirstOrThrow({ where: { id } });
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      return this.toViewOne(tx, fresh, scope.governed ? new Set(scope.ids) : null);
+      return this.toViewOne(tx, fresh, visibleSets(scope));
     });
   }
 
@@ -267,10 +282,12 @@ export class SpacesService {
     tx: WorkspaceTxClient,
     workspaceId: string,
     ids: string[],
+    scope?: ResolvedMailboxScope,
   ): Promise<void> {
     if (!ids.length) return;
+    // EO-VIS-1: only agents granted to the caller can be placed in a Space.
     const found = await tx.agent.findMany({
-      where: { id: { in: ids }, workspaceId },
+      where: { id: { in: ids }, workspaceId, ...(scope ? agentVisibleWhere(scope) : {}) },
       select: { id: true },
     });
     if (found.length !== ids.length) {
@@ -285,8 +302,9 @@ export class SpacesService {
   private async toViews(
     tx: WorkspaceTxClient,
     spaces: Space[],
-    visibleMailboxIds: Set<string> | null = null,
+    visible: VisibleSets = { mailboxIds: null, agentIds: null },
   ): Promise<SpaceView[]> {
+    const { mailboxIds: visibleMailboxIds, agentIds: visibleAgentIds } = visible;
     if (spaces.length === 0) return [];
     const ids = spaces.map((s) => s.id);
     const [mbLinks, agLinks] = await Promise.all([
@@ -309,7 +327,9 @@ export class SpacesService {
         (mbBy.get(s.id) ?? []).filter(
           (mailboxId) => !visibleMailboxIds || visibleMailboxIds.has(mailboxId),
         ),
-        agBy.get(s.id) ?? [],
+        (agBy.get(s.id) ?? []).filter(
+          (agentId) => !visibleAgentIds || visibleAgentIds.has(agentId),
+        ),
       ),
     );
   }
@@ -317,8 +337,9 @@ export class SpacesService {
   private async toViewOne(
     tx: WorkspaceTxClient,
     space: Space,
-    visibleMailboxIds: Set<string> | null = null,
+    visible: VisibleSets = { mailboxIds: null, agentIds: null },
   ): Promise<SpaceView> {
+    const { mailboxIds: visibleMailboxIds, agentIds: visibleAgentIds } = visible;
     const [mbLinks, agLinks] = await Promise.all([
       tx.spaceMailbox.findMany({ where: { spaceId: space.id } }),
       tx.spaceAgent.findMany({ where: { spaceId: space.id } }),
@@ -328,7 +349,9 @@ export class SpacesService {
       mbLinks
         .map((l) => l.mailboxAccountId)
         .filter((mailboxId) => !visibleMailboxIds || visibleMailboxIds.has(mailboxId)),
-      agLinks.map((l) => l.agentId),
+      agLinks
+        .map((l) => l.agentId)
+        .filter((agentId) => !visibleAgentIds || visibleAgentIds.has(agentId)),
     );
   }
 

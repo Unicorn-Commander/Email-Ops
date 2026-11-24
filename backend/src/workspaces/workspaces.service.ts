@@ -34,12 +34,18 @@ import { ConfigService } from '@nestjs/config';
 import {
   Invitation,
   InvitationStatus,
+  MailboxOwnerKind,
   MembershipStatus,
   Prisma,
   User,
   WorkspaceRole,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  MemberGrantSet,
+  readMemberGrants,
+  replaceMemberGrants,
+} from '../common/mailbox/member-grants';
 import { MembershipService } from '../common/workspace/membership.service';
 import { MemberRemovalService, RevocationPlan } from '../provisioning/member-removal.service';
 import { MyWorkspace } from '../common/workspace/list-my-workspaces';
@@ -51,6 +57,7 @@ import {
   MemberView,
   MyInviteView,
   UpdateMemberInput,
+  MemberGrantsView,
   mailboxScopeToWire,
   inviteStatusToWire,
   roleToWire,
@@ -211,6 +218,84 @@ export class WorkspacesService {
         created_at: m.createdAt.toISOString(),
       };
     });
+  }
+
+  // ── member grants (EO-VIS-1) ──────────────────────────────────────────
+
+  /**
+   * One member's grants plus what may be granted (SHARED/AGENT mailboxes and
+   * agents; never a HUMAN mailbox). ADMIN+. Null when the target is not in the
+   * org (404). Managing grants reads no mail.
+   */
+  async getMemberGrants(
+    workspaceId: string,
+    user: User,
+    targetUserKey: string,
+  ): Promise<MemberGrantsView | null> {
+    await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
+    const target = await this.prisma.membership.findUnique({
+      where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
+    });
+    if (!target) return null;
+    return this.prisma.withWorkspace(workspaceId, MembershipService.membershipKey(user), (tx) =>
+      this.grantsView(tx, workspaceId, targetUserKey),
+    );
+  }
+
+  /** Replace one member's grants. ADMIN+. 400 on a HUMAN mailbox or a foreign id. */
+  async setMemberGrants(
+    workspaceId: string,
+    user: User,
+    targetUserKey: string,
+    next: MemberGrantSet,
+  ): Promise<MemberGrantsView | null> {
+    await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
+    const target = await this.prisma.membership.findUnique({
+      where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
+    });
+    if (!target) return null;
+    const callerKey = MembershipService.membershipKey(user);
+    return this.prisma.withWorkspace(workspaceId, callerKey, async (tx) => {
+      await replaceMemberGrants(tx, workspaceId, targetUserKey, next, callerKey);
+      this.logger.log(
+        `member grants set workspace=${workspaceId} member=${targetUserKey} by=${callerKey} mailboxes=${next.mailboxIds.length} agents=${next.agentIds.length}`,
+      );
+      return this.grantsView(tx, workspaceId, targetUserKey);
+    });
+  }
+
+  private async grantsView(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    memberKey: string,
+  ): Promise<MemberGrantsView> {
+    const [grants, mailboxes, agents] = await Promise.all([
+      readMemberGrants(tx, workspaceId, memberKey),
+      tx.mailboxAccount.findMany({
+        where: {
+          workspaceId,
+          ownerKind: { in: [MailboxOwnerKind.SHARED, MailboxOwnerKind.AGENT] },
+        },
+        select: { id: true, emailAddress: true, ownerKind: true },
+        orderBy: { emailAddress: 'asc' },
+      }),
+      tx.agent.findMany({
+        where: { workspaceId },
+        select: { id: true, key: true, displayName: true },
+        orderBy: { displayName: 'asc' },
+      }),
+    ]);
+    return {
+      user_key: memberKey,
+      mailbox_ids: grants.mailboxIds,
+      agent_ids: grants.agentIds,
+      grantable_mailboxes: mailboxes.map((m) => ({
+        id: m.id,
+        email_address: m.emailAddress,
+        owner_kind: m.ownerKind.toLowerCase(),
+      })),
+      grantable_agents: agents.map((a) => ({ id: a.id, key: a.key, display_name: a.displayName })),
+    };
   }
 
   /** Change a member's role/status. ADMIN+. Cannot act on a higher-ranked member,

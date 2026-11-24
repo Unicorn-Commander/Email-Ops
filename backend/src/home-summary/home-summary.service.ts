@@ -8,7 +8,7 @@ import {
   WorkspaceRole,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import { agentInboxVisibleWhere, resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 
 export interface HomeSummaryMetric {
   label: string;
@@ -141,15 +141,7 @@ export class HomeSummaryService {
       const draftsWhere = {
         workspaceId,
         state: AgentInboxState.PENDING,
-        ...(scope.governed
-          ? {
-              OR: [
-                { messageId: null },
-                { message: { is: { mailboxAccountId: { in: scope.ids } } } },
-                ...(scope.unrestricted ? [{ message: { is: { mailboxAccountId: null } } }] : []),
-              ],
-            }
-          : {}),
+        ...agentInboxVisibleWhere(scope),
       };
 
       // 'Scheduled sends': PENDING scheduled sends on mailboxes in scope.

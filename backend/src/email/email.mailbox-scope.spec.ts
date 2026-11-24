@@ -150,6 +150,14 @@ describe('EmailService member mailbox scope (integration)', () => {
     ownedMailboxId = owned.id;
     otherMailboxId = other.id;
     sharedMailboxId = shared.id;
+    // EO-VIS-1: what migration 20261124180000 grants the ALL member and the OWNER.
+    await prisma.mailboxGrant.createMany({
+      data: [allMember, owner].map((memberKey) => ({
+        workspaceId,
+        memberKey,
+        mailboxAccountId: shared.id,
+      })),
+    });
   });
 
   beforeEach(() => {
@@ -163,6 +171,9 @@ describe('EmailService member mailbox scope (integration)', () => {
     await prisma.agentActionEvent.deleteMany({ where: { workspaceId } });
     await prisma.emailMessage.deleteMany({ where: { workspaceId } });
     await prisma.mailContact.deleteMany({ where: { workspaceId } });
+    await prisma.mailboxGrant.deleteMany({ where: { workspaceId } });
+    await prisma.agentGrant.deleteMany({ where: { workspaceId } });
+    await prisma.agent.deleteMany({ where: { workspaceId } });
     await prisma.mailboxAccount.deleteMany({ where: { workspaceId } });
     await prisma.membership.deleteMany({ where: { workspaceId } });
     await prisma.workspace.delete({ where: { id: workspaceId } });
@@ -226,9 +237,10 @@ describe('EmailService member mailbox scope (integration)', () => {
     );
 
     // A direct read of another member's HUMAN mailbox by an ALL member gets
-    // nothing (the fence), not that member's mail.
-    const foreign = await service.listMailboxInbox(workspaceId, allMember, otherMailboxId);
-    expect(foreign).toHaveLength(0);
+    // the same 404 as an unknown id (EO-VIS-1: ALL is governed by grants).
+    await expect(
+      service.listMailboxInbox(workspaceId, allMember, otherMailboxId),
+    ).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it('a mailbox-scoped PAT cannot list, search, or compose from another mailbox while an unscoped PAT keeps legacy reach', async () => {
@@ -324,7 +336,7 @@ describe('EmailService member mailbox scope (integration)', () => {
     expect(unchanged.state).toBe('PENDING');
   });
 
-  it('shows a draft staged without a mailbox to OWNER and ALL members, never to OWNED', async () => {
+  it('EO-VIS-1: a draft staged without a mailbox shows only to members granted its agent', async () => {
     // A workspace that has not connected a mailbox yet still stages agent
     // drafts (compose mode=draft). Such a draft has no mailbox to inherit a
     // scope from; before this case it was invisible to everyone, including the
@@ -349,13 +361,19 @@ describe('EmailService member mailbox scope (integration)', () => {
         kind: AgentInboxKind.EMAIL,
         state: AgentInboxState.PENDING,
         summary: 'draft with no mailbox',
+        draftedBy: 'scope-null-agent',
       },
     });
+    // The OWNER was granted the drafting agent; the ALL member was not.
+    const agent = await prisma.agent.create({
+      data: { workspaceId, key: 'scope-null-agent', displayName: 'Null-mailbox agent' },
+    });
+    await prisma.agentGrant.create({ data: { workspaceId, memberKey: owner, agentId: agent.id } });
     const visibleTo = async (member: string) =>
       (await service.listAgentInbox(workspaceId, member)).some((entry) => entry.id === item.id);
 
     expect(await visibleTo(owner)).toBe(true);
-    expect(await visibleTo(allMember)).toBe(true);
+    expect(await visibleTo(allMember)).toBe(false);
     expect(await visibleTo(ownedMember)).toBe(false);
     expect(await service.countAgentInboxPending(workspaceId, owner)).toBeGreaterThanOrEqual(1);
     await expect(service.peekAgentInboxKind(workspaceId, owner, item.id)).resolves.not.toBeNull();

@@ -1,5 +1,5 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
-import { MailboxScope, MembershipStatus, WorkspaceRole } from '@prisma/client';
+import { MembershipStatus, Prisma } from '@prisma/client';
 import { assertMayActThroughMailbox } from './mailbox-fence';
 import { currentMailboxPrincipalScope } from './mailbox-principal';
 
@@ -10,6 +10,13 @@ export interface ResolvedMailboxScope {
   unrestricted: boolean;
   /** True only when a non-empty PAT allowlist narrowed the normal user scope. */
   patScoped?: boolean;
+  /**
+   * EO-VIS-1: the agents this member was granted (ids and keys). A governed
+   * caller sees only these agents and the mailbox-less agent-inbox drafts they
+   * staged. Empty for an ungoverned caller (who is not fenced by them).
+   */
+  agentIds?: string[];
+  agentKeys?: string[];
 }
 
 /** Stable machine-readable denial for a PAT selecting a mailbox outside its allowlist. */
@@ -24,6 +31,24 @@ export class MailboxOutOfScopeException extends ForbiddenException {
   }
 }
 
+type MailboxScopeDbShape = {
+  mailboxGrant?: {
+    findMany?: (args: any) => Promise<Array<{ mailboxAccountId: string }> | undefined>;
+  };
+  agentGrant?: { findMany?: (args: any) => Promise<Array<{ agentId: string }> | undefined> };
+  agent?: { findMany?: (args: any) => Promise<Array<{ id: string; key: string }> | undefined> };
+  membership?: {
+    findUnique: (args: any) => Promise<any>;
+    findFirst?: (args: any) => Promise<any>;
+  };
+  user?: { findFirst: (args: any) => Promise<{ id: string; keycloakId: string | null } | null> };
+  mailboxAccount?: {
+    findMany?: (
+      args: any,
+    ) => Promise<Array<{ id: string; ownerKind?: string; ownerKey?: string | null }> | undefined>;
+  };
+};
+
 /**
  * The one mailbox visibility resolver used by human mail, MCP, and mailbox
  * management paths. `userKey` is the membership key (normally the Keycloak
@@ -35,18 +60,7 @@ export class MailboxOutOfScopeException extends ForbiddenException {
  * are exercised directly by workers and older tests.
  */
 export async function resolveMailboxScope(
-  db: {
-    membership?: {
-      findUnique: (args: any) => Promise<any>;
-      findFirst?: (args: any) => Promise<any>;
-    };
-    user?: { findFirst: (args: any) => Promise<{ id: string; keycloakId: string | null } | null> };
-    mailboxAccount?: {
-      findMany?: (
-        args: any,
-      ) => Promise<Array<{ id: string; ownerKind?: string; ownerKey?: string | null }> | undefined>;
-    };
-  },
+  db: MailboxScopeDbShape,
   workspaceId: string,
   userKey: string | null,
 ): Promise<ResolvedMailboxScope> {
@@ -119,37 +133,114 @@ export async function resolveMailboxScope(
   // behavior here; a guarded tenancy-on request never reaches this fallback.
   if (!membership) return narrowToPat({ ids: await all(), governed: false, unrestricted: true });
   if (membership.status !== MembershipStatus.ACTIVE) {
-    return narrowToPat({ ids: [], governed: true, unrestricted: false });
+    return narrowToPat({
+      ids: [],
+      governed: true,
+      unrestricted: false,
+      agentIds: [],
+      agentKeys: [],
+    });
   }
 
-  // ADMIN/OWNER always retain workspace-wide visibility, independent of the
-  // member's stored scope. ALL is the backwards-compatible default.
-  if (
-    membership.role === WorkspaceRole.ADMIN ||
-    membership.role === WorkspaceRole.OWNER ||
-    membership.mailboxScope === MailboxScope.ALL ||
-    membership.mailboxScope == null
-  ) {
-    // `unrestricted`: workspace-wide visibility. These members also see agent-inbox
-    // email drafts staged without a mailbox (a workspace that has not connected
-    // one yet). OWNED members never do.
-    return narrowToPat({ ids: await all(), governed: true, unrestricted: true });
-  }
-
-  // There is currently no human-manager relation for Agent rows. Agent.manager-
-  // AgentKey is an agent-to-agent org-chart link, not a membership/user link,
-  // so OWNED intentionally returns HUMAN mailboxes only until such a relation
-  // exists.
+  // EO-VIS-1 (Aaron, 11-24): a member sees and acts through ONLY the HUMAN
+  // mailboxes they own, the SHARED/AGENT mailboxes granted to them, and the
+  // AGENT mailboxes of the agents granted to them. Role does not widen it:
+  // OWNER/ADMIN manage grants but never read a coworker's private mail, and
+  // the legacy ALL scope no longer means "every mailbox". The migration
+  // 20261124180000_member_grants turned yesterday's ALL access into grants.
+  const grants = await memberGrants(db, workspaceId, membership.userKey ?? userKey!.trim());
   const owned =
     (await db.mailboxAccount?.findMany?.({
       where: {
         workspaceId,
-        ownerKind: 'HUMAN',
-        ownerKey: { in: [...keys] },
+        OR: [
+          { ownerKind: 'HUMAN', ownerKey: { in: [...keys] } },
+          // A grant never opens a HUMAN mailbox: only SHARED/AGENT rows match.
+          ...(grants.mailboxIds.length
+            ? [{ ownerKind: { in: ['SHARED', 'AGENT'] }, id: { in: grants.mailboxIds } }]
+            : []),
+          ...(grants.agentKeys.length
+            ? [{ ownerKind: 'AGENT', ownerKey: { in: grants.agentKeys } }]
+            : []),
+          ...(grants.agentIds.length
+            ? [
+                {
+                  ownerKind: 'AGENT',
+                  agentMailboxes: { some: { agentId: { in: grants.agentIds } } },
+                },
+              ]
+            : []),
+        ],
       },
       select: { id: true },
     })) ?? [];
-  return narrowToPat({ ids: owned.map((row) => row.id), governed: true, unrestricted: false });
+  return narrowToPat({
+    ids: owned.map((row) => row.id),
+    governed: true,
+    unrestricted: false,
+    agentIds: grants.agentIds,
+    agentKeys: grants.agentKeys,
+  });
+}
+
+/** The grant rows of one member (EO-VIS-1). A client without the grant models reads none. */
+async function memberGrants(
+  db: MailboxScopeDbShape,
+  workspaceId: string,
+  memberKey: string,
+): Promise<{ mailboxIds: string[]; agentIds: string[]; agentKeys: string[] }> {
+  const mailboxRows =
+    (await db.mailboxGrant?.findMany?.({
+      where: { workspaceId, memberKey },
+      select: { mailboxAccountId: true },
+    })) ?? [];
+  const agentRows =
+    (await db.agentGrant?.findMany?.({
+      where: { workspaceId, memberKey },
+      select: { agentId: true },
+    })) ?? [];
+  const agentIds = [...new Set(agentRows.map((r) => r.agentId))];
+  const agents = agentIds.length
+    ? ((await db.agent?.findMany?.({
+        where: { workspaceId, id: { in: agentIds } },
+        select: { id: true, key: true },
+      })) ?? [])
+    : [];
+  return {
+    mailboxIds: [...new Set(mailboxRows.map((r) => r.mailboxAccountId))],
+    agentIds: agents.map((a) => a.id),
+    agentKeys: agents.map((a) => a.key),
+  };
+}
+
+/**
+ * EO-VIS-1: the agent-inbox predicate for a resolved scope, shared by the queue
+ * (list/get/approve/reject/bulk), the home summary and the stats readers.
+ * Non-email items (cleanup/notice/SMS, no message) keep their own owner checks.
+ * An email draft follows its staged mailbox; a draft staged without a mailbox is
+ * visible only to members granted the agent that drafted it.
+ */
+export function agentInboxVisibleWhere(
+  scope: ResolvedMailboxScope,
+): Prisma.AgentInboxItemWhereInput {
+  if (!scope.governed) return {};
+  const agentKeys = scope.agentKeys ?? [];
+  return {
+    OR: [
+      { messageId: null },
+      { message: { is: { mailboxAccountId: { in: scope.ids } } } },
+      ...(agentKeys.length
+        ? [{ draftedBy: { in: agentKeys }, message: { is: { mailboxAccountId: null } } }]
+        : []),
+    ],
+  };
+}
+
+/** EO-VIS-1: the agent rows a resolved scope may see (granted agents only). */
+export function agentVisibleWhere(scope: ResolvedMailboxScope): Prisma.AgentWhereInput {
+  // AND, never a bare `id` key: spread into a where that already names an id,
+  // a bare key would REPLACE that id filter instead of narrowing it.
+  return scope.governed ? { AND: [{ id: { in: scope.agentIds ?? [] } }] } : {};
 }
 
 /** The public resolver named by the mailbox-scope contract. */

@@ -18,7 +18,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { FederationPrincipalCheck } from '../common/workspace/federation-principal.check';
-import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import { agentVisibleWhere, resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { EmailHealthCheck, EmailHealthReport } from './email-health.types';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -134,6 +134,8 @@ export class EmailHealthService {
         const inboxItemScope = scope.governed
           ? { message: { is: { mailboxAccountId: { in: visibleMailboxIds } } } }
           : {};
+        // EO-VIS-1: the agent rows counted are the caller's granted agents.
+        const agentScope = agentVisibleWhere(scope);
         const kitScope = scope.governed ? { fromAddress: { in: visibleAddresses } } : {};
         const [agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown] =
           await Promise.all([
@@ -141,7 +143,7 @@ export class EmailHealthService {
               where: {
                 workspaceId,
                 active: true,
-                ...(scope.governed ? { mailboxAccountId: { in: visibleMailboxIds } } : {}),
+                ...agentScope,
               },
               select: { autonomyLevel: true, mailboxAccountId: true },
             }),

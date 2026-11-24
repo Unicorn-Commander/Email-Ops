@@ -19,7 +19,7 @@
  * conflict) so callers can show them inline.
  */
 
-import { apiDelete, apiGet, apiPatch, apiPost, type MyWorkspace } from '@/lib/api';
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut, type MyWorkspace } from '@/lib/api';
 
 /** A member's capability tier within an org (wire). Ranked low→high by `ROLE_RANK`. */
 export type WorkspaceRole = 'viewer' | 'member' | 'manager' | 'admin' | 'owner';
@@ -178,6 +178,41 @@ export async function updateMember(
   token?: string,
 ): Promise<MemberView> {
   return apiPatch<MemberView>(`${orgBase(workspaceId)}/members/${seg(userKey)}`, body, token);
+}
+
+/**
+ * EO-VIS-1: one member's mailbox and agent grants (ADMIN+). A member sees only
+ * their own HUMAN mailboxes plus what is granted here; a personal mailbox is
+ * never grantable, so it never appears in `grantable_mailboxes`.
+ */
+export interface MemberGrantsView {
+  user_key: string;
+  mailbox_ids: string[];
+  agent_ids: string[];
+  grantable_mailboxes: { id: string; email_address: string; owner_kind: string }[];
+  grantable_agents: { id: string; key: string; display_name: string }[];
+}
+
+export async function getMemberGrants(
+  workspaceId: string,
+  userKey: string,
+  token?: string,
+): Promise<MemberGrantsView> {
+  return apiGet<MemberGrantsView>(`${orgBase(workspaceId)}/members/${seg(userKey)}/grants`, token);
+}
+
+/** Replace a member's grants (ADMIN+). Returns the grants after the change. */
+export async function setMemberGrants(
+  workspaceId: string,
+  userKey: string,
+  body: { mailbox_ids: string[]; agent_ids: string[] },
+  token?: string,
+): Promise<MemberGrantsView> {
+  return apiPut<MemberGrantsView>(
+    `${orgBase(workspaceId)}/members/${seg(userKey)}/grants`,
+    body,
+    token,
+  );
 }
 
 /** Remove a member (ADMIN+, or self-removal). Cannot remove the last active OWNER. */

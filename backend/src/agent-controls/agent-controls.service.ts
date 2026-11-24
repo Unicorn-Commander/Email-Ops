@@ -130,7 +130,16 @@ export class AgentControlsService {
                 })
               : [];
           const allowed = new Set(inScope.map((m) => m.id));
-          visible.push(...page.filter((e) => !!e.messageId && allowed.has(e.messageId)));
+          // EO-VIS-1: an event with no message (pause, mailbox admin) is shown
+          // only for an agent granted to the caller.
+          const grantedAgents = new Set(scope.agentKeys ?? []);
+          visible.push(
+            ...page.filter((e) =>
+              e.messageId
+                ? allowed.has(e.messageId)
+                : !!e.agentKey && grantedAgents.has(e.agentKey),
+            ),
+          );
           if (visible.length >= take || page.length < pageSize || scanned >= SCOPED_SCAN_PAGES) {
             break;
           }

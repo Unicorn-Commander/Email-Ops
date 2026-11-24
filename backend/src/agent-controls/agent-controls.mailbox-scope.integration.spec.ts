@@ -14,7 +14,7 @@ import { AgentControlsService } from './agent-controls.service';
 /**
  * Kit F92: the agent activity feed and the rail metrics follow the caller's
  * mailbox scope. An OWNED member sees only events/counts for their own
- * mailbox; ADMIN sees the whole workspace. Real PostgreSQL.
+ * mailbox. EO-VIS-1: ADMIN reads by grant like everyone else. Real PostgreSQL.
  */
 describe('AgentControlsService mailbox scope (integration)', () => {
   const workspaceId = randomUUID();
@@ -154,14 +154,13 @@ describe('AgentControlsService mailbox scope (integration)', () => {
     expect(items.map((item) => item.message_id)).toEqual([ids.mineSent]);
   });
 
-  it('ADMIN sees every event, including SMS and workspace-level ones', async () => {
+  it("EO-VIS-1: ADMIN reads by grant, so a coworker's HUMAN mailbox events stay hidden", async () => {
     const items = await service.listActivity(workspaceId, admin, 200);
-    expect(items).toHaveLength(5);
-    expect(items[0].kind).toBe(AgentActionKind.PAUSED);
-    expect(JSON.stringify(items)).toContain('Confidential: payroll run');
+    expect(items).toEqual([]);
+    expect(JSON.stringify(items)).not.toContain('Confidential');
   });
 
-  it("an OWNED member's metrics cover only their mailbox; ADMIN gets workspace totals", async () => {
+  it("an OWNED member's metrics cover only their mailbox; ADMIN gets only what it was granted", async () => {
     await expect(service.getMetrics(workspaceId, ownedMember, 7)).resolves.toEqual({
       triaged: 1,
       sent: 1,
@@ -169,9 +168,9 @@ describe('AgentControlsService mailbox scope (integration)', () => {
       window_days: 7,
     });
     await expect(service.getMetrics(workspaceId, admin, 7)).resolves.toEqual({
-      triaged: 3,
-      sent: 4,
-      awaiting: 2,
+      triaged: 0,
+      sent: 0,
+      awaiting: 0,
       window_days: 7,
     });
   });

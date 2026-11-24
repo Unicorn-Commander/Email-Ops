@@ -6,6 +6,8 @@
  *   PATCH  workspaces/:workspaceId                     (RenameOrgDto)  — rename org        [ADMIN+]
  *   GET    workspaces/:workspaceId/members                            — roster            [member]
  *   PATCH  workspaces/:workspaceId/members/:userKey    (UpdateMemberDto) — role/status    [ADMIN+]
+ *   GET    workspaces/:workspaceId/members/:userKey/grants              : mailbox/agent grants [ADMIN+]
+ *   PUT    workspaces/:workspaceId/members/:userKey/grants (GrantsDto)  : replace grants   [ADMIN+]
  *   DELETE workspaces/:workspaceId/members/:userKey                   — remove / leave    [ADMIN+ | self]
  *   GET    workspaces/:workspaceId/invites                            — pending invites   [ADMIN+]
  *   POST   workspaces/:workspaceId/invites             (InviteDto)     — invite by email  [ADMIN+]
@@ -27,10 +29,13 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsEmail,
   IsIn,
   IsOptional,
@@ -61,6 +66,19 @@ import {
 const ROLE_VALUES: WorkspaceRoleWire[] = ['viewer', 'member', 'manager', 'admin', 'owner'];
 const STATUS_VALUES: MembershipStatusWire[] = ['active', 'suspended', 'revoked'];
 const MAILBOX_SCOPE_VALUES: MailboxScopeWire[] = ['all', 'owned'];
+
+/** Body for PUT workspaces/:id/members/:userKey/grants (EO-VIS-1, REPLACE semantics). */
+class GrantsDto {
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsString({ each: true })
+  mailbox_ids!: string[];
+
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsString({ each: true })
+  agent_ids!: string[];
+}
 
 /** Body for POST workspaces (create org). */
 class CreateOrgDto {
@@ -214,6 +232,43 @@ export class WorkspacesController {
     const updated = await this.workspaces.updateMember(workspaceId, user, userKey, patch);
     if (!updated) throw new NotFoundException('No such member in this organization.');
     return updated;
+  }
+
+  @Get(':workspaceId/members/:userKey/grants')
+  @UseGuards(WorkspaceMembershipGuard)
+  @ApiOperation({ summary: 'A member’s mailbox and agent grants (EO-VIS-1).' })
+  @ApiResponse({ status: 200, description: 'The grants + the grantable mailboxes and agents.' })
+  @ApiResponse({ status: 403, description: 'Requires the admin role.' })
+  @ApiResponse({ status: 404, description: 'No such member in this organization.' })
+  async memberGrants(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Param('userKey') userKey: string,
+  ) {
+    const view = await this.workspaces.getMemberGrants(workspaceId, user, userKey);
+    if (!view) throw new NotFoundException('No such member in this organization.');
+    return view;
+  }
+
+  @Put(':workspaceId/members/:userKey/grants')
+  @UseGuards(WorkspaceMembershipGuard)
+  @ApiOperation({ summary: 'Replace a member’s mailbox and agent grants (EO-VIS-1).' })
+  @ApiResponse({ status: 200, description: 'The member’s grants after the change.' })
+  @ApiResponse({ status: 400, description: 'A HUMAN mailbox or an id outside this organization.' })
+  @ApiResponse({ status: 403, description: 'Requires the admin role.' })
+  @ApiResponse({ status: 404, description: 'No such member in this organization.' })
+  async setMemberGrants(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Param('userKey') userKey: string,
+    @Body() body: GrantsDto,
+  ) {
+    const view = await this.workspaces.setMemberGrants(workspaceId, user, userKey, {
+      mailboxIds: body.mailbox_ids,
+      agentIds: body.agent_ids,
+    });
+    if (!view) throw new NotFoundException('No such member in this organization.');
+    return view;
   }
 
   @Get(':workspaceId/members/:userKey/removal')

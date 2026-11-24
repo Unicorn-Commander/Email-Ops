@@ -4,7 +4,11 @@ import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util'
 import { EmailService } from '../email/email.service';
 import { AgentInboxView, MailboxCountsView, ThreadView } from '../email/email.types';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
-import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import {
+  agentInboxVisibleWhere,
+  agentVisibleWhere,
+  resolveMailboxScope,
+} from '../common/mailbox/mailbox-scope';
 import {
   AgentMailboxRosterResponse,
   AgentMailboxStats,
@@ -38,8 +42,9 @@ export class AgentViewService {
 
     const resolved = await this.prisma.withWorkspace(input.workspaceId, ucUid, async (tx) => {
       const scope = await resolveMailboxScope(tx, input.workspaceId, ucUid);
+      // EO-VIS-1: only an agent granted to this member.
       const agent = await tx.agent.findFirst({
-        where: { id: input.agentId, workspaceId: input.workspaceId },
+        where: { id: input.agentId, workspaceId: input.workspaceId, ...agentVisibleWhere(scope) },
       });
       if (!agent) return null;
 
@@ -93,7 +98,7 @@ export class AgentViewService {
       this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
         const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
         const agents = await tx.agent.findMany({
-          where: { workspaceId },
+          where: { workspaceId, ...agentVisibleWhere(scope) },
           orderBy: [{ active: 'desc' }, { displayName: 'asc' }],
         });
         if (!agents.length) return [];
@@ -118,14 +123,7 @@ export class AgentViewService {
             workspaceId,
             state: AgentInboxState.PENDING,
             draftedBy: { in: agents.map((agent) => agent.key) },
-            ...(scope.governed
-              ? {
-                  OR: [
-                    { messageId: null },
-                    { message: { is: { mailboxAccountId: { in: scope.ids } } } },
-                  ],
-                }
-              : {}),
+            ...agentInboxVisibleWhere(scope),
           },
           _count: { _all: true },
         });
@@ -203,14 +201,7 @@ export class AgentViewService {
       where: {
         workspaceId,
         draftedBy: agentKey,
-        ...(scope.governed
-          ? {
-              OR: [
-                { messageId: null },
-                { message: { is: { mailboxAccountId: { in: scope.ids } } } },
-              ],
-            }
-          : {}),
+        ...agentInboxVisibleWhere(scope),
       },
       _count: { _all: true },
     });

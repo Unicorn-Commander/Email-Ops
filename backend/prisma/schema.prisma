@@ -478,6 +478,8 @@ model Workspace {
   invitations        Invitation[]
   uiCommands         UiCommand[]
   calendarDeviceKeys  CalendarDeviceKey[]
+  mailboxGrants      MailboxGrant[]
+  agentGrants        AgentGrant[]
 
   @@index([slug])
   @@index([status])
@@ -493,6 +495,8 @@ model Membership {
   isDefault   Boolean          @default(false)
   createdAt   DateTime         @default(now())
   workspace   Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  mailboxGrants MailboxGrant[]
+  agentGrants   AgentGrant[]
 
   @@id([userKey, workspaceId])
   @@index([userKey])
@@ -690,6 +694,7 @@ model MailboxAccount {
   mailRules      MailRule[]
   calendarDeviceKeys CalendarDeviceKey[]
   externalImap ExternalImapAccount?
+  memberGrants MailboxGrant[]
 
   // One mailbox identity per address per workspace.
   @@unique([workspaceId, emailAddress])
@@ -1531,6 +1536,7 @@ model Agent {
   // above is the denormalized cache of the isPrimary binding's mailbox.
   mailboxes AgentMailbox[]
   spaceLinks SpaceAgent[]
+  memberGrants AgentGrant[]
 
   // One agent identity per key per workspace (the stable provenance slug).
   @@unique([workspaceId, key])
@@ -1843,6 +1849,48 @@ model Space {
   @@index([workspaceId, ownerKey])
   @@index([workspaceId, visibility])
   @@map("spaces")
+}
+
+// ── MEMBER GRANTS (EO-VIS-1: per-person access to SHARED/AGENT mailboxes + agents) ──
+//
+// A member sees and acts through ONLY the HUMAN mailboxes they own, the
+// SHARED/AGENT mailboxes granted here, and the AGENT mailboxes + agent-inbox
+// drafts of the agents granted in AgentGrant. A grant on a HUMAN mailbox never
+// widens anything (the resolver ignores it). OWNER/ADMIN manage grants; their
+// role alone reads nothing. A grant is keyed to the Membership row, so removing
+// the member removes the grants. RLS ENABLE + FORCE on workspaceId.
+model MailboxGrant {
+  id               String   @id @default(uuid())
+  workspaceId      String
+  memberKey        String // == Membership.userKey
+  mailboxAccountId String
+  grantedByKey     String?
+  createdAt        DateTime @default(now())
+
+  workspace  Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  membership Membership     @relation(fields: [memberKey, workspaceId], references: [userKey, workspaceId], onDelete: Cascade)
+  mailbox    MailboxAccount @relation(fields: [mailboxAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, memberKey, mailboxAccountId])
+  @@index([mailboxAccountId])
+  @@map("mailbox_grants")
+}
+
+model AgentGrant {
+  id           String   @id @default(uuid())
+  workspaceId  String
+  memberKey    String // == Membership.userKey
+  agentId      String
+  grantedByKey String?
+  createdAt    DateTime @default(now())
+
+  workspace  Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  membership Membership @relation(fields: [memberKey, workspaceId], references: [userKey, workspaceId], onDelete: Cascade)
+  agent      Agent      @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, memberKey, agentId])
+  @@index([agentId])
+  @@map("agent_grants")
 }
 
 // ── SPACE ↔ MAILBOX (the many-to-many membership; cascade both ways) ──
