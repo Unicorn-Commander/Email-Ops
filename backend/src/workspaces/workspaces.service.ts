@@ -255,8 +255,18 @@ export class WorkspacesService {
     });
     if (!target) return null;
     const callerKey = MembershipService.membershipKey(user);
+    // EO171-R2-3 (decision): an ADMIN/OWNER may grant themselves a SHARED or
+    // AGENT mailbox or an agent; a lower role never can (requireRole above).
+    // A self-grant is audited: each grant row records grantedByKey (here the
+    // member themselves) and the service logs a distinct self-grant line.
+    const selfGrant = targetUserKey === callerKey || targetUserKey === user.id;
     return this.prisma.withWorkspace(workspaceId, callerKey, async (tx) => {
       await replaceMemberGrants(tx, workspaceId, targetUserKey, next, callerKey);
+      if (selfGrant) {
+        this.logger.warn(
+          `member self-grant workspace=${workspaceId} member=${targetUserKey} mailboxes=${next.mailboxIds.length} agents=${next.agentIds.length}`,
+        );
+      }
       this.logger.log(
         `member grants set workspace=${workspaceId} member=${targetUserKey} by=${callerKey} mailboxes=${next.mailboxIds.length} agents=${next.agentIds.length}`,
       );

@@ -572,6 +572,35 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
+    // EO171-R2-3 (decision): an admin may grant themselves, audited; a member never.
+    it('an ADMIN may grant themselves, audited by grantedByKey; never a HUMAN box', async () => {
+      const warn = jest
+        .spyOn((workspaces as any).logger, 'warn')
+        .mockImplementation(() => undefined);
+      try {
+        await workspaces.setMemberGrants(WS, user(ADMIN), ADMIN, {
+          mailboxIds: [mb.ops],
+          agentIds: [agentIds.zed],
+        });
+        const rows = await admin.mailboxGrant.findMany({
+          where: { workspaceId: WS, memberKey: ADMIN },
+        });
+        expect(rows.map((r) => [r.mailboxAccountId, r.grantedByKey])).toEqual([[mb.ops, ADMIN]]);
+        expect(String(warn.mock.calls.at(-1)?.[0])).toContain('member self-grant');
+        const seen = await email.listAgentInbox(WS, ADMIN, AgentInboxState.PENDING);
+        expect(draftsSeen(seen)).toEqual(['nomb-zed', 'ops', 'zed']);
+        await expect(
+          workspaces.setMemberGrants(WS, user(ADMIN), ADMIN, {
+            mailboxIds: [mb.owner],
+            agentIds: [],
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      } finally {
+        warn.mockRestore();
+        await workspaces.setMemberGrants(WS, user(ADMIN), ADMIN, { mailboxIds: [], agentIds: [] });
+      }
+    });
+
     it('an ADMIN cannot grant a HUMAN mailbox, and grantables never list one', async () => {
       await expect(
         workspaces.setMemberGrants(WS, user(ADMIN), PLAIN, {

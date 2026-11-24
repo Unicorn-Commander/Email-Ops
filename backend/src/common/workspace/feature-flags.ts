@@ -25,9 +25,10 @@ function truthy(value: string | undefined | null, fallback: boolean): boolean {
  * membership-derived workspace drives the RLS GUC.
  *
  * When explicitly OFF: the membership gate is a NO-OP — `resolveAndAuthorize`
- * skips the membership check entirely and `resolveWithRole` returns **OWNER for
- * every user**, so any caller is an owner of any workspace id they name. That is
- * a fine dev default and a catastrophic production one. It used to default OFF,
+ * skipped the membership check entirely and `resolveWithRole` returned **OWNER
+ * for every user**, so any caller was an owner of any workspace id they named.
+ * (EO-TOK-4 and EO171-R2-3 closed both: a non-bootstrap workspace needs an
+ * ACTIVE membership and the role is always the membership's.) It used to default OFF,
  * which meant a per-org customer install that merely FORGOT
  * `EMAIL_OPS_TENANCY_ENABLED` silently handed every user owner rights — a
  * missing variable should never be the unsafe choice.

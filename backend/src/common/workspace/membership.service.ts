@@ -39,8 +39,8 @@ export class MembershipService implements OnModuleInit {
   onModuleInit(): void {
     if (this.enabled) return;
     this.logger.warn(
-      'EMAIL_OPS_TENANCY_ENABLED is OFF: every member gets the OWNER role and RLS is not the ' +
-        'fence. Only the bootstrap workspace is served without a membership; any other ' +
+      'EMAIL_OPS_TENANCY_ENABLED is OFF: RLS is not the fence. Roles still come from the ' +
+        'membership (no membership means VIEWER). Only the bootstrap workspace is served without a membership; any other ' +
         'workspace still requires one. Never run like this with real customer data.',
     );
   }
@@ -167,23 +167,24 @@ export class MembershipService implements OnModuleInit {
   /**
    * Like resolveAndAuthorize, but ALSO surfaces the caller's role in the resolved
    * workspace — the role the bare resolve discards, which the provisioning RBAC
-   * gates need. Flag OFF → role OWNER (the single-tenant operator keeps full
-   * power; nothing tightens until the flag flips). Flag ON → the membership's
-   * role (VIEWER if somehow unmapped — fail-closed).
+   * gates need: the ACTIVE membership's role, VIEWER when there is none
+   * (fail closed).
+   *
+   * EO171-R2-3: with the tenancy flag OFF this used to return OWNER for every
+   * caller, so any member could manage grants, provisioning and agents. The
+   * flag no longer changes the role: it is always the membership's.
    */
   async resolveWithRole(
     user: User,
     requestedWorkspaceId?: string | null,
   ): Promise<{ workspaceId: string; role: WorkspaceRole }> {
     const workspaceId = await this.resolveAndAuthorize(user, requestedWorkspaceId);
-    if (!this.enabled) {
-      return { workspaceId, role: WorkspaceRole.OWNER };
-    }
     const userKey = MembershipService.membershipKey(user);
     const m = await this.prisma.membership.findUnique({
       where: { userKey_workspaceId: { userKey, workspaceId } },
     });
-    return { workspaceId, role: m?.role ?? WorkspaceRole.VIEWER };
+    const active = !!m && m.status === MembershipStatus.ACTIVE;
+    return { workspaceId, role: active ? m.role : WorkspaceRole.VIEWER };
   }
 
   /**

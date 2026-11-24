@@ -77,6 +77,27 @@ describe('MembershipService', () => {
       );
     });
 
+    // EO171-R2-3: tenancy off used to make every caller OWNER here.
+    it('resolveWithRole returns the membership role, never a blanket OWNER', async () => {
+      const asMember = {
+        membership: {
+          findUnique: jest
+            .fn()
+            .mockResolvedValue({ status: MembershipStatus.ACTIVE, role: WorkspaceRole.MEMBER }),
+        },
+        workspace: {},
+      };
+      await expect(make(OFF, asMember).resolveWithRole(aaron, 'W-requested')).resolves.toEqual({
+        workspaceId: 'W-requested',
+        role: WorkspaceRole.MEMBER,
+      });
+      const none = { membership: { findUnique: jest.fn().mockResolvedValue(null) }, workspace: {} };
+      await expect(make(OFF, none).resolveWithRole(stranger, BOOTSTRAP)).resolves.toEqual({
+        workspaceId: BOOTSTRAP,
+        role: WorkspaceRole.VIEWER,
+      });
+    });
+
     it('the bootstrap workspace stays reachable by name (single-tenant dev)', async () => {
       await expect(make(OFF, prisma).resolveAndAuthorize(stranger, BOOTSTRAP)).resolves.toBe(
         BOOTSTRAP,
