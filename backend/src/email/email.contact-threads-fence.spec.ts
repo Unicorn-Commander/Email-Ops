@@ -297,4 +297,43 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     expect(await service.listThreadMessages(WS2, A, 'thr-a2')).toHaveLength(1);
   });
 
+  describe('F2: compose with no explicit From never uses another member HUMAN mailbox', () => {
+    const base = {
+      contactId: null,
+      toAddress: 'customer@example.com',
+      subject: 's',
+      body: 'b',
+      externalSource: 'email-ops-client',
+      externalRef: 'ref',
+    };
+
+    it('B draft falls back to the shared mailbox, not A', async () => {
+      const r = await service.composeEmail(WS, B, { ...base, externalRef: 'r1', mode: 'draft' });
+      const row = await prisma.emailMessage.findUniqueOrThrow({ where: { id: r.id } });
+      expect(row.fromAddress).toBe(SHARED_ADDR);
+      expect(row.fromAddress).not.toBe(A_ADDR);
+    });
+
+    it('B trusted-source direct send (human web) goes out as shared, never as A', async () => {
+      await service.composeEmail(WS, B, { ...base, externalRef: 'r2', mode: 'send' }, true);
+      expect(stalwart.sendCalls).not.toContain(A_ADDR);
+      expect(stalwart.sendCalls).toEqual([SHARED_ADDR]);
+    });
+
+    it('B has no usable mailbox: a send is refused and a draft is not staged under A', async () => {
+      await expect(
+        service.composeEmail(WS2, B, { ...base, externalRef: 'r3', mode: 'send' }, true),
+      ).rejects.toThrow();
+      expect(stalwart.sendCalls).toHaveLength(0);
+      const r = await service.composeEmail(WS2, B, { ...base, externalRef: 'r4', mode: 'draft' });
+      const row = await prisma.emailMessage.findUniqueOrThrow({ where: { id: r.id } });
+      expect(row.mailboxAccountId).toBeNull();
+      expect(row.fromAddress).toBeNull();
+    });
+
+    it('A still defaults to their own HUMAN mailbox', async () => {
+      await service.composeEmail(WS, A, { ...base, externalRef: 'r5', mode: 'send' }, true);
+      expect(stalwart.sendCalls).toEqual([A_ADDR]);
+    });
+  });
 });

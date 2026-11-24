@@ -744,7 +744,6 @@ export class EmailService {
       : await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
           this.defaultReadableMailbox(tx, workspaceId, ucUid),
         );
-
     // F4: with no mailbox resolved the SoR read is limited to readable ones.
     const readableIds = mailbox
       ? []
@@ -6541,7 +6540,8 @@ export class EmailService {
         if (inScope && (await this.mayActThroughMailbox(mb, ucUid))) return mb;
       }
     }
-    return this.defaultMailbox(tx, workspaceId, ucUid);
+    // Never fall back to another member's HUMAN mailbox as the send identity.
+    return this.defaultReadableMailbox(tx, workspaceId, ucUid);
   }
 
   /**
