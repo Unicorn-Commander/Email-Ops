@@ -57,3 +57,10 @@ DROP POLICY IF EXISTS workspace_isolation ON "inbound_processed_messages";
 CREATE POLICY workspace_isolation ON "inbound_processed_messages"
   USING ("workspaceId" = current_workspace_id())
   WITH CHECK ("workspaceId" = current_workspace_id());
+
+-- EO168-R2-P2-2: the snooze wake claim timestamp. The worker stamps it on the
+-- ACTIVE to SURFACED claim and clears it once the thread move is confirmed.
+-- A SURFACED row whose surfacingAt is older than the claim TTL lost its move
+-- (crash between claim and move) and is re-claimed. Nullable: existing
+-- SURFACED rows (NULL) count as confirmed; the previous backend ignores it.
+ALTER TABLE "snoozed_threads" ADD COLUMN IF NOT EXISTS "surfacingAt" TIMESTAMP(3);

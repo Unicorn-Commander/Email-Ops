@@ -1012,6 +1012,10 @@ model SnoozedThread {
   subject     String?
   createdBy   String?
   state       SnoozedThreadState @default(ACTIVE)
+  // When the worker claimed this row (ACTIVE to SURFACED). Cleared once the
+  // thread move is confirmed; a SURFACED row still carrying an old value never
+  // had its move confirmed and is re-claimed after the claim TTL.
+  surfacingAt DateTime?
   createdAt   DateTime           @default(now())
 
   workspace Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)

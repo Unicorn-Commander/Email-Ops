@@ -437,10 +437,17 @@ export class SchedulingService {
   }
 
   async surfaceDueSnoozes(now = new Date(), take = 100): Promise<number> {
+    // EO168-R2-P2-2: a SURFACED row whose surfacingAt is still set never had
+    // its move confirmed (the process died between the claim and the move, or
+    // before the confirm write). After the claim TTL it is re-claimed and moved
+    // again: moves are idempotent, and a double move beats a lost wake.
+    const staleSurfacingBefore = new Date(now.getTime() - SchedulingService.CLAIM_TTL_MS);
     const rows = await this.prisma.systemClient.snoozedThread.findMany({
       where: {
-        state: SnoozedThreadState.ACTIVE,
-        snoozeUntil: { lte: now },
+        OR: [
+          { state: SnoozedThreadState.ACTIVE, snoozeUntil: { lte: now } },
+          { state: SnoozedThreadState.SURFACED, surfacingAt: { lte: staleSurfacingBefore } },
+        ],
       },
       take,
       orderBy: { snoozeUntil: 'asc' },
@@ -448,14 +455,19 @@ export class SchedulingService {
 
     let surfaced = 0;
     for (const row of rows) {
-      // CLAIM the snooze row FIRST (Kit F92): the conditional ACTIVE to
-      // SURFACED update is the cross-instance fence. A second concurrent sweep
-      // claims ZERO rows and does not move the thread a second time.
+      // CLAIM the snooze row FIRST (Kit F92): the conditional update is the
+      // cross-instance fence. A second concurrent sweep claims ZERO rows and
+      // does not move the thread a second time. The claim stamps surfacingAt;
+      // a stale re-claim is conditional on the surfacingAt it read.
+      const claimedAt = new Date();
       let claimed: { count: number };
       try {
         claimed = await this.prisma.systemClient.snoozedThread.updateMany({
-          where: { id: row.id, state: SnoozedThreadState.ACTIVE },
-          data: { state: SnoozedThreadState.SURFACED },
+          where:
+            row.state === SnoozedThreadState.SURFACED
+              ? { id: row.id, state: SnoozedThreadState.SURFACED, surfacingAt: row.surfacingAt }
+              : { id: row.id, state: SnoozedThreadState.ACTIVE },
+          data: { state: SnoozedThreadState.SURFACED, surfacingAt: claimedAt },
         });
       } catch (err) {
         this.logger.warn(`snooze wake claim failed row=${row.id}: ${(err as Error).message}`);
@@ -482,15 +494,26 @@ export class SchedulingService {
       }
       if (restored) {
         surfaced += 1;
+        // Confirm the move. If this write fails the row is re-claimed after
+        // the TTL and moved once more (idempotent), never lost.
+        try {
+          await this.prisma.systemClient.snoozedThread.updateMany({
+            where: { id: row.id, state: SnoozedThreadState.SURFACED, surfacingAt: claimedAt },
+            data: { surfacingAt: null },
+          });
+        } catch (err) {
+          this.logger.warn(`snooze wake confirm failed row=${row.id}: ${(err as Error).message}`);
+        }
         continue;
       }
       // EO167-F-11: the thread did not move (no mailbox, engine off, move
       // refused or threw). Release the claim so the next sweep retries it;
-      // never leave a SURFACED row whose thread is still snoozed.
+      // never leave a SURFACED row whose thread is still snoozed. If the
+      // release itself fails, the stale-surfacingAt path above retries it.
       try {
         await this.prisma.systemClient.snoozedThread.updateMany({
-          where: { id: row.id, state: SnoozedThreadState.SURFACED },
-          data: { state: SnoozedThreadState.ACTIVE },
+          where: { id: row.id, state: SnoozedThreadState.SURFACED, surfacingAt: claimedAt },
+          data: { state: SnoozedThreadState.ACTIVE, surfacingAt: null },
         });
       } catch (err) {
         this.logger.warn(`snooze wake release failed row=${row.id}: ${(err as Error).message}`);
