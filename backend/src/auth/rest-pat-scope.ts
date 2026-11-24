@@ -22,6 +22,11 @@ import { PatScope } from './pat-scope';
  * trailing slash, so the path is normalised (decoded, lower-cased, `//`
  * collapsed, trailing slash dropped) BEFORE the lookup. A route this map does
  * not know is refused (deny by default) instead of falling to a write scope.
+ *
+ * EO171-R3-1: the guard reads the MATCHED route pattern (request.route.path)
+ * when Express has one, so the lookup sees the controller the router chose.
+ * A raw path with an encoded or literal slash/backslash inside a segment is
+ * refused outright.
  */
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
@@ -74,21 +79,29 @@ const WORKSPACE_ADMIN_CHILDREN = new Set(['members', 'invites', 'settings']);
  * for a path that does not decode.
  */
 export function normaliseRestPath(path: string): string | null {
-  let p = (path || '').split('?', 1)[0];
-  for (let i = 0; i < 3; i += 1) {
-    let next: string;
-    try {
-      next = decodeURIComponent(p);
-    } catch {
-      return null;
+  const raw = (path || '').split('?', 1)[0];
+  // EO171-R3-1: a literal backslash is refused, and each segment is decoded on
+  // its own. Express keeps `ws1%2Fmail` as ONE `:workspaceId` segment, so a
+  // decoded slash or backslash inside a segment would shift the controller
+  // position this map reads. Such a path is refused, never re-split.
+  if (raw.includes('\\')) return null;
+  const segs: string[] = [];
+  for (const seg of raw.split('/')) {
+    let s = seg;
+    for (let i = 0; i < 3; i += 1) {
+      let next: string;
+      try {
+        next = decodeURIComponent(s);
+      } catch {
+        return null;
+      }
+      if (next === s) break;
+      s = next;
     }
-    if (next === p) break;
-    p = next;
+    if (s.includes('/') || s.includes('\\') || /%(2f|5c)/i.test(s)) return null;
+    segs.push(s.toLowerCase());
   }
-  p = p
-    .toLowerCase()
-    .replace(/\\/g, '/')
-    .replace(/\/{2,}/g, '/');
+  let p = segs.join('/').replace(/\/{2,}/g, '/');
   if (p.length > 1) p = p.replace(/\/+$/, '');
   if (!p.startsWith('/')) p = `/${p}`;
   return p;

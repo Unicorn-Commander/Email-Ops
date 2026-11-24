@@ -186,6 +186,12 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
   }
 
   private static pathOf(request: Request): string {
+    // EO171-R3-1: the matched route pattern (e.g. `/api/v1/workspaces/
+    // :workspaceId/agent-inbox/:id/approve`) names the controller Express
+    // actually chose; an encoded slash inside a param cannot move it. A raw
+    // path is used only when no route was matched (tests, or a stub).
+    const routePath = (request as Request & { route?: { path?: unknown } }).route?.path;
+    if (typeof routePath === 'string' && routePath) return routePath;
     return (
       (typeof request.path === 'string' && request.path) ||
       request.originalUrl?.split('?', 1)[0] ||
