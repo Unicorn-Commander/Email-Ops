@@ -28,7 +28,7 @@
  * interceptor buffering); the guards still run before the handler.
  */
 import { randomUUID } from 'crypto';
-import { Body, Controller, Post, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, HttpCode, Post, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import type { Response } from 'express';
@@ -40,6 +40,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ConnectedAccountsEnginePort } from '../connected-accounts/connected-accounts.port';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
+import { assertContextSize } from '../connected-accounts/assistant.controller';
 import { cleanupTargetsFromPlan, type CleanupTargets } from '../connected-accounts/cleanup-targets';
 import type {
   CleanupPlanResult,
@@ -144,6 +145,11 @@ export class AssistantStreamController {
     @Res() res: Response,
   ): Promise<void> {
     const message = (body?.message ?? '').trim();
+    const context = body?.context && typeof body.context === 'object' ? body.context : {};
+    // Enforce the 32 KB context cap BEFORE opening the SSE stream (size-cap
+    // sweep): an oversize context gets a 400 from the ValidationPipe's
+    // assertContextSize, not a streamed error.
+    assertContextSize(context);
 
     res.set({
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -166,7 +172,6 @@ export class AssistantStreamController {
       return;
     }
 
-    const context = body?.context && typeof body.context === 'object' ? body.context : {};
     const engineRes = await this.engine.chatStream(message, context);
     if (!engineRes || !engineRes.body) {
       sse('token', {
