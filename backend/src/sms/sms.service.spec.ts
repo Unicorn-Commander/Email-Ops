@@ -22,6 +22,9 @@ const DB_URL = TEST_DATABASE_URL;
 
 class FakeTwilio extends TwilioPort {
   public calls: TwilioSendRequest[] = [];
+  // Real Twilio SIDs are globally unique, and (providerMessageId, direction) is
+  // now unique in the database, so each fake gets its own SID prefix.
+  public readonly sidPrefix = `SM-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
   public configured = true;
   public accept = true;
 
@@ -33,7 +36,7 @@ class FakeTwilio extends TwilioPort {
     if (!this.accept) {
       return { accepted: false, providerMessageId: null, lane: 'twilio', reason: 'rejected' };
     }
-    return { accepted: true, providerMessageId: `SM-${this.calls.length}`, lane: 'twilio' };
+    return { accepted: true, providerMessageId: `${this.sidPrefix}-${this.calls.length}`, lane: 'twilio' };
   }
 }
 
@@ -106,7 +109,7 @@ describe('SmsService (verify DB; Twilio MOCKED)', () => {
       expect(twilio.calls[0]).toMatchObject({ fromPhoneNumber: LINE, toPhoneNumber: '+15551112222', body: 'Hi from the desk' });
       const row = await prisma.smsMessage.findUnique({ where: { id: r.id } });
       expect(row?.status).toBe('SENT');
-      expect(row?.providerMessageId).toBe('SM-1');
+      expect(row?.providerMessageId).toBe(`${twilio.sidPrefix}-1`);
     });
 
     it('records FAILED (never throws) when Twilio rejects (degrade-clean)', async () => {
@@ -250,6 +253,43 @@ describe('SmsService (verify DB; Twilio MOCKED)', () => {
         provider: 'twilio', providerMessageId: sid, fromPhoneNumber: '+15551112222', toPhoneNumber: LINE, body: 'inbound hi',
       });
       expect(again).toMatchObject({ outcome: 'duplicate', smsMessageId: first.smsMessageId });
+    });
+
+    // EO-WH-1: Twilio is at-least-once; a redelivery racing the first delivery
+    // must still store ONE row (the unique index decides, not the find-first).
+    it('parallel identical deliveries of one MessageSid store exactly one row', async () => {
+      for (let round = 0; round < 5; round++) {
+        const sid = `SMrace-${Date.now()}-${round}`;
+        const input = {
+          provider: 'twilio' as const,
+          providerMessageId: sid,
+          fromPhoneNumber: '+15551112222',
+          toPhoneNumber: LINE,
+          body: 'racing redelivery',
+        };
+        const results = await Promise.all(
+          Array.from({ length: 6 }, () => service.recordInboundSms(input)),
+        );
+        const rows = await prisma.smsMessage.findMany({
+          where: { providerMessageId: sid, direction: 'RECEIVED' },
+        });
+        expect(rows).toHaveLength(1);
+        expect(results.filter((r) => r.outcome === 'recorded')).toHaveLength(1);
+        expect(results.filter((r) => r.outcome === 'duplicate')).toHaveLength(5);
+        // Every delivery, winner or loser, names the one stored row.
+        expect(new Set(results.map((r) => r.smsMessageId))).toEqual(new Set([rows[0].id]));
+      }
+    });
+
+    it('the database refuses a second RECEIVED row for the same MessageSid', async () => {
+      const sid = `SMuniq-${Date.now()}`;
+      const data = { workspaceId: WS, direction: 'RECEIVED', providerMessageId: sid, body: 'x' };
+      await prisma.smsMessage.create({ data });
+      await expect(prisma.smsMessage.create({ data })).rejects.toMatchObject({ code: 'P2002' });
+      // The same SID in the other direction, and NULL ids, stay allowed.
+      await prisma.smsMessage.create({ data: { ...data, direction: 'SENT' } });
+      await prisma.smsMessage.create({ data: { workspaceId: WS, direction: 'RECEIVED' } });
+      await prisma.smsMessage.create({ data: { workspaceId: WS, direction: 'RECEIVED' } });
     });
 
     it('an unknown line is unmatched (ACK, discard)', async () => {

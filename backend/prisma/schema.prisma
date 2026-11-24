@@ -1415,6 +1415,9 @@ model SmsMessage {
   agentInbox AgentInboxItem?
 
   @@unique([workspaceId, externalSource, externalRef])
+  // The database-level half of the inbound webhook idempotency: one row per
+  // (Twilio MessageSid, direction). NULL provider ids stay unconstrained.
+  @@unique([providerMessageId, direction])
   @@index([providerMessageId])
   @@index([workspaceId])
   @@index([workspaceId, contactId, createdAt])
