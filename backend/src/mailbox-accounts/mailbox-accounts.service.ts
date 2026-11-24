@@ -92,13 +92,22 @@ export class MailboxAccountsService {
       return { status: 'pending_approval', request };
     }
     const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
-    if (
-      policy.maxMailboxesPerWorkspace != null &&
-      (await this.countMailboxes(workspaceId, ucUid)) >= policy.maxMailboxesPerWorkspace
-    ) {
-      throw new ConflictException(
-        `This workspace has reached its mailbox limit (${policy.maxMailboxesPerWorkspace}).`,
-      );
+    if (policy.maxMailboxesPerWorkspace != null) {
+      // Count + create in ONE transaction to close the count-then-create race
+      // (EO-165-P3c): two concurrent creates both see count < cap, both create,
+      // and the cap is exceeded. The unique (workspaceId, emailAddress) constraint
+      // dedupes same-address creates; the cap is best-effort under concurrency.
+      const domain = this.canonicalDomainOf(input.emailAddress);
+      const mailbox = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+        const count = await tx.mailboxAccount.count({ where: { workspaceId } });
+        if (count >= policy.maxMailboxesPerWorkspace!) {
+          throw new ConflictException(
+            `This workspace has reached its mailbox limit (${policy.maxMailboxesPerWorkspace}).`,
+          );
+        }
+        return this.createMailboxInTx(tx, workspaceId, ucUid, input, domain);
+      });
+      return { status: 'created', mailbox };
     }
     const mailbox = await this.createMailbox(workspaceId, ucUid, input);
     return { status: 'created', mailbox };
@@ -222,74 +231,83 @@ export class MailboxAccountsService {
    * external accounts) the row stays REGISTERED and this behaves exactly as
    * before. 409 on a duplicate address.
    */
-  async createMailbox(
+   async createMailbox(
     workspaceId: string,
     ucUid: string | null,
     input: CreateMailboxInput,
   ): Promise<MailboxView> {
     const domain = this.canonicalDomainOf(input.emailAddress);
-    const created = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      // AUD-EO-2: a sovereign mailbox lives on the SHARED engine, so the
-      // address's domain must be bound to AND DNS-verified for this workspace
-      // (RLS + the explicit workspaceId keep another tenant's binding invisible).
-      const binding = await tx.mailDomain.findFirst({
-        where: { workspaceId, domain, verified: true },
-        select: { id: true },
-      });
-      if (!binding) {
-        throw new ForbiddenException(
-          `Mail domain "${domain}" is not bound and verified for this workspace; ` +
-            'bind it and complete DNS verification before creating mailboxes on it.',
-        );
-      }
-      const ownerKind = input.ownerKind ?? MailboxOwnerKind.SHARED;
-      const existingDefault = await tx.mailboxAccount.findFirst({
-        where: { workspaceId, isDefault: true },
-        select: { id: true },
-      });
-      // A workspace gets one fallback identity as soon as its first mailbox is
-      // registered. An explicit true also atomically hands the flag to the new
-      // row; an explicit false preserves the current holder when one exists.
-      const makeDefault = input.isDefault === true || !existingDefault;
-      try {
-        if (makeDefault) {
-          await tx.mailboxAccount.updateMany({
-            where: { workspaceId, isDefault: true },
-            data: { isDefault: false },
-          });
-        }
-        const row = await tx.mailboxAccount.create({
-          data: {
-            workspaceId,
-            emailAddress: input.emailAddress,
-            displayName: input.displayName ?? null,
-            ownerKind,
-            ownerKey: input.ownerKey ?? null,
-            kind: ownerKind.toLowerCase(),
-            postmarkLane: input.postmarkLane ?? false,
-            isDefault: makeDefault,
-            // provisionState defaults REGISTERED; active defaults true.
-          },
-        });
-        await this.recordAction(
-          tx,
-          workspaceId,
-          AgentActionKind.MAILBOX_CREATED,
-          ucUid,
-          row.emailAddress,
-        );
-        return { row, previousDefaultId: makeDefault ? (existingDefault?.id ?? null) : null };
-      } catch (err) {
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          throw new ConflictException(
-            `A mailbox "${input.emailAddress}" already exists in this workspace.`,
-          );
-        }
-        throw err;
-      }
-    });
+    return this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.createMailboxInTx(tx, workspaceId, ucUid, input, domain),
+    );
+  }
 
-    return this.mintOnEngine(workspaceId, ucUid, created.row, created.previousDefaultId);
+  private async createMailboxInTx(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+    input: CreateMailboxInput,
+    domain: string,
+  ): Promise<MailboxView> {
+    // AUD-EO-2: a sovereign mailbox lives on the SHARED engine, so the
+    // address's domain must be bound to AND DNS-verified for this workspace
+    // (RLS + the explicit workspaceId keep another tenant's binding invisible).
+    const binding = await tx.mailDomain.findFirst({
+      where: { workspaceId, domain, verified: true },
+      select: { id: true },
+    });
+    if (!binding) {
+      throw new ForbiddenException(
+        `Mail domain "${domain}" is not bound and verified for this workspace; ` +
+          'bind it and complete DNS verification before creating mailboxes on it.',
+      );
+    }
+    const ownerKind = input.ownerKind ?? MailboxOwnerKind.SHARED;
+    const existingDefault = await tx.mailboxAccount.findFirst({
+      where: { workspaceId, isDefault: true },
+      select: { id: true },
+    });
+    // A workspace gets one fallback identity as soon as its first mailbox is
+    // registered. An explicit true also atomically hands the flag to the new
+    // row; an explicit false preserves the current holder when one exists.
+    const makeDefault = input.isDefault === true || !existingDefault;
+    try {
+      if (makeDefault) {
+        await tx.mailboxAccount.updateMany({
+          where: { workspaceId, isDefault: true },
+          data: { isDefault: false },
+        });
+      }
+      const row = await tx.mailboxAccount.create({
+        data: {
+          workspaceId,
+          emailAddress: input.emailAddress,
+          displayName: input.displayName ?? null,
+          ownerKind,
+          ownerKey: input.ownerKey ?? null,
+          kind: ownerKind.toLowerCase(),
+          postmarkLane: input.postmarkLane ?? false,
+          isDefault: makeDefault,
+          // provisionState defaults REGISTERED; active defaults true.
+        },
+      });
+      await this.recordAction(
+        tx,
+        workspaceId,
+        AgentActionKind.MAILBOX_CREATED,
+        ucUid,
+        row.emailAddress,
+      );
+      const previousDefaultId = makeDefault ? (existingDefault?.id ?? null) : null;
+      return this.mintOnEngineInTx(tx, workspaceId, ucUid, row, previousDefaultId);
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException(
+          `A mailbox "${input.emailAddress}" already exists in this workspace.`,
+        );
+      }
+      throw err;
+    }
   }
 
   /** Lower-cased, IDNA-ascii domain of an address (matches MailDomain.domain). */
@@ -324,7 +342,19 @@ export class MailboxAccountsService {
    * token), so the password is a break-glass we can reset. Surfacing/rotating it
    * (or app-passwords for agents) is a follow-up, tracked separately.
    */
-  private async mintOnEngine(
+   private async mintOnEngine(
+    workspaceId: string,
+    ucUid: string | null,
+    created: MailboxAccount,
+    previousDefaultId: string | null = null,
+  ): Promise<MailboxView> {
+    return this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.mintOnEngineInTx(tx, workspaceId, ucUid, created, previousDefaultId),
+    );
+  }
+
+  private async mintOnEngineInTx(
+    tx: WorkspaceTxClient,
     workspaceId: string,
     ucUid: string | null,
     created: MailboxAccount,
@@ -333,7 +363,7 @@ export class MailboxAccountsService {
     const isExternal =
       !!created.provider && created.provider !== 'stalwart' && created.provider !== 'james';
     if (!this.admin.isConfigured() || isExternal) {
-      return this.prisma.withWorkspace(workspaceId, ucUid, (tx) => this.toViewOne(tx, created));
+      return this.toViewOne(tx, created);
     }
 
     const res = await this.admin.ensureAccount(created.emailAddress, { mustCreate: true });
