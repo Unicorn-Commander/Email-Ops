@@ -161,6 +161,8 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
     let createdKey = 'k';
 
     const tx = {
+      // The cap guard's per-workspace advisory lock (EO167-F-2).
+      $executeRaw: jest.fn().mockResolvedValue(1),
       agent: {
         create: jest.fn(async ({ data }: { data: Partial<Agent> }) => {
           createdKey = data.key ?? 'k';
@@ -330,6 +332,7 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
       const user = caller();
       (user as WithWorkspaceClaim).__entitlements = entitlements;
       const tx = {
+        $executeRaw: jest.fn().mockResolvedValue(1),
         mailDomain: { findFirst: jest.fn().mockResolvedValue({ id: 'domain-1' }) },
         mailboxAccount: {
           findFirst: jest.fn().mockResolvedValue(null),
