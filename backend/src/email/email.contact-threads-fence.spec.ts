@@ -1,0 +1,214 @@
+import { PrismaService } from '../prisma/prisma.service';
+import { TEST_DATABASE_URL } from '../../test/test-db';
+import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
+import { StalwartPort } from '../stalwart/stalwart.port';
+import { StalwartDraftRequest, StalwartSendResult, StalwartVacationState } from '../stalwart/stalwart.types';
+import { MailProviderPort } from '../mail-provider/mail-provider.port';
+import { EmailService } from './email.service';
+
+/**
+ * EO-MBX-1: list_threads_with_contact applies the per-user HUMAN-mailbox fence.
+ * The workspace default can be another member's private HUMAN mailbox; an
+ * ungoverned member must not get that mailbox's live threads or its SoR rows.
+ */
+const DB_URL = TEST_DATABASE_URL;
+
+class FakeStalwart extends StalwartPort {
+  readonly listThreadsCalls: string[] = [];
+  // Wave-5 port surface — degrade-clean no-ops (these RLS/webhook specs never exercise them).
+  async listFolderThreads() {
+    return { threads: [] };
+  }
+  async getThreadDetail() {
+    return [];
+  }
+  async setThreadRead(): Promise<boolean> {
+    return false;
+  }
+  async setThreadFlags(): Promise<boolean> {
+    return false;
+  }
+  async moveThreadToFolder(): Promise<boolean> {
+    return false;
+  }
+  async emptyFolder(): Promise<number | null> {
+    return null;
+  }
+  async getMailboxCounts(): Promise<null> {
+    return null;
+  }
+  async downloadBlob(): Promise<null> {
+    return null;
+  }
+  async getMessageHeaders(): Promise<null> {
+    return null;
+  }
+  async uploadBlob(): Promise<null> {
+    return null;
+  }
+
+  async pollInbound(): Promise<null> {
+    return null;
+  }
+  async moveThreadToMailbox(): Promise<boolean> {
+    return false;
+  }
+  async listFolders(): Promise<never[]> {
+    return [];
+  }
+  async createFolder(): Promise<null> {
+    return null;
+  }
+  async renameFolder(): Promise<boolean> {
+    return false;
+  }
+  async deleteFolder(): Promise<boolean> {
+    return false;
+  }
+  isConfigured(): boolean {
+    return true;
+  }
+  async listThreads(mailbox: string) {
+    this.listThreadsCalls.push(mailbox);
+    return [
+      {
+        id: `live-${mailbox}`,
+        subject: `Subject of ${mailbox}`,
+        messageCount: 1,
+        unread: false,
+        flagged: false,
+        lastMessageAt: null,
+        lastSnippet: 'snippet',
+        participants: [],
+      },
+    ];
+  }
+  async listMessages() {
+    return [];
+  }
+  async saveDraft(_mailbox: string, _draft: StalwartDraftRequest): Promise<{ id: string } | null> {
+    return null;
+  }
+  async updateDraft(
+    _mailbox: string,
+    _draftId: string,
+    _draft: StalwartDraftRequest,
+  ): Promise<{ id: string } | null> {
+    return null;
+  }
+  async deleteDraft(): Promise<boolean> {
+    return false;
+  }
+  async getVacation(): Promise<StalwartVacationState | null> {
+    return null;
+  }
+  async setVacation(): Promise<boolean> {
+    return false;
+  }
+  async send(): Promise<StalwartSendResult> {
+    return { accepted: true, providerMessageId: 'x', threadId: 't1', lane: 'stalwart', reason: null };
+  }
+}
+
+describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)', () => {
+  let prisma: PrismaService;
+  let service: EmailService;
+  let stalwart: FakeStalwart;
+  const WS = '0190a000-7e57-7000-8000-00000000af31';
+  const A = 'member-a-uid';
+  const B = 'member-b-uid';
+  const CONTACT = 'contact-mbx1';
+  const A_ADDR = 'a-private@example.com';
+  const SHARED_ADDR = 'shared@example.com';
+
+  const seedRow = (mailboxAccountId: string, threadId: string, subject: string) =>
+    prisma.emailMessage.create({
+      data: {
+        workspaceId: WS,
+        mailboxAccountId,
+        contactId: CONTACT,
+        threadId,
+        fromAddress: 'x@example.com',
+        toAddress: 'customer@example.com',
+        subject,
+        body: 'b',
+      },
+    });
+
+  beforeAll(async () => {
+    process.env.DATABASE_URL = DB_URL;
+    prisma = new PrismaService();
+    await prisma.$connect();
+    await cleanup();
+    await prisma.workspace.create({ data: { id: WS, slug: 'ws-it-mbx1', displayName: 'ws-it-mbx1' } });
+    const a = await prisma.mailboxAccount.create({
+      data: {
+        workspaceId: WS,
+        emailAddress: A_ADDR,
+        provider: 'stalwart',
+        ownerKind: 'HUMAN',
+        ownerKey: A,
+        kind: 'human',
+        isDefault: true,
+      },
+    });
+    const shared = await prisma.mailboxAccount.create({
+      data: {
+        workspaceId: WS,
+        emailAddress: SHARED_ADDR,
+        provider: 'stalwart',
+        ownerKind: 'SHARED',
+        ownerKey: null,
+        kind: 'shared',
+      },
+    });
+    await seedRow(a.id, 'thr-a', 'A private subject');
+    await seedRow(shared.id, 'thr-shared', 'Shared subject');
+    stalwart = new FakeStalwart();
+    service = new EmailService(
+      prisma,
+      stalwart,
+      { approveCleanupBatch: jest.fn(), undoBatch: jest.fn() } as unknown as ConnectedAccountsService,
+      { handles: () => false } as unknown as MailProviderPort,
+    );
+  });
+
+  async function cleanup() {
+    await prisma.emailMessage.deleteMany({ where: { workspaceId: WS } });
+    await prisma.mailboxAccount.deleteMany({ where: { workspaceId: WS } });
+    await prisma.workspace.deleteMany({ where: { id: WS } });
+  }
+
+  afterAll(async () => {
+    if (prisma) {
+      await cleanup();
+      await prisma.$disconnect();
+    }
+  });
+
+  beforeEach(() => {
+    stalwart.listThreadsCalls.length = 0;
+  });
+
+  it("member B never reads A's HUMAN mailbox: no live call with A's address, no A rows", async () => {
+    const threads = await service.listThreadsWithContact(WS, B, CONTACT);
+    expect(stalwart.listThreadsCalls).not.toContain(A_ADDR);
+    expect(threads.map((t) => t.id)).not.toContain('thr-a');
+    expect(threads.map((t) => t.id)).not.toContain(`live-${A_ADDR}`);
+    expect(threads.map((t) => t.subject)).not.toContain('A private subject');
+  });
+
+  it('member B still gets the shared mailbox they may act through', async () => {
+    const threads = await service.listThreadsWithContact(WS, B, CONTACT);
+    expect(stalwart.listThreadsCalls).toEqual([SHARED_ADDR]);
+    expect(threads.map((t) => t.id).sort()).toEqual([`live-${SHARED_ADDR}`, 'thr-shared'].sort());
+  });
+
+  it('member A sees their own HUMAN mailbox threads', async () => {
+    const threads = await service.listThreadsWithContact(WS, A, CONTACT);
+    expect(stalwart.listThreadsCalls).toEqual([A_ADDR]);
+    const ids = threads.map((t) => t.id);
+    expect(ids).toContain('thr-a');
+    expect(ids).toContain(`live-${A_ADDR}`);
+  });
+});
