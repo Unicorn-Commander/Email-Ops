@@ -1,4 +1,10 @@
 import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import {
   AgentReplyService,
   AGENT_REPLY_SOURCE,
   isAutomatedSender,
@@ -72,6 +78,8 @@ describe('AgentReplyService', () => {
     signature?: { html: string } | null;
     /** A reply already staged for this inbound message (idempotency hit). */
     alreadyStaged?: { id: string } | null;
+    /** The sender is on the workspace suppression list. */
+    suppressed?: boolean;
   }) {
     const workspaceFindUnique = jest
       .fn()
@@ -101,6 +109,9 @@ describe('AgentReplyService', () => {
         findUnique: jest.fn().mockResolvedValue(opts?.alreadyStaged ?? null),
       },
       mailSignature: { findFirst: signatureFindFirst },
+      suppressedRecipient: {
+        findFirst: jest.fn().mockResolvedValue(opts?.suppressed ? { id: 'sup-1' } : null),
+      },
     };
     const withWorkspace = jest.fn((_ws: string, _uc: string | null, cb: any) => cb(tx));
     const prisma = { withWorkspace };
@@ -226,6 +237,34 @@ describe('AgentReplyService', () => {
       reason: 'llm_unavailable',
     });
     expect(compose).not.toHaveBeenCalled();
+  });
+
+  it('EO168-R3-P2-1: a suppressed sender is SKIPPED before the thread read and the LLM', async () => {
+    const { svc, chat, compose, getThreadDetail } = make({ suppressed: true });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'skipped',
+      reason: 'recipient_suppressed',
+    });
+    expect(getThreadDetail).not.toHaveBeenCalled();
+    expect(chat).not.toHaveBeenCalled();
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['forbidden (suppression)', new ForbiddenException('RECIPIENT_SUPPRESSED'), 403],
+    ['not found', new NotFoundException('thread'), 404],
+    ['validation', new BadRequestException('bad'), 400],
+  ])('EO168-R3-P2-1: a %s compose refusal is SKIPPED, not retried', async (_n, err, status) => {
+    const { svc } = make({ compose: jest.fn().mockRejectedValue(err) });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'skipped',
+      reason: `refused_${status}`,
+    });
+  });
+
+  it('EO168-R3-P2-1: a transient compose error (503) stays a retryable FAILED', async () => {
+    const { svc } = make({ compose: jest.fn().mockRejectedValue(new ServiceUnavailableException('engine')) });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({ status: 'failed', reason: 'draft_error' });
   });
 
   it('EO-SW-1: a compose that throws is FAILED; a dormant runtime is SKIPPED', async () => {

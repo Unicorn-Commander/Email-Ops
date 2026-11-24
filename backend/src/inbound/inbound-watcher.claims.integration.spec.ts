@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { PrismaService } from '../prisma/prisma.service';
-import { CLAIM_TTL_MS, InboundWatcherService } from './inbound-watcher.service';
+import { CLAIM_TTL_MS, InboundWatcherService, MAX_ATTEMPTS } from './inbound-watcher.service';
 
 /**
  * EO167-F-4/F-5/F-7 + EO-SW-1 on real Postgres: the per-message claim table
@@ -82,8 +82,19 @@ describe('InboundWatcherService claims (integration)', () => {
     const mb = await prisma.mailboxAccount.findUniqueOrThrow({ where: { id: mailboxId } });
     return (svc as unknown as { pollOne: (m: unknown) => Promise<number> }).pollOne(mb);
   };
+  /** The parked-draft half of a sweep (runSweep runs it after pollOne). */
+  const retryDrafts = async (svc: InboundWatcherService) => {
+    const mb = await prisma.mailboxAccount.findUniqueOrThrow({ where: { id: mailboxId } });
+    await (svc as unknown as { retryPendingDrafts: (m: unknown) => Promise<void> }).retryPendingDrafts(mb);
+  };
+  /** Let every parked draft's backoff run out. */
+  const backoffElapses = () =>
+    prisma.inboundProcessedMessage.updateMany({
+      where: { mailboxId, draftStatus: 'pending' },
+      data: { draftRetryAt: new Date(Date.now() - 1000) },
+    });
 
-  it('a failed draft mid-batch: the re-run drafts every reply exactly once', async () => {
+  it('a failed draft mid-batch is parked: the batch finishes and the retry drafts it once', async () => {
     const draft = jest
       .fn()
       .mockResolvedValueOnce({ status: 'staged', id: 'r1' })
@@ -91,16 +102,86 @@ describe('InboundWatcherService claims (integration)', () => {
       .mockResolvedValue({ status: 'staged', id: 'rN' });
     const svc = watcher(draft);
 
-    expect(await sweep(svc)).toBe(1);
-    expect(await cursor()).toBe('2026-08-01T10:00:00Z'); // held at m1
-    expect(await sweep(svc)).toBe(2);
+    expect(await sweep(svc)).toBe(3);
+    expect(await cursor()).toBe('2026-08-01T10:02:00Z'); // passes the failed draft
+    await retryDrafts(svc); // inside the backoff: nothing
+    expect(draftedKeys(draft)).toEqual(['m1', 'm2', 'm3']);
+    await backoffElapses();
+    await retryDrafts(svc);
+    await backoffElapses();
+    await retryDrafts(svc);
     expect(await sweep(svc)).toBe(0);
     // m1 once, m2 twice (failed, then staged), m3 once.
-    expect(draftedKeys(draft)).toEqual(['m1', 'm2', 'm2', 'm3']);
-    expect(await cursor()).toBe('2026-08-01T10:02:00Z');
+    expect(draftedKeys(draft)).toEqual(['m1', 'm2', 'm3', 'm2']);
     const rows = await prisma.inboundProcessedMessage.findMany({ where: { mailboxId } });
     expect(rows).toHaveLength(3);
-    expect(rows.every((r) => r.processedAt != null)).toBe(true);
+    expect(rows.every((r) => r.processedAt != null && r.draftStatus === 'staged')).toBe(true);
+    expect(rows.every((r) => r.draftMessage == null)).toBe(true);
+  });
+
+  it('R3-P2-1: a draft that always throws is given up after MAX_ATTEMPTS; the cursor passed it', async () => {
+    const draft = jest.fn().mockRejectedValue(new Error('compose exploded'));
+    const svc = watcher(draft, [BATCH[0], BATCH[1]]);
+
+    expect(await sweep(svc)).toBe(2);
+    expect(await cursor()).toBe('2026-08-01T10:01:00Z');
+    for (let i = 1; i < MAX_ATTEMPTS + 2; i++) {
+      await backoffElapses();
+      await retryDrafts(svc);
+    }
+    expect(draftedKeys(draft).filter((k) => k === 'm1')).toHaveLength(MAX_ATTEMPTS);
+    expect(draftedKeys(draft).filter((k) => k === 'm2')).toHaveLength(MAX_ATTEMPTS);
+    const rows = await prisma.inboundProcessedMessage.findMany({ where: { mailboxId } });
+    expect(rows.map((r) => [r.draftStatus, r.draftAttempts, r.draftRetryAt])).toEqual([
+      ['failed', MAX_ATTEMPTS, null],
+      ['failed', MAX_ATTEMPTS, null],
+    ]);
+  });
+
+  it('R3-P2-1: two sweeps retrying the same parked draft run it once (lease)', async () => {
+    const draft = jest
+      .fn()
+      .mockResolvedValueOnce({ status: 'failed', reason: 'llm_unavailable' })
+      .mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return { status: 'staged', id: 'r' };
+      });
+    const a = watcher(draft, [BATCH[0]]);
+    const b = watcher(draft, [BATCH[0]]);
+    expect(await sweep(a)).toBe(1);
+    await backoffElapses();
+    await Promise.all([retryDrafts(a), retryDrafts(b)]);
+    expect(draftedKeys(draft)).toEqual(['m1', 'm1']);
+  });
+
+  it('R3-P2-1: a message whose claims used MAX_ATTEMPTS is finished as failed and passed', async () => {
+    const stale = new Date(Date.now() - CLAIM_TTL_MS - 60_000);
+    await prisma.inboundProcessedMessage.create({
+      data: { workspaceId: ws, mailboxId, messageKey: 'id:m1', claimedAt: stale, attempts: MAX_ATTEMPTS },
+    });
+    const draft = jest.fn().mockResolvedValue({ status: 'staged', id: 'r' });
+    expect(await sweep(watcher(draft))).toBe(2);
+    expect(draftedKeys(draft)).toEqual(['m2', 'm3']);
+    expect(await cursor()).toBe('2026-08-01T10:02:00Z');
+    const m1 = await prisma.inboundProcessedMessage.findFirstOrThrow({ where: { mailboxId, messageKey: 'id:m1' } });
+    expect(m1.failedAt).not.toBeNull();
+    expect(m1.processedAt).not.toBeNull();
+  });
+
+  it('R3-P2-1: a rules apply that keeps throwing stops the mailbox at most MAX_ATTEMPTS sweeps', async () => {
+    const draft = jest.fn().mockResolvedValue({ status: 'staged', id: 'r' });
+    const svc = watcher(draft, [BATCH[0], BATCH[1]]);
+    const applyInbound = jest.fn().mockRejectedValue(new Error('rules engine down'));
+    (svc as unknown as { rules: { applyInbound: jest.Mock } }).rules.applyInbound = applyInbound;
+    const rule = { id: 'r1', mailboxId } as never;
+    const pollOne = (svc as unknown as { pollOne: (m: unknown, r: unknown[]) => Promise<number> }).pollOne.bind(svc);
+    const mb = async () => prisma.mailboxAccount.findUniqueOrThrow({ where: { id: mailboxId } });
+    for (let i = 0; i < MAX_ATTEMPTS; i++) expect(await pollOne(await mb(), [rule])).toBe(0);
+    expect(await cursor()).toBe('2026-08-01T09:00:00Z');
+    applyInbound.mockResolvedValue({ matched: 0, applied: 0 });
+    expect(await pollOne(await mb(), [rule])).toBe(1); // m1 given up, m2 processed
+    expect(await cursor()).toBe('2026-08-01T10:01:00Z');
+    expect(draftedKeys(draft)).toEqual(['m2']);
   });
 
   it('F-5: a crashed sweep (claim written, never finished) is taken over after the TTL', async () => {

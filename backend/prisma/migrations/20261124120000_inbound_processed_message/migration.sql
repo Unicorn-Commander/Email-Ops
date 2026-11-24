@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS "inbound_processed_messages" (
     "claimedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "rulesAppliedAt" TIMESTAMP(3),
     "processedAt" TIMESTAMP(3),
+    "attempts" INTEGER NOT NULL DEFAULT 0,
+    "failedAt" TIMESTAMP(3),
+    "draftStatus" TEXT,
+    "draftAttempts" INTEGER NOT NULL DEFAULT 0,
+    "draftRetryAt" TIMESTAMP(3),
+    "draftMessage" JSONB,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT "inbound_processed_messages_pkey" PRIMARY KEY ("id")
 );
@@ -35,6 +41,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS "inbound_processed_messages_mailboxId_messageK
 
 CREATE INDEX IF NOT EXISTS "inbound_processed_messages_workspaceId_idx"
     ON "inbound_processed_messages" ("workspaceId");
+
+-- EO168-R3-P2-1: bounded retries. "attempts" counts the claims taken for a
+-- message; past the watcher's cap it is finished as failed ("failedAt") and
+-- the cursor moves on. A failing agent reply draft no longer holds the
+-- message at all: the message finishes (triage and rules ran), the draft is
+-- parked as "draftStatus" = 'pending' with "draftMessage" (the inbound ref it
+-- answers) and retried after "draftRetryAt" with backoff, up to the cap.
+CREATE INDEX IF NOT EXISTS "inbound_processed_messages_mailboxId_draftStatus_draftRetryAt_idx"
+    ON "inbound_processed_messages" ("mailboxId", "draftStatus", "draftRetryAt");
 
 -- EO168-R2-P2-1: a tenant table like every other scoped mail table. The
 -- watcher reads and writes it only through withWorkspace, so the runtime

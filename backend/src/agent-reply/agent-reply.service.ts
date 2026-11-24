@@ -45,12 +45,13 @@
  *     returns the existing row, queues nothing).
  */
 
-import { Injectable, Logger } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { EmailMode } from '@prisma/client';
 import { agentAvatarAbsoluteUrl } from '../agents/agent-avatar';
 import { withTimeout } from '../common/async/concurrency';
 import { ConnectedAccountsEnginePort } from '../connected-accounts/connected-accounts.port';
 import { EmailService } from '../email/email.service';
+import { normalizeAddress } from '../email/autonomy';
 import { AGENT_REPLY_RUNTIME_SOURCE } from '../email/email.types';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
@@ -137,14 +138,28 @@ export interface AgentReplyInboundMsg {
 
 /**
  * What one draft attempt did. `skipped` is a terminal decision (dormant, paused,
- * loop guard, cap, no sender): the message is done. `failed` is retryable (the
- * LLM produced nothing usable, or the compose threw): the watcher keeps the
- * message unprocessed so the next sweep tries again (EO-SW-1).
+ * loop guard, cap, no sender, suppressed sender, a compose refusal such as
+ * forbidden / not found / validation): nothing will ever be drafted. `failed`
+ * is retryable (the LLM produced nothing usable, or the compose threw
+ * something transient): the watcher parks the draft and retries it with
+ * backoff up to its attempt cap (EO-SW-1, EO168-R3-P2-1).
  */
 export type AgentReplyOutcome =
   | { status: 'staged'; id: string }
-  | { status: 'skipped' }
+  | { status: 'skipped'; reason?: string }
   | { status: 'failed'; reason: string };
+
+/**
+ * EO168-R3-P2-1: compose refusals that a retry cannot change (suppressed or
+ * otherwise forbidden recipient, missing thread or mailbox, invalid input).
+ * They settle the draft as skipped instead of retrying it.
+ */
+const NON_RETRYABLE_STATUSES: ReadonlySet<number> = new Set([
+  HttpStatus.BAD_REQUEST,
+  HttpStatus.FORBIDDEN,
+  HttpStatus.NOT_FOUND,
+  HttpStatus.UNPROCESSABLE_ENTITY,
+]);
 
 const SKIPPED: AgentReplyOutcome = { status: 'skipped' };
 /** The caller's deadline passed: nothing staged, the caller retries. */
@@ -291,6 +306,13 @@ export class AgentReplyService {
             agentMailbox.id,
             agentMailbox.emailAddress,
           ),
+          // EO168-R3-P2-1: a suppressed sender gets no reply (composeEmail
+          // would refuse it AFTER the LLM turn); checked here so it costs none.
+          senderSuppressed:
+            (await tx.suppressedRecipient.findFirst({
+              where: { workspaceId, email: normalizeAddress(sender) },
+              select: { id: true },
+            })) != null,
           // Loop guard (c): is the SENDER a same-workspace agent-linked mailbox?
           senderIsAgentMailbox: await this.isAgentMailboxAddress(tx, workspaceId, sender),
           // Loop guard (d): runtime auto-SENDS already in this thread inside the
@@ -337,6 +359,12 @@ export class AgentReplyService {
           `agent-reply: reply already staged (${gate.alreadyStaged.id}) for message=${externalRef}`,
         );
         return { status: 'staged', id: gate.alreadyStaged.id };
+      }
+      if (gate.senderSuppressed) {
+        this.logger.log(
+          `agent-reply skip: sender is suppressed in workspace ${workspaceId} (thread=${msg.threadId})`,
+        );
+        return { status: 'skipped', reason: 'recipient_suppressed' };
       }
       if (gate.agentsPaused) {
         this.logger.debug(
@@ -520,6 +548,14 @@ export class AgentReplyService {
       );
       return { status: 'staged', id: staged.id };
     } catch (err) {
+      // EO168-R3-P2-1: a refusal a retry cannot change settles as skipped.
+      if (err instanceof HttpException && NON_RETRYABLE_STATUSES.has(err.getStatus())) {
+        this.logger.warn(
+          `agent-reply draft refused (${err.getStatus()}) for ${agentMailbox.emailAddress} ` +
+            `thread=${msg.threadId} received=${msg.receivedAt ?? 'na'}: ${err.message}; not retried`,
+        );
+        return { status: 'skipped', reason: `refused_${err.getStatus()}` };
+      }
       // Final backstop: the runtime NEVER throws into the watcher.
       this.logger.warn(
         `agent-reply draft failed for ${agentMailbox.emailAddress} thread=${msg.threadId} ` +

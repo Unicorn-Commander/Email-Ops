@@ -91,9 +91,9 @@ describe('inbound watcher + agent-reply idempotency (integration)', () => {
       return (watcher as unknown as { pollOne: (m: unknown) => Promise<number> }).pollOne(mb);
     };
     // The crash: the processedAt stamp is lost once, after the reply staged.
-    const realMark = (watcher as unknown as { markMessage: (...a: unknown[]) => Promise<void> }).markMessage;
+    const realMark = (watcher as unknown as { finishMessage: (...a: unknown[]) => Promise<void> }).finishMessage;
     jest
-      .spyOn(watcher as unknown as { markMessage: () => Promise<void> }, 'markMessage')
+      .spyOn(watcher as unknown as { finishMessage: () => Promise<void> }, 'finishMessage')
       .mockImplementationOnce(async () => {
         throw new Error('connection reset');
       })

@@ -14,7 +14,7 @@ import {
 } from '../common/workspace/feature-flags';
 import { AgentReplyOutcome, AgentReplyService } from '../agent-reply/agent-reply.service';
 import { withTimeout } from '../common/async/concurrency';
-import { MailboxAccount, MessageDisposition } from '@prisma/client';
+import { MailboxAccount, MessageDisposition, Prisma } from '@prisma/client';
 
 /**
  * A claim older than this that never finished belongs to a crashed sweep and is
@@ -31,6 +31,18 @@ import { MailboxAccount, MessageDisposition } from '@prisma/client';
 export const CLAIM_TTL_MS = 15 * 60_000;
 /** Upper bound on one awaited reply draft (two LLM turns + retry + compose). */
 export const DRAFT_TIMEOUT_MS = 120_000;
+/**
+ * EO168-R3-P2-1: claims one message may take (first try plus takeovers after a
+ * failed rules apply or a crash) before it is finished as failed and the
+ * cursor passes it. Also the attempt cap of a parked reply draft.
+ */
+export const MAX_ATTEMPTS = 5;
+/** Pending drafts retried per mailbox per sweep (each bounded by DRAFT_TIMEOUT_MS). */
+export const DRAFT_RETRY_BATCH = 3;
+/** Backoff before draft attempt `attempt + 1`: 1, 2, 4, 8 minutes. */
+export function draftBackoffMs(attempt: number): number {
+  return 60_000 * 2 ** Math.max(0, attempt - 1);
+}
 
 /**
  * The inbound half of the agent-email fabric: a per-mailbox JMAP delta poll that
@@ -135,6 +147,12 @@ export class InboundWatcherService {
       } catch (err) {
         this.logger.warn(`inbound poll failed for ${mb.emailAddress}: ${(err as Error).message}`);
       }
+      // After the new mail: parked reply drafts whose backoff ran out.
+      try {
+        await this.retryPendingDrafts(mb);
+      } catch (err) {
+        this.logger.warn(`draft retry failed for ${mb.emailAddress}: ${(err as Error).message}`);
+      }
     }
     return total;
   }
@@ -157,7 +175,9 @@ export class InboundWatcherService {
    * - `claimed`: this sweep owns it (a new claim, or a takeover of a claim older
    *   than CLAIM_TTL_MS that never finished: its sweep crashed). `rulesDone`
    *   says the rules engine already ran for it on an earlier attempt.
-   * - `done`: an earlier sweep finished it (processedAt set): skip.
+   * - `done`: an earlier sweep finished it (processedAt set): skip. Also
+   *   when a stale claim already used MAX_ATTEMPTS: it is finished as failed
+   *   here (failedAt) instead of being retried again (EO168-R3-P2-1).
    * - `busy`: a live claim of another sweep: stop this mailbox here.
    *
    * A store error THROWS: the caller stops the mailbox's cursor at this message
@@ -170,7 +190,9 @@ export class InboundWatcherService {
     return this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', async (tx) => {
       const now = new Date();
       const inserted = await tx.inboundProcessedMessage.createMany({
-        data: [{ workspaceId: mb.workspaceId, mailboxId: mb.id, messageKey: key, claimedAt: now }],
+        data: [
+          { workspaceId: mb.workspaceId, mailboxId: mb.id, messageKey: key, claimedAt: now, attempts: 1 },
+        ],
         skipDuplicates: true,
       });
       if (inserted.count === 1) return { state: 'claimed', rulesDone: false } as const;
@@ -180,11 +202,22 @@ export class InboundWatcherService {
       if (!row) throw new Error('inbound claim row vanished');
       if (row.processedAt) return { state: 'done' } as const;
       if (now.getTime() - row.claimedAt.getTime() < CLAIM_TTL_MS) return { state: 'busy' } as const;
+      if (row.attempts >= MAX_ATTEMPTS) {
+        const gaveUp = await tx.inboundProcessedMessage.updateMany({
+          where: { id: row.id, claimedAt: row.claimedAt, processedAt: null },
+          data: { processedAt: now, failedAt: now },
+        });
+        if (gaveUp.count !== 1) return { state: 'busy' } as const;
+        this.logger.warn(
+          `inbound ${mb.emailAddress} message=${key} FAILED after ${row.attempts} attempts; finished, cursor moves on`,
+        );
+        return { state: 'done' } as const;
+      }
       // A stale, unfinished claim: take it over. Conditional on the claimedAt we
       // read, so two sweeps cannot both take over the same claim.
       const taken = await tx.inboundProcessedMessage.updateMany({
         where: { id: row.id, claimedAt: row.claimedAt, processedAt: null },
-        data: { claimedAt: now },
+        data: { claimedAt: now, attempts: { increment: 1 } },
       });
       return taken.count === 1
         ? ({ state: 'claimed', rulesDone: row.rulesAppliedAt != null } as const)
@@ -209,8 +242,8 @@ export class InboundWatcherService {
   /**
    * Poll one mailbox and process its new messages IN ORDER. Processing stops
    * at the first message that cannot be finished (claim store error, a live
-   * claim of another sweep, a failed rules apply, a failed or timed-out reply
-   * draft); the cursor then advances only to the newest receivedAt strictly
+   * claim of another sweep, a failed rules apply; a failed reply draft does
+   * NOT stop it, see retryPendingDrafts); the cursor then advances only to the newest receivedAt strictly
    * older than that message, so the next poll re-delivers it (EO167-F-7).
    */
   private async pollOne(mb: MailboxAccount, mailboxRules?: MailRuleRow[]): Promise<number> {
@@ -330,46 +363,155 @@ export class InboundWatcherService {
     // clean or when the spam engine is dormant.
     if (mb.ownerKind === 'AGENT' && classification.disposition !== MessageDisposition.SPAM) {
       // Reply-routing seam: an agent received mail. The AGENT-REPLY RUNTIME
-      // drafts a reply into the approval queue (never auto-sends; dormant
-      // unless AGENT_REPLY_RUNTIME_ENABLED). Awaited and bounded: a failed or
-      // timed-out draft (EO-SW-1, F-8) leaves the message unfinished so the
-      // next sweep retries it; the draft is idempotent per inbound message.
-      // EO168-R2-P3-3: on the timeout the draft is told to stop (no further
-      // LLM attempt, no compose); an LLM call already in flight still runs
-      // out (see draftReplyOutcome).
-      let outcome: AgentReplyOutcome;
-      const deadline = new AbortController();
+      // drafts a reply into the approval queue (dormant unless
+      // AGENT_REPLY_RUNTIME_ENABLED). Awaited and bounded (F-8); idempotent per
+      // inbound message. EO168-R3-P2-1: a failed draft no longer holds the
+      // message. Triage and rules already ran, so the message finishes and the
+      // cursor moves; the draft is parked ('pending') and retried by later
+      // sweeps with backoff until MAX_ATTEMPTS (retryPendingDrafts).
+      const outcome = await this.runDraft(mb, msg);
       try {
-        outcome = await withTimeout(
-          this.agentReply.draftReplyOutcome(
-            mb.workspaceId,
-            { id: mb.id, emailAddress: mb.emailAddress, workspaceId: mb.workspaceId },
-            msg,
-            deadline.signal,
-          ),
-          DRAFT_TIMEOUT_MS,
-          'agent-reply draft',
-        );
+        await this.finishMessage(mb, key, this.draftRecord(outcome, 1, msg, ref));
       } catch (err) {
-        deadline.abort();
-        outcome = { status: 'failed', reason: (err as Error).message };
+        // The work ran but is not recorded as done: hold the cursor. After the
+        // claim TTL a later sweep retakes it (rules are not re-applied and the
+        // draft is idempotent).
+        this.logger.warn(`inbound finish failed for ${ref}: ${(err as Error).message}; cursor held`);
+        return 'stop';
       }
-      if (outcome.status === 'failed') {
-        this.logger.warn(`agent-reply draft FAILED for ${ref}: ${outcome.reason}; will retry`);
-        return this.release(mb, key, ref);
-      }
+      return 'processed';
     }
 
     try {
-      await this.markMessage(mb, key, 'processedAt');
+      await this.finishMessage(mb, key, {});
     } catch (err) {
       // The work ran but is not recorded as done: hold the cursor. After the
-      // claim TTL a later sweep retakes it (rules are not re-applied and the
-      // draft is idempotent).
+      // claim TTL a later sweep retakes it (rules are not re-applied).
       this.logger.warn(`inbound finish failed for ${ref}: ${(err as Error).message}; cursor held`);
       return 'stop';
     }
     return 'processed';
+  }
+
+  /** Mark a claimed message done, with its draft record when it has one. */
+  private async finishMessage(
+    mb: MailboxAccount,
+    key: string,
+    draft: Prisma.InboundProcessedMessageUpdateManyMutationInput,
+  ): Promise<void> {
+    await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+      tx.inboundProcessedMessage.updateMany({
+        where: { mailboxId: mb.id, messageKey: key },
+        data: { processedAt: new Date(), ...draft },
+      }),
+    );
+  }
+
+  /**
+   * One bounded draft attempt. Never throws: a timeout is a `failed` outcome
+   * and the draft is told to stop (EO168-R2-P3-3: no further LLM attempt, no
+   * compose; an LLM call already in flight still runs out).
+   */
+  private async runDraft(mb: MailboxAccount, msg: InboundMessageRef): Promise<AgentReplyOutcome> {
+    const deadline = new AbortController();
+    try {
+      return await withTimeout(
+        this.agentReply.draftReplyOutcome(
+          mb.workspaceId,
+          { id: mb.id, emailAddress: mb.emailAddress, workspaceId: mb.workspaceId },
+          msg,
+          deadline.signal,
+        ),
+        DRAFT_TIMEOUT_MS,
+        'agent-reply draft',
+      );
+    } catch (err) {
+      deadline.abort();
+      return { status: 'failed', reason: (err as Error).message };
+    }
+  }
+
+  /**
+   * The draft columns for attempt `attempt`'s outcome: settled (staged or
+   * skipped), parked for a retry after a backoff, or failed for good at
+   * MAX_ATTEMPTS. The inbound ref is kept only while a retry needs it.
+   */
+  private draftRecord(
+    outcome: AgentReplyOutcome,
+    attempt: number,
+    msg: InboundMessageRef,
+    ref: string,
+  ): Prisma.InboundProcessedMessageUpdateManyMutationInput {
+    if (outcome.status !== 'failed') {
+      return {
+        draftStatus: outcome.status,
+        draftAttempts: attempt,
+        draftRetryAt: null,
+        draftMessage: Prisma.DbNull,
+      };
+    }
+    if (attempt >= MAX_ATTEMPTS) {
+      this.logger.warn(
+        `agent-reply draft FAILED for ${ref} (attempt ${attempt}/${MAX_ATTEMPTS}): ${outcome.reason}; giving up`,
+      );
+      return {
+        draftStatus: 'failed',
+        draftAttempts: attempt,
+        draftRetryAt: null,
+        draftMessage: Prisma.DbNull,
+      };
+    }
+    const retryAt = new Date(Date.now() + draftBackoffMs(attempt));
+    this.logger.warn(
+      `agent-reply draft FAILED for ${ref} (attempt ${attempt}/${MAX_ATTEMPTS}): ${outcome.reason}; ` +
+        `retry after ${retryAt.toISOString()}`,
+    );
+    return {
+      draftStatus: 'pending',
+      draftAttempts: attempt,
+      draftRetryAt: retryAt,
+      draftMessage: msg as unknown as Prisma.InputJsonValue,
+    };
+  }
+
+  /**
+   * Retry this mailbox's parked drafts whose backoff ran out (EO168-R3-P2-1).
+   * Each retry first takes a lease (draftRetryAt pushed out by CLAIM_TTL_MS,
+   * conditional on the value read, so two sweeps never run the same retry);
+   * a crash mid-retry leaves the lease to expire and the draft is tried again.
+   * The draft itself is idempotent on its external_ref.
+   */
+  private async retryPendingDrafts(mb: MailboxAccount): Promise<void> {
+    if (mb.ownerKind !== 'AGENT') return;
+    const now = new Date();
+    const due = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+      tx.inboundProcessedMessage.findMany({
+        where: { mailboxId: mb.id, draftStatus: 'pending', draftRetryAt: { lte: now } },
+        orderBy: { draftRetryAt: 'asc' },
+        take: DRAFT_RETRY_BATCH,
+      }),
+    );
+    for (const row of due) {
+      const leased = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+        tx.inboundProcessedMessage.updateMany({
+          where: { id: row.id, draftStatus: 'pending', draftRetryAt: row.draftRetryAt },
+          data: { draftRetryAt: new Date(Date.now() + CLAIM_TTL_MS) },
+        }),
+      );
+      if (leased.count !== 1) continue;
+      const attempt = row.draftAttempts + 1;
+      const ref = `${mb.emailAddress} message=${row.messageKey}`;
+      const msg = row.draftMessage as unknown as InboundMessageRef | null;
+      const outcome: AgentReplyOutcome = msg?.threadId
+        ? await this.runDraft(mb, msg)
+        : { status: 'failed', reason: 'no stored message' };
+      const record = msg?.threadId
+        ? this.draftRecord(outcome, attempt, msg, ref)
+        : this.draftRecord(outcome, MAX_ATTEMPTS, {} as InboundMessageRef, ref);
+      await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+        tx.inboundProcessedMessage.updateMany({ where: { id: row.id }, data: record }),
+      );
+    }
   }
 
   /**

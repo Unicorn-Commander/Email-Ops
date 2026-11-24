@@ -1,4 +1,4 @@
-import { DRAFT_TIMEOUT_MS, InboundWatcherService } from './inbound-watcher.service';
+import { DRAFT_TIMEOUT_MS, InboundWatcherService, draftBackoffMs } from './inbound-watcher.service';
 import { BUSINESS_TIME_ZONE } from '../common/business-time';
 
 /**
@@ -25,12 +25,25 @@ describe('InboundWatcherService', () => {
         let count = 0;
         for (const d of data) {
           if (rows.has(k(d))) continue;
-          rows.set(k(d), { id: k(d), rulesAppliedAt: null, processedAt: null, ...d });
+          rows.set(k(d), {
+            id: k(d), rulesAppliedAt: null, processedAt: null, attempts: 0,
+            draftStatus: null, draftAttempts: 0, draftRetryAt: null, draftMessage: null, ...d,
+          });
           count += 1;
         }
         return { count };
       }),
       findUnique: jest.fn(async ({ where }: any) => rows.get(k(where.mailboxId_messageKey)) ?? null),
+      // Only the pending-draft query shape the watcher issues.
+      findMany: jest.fn(async ({ where }: any) =>
+        [...rows.values()].filter(
+          (r) =>
+            r.mailboxId === where.mailboxId &&
+            r.draftStatus === where.draftStatus &&
+            r.draftRetryAt != null &&
+            r.draftRetryAt.getTime() <= where.draftRetryAt.lte.getTime(),
+        ),
+      ),
       updateMany: jest.fn(async ({ where, data }: any) => {
         let count = 0;
         for (const r of rows.values()) {
@@ -39,7 +52,11 @@ describe('InboundWatcherService', () => {
           if (where.messageKey && r.messageKey !== where.messageKey) continue;
           if (where.processedAt === null && r.processedAt != null) continue;
           if (where.claimedAt && r.claimedAt.getTime() !== where.claimedAt.getTime()) continue;
-          Object.assign(r, data);
+          if (where.draftStatus && r.draftStatus !== where.draftStatus) continue;
+          if (where.draftRetryAt && r.draftRetryAt?.getTime() !== where.draftRetryAt.getTime()) continue;
+          for (const [f, v] of Object.entries(data)) {
+            r[f] = v && typeof v === 'object' && 'increment' in v ? r[f] + (v as any).increment : v;
+          }
           count += 1;
         }
         return { count };
@@ -231,7 +248,7 @@ describe('InboundWatcherService', () => {
     expect(draftReplyForInbound).not.toHaveBeenCalled();
   });
 
-  it('an agent-reply failure does NOT advance the cursor past its message (EO-SW-1)', async () => {
+  it('an agent-reply failure parks the draft and still advances the cursor (EO168-R3-P2-1)', async () => {
     const messages = [
       { threadId: 'ta', fromAddress: 'human@x.test', subject: 'help', receivedAt: '2026-06-01T00:00:00Z' },
     ];
@@ -250,12 +267,15 @@ describe('InboundWatcherService', () => {
       { applyInbound: jest.fn() } as any,
       { draftReplyOutcome: draftReplyForInbound } as any,
     );
-    expect(await svc.runSweep()).toBe(0);
+    expect(await svc.runSweep()).toBe(1);
     expect(classifyInbound).toHaveBeenCalledTimes(1);
-    // The failed draft's message is NOT processed: its claim is rolled back
-    // and the cursor does NOT advance past it, so the next sweep re-drafts it.
-    expect(update).not.toHaveBeenCalled();
+    // Triage ran, so the message finishes and the cursor moves; the draft is
+    // parked for a later retry instead of holding the mailbox.
+    expect(update).toHaveBeenCalledWith({ where: { id: 'mba' }, data: { inboundCursor: '2026-06-01T00:00:00Z' } });
     expect(draftReplyForInbound).toHaveBeenCalledTimes(1);
+    const row = [...prisma.claims.rows.values()][0];
+    expect(row).toMatchObject({ draftStatus: 'pending', draftAttempts: 1 });
+    expect(row.processedAt).not.toBeNull();
   });
 
   it('degrade-clean: a null poll classifies nothing and leaves the cursor untouched', async () => {
@@ -499,53 +519,59 @@ describe('InboundWatcherService', () => {
     expect(classifyInbound).toHaveBeenCalledTimes(2);
   });
 
-  it('F-7: a failed draft holds the cursor at the newest processed receivedAt strictly older than it', async () => {
+  it('F-7: a live claim of another sweep holds the cursor at the newest processed receivedAt strictly older than it', async () => {
     // b and c share a receivedAt: the cursor must stay BELOW c's time, or the
     // poll filter (receivedAt > cursor) would never deliver c again.
     const msgs = [m('a', '2026-07-02T00:00:00Z'), m('b', '2026-07-03T00:00:00Z'), m('c', '2026-07-03T00:00:00Z')];
-    const draft = jest.fn()
-      .mockResolvedValueOnce({ status: 'staged', id: 'x' })
-      .mockResolvedValueOnce({ status: 'staged', id: 'y' })
-      .mockResolvedValueOnce({ status: 'failed', reason: 'llm_unavailable' });
-    const { svc, update } = make({
+    const { svc, claims, update } = make({
       mailboxes: [agentBox()],
       poll: async () => ({ cursor: '2026-07-03T00:00:00Z', newMessages: msgs }),
-      draftReplyForInbound: draft,
+    });
+    claims.rows.set('mba|id:c', {
+      id: 'mba|id:c', mailboxId: 'mba', messageKey: 'id:c', claimedAt: new Date(), processedAt: null, attempts: 1,
     });
     expect(await svc.runSweep()).toBe(2);
     expect(update).toHaveBeenCalledWith({ where: { id: 'mba' }, data: { inboundCursor: '2026-07-02T00:00:00Z' } });
   });
 
-  it('EO-SW-1: a FAILED draft outcome is retried on the next sweep and drafted once', async () => {
+  it('EO168-R3-P2-1: a parked draft is retried after its backoff and staged once', async () => {
     const msgs = [m('a', '2026-07-02T00:00:00Z')];
     const draft = jest.fn()
       .mockResolvedValueOnce({ status: 'failed', reason: 'llm_unavailable' })
       .mockResolvedValueOnce({ status: 'staged', id: 'x' });
-    const { svc, update } = make({
+    const { svc, claims } = make({
       mailboxes: [agentBox()],
       poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: msgs }),
       draftReplyForInbound: draft,
     });
-    expect(await svc.runSweep()).toBe(0);
-    expect(update).not.toHaveBeenCalled();
     expect(await svc.runSweep()).toBe(1);
+    // Inside the backoff: no retry.
+    expect(await svc.runSweep()).toBe(0);
+    expect(draft).toHaveBeenCalledTimes(1);
+    const row = [...claims.rows.values()][0];
+    expect(row.draftRetryAt.getTime() - Date.now()).toBeGreaterThan(draftBackoffMs(1) - 5_000);
+    row.draftRetryAt = new Date(Date.now() - 1);
+    expect(await svc.runSweep()).toBe(0);
+    expect(draft).toHaveBeenCalledTimes(2);
+    expect(draft.mock.calls[1][2]).toMatchObject({ threadId: 't-a', receivedAt: '2026-07-02T00:00:00Z' });
+    expect(row).toMatchObject({ draftStatus: 'staged', draftAttempts: 2, draftRetryAt: null });
     expect(await svc.runSweep()).toBe(0);
     expect(draft).toHaveBeenCalledTimes(2);
   });
 
-  it('F-8: a draft that never settles is bounded by DRAFT_TIMEOUT_MS and holds the cursor', async () => {
+  it('F-8: a draft that never settles is bounded by DRAFT_TIMEOUT_MS and parked', async () => {
     jest.useFakeTimers();
     try {
       const draft = jest.fn((..._a: unknown[]) => new Promise(() => undefined));
-      const { svc, update } = make({
+      const { svc, claims } = make({
         mailboxes: [agentBox()],
         poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: [m('a', '2026-07-02T00:00:00Z')] }),
         draftReplyForInbound: draft,
       });
       const run = svc.runSweep();
       await jest.advanceTimersByTimeAsync(DRAFT_TIMEOUT_MS + 1);
-      expect(await run).toBe(0);
-      expect(update).not.toHaveBeenCalled();
+      expect(await run).toBe(1);
+      expect([...claims.rows.values()][0]).toMatchObject({ draftStatus: 'pending', draftAttempts: 1 });
       // EO168-R2-P3-3: the timed-out draft is told to stop.
       const signal = draft.mock.calls[0][3] as AbortSignal;
       expect(signal.aborted).toBe(true);

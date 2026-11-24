@@ -52,6 +52,7 @@ const INTEGRATION_SPECS = [
   'inbound/inbound-watcher.claims.integration.spec.ts',
   'inbound/inbound-watcher.rls.integration.spec.ts',
   'inbound/inbound-watcher.draft-idempotency.integration.spec.ts',
+  'inbound/inbound-watcher.draft-retry.integration.spec.ts',
   'notify/stale-approval-sweep.claims.integration.spec.ts',
 ];
 

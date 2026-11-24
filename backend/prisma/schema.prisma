@@ -1371,10 +1371,24 @@ model InboundProcessedMessage {
   rulesAppliedAt DateTime?
   // Set once every side effect ran; only then is the message done.
   processedAt    DateTime?
+  // EO168-R3-P2-1: claims taken for this message (new or takeover). Past the
+  // watcher's cap the message is finished as failed (failedAt) so one poison
+  // message cannot stop its mailbox forever.
+  attempts       Int       @default(0)
+  failedAt       DateTime?
+  // The agent reply draft, retried apart from the message so a failing draft
+  // never holds the cursor: null (no draft), pending, staged, skipped, failed.
+  draftStatus    String?
+  draftAttempts  Int       @default(0)
+  // When a pending draft may be tried again (backoff; a lease while running).
+  draftRetryAt   DateTime?
+  // The inbound message a pending draft answers; cleared once it settles.
+  draftMessage   Json?
   createdAt   DateTime @default(now())
 
   @@unique([mailboxId, messageKey])
   @@index([workspaceId])
+  @@index([mailboxId, draftStatus, draftRetryAt])
   @@map("inbound_processed_messages")
 }
 
