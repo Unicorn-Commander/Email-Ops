@@ -249,6 +249,36 @@ describe('AgentReplyService', () => {
     expect(compose).not.toHaveBeenCalled();
   });
 
+  it('EO168-R2-P3-3: an aborted deadline starts no further LLM attempt and stages nothing', async () => {
+    const deadline = new AbortController();
+    // The first attempt fails and the caller's deadline passes meanwhile.
+    const chat = jest.fn(async () => {
+      deadline.abort();
+      return null;
+    });
+    const { svc, compose } = make({ chat });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG, deadline.signal)).toEqual({
+      status: 'failed',
+      reason: 'aborted',
+    });
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it('EO168-R2-P3-3: a deadline passing during the LLM call stops before the compose', async () => {
+    const deadline = new AbortController();
+    const chat = jest.fn(async () => {
+      deadline.abort();
+      return 'A fine reply.';
+    });
+    const { svc, compose } = make({ chat });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG, deadline.signal)).toEqual({
+      status: 'failed',
+      reason: 'aborted',
+    });
+    expect(compose).not.toHaveBeenCalled();
+  });
+
   it('LLM dormant (null) or in-band ai_unavailable sentinel → null, nothing staged', async () => {
     const nulled = make({ chat: jest.fn().mockResolvedValue(null) });
     expect(await nulled.svc.draftReplyForInbound('ws1', MAILBOX, MSG)).toBeNull();

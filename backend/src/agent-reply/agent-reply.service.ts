@@ -147,6 +147,8 @@ export type AgentReplyOutcome =
   | { status: 'failed'; reason: string };
 
 const SKIPPED: AgentReplyOutcome = { status: 'skipped' };
+/** The caller's deadline passed: nothing staged, the caller retries. */
+const ABORTED: AgentReplyOutcome = { status: 'failed', reason: 'aborted' };
 
 /** The registered-agent identity resolved for the receiving mailbox. */
 interface ResolvedAgent {
@@ -196,11 +198,19 @@ export class AgentReplyService {
    * external_ref is checked BEFORE the LLM turn, so a retried message whose
    * reply was already staged returns that message and spends no second LLM
    * call. NEVER throws: an unexpected error is a `failed` outcome.
+   *
+   * `signal` (EO168-R2-P3-3): the caller's deadline. Once aborted, the draft
+   * starts no further LLM attempt and stages nothing (`failed`, `aborted`).
+   * An LLM call already in flight is NOT cancelled (the engine port takes no
+   * signal), so a timed-out draft can still spend that one call while the
+   * caller's retry starts its own: at most one extra LLM turn, never a second
+   * staged reply (the compose is idempotent on external_ref).
    */
   async draftReplyOutcome(
     workspaceId: string,
     agentMailbox: AgentReplyMailboxRef,
     msg: AgentReplyInboundMsg,
+    signal?: AbortSignal,
   ): Promise<AgentReplyOutcome> {
     // DORMANT unless deliberately enabled (checked FIRST — zero work while off).
     if (!agentReplyRuntimeEnabled()) {
@@ -392,6 +402,7 @@ export class AgentReplyService {
         'so end after your last substantive sentence. Do NOT claim to attach files.';
       let body = '';
       for (let attempt = 1; attempt <= LLM_MAX_ATTEMPTS; attempt++) {
+        if (signal?.aborted) return ABORTED;
         let replyBody: string | null = null;
         try {
           replyBody = await withTimeout(
@@ -466,6 +477,7 @@ export class AgentReplyService {
       // per inbound message.
       const overCap = gate.threadAutoSends >= THREAD_AUTO_SEND_CAP;
       const requestedMode: 'send' | 'draft' = gate.agent && !overCap ? 'send' : 'draft';
+      if (signal?.aborted) return ABORTED;
       const staged = await this.email.composeEmail(workspaceId, null, {
         contactId: null,
         toAddress: sender,

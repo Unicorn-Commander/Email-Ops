@@ -334,18 +334,24 @@ export class InboundWatcherService {
       // unless AGENT_REPLY_RUNTIME_ENABLED). Awaited and bounded: a failed or
       // timed-out draft (EO-SW-1, F-8) leaves the message unfinished so the
       // next sweep retries it; the draft is idempotent per inbound message.
+      // EO168-R2-P3-3: on the timeout the draft is told to stop (no further
+      // LLM attempt, no compose); an LLM call already in flight still runs
+      // out (see draftReplyOutcome).
       let outcome: AgentReplyOutcome;
+      const deadline = new AbortController();
       try {
         outcome = await withTimeout(
           this.agentReply.draftReplyOutcome(
             mb.workspaceId,
             { id: mb.id, emailAddress: mb.emailAddress, workspaceId: mb.workspaceId },
             msg,
+            deadline.signal,
           ),
           DRAFT_TIMEOUT_MS,
           'agent-reply draft',
         );
       } catch (err) {
+        deadline.abort();
         outcome = { status: 'failed', reason: (err as Error).message };
       }
       if (outcome.status === 'failed') {

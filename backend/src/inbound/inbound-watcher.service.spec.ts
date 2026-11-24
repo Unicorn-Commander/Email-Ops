@@ -201,6 +201,7 @@ describe('InboundWatcherService', () => {
       'ws1',
       { id: 'mba', emailAddress: 'agent@x.test', workspaceId: 'ws1' },
       expect.objectContaining({ threadId: 'ta', fromAddress: 'human@x.test', subject: 'help' }),
+      expect.any(AbortSignal),
     );
   });
 
@@ -535,15 +536,19 @@ describe('InboundWatcherService', () => {
   it('F-8: a draft that never settles is bounded by DRAFT_TIMEOUT_MS and holds the cursor', async () => {
     jest.useFakeTimers();
     try {
+      const draft = jest.fn((..._a: unknown[]) => new Promise(() => undefined));
       const { svc, update } = make({
         mailboxes: [agentBox()],
         poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: [m('a', '2026-07-02T00:00:00Z')] }),
-        draftReplyForInbound: jest.fn(() => new Promise(() => undefined)),
+        draftReplyForInbound: draft,
       });
       const run = svc.runSweep();
       await jest.advanceTimersByTimeAsync(DRAFT_TIMEOUT_MS + 1);
       expect(await run).toBe(0);
       expect(update).not.toHaveBeenCalled();
+      // EO168-R2-P3-3: the timed-out draft is told to stop.
+      const signal = draft.mock.calls[0][3] as AbortSignal;
+      expect(signal.aborted).toBe(true);
     } finally {
       jest.useRealTimers();
     }
