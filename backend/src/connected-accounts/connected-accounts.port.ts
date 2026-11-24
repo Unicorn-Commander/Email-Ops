@@ -41,7 +41,15 @@ export abstract class ConnectedAccountsEnginePort {
    * null when the engine is dormant/unreachable. No client-side timeout — the caller
    * owns the stream lifetime.
    */
-  abstract chatStream(message: string, context?: Record<string, unknown>): Promise<Response | null>;
+  /**
+   * `opts.signal` aborts the engine request for the stream's WHOLE lifetime
+   * (connect and body): wire it to the incoming response's close.
+   */
+  abstract chatStream(
+    message: string,
+    context?: Record<string, unknown>,
+    opts?: { signal?: AbortSignal },
+  ): Promise<Response | null>;
 
   abstract getInboxStats(
     provider: 'gmail' | 'microsoft',

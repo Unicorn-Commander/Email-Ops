@@ -172,7 +172,11 @@ export class AssistantStreamController {
       return;
     }
 
-    const engineRes = await this.engine.chatStream(message, context);
+    // EO167-F-14: the browser going away (response close) aborts the engine
+    // request for the whole stream, connect AND body.
+    const abort = new AbortController();
+    res.on('close', () => abort.abort());
+    const engineRes = await this.engine.chatStream(message, context, { signal: abort.signal });
     if (!engineRes || !engineRes.body) {
       sse('token', {
         delta:
@@ -209,10 +213,16 @@ export class AssistantStreamController {
         }
       }
     } catch {
-      sse('token', { delta: '\n\n_(The assistant stream was interrupted.)_' });
+      if (!abort.signal.aborted) {
+        sse('token', { delta: '\n\n_(The assistant stream was interrupted.)_' });
+      }
     } finally {
-      sse('done', {});
-      res.end();
+      if (abort.signal.aborted) {
+        void reader.cancel().catch(() => undefined);
+      } else {
+        sse('done', {});
+        res.end();
+      }
     }
   }
 
