@@ -62,6 +62,16 @@ describe('SchedulingService snooze wake claims (integration)', () => {
     }
   });
 
+  it.each([
+    ['the engine refuses the move', jest.fn().mockResolvedValue(false)],
+    ['the move throws', jest.fn().mockRejectedValue(new Error('engine down'))],
+  ])('F-11: %s, so the SURFACED claim goes back to ACTIVE', async (_label, move) => {
+    const s = await snooze('thr-fail');
+    await service(move).surfaceDueSnoozes(NOW, 1000);
+    expect(movedThreads(move)).toEqual(['thr-fail']);
+    expect(await row(s.id)).toMatchObject({ state: SnoozedThreadState.ACTIVE, surfacingAt: null });
+  });
+
   it('a confirmed move leaves SURFACED with surfacingAt cleared', async () => {
     const s = await snooze('thr-ok');
     const move = jest.fn().mockResolvedValue(true);
