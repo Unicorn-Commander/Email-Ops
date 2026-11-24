@@ -1,5 +1,7 @@
 import { ForbiddenException, NotFoundException, BadRequestException } from '@nestjs/common';
 import { randomUUID } from 'crypto';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import {
   AgentInboxKind,
   AgentInboxState,
@@ -835,6 +837,62 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
       expect((await agents.listAgents(WS, PLAIN)).map((a) => a.key)).toEqual(['zed']);
       await workspaces.setMemberGrants(WS, user(ADMIN), PLAIN, { mailboxIds: [], agentIds: [] });
       expect(await email.listAgentInbox(WS, PLAIN, AgentInboxState.PENDING)).toEqual([]);
+    });
+  });
+
+  // EO171-R3-5: the backfill must never succeed EMPTY. Run as a role RLS
+  // filters, it fails loudly; run as a superuser it grants the rows.
+  describe('migration backfill (20261124180000_member_grants)', () => {
+    const sql = readFileSync(
+      join(__dirname, '../../../prisma/migrations/20261124180000_member_grants/migration.sql'),
+      'utf8',
+    );
+    const section = sql.slice(sql.indexOf('-- BACKFILL:BEGIN'), sql.indexOf('-- BACKFILL:END'));
+    const statements = section
+      .split(/;\s*\n/)
+      .map((st) => st.replace(/^\s*--.*$/gm, '').trim())
+      .filter(Boolean);
+    const ROLLBACK = new Error('rollback');
+
+    it('has a backfill section that turns row_security off', () => {
+      expect(statements[0]).toBe('SET row_security = off');
+      expect(statements.some((st) => st.startsWith('INSERT INTO "mailbox_grants"'))).toBe(true);
+    });
+
+    it('fails loudly as a role row level security would filter (never succeeds empty)', async () => {
+      const run = admin.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe('SET LOCAL ROLE email_ops_app');
+        for (const st of statements) await tx.$executeRawUnsafe(st);
+      });
+      await expect(run).rejects.toThrow(/row-level security/);
+    });
+
+    it('as a superuser grants an ALL member every SHARED/AGENT mailbox and agent, never HUMAN', async () => {
+      let seen: { mailboxes: string[]; agents: string[] } | null = null;
+      await admin
+        .$transaction(async (tx) => {
+          for (const st of statements) await tx.$executeRawUnsafe(st);
+          const rows = await tx.mailboxGrant.findMany({
+            where: { workspaceId: WS, memberKey: PLAIN },
+            select: { mailboxAccountId: true },
+          });
+          const agentRows = await tx.agentGrant.findMany({
+            where: { workspaceId: WS, memberKey: PLAIN },
+            select: { agentId: true },
+          });
+          seen = {
+            mailboxes: rows.map((r) => r.mailboxAccountId).sort(),
+            agents: agentRows.map((r) => r.agentId).sort(),
+          };
+          throw ROLLBACK;
+        })
+        .catch((e) => {
+          if (e !== ROLLBACK) throw e;
+        });
+      expect(seen).toEqual({
+        mailboxes: [mb.desk, mb.ops, mb.perry, mb.zed].sort(),
+        agents: [agentIds.perry, agentIds.zed].sort(),
+      });
     });
   });
 

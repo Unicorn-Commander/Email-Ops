@@ -12,6 +12,16 @@
 --
 -- Grants reference the Membership row (userKey, workspaceId) with ON DELETE
 -- CASCADE, so removing a member removes their grants.
+--
+-- PRE-FLIGHT (EO171-R3-5): run this migration as a superuser or a role with
+-- BYPASSRLS (the compose files run it as POSTGRES_USER, a superuser).
+-- mailbox_accounts and agents FORCE row level security, so a
+-- plain table owner, or a role that is only a MEMBER of a BYPASSRLS role
+-- (BYPASSRLS is not inherited), would see zero rows and the backfill would
+-- succeed EMPTY, silently taking every SHARED/AGENT mailbox and agent away.
+-- The backfill therefore runs with row_security = off: for a role that RLS
+-- would filter, PostgreSQL raises "query would be affected by row-level
+-- security policy" and the migration FAILS instead of succeeding empty.
 
 CREATE TABLE IF NOT EXISTS "mailbox_grants" (
     "id" TEXT NOT NULL,
@@ -60,11 +70,17 @@ ALTER TABLE "agent_grants" ADD CONSTRAINT "agent_grants_agentId_fkey"
 -- of their workspace. HUMAN mailboxes are NEVER granted: an owner keeps their
 -- own through ownership, a coworker's was never readable and stays that way.
 -- OWNED members saw only their own HUMAN mailboxes and get no grant.
+-- Only ACTIVE memberships are granted: a suspended or revoked member had no
+-- access, and a later re-activation must not bring back grants nobody chose.
+-- BACKFILL:BEGIN
+SET row_security = off;
+
 INSERT INTO "mailbox_grants" ("id", "workspaceId", "memberKey", "mailboxAccountId", "grantedByKey")
 SELECT gen_random_uuid()::text, m."workspaceId", m."userKey", mb."id", 'migration:20261124180000'
 FROM "memberships" m
 JOIN "mailbox_accounts" mb ON mb."workspaceId" = m."workspaceId"
 WHERE (m."role" IN ('OWNER', 'ADMIN') OR m."mailboxScope" = 'ALL')
+  AND m."status" = 'ACTIVE'
   AND mb."ownerKind" IN ('SHARED', 'AGENT')
 ON CONFLICT DO NOTHING;
 
@@ -73,7 +89,11 @@ SELECT gen_random_uuid()::text, m."workspaceId", m."userKey", a."id", 'migration
 FROM "memberships" m
 JOIN "agents" a ON a."workspaceId" = m."workspaceId"
 WHERE (m."role" IN ('OWNER', 'ADMIN') OR m."mailboxScope" = 'ALL')
+  AND m."status" = 'ACTIVE'
 ON CONFLICT DO NOTHING;
+
+RESET row_security;
+-- BACKFILL:END
 
 -- Tenant tables like every other scoped table. Grants are guarded so local/dev
 -- databases without the runtime roles still migrate.
