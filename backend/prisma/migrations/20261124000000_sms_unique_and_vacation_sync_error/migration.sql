@@ -18,7 +18,10 @@
 -- migration stops with their count and a sample of the ids and changes
 -- nothing; a person then decides which rows to keep, and reruns it after
 -- `prisma migrate resolve --rolled-back 20261124000000_sms_unique_and_vacation_sync_error`.
--- Pre-deploy check (read only):
+-- Pre-deploy check (read only). sms_messages has FORCE ROW LEVEL SECURITY, so
+-- run as the BYPASSRLS admin role (ADMIN_DATABASE_URL / email_ops_owner) or a
+-- superuser; as email_ops_app or email_ops_ro it shows nothing, which is NOT
+-- an all-clear:
 --   SELECT "providerMessageId", direction, count(*) FROM sms_messages
 --   WHERE "providerMessageId" IS NOT NULL
 --   GROUP BY 1, 2 HAVING count(*) > 1;
