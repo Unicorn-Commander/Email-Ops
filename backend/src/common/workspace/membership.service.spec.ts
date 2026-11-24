@@ -50,9 +50,48 @@ describe('MembershipService', () => {
     const prisma = { membership: {}, workspace: {} };
     const OFF = { DEFAULT_WORKSPACE_ID: BOOTSTRAP, EMAIL_OPS_TENANCY_ENABLED: 'false' };
 
-    it('resolveAndAuthorize returns the requested workspace without a membership check', async () => {
-      const svc = make(OFF, prisma);
-      await expect(svc.resolveAndAuthorize(aaron, 'W-requested')).resolves.toBe('W-requested');
+    // EO-TOK-4: this used to return ANY requested workspace with no check.
+    it('resolveAndAuthorize refuses a requested workspace the user is not a member of (403)', async () => {
+      const none = { membership: { findUnique: jest.fn().mockResolvedValue(null) }, workspace: {} };
+      await expect(make(OFF, none).resolveAndAuthorize(aaron, 'W-requested')).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      const suspended = {
+        membership: {
+          findUnique: jest.fn().mockResolvedValue({ status: MembershipStatus.SUSPENDED }),
+        },
+        workspace: {},
+      };
+      await expect(
+        make(OFF, suspended).resolveAndAuthorize(aaron, 'W-requested'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('resolveAndAuthorize allows a requested workspace with an ACTIVE membership', async () => {
+      const member = {
+        membership: { findUnique: jest.fn().mockResolvedValue({ status: MembershipStatus.ACTIVE }) },
+        workspace: {},
+      };
+      await expect(make(OFF, member).resolveAndAuthorize(aaron, 'W-requested')).resolves.toBe(
+        'W-requested',
+      );
+    });
+
+    it('the bootstrap workspace stays reachable by name (single-tenant dev)', async () => {
+      await expect(make(OFF, prisma).resolveAndAuthorize(stranger, BOOTSTRAP)).resolves.toBe(
+        BOOTSTRAP,
+      );
+    });
+
+    it('warns loudly at startup when off, and stays quiet when on', () => {
+      const off = make(OFF, prisma);
+      const warn = jest.spyOn((off as any).logger, 'warn').mockImplementation(() => undefined);
+      off.onModuleInit();
+      expect(String(warn.mock.calls[0]?.[0])).toContain('EMAIL_OPS_TENANCY_ENABLED is OFF');
+      const on = make({ EMAIL_OPS_TENANCY_ENABLED: 'true' }, prisma);
+      const quiet = jest.spyOn((on as any).logger, 'warn').mockImplementation(() => undefined);
+      on.onModuleInit();
+      expect(quiet).not.toHaveBeenCalled();
     });
 
     it('falls back to the default workspace when none requested', async () => {

@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Membership, MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -24,13 +24,26 @@ export const CUSTOMER_OPS_FEDERATION_ACTOR = 'customer-ops';
  * the RLS GUC.
  */
 @Injectable()
-export class MembershipService {
+export class MembershipService implements OnModuleInit {
   private readonly logger = new Logger(MembershipService.name);
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
   ) {}
+
+  /**
+   * EO-TOK-4: say it loudly at boot when the membership gate is off. Production
+   * already refuses to boot (main.ts); this is for every other environment.
+   */
+  onModuleInit(): void {
+    if (this.enabled) return;
+    this.logger.warn(
+      'EMAIL_OPS_TENANCY_ENABLED is OFF: every member gets the OWNER role and RLS is not the ' +
+        'fence. Only the bootstrap workspace is served without a membership; any other ' +
+        'workspace still requires one. Never run like this with real customer data.',
+    );
+  }
 
   private get enabled(): boolean {
     return tenancyEnabled((k) => this.config.get<string>(k));
@@ -112,8 +125,17 @@ export class MembershipService {
     }
 
     if (!this.enabled) {
-      // Inert: behave exactly as before — claim/requested wins, else default.
-      return requestedWorkspaceId?.trim() || fallback;
+      // EO-TOK-4: fail closed. With tenancy off this used to return ANY
+      // requested workspace with no membership check. The single-tenant dev
+      // path keeps the bootstrap workspace; any other workspace needs an
+      // ACTIVE membership, exactly like tenancy on.
+      const asked = requestedWorkspaceId?.trim();
+      if (!asked || asked === fallback) return fallback;
+      if (await this.isActiveMember(user, asked)) return asked;
+      this.logger.warn(
+        `403 workspace access for ${user.email} (tenancy off): not a member of ${asked}`,
+      );
+      throw new ForbiddenException('Not a member of the requested workspace.');
     }
 
     // Tenancy live: membership gates. Seed allow-listed users JIT.
