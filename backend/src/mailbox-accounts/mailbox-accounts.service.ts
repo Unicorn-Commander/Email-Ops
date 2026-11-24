@@ -492,6 +492,40 @@ export class MailboxAccountsService {
       // otherwise allowed to edit the mailbox through a policy path. Keep the
       // check here as well as in the REST controller so approval replay and any
       // future caller cannot turn owner_key into a member-level write.
+      // EO171-R4-2: a mailbox the caller MANAGES but does not USE (an
+      // OWNER/ADMIN on a coworker's HUMAN mailbox) takes only `active` and
+      // `ownerKey`, never the caller's own key (no self-take-over) and never an
+      // ownerKind change (no HUMAN -> SHARED). Enforced here so every caller
+      // path (REST, approval replay) gets the same refusal.
+      const manageOnly = scope.governed && !scope.ids.includes(existing.id);
+      if (manageOnly) {
+        const allowed = new Set(['active', 'ownerKey']);
+        const refused = (Object.keys(patch) as Array<keyof UpdateMailboxInput>).filter(
+          (field) => patch[field] !== undefined && !allowed.has(field),
+        );
+        if (refused.length) {
+          throw new ForbiddenException(
+            `On a mailbox you manage but do not use, only active and owner_key may change (refused: ${refused.join(', ')}).`,
+          );
+        }
+        if (patch.ownerKey !== undefined) {
+          const own = new Set<string>([...(scope.memberKeys ?? []), ...(ucUid ? [ucUid] : [])]);
+          if (ucUid) {
+            const me = await tx.user.findFirst({
+              where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
+              select: { id: true, keycloakId: true },
+            });
+            if (me?.id) own.add(me.id);
+            if (me?.keycloakId) own.add(me.keycloakId);
+          }
+          if (patch.ownerKey !== null && own.has(patch.ownerKey)) {
+            throw new ForbiddenException(
+              'You may not reassign a mailbox you manage to yourself.',
+            );
+          }
+        }
+      }
+
       if (patch.ownerKey !== undefined) {
         const keys = new Set<string>(ucUid ? [ucUid] : []);
         let canonicalKey: string | null = null;
@@ -582,12 +616,17 @@ export class MailboxAccountsService {
       }
 
       const updated = await tx.mailboxAccount.update({ where: { id: existing.id }, data });
+      // EO171-R4-2: an ownership change records the OLD and NEW owner.
+      const ownerChanged =
+        existing.ownerKey !== updated.ownerKey || existing.ownerKind !== updated.ownerKind;
       await this.recordAction(
         tx,
         workspaceId,
         AgentActionKind.MAILBOX_UPDATED,
         ucUid,
-        updated.emailAddress,
+        ownerChanged
+          ? `${updated.emailAddress} owner ${existing.ownerKind}:${existing.ownerKey ?? '-'} -> ${updated.ownerKind}:${updated.ownerKey ?? '-'}`
+          : updated.emailAddress,
       );
       return this.toViewOne(tx, updated);
     });

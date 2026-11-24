@@ -871,6 +871,46 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
       });
     });
 
+    // EO171-R4-2: on a mailbox the caller manages but does not use, only
+    // active and owner_key change; never to the caller, never the owner kind.
+    it('an admin may not take a coworker HUMAN mailbox over, nor change its kind', async () => {
+      const accounts = accountsSvc();
+      const box = await admin.mailboxAccount.create({
+        data: {
+          workspaceId: WS,
+          emailAddress: `takeover-${WS.slice(0, 6)}@example.com`,
+          provider: 'stalwart',
+          ownerKind: MailboxOwnerKind.HUMAN,
+          ownerKey: GRANTED,
+          kind: 'human',
+        },
+      });
+      for (const key of [ADMIN, OWNER]) {
+        await expect(
+          accounts.updateMailbox(WS, key, box.id, { ownerKey: key }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+      }
+      await expect(
+        accounts.updateMailbox(WS, ADMIN, box.id, { ownerKind: MailboxOwnerKind.SHARED }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(
+        accounts.updateMailbox(WS, ADMIN, box.id, { displayName: 'Taken' }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(await admin.mailboxAccount.findUnique({ where: { id: box.id } })).toMatchObject({
+        ownerKind: MailboxOwnerKind.HUMAN,
+        ownerKey: GRANTED,
+        displayName: null,
+      });
+
+      await accounts.updateMailbox(WS, ADMIN, box.id, { ownerKey: PLAIN });
+      const event = await admin.agentActionEvent.findFirst({
+        where: { workspaceId: WS, actorUcUid: ADMIN, detail: { startsWith: box.emailAddress } },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(event?.detail).toBe(`${box.emailAddress} owner HUMAN:${GRANTED} -> HUMAN:${PLAIN}`);
+      await admin.mailboxAccount.delete({ where: { id: box.id } });
+    });
+
     it('managing the account opens none of its mail to the admin (REST and MCP)', async () => {
       for (const key of [OWNER, ADMIN]) {
         await expect(
