@@ -126,15 +126,26 @@ describe('native unsubscribe one-click: destination guard', () => {
     expect(r.detail).toBe('one-click URL host did not resolve');
     expect(r.detail).not.toContain('unsubscribe.internal.example');
     expect(r.detail).not.toContain('ENOTFOUND');
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requestMock).not.toHaveBeenCalled();
   });
 
-  it('a fetch failure stores a fixed category without host or IP text', async () => {
+  /** The pinned POST fails the way a socket error does. */
+  function stubRequestError(error: Error) {
+    requestMock.mockReset();
+    requestMock.mockImplementation(() => {
+      const req = new EventEmitter() as EventEmitter & { end: jest.Mock; destroy: jest.Mock };
+      req.destroy = jest.fn();
+      req.end = jest.fn(() => req.emit('error', error));
+      return req;
+    });
+  }
+
+  it('a POST transport failure stores a fixed category without host or IP text', async () => {
     const dnsError = Object.assign(new Error('getaddrinfo ENOTFOUND list.example'), {
       code: 'ENOTFOUND',
     });
-    fetchSpy.mockRejectedValue(dnsError);
-    const client = new TestClient([{ address: '203.0.113.10', family: 4 }]);
+    stubRequestError(dnsError);
+    const client = new TestClient([[{ address: '8.8.8.8', family: 4 }]]);
     const r = await client.postOneClick('https://list.example/u');
     expect(r.accepted).toBe(false);
     expect(r.status).toBeNull();
@@ -142,11 +153,11 @@ describe('native unsubscribe one-click: destination guard', () => {
     expect(r.detail).not.toContain('list.example');
   });
 
-  it('a refused fetch stores the refused category without the IP:port', async () => {
-    fetchSpy.mockRejectedValue(
+  it('a refused POST stores the refused category without the IP:port', async () => {
+    stubRequestError(
       Object.assign(new Error('connect ECONNREFUSED 10.9.8.7:443'), { code: 'ECONNREFUSED' }),
     );
-    const client = new TestClient([{ address: '203.0.113.10', family: 4 }]);
+    const client = new TestClient([[{ address: '8.8.8.8', family: 4 }]]);
     const r = await client.postOneClick('https://list.example/u');
     expect(r.accepted).toBe(false);
     expect(r.detail).toMatch(/refused/i);

@@ -5,6 +5,10 @@ import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { fixedTransportErrorText } from '../common/error-category';
 
+const NOT_PUBLIC = 'one-click URL host is not public';
+/** Tags the dial-time pin refusal so the POST catch keeps its fixed text. */
+const NOT_PUBLIC_CODE = 'ERR_ONE_CLICK_NOT_PUBLIC';
+
 /**
  * A List-Unsubscribe URL is attacker-controlled input (anyone who can e-mail the
  * mailbox chooses it), and the one-click POST leaves from inside our network. Refuse
@@ -118,7 +122,7 @@ export function pinnedLookup(address: string, family: number) {
     if (!cb) return;
     // Defence in depth: the pinned address is re-checked at dial time.
     if (!isPublicAddress(address)) {
-      cb(new Error('one-click URL host is not public'), '', 0);
+      cb(Object.assign(new Error(NOT_PUBLIC), { code: NOT_PUBLIC_CODE }), '', 0);
       return;
     }
     const all =
@@ -205,12 +209,15 @@ export class NativeUnsubscribeHttpClient extends NativeUnsubscribeHttpPort {
           : `one-click POST rejected (HTTP ${status})`,
       };
     } catch (error) {
-      // Fixed category text: a fetch failure names the host (DNS) or the
-      // TLS state; the raw message stays in the engine logs only.
+      // Fixed text only: a socket error names the host (DNS) or the internal
+      // IP:port; the pin's own refusal is already fixed text.
       return {
         accepted: false,
         status: null,
-        detail: fixedTransportErrorText(error, 'one-click POST failed'),
+        detail:
+          (error as NodeJS.ErrnoException)?.code === NOT_PUBLIC_CODE
+            ? NOT_PUBLIC
+            : fixedTransportErrorText(error, 'one-click POST failed'),
       };
     }
   }
