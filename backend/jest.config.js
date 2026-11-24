@@ -47,6 +47,7 @@ const INTEGRATION_SPECS = [
   // Batch B: out-of-office engine sync honesty (502 / not available).
   'mailbox-accounts/mail-vacation.integration.spec.ts',
   'mailbox-accounts/mailbox-accounts.connect-claim.integration.spec.ts',
+  'mailbox-accounts/mailbox-accounts.owner-gate.integration.spec.ts',
   // Batch C (EO167): scheduler cross-process lock on real Postgres.
   'scheduling/scheduling.worker.lock.integration.spec.ts',
   'scheduling/scheduling.snooze-wake.integration.spec.ts',

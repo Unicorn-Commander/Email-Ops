@@ -494,7 +494,12 @@ export class MailboxAccountsController {
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     const existing = await this.mailboxes.getMailbox(workspaceId, ucUid, id);
     if (!existing) throw new NotFoundException('Mailbox not found in this workspace.');
-    if (body.owner_key !== undefined && !roleAtLeast(role, WorkspaceRole.ADMIN)) {
+    // EO-CONN-2a: a kind change is an ownership change too (HUMAN -> SHARED would
+    // drop the HUMAN-owner fence), so it takes the same admin gate as owner_key.
+    const changesOwner =
+      body.owner_key !== undefined ||
+      (body.owner_kind !== undefined && body.owner_kind !== existing.owner_kind);
+    if (changesOwner && !roleAtLeast(role, WorkspaceRole.ADMIN)) {
       throw new ForbiddenException('Only a workspace admin or owner may change mailbox ownership.');
     }
     const action =

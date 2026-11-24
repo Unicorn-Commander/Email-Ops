@@ -520,7 +520,11 @@ export class MailboxAccountsService {
       // otherwise allowed to edit the mailbox through a policy path. Keep the
       // check here as well as in the REST controller so approval replay and any
       // future caller cannot turn owner_key into a member-level write.
-      if (patch.ownerKey !== undefined) {
+      // EO-CONN-2a: a kind change counts as an ownership change.
+      if (
+        patch.ownerKey !== undefined ||
+        (patch.ownerKind !== undefined && patch.ownerKind !== existing.ownerKind)
+      ) {
         const keys = new Set<string>(ucUid ? [ucUid] : []);
         let canonicalKey: string | null = null;
         if (ucUid) {
