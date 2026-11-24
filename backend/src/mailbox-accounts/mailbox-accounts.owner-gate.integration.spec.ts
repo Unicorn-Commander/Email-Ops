@@ -164,6 +164,15 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: BOB });
     });
 
+    it('the service fails closed when the actor has no membership row', async () => {
+      await expect(
+        service.updateMailbox(WS, 'conn2-no-membership-uid', bobId, {
+          ownerKind: 'SHARED' as never,
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: BOB });
+    });
+
     it('an admin may change the kind', async () => {
       await patch(ADMIN, 'ADMIN', { owner_kind: 'SHARED' });
       expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'SHARED' });

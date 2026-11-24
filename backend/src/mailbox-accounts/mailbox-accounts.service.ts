@@ -658,9 +658,9 @@ export class MailboxAccountsService {
           if (membership) break;
         }
         if (
-          membership &&
-          (membership.status !== MembershipStatus.ACTIVE ||
-            !roleAtLeast(membership.role, WorkspaceRole.ADMIN))
+          !membership ||
+          membership.status !== MembershipStatus.ACTIVE ||
+          !roleAtLeast(membership.role, WorkspaceRole.ADMIN)
         ) {
           throw new ForbiddenException(
             'Only a workspace admin or owner may change mailbox ownership.',
