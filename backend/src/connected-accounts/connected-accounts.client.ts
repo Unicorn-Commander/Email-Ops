@@ -250,7 +250,6 @@ export class CleanerEngineClient extends ConnectedAccountsEnginePort {
     }
   }
 
-
   async analyzeInbox(
     provider: 'gmail' | 'microsoft',
     credentials: Record<string, unknown>,
