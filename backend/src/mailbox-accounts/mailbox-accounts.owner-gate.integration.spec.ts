@@ -329,6 +329,24 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
         expect(await rowOf('ghost@example.com')).toBeNull();
       });
 
+      it.each([
+        ['email_address', 'nul@example.com\u0000'],
+        ['owner_key', 'x\u0000y'],
+      ])('a control character in %s is a 400 before any write', async (field, value) => {
+        const body: Record<string, unknown> = {
+          email_address: 'ctl@example.com',
+          owner_kind: 'HUMAN',
+          owner_key: BOB,
+          [field]: value,
+        };
+        await expect(create(ADMIN, WorkspaceRole.ADMIN, body)).rejects.toBeInstanceOf(
+          BadRequestException,
+        );
+        expect(await admin.systemClient.mailboxAccount.count({ where: { workspaceId: WS } })).toBe(
+          1,
+        );
+      });
+
       it('the address is trimmed + lower-cased, so Bob@ beside bob@ is a 409', async () => {
         await expect(
           create(ADMIN, WorkspaceRole.ADMIN, { email_address: 'Bob@Example.com' }),
@@ -360,6 +378,25 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
         expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKey: BOB });
       },
     );
+
+    it('a control character in display_name is a 400', async () => {
+      linked[MEMBER] = 'member@example.com';
+      await expect(
+        controller.connect(WS, user(MEMBER), {
+          provider: 'gmail',
+          display_name: 'A\u0000B',
+        } as never),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(await rowOf('member@example.com')).toBeNull();
+    });
+
+    it('a lone surrogate in the hint is a 400 with no audit write', async () => {
+      linked[MEMBER] = 'member@example.com';
+      await expect(
+        connect({ provider: 'gmail', email_address: 'a\ud800@example.com' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(await refusals()).toHaveLength(0);
+    });
 
     it('a clean refused claim still lands its audit row', async () => {
       linked[MEMBER] = 'member@example.com';

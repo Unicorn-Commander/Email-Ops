@@ -443,12 +443,10 @@ export class MailboxAccountsController {
     // connected mailbox. The OAuth token stays in the Keycloak broker.
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if (!ucUid) throw new BadRequestException('No identity on the request.');
-    // EO-CONN-2c: a control character (NUL etc.) in the hint is a 400 before any
-    // audit write; Postgres rejects NUL in text and that used to surface as a 500.
-    // eslint-disable-next-line no-control-regex
-    if (body.email_address && /[\u0000-\u001f\u007f]/.test(body.email_address)) {
-      throw new BadRequestException('email_address contains invalid characters.');
-    }
+    // EO-CONN-2c: control characters / lone surrogates are a 400 before any audit
+    // write (Postgres rejects them and that used to surface as a 500).
+    this.mailboxes.assertCleanText('email_address', body.email_address);
+    this.mailboxes.assertCleanText('display_name', body.display_name);
     // EO-CONN-1a: the address comes ONLY from the caller's own linked provider
     // account. A client-supplied email_address is accepted only when it equals that
     // linked address; with no linked account there is no fallback to the hint.

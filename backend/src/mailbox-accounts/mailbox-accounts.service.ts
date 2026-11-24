@@ -123,6 +123,7 @@ export class MailboxAccountsService {
     ownerKey: string | null,
   ): Promise<void> {
     if (!ownerKey) return;
+    this.assertCleanText('owner_key', ownerKey);
     await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       if (ownerKind === MailboxOwnerKind.AGENT) {
         if (callerRole && !roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
@@ -870,8 +871,23 @@ export class MailboxAccountsService {
 
   /** Guard: a mailbox address must be valid-ish (cheap; the engine validates for real). */
   assertValidAddress(emailAddress: string): void {
+    this.assertCleanText('email_address', emailAddress);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailAddress)) {
       throw new BadRequestException('email_address must be a valid email address.');
+    }
+  }
+
+  /**
+   * EO-CONN-2: reject control characters and lone surrogates (Postgres refuses NUL
+   * and invalid UTF-8 in text, which used to surface as a 500) before any DB write
+   * or audit. The one validator every owner/address input shares.
+   */
+  assertCleanText(field: string, value: string | null | undefined): void {
+    const bad =
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+    if (value && bad.test(value)) {
+      throw new BadRequestException(`${field} contains invalid characters.`);
     }
   }
 }
