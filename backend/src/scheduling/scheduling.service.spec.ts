@@ -563,6 +563,48 @@ describe('SchedulingService', () => {
     expect(stalwart.moveThreadToFolder).toHaveBeenCalledWith('founder@acme.test', 'thr-1', 'inbox');
   });
 
+  describe('EO167-F-11: a claimed snooze whose thread did not move is released', () => {
+    function wake(opts: { move?: boolean; moveThrows?: boolean; mailbox?: boolean; configured?: boolean }) {
+      const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      const systemClient = {
+        snoozedThread: { findMany: jest.fn().mockResolvedValue([snoozed()]), updateMany },
+        scheduledSend: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
+        mailboxAccount: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue(opts.mailbox === false ? null : { emailAddress: 'founder@acme.test' }),
+        },
+      };
+      const made = make({ systemClient, move: opts.move, configured: opts.configured });
+      if (opts.moveThrows) {
+        (made.stalwart.moveThreadToFolder as jest.Mock).mockRejectedValue(new Error('engine down'));
+      }
+      return { ...made, updateMany };
+    }
+    const released = (updateMany: jest.Mock) =>
+      updateMany.mock.calls.some(
+        ([a]) =>
+          a.where.state === SnoozedThreadState.SURFACED && a.data.state === SnoozedThreadState.ACTIVE,
+      );
+
+    it.each([
+      ['the engine refuses the move', { move: false }],
+      ['the move throws', { moveThrows: true }],
+      ['the mailbox is gone', { mailbox: false }],
+      ['the engine is not configured', { configured: false }],
+    ])('%s: SURFACED goes back to ACTIVE', async (_label, opts) => {
+      const { service, updateMany } = wake(opts);
+      expect(await service.surfaceDueSnoozes(new Date('2026-07-18T10:00:00.000Z'))).toBe(0);
+      expect(released(updateMany)).toBe(true);
+    });
+
+    it('a moved thread keeps its SURFACED claim', async () => {
+      const { service, updateMany } = wake({ move: true });
+      expect(await service.surfaceDueSnoozes(new Date('2026-07-18T10:00:00.000Z'))).toBe(1);
+      expect(released(updateMany)).toBe(false);
+    });
+  });
+
   it('reclaims a stale CLAIMED scheduled send and retries it (crash recovery)', async () => {
     const claimedAt = new Date('2026-07-18T09:50:00.000Z'); // 10 min before "now" — past the TTL
     const stale = scheduled({ state: ScheduledSendState.CLAIMED, claimedAt });

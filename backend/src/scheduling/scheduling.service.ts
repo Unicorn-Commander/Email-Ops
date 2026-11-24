@@ -448,19 +448,23 @@ export class SchedulingService {
 
     let surfaced = 0;
     for (const row of rows) {
+      // CLAIM the snooze row FIRST (Kit F92): the conditional ACTIVE to
+      // SURFACED update is the cross-instance fence. A second concurrent sweep
+      // claims ZERO rows and does not move the thread a second time.
+      let claimed: { count: number };
       try {
-        // CLAIM the snooze row FIRST (Kit F92): the conditional ACTIVE to
-        // SURFACED update is the cross-instance fence. A second concurrent
-        // sweep claims ZERO rows (the first one already flipped the state)
-        // and does not move the thread a second time. A failed move leaves
-        // the row un-claimed (the state is still ACTIVE) so it re-surfaces
-        // on the next sweep.
-        const claimed = await this.prisma.systemClient.snoozedThread.updateMany({
+        claimed = await this.prisma.systemClient.snoozedThread.updateMany({
           where: { id: row.id, state: SnoozedThreadState.ACTIVE },
           data: { state: SnoozedThreadState.SURFACED },
         });
-        if (claimed.count !== 1) continue;
+      } catch (err) {
+        this.logger.warn(`snooze wake claim failed row=${row.id}: ${(err as Error).message}`);
+        continue;
+      }
+      if (claimed.count !== 1) continue;
 
+      let restored = false;
+      try {
         const mailbox = await this.prisma.systemClient.mailboxAccount.findFirst({
           where: {
             id: row.mailboxId,
@@ -470,16 +474,26 @@ export class SchedulingService {
           },
           select: { emailAddress: true },
         });
-        if (!mailbox || !this.stalwart.isConfigured()) continue;
-        const restored = await this.stalwart.moveThreadToFolder(
-          mailbox.emailAddress,
-          row.threadId,
-          'inbox',
-        );
-        if (!restored) continue;
-        surfaced += 1;
+        if (mailbox && this.stalwart.isConfigured()) {
+          restored = await this.stalwart.moveThreadToFolder(mailbox.emailAddress, row.threadId, 'inbox');
+        }
       } catch (err) {
         this.logger.warn(`snooze wake failed row=${row.id}: ${(err as Error).message}`);
+      }
+      if (restored) {
+        surfaced += 1;
+        continue;
+      }
+      // EO167-F-11: the thread did not move (no mailbox, engine off, move
+      // refused or threw). Release the claim so the next sweep retries it;
+      // never leave a SURFACED row whose thread is still snoozed.
+      try {
+        await this.prisma.systemClient.snoozedThread.updateMany({
+          where: { id: row.id, state: SnoozedThreadState.SURFACED },
+          data: { state: SnoozedThreadState.ACTIVE },
+        });
+      } catch (err) {
+        this.logger.warn(`snooze wake release failed row=${row.id}: ${(err as Error).message}`);
       }
     }
     return surfaced;
