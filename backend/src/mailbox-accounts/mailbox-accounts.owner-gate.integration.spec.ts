@@ -259,4 +259,32 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       });
     });
   });
+
+  describe('2c: control character in the connect hint', () => {
+    const connect = (body: { provider: 'gmail'; email_address?: string }) =>
+      controller.connect(WS, user(MEMBER), body as never);
+    const refusals = () =>
+      admin.systemClient.agentActionEvent.findMany({
+        where: { workspaceId: WS, detail: { startsWith: 'connect_refused:' } },
+      });
+
+    it.each(['\u0000', '\u0007', '\n'])(
+      'hint with control char %j is a 400, not a 500',
+      async (ch) => {
+        linked[MEMBER] = 'member@example.com';
+        await expect(
+          connect({ provider: 'gmail', email_address: `${BOB_ADDR}${ch}` }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKey: BOB });
+      },
+    );
+
+    it('a clean refused claim still lands its audit row', async () => {
+      linked[MEMBER] = 'member@example.com';
+      await expect(connect({ provider: 'gmail', email_address: BOB_ADDR })).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(await refusals()).toHaveLength(1);
+    });
+  });
 });
