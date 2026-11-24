@@ -177,9 +177,15 @@ export class StaleApprovalSweepService {
     }
     if (claimed.length === 0) return 0;
 
-    // ONE grouped message for the CLAIMED items. A failed post releases the
-    // claims so the items re-remind next sweep.
-    const delivered = await this.notifier.notifyText(this.formatDigest(claimed, now));
+    // ONE grouped message for the CLAIMED items. A failed post (false, or a
+    // throw: EO168-R2-P3-5) releases the claims so the items re-remind next
+    // sweep.
+    let delivered = false;
+    try {
+      delivered = await this.notifier.notifyText(this.formatDigest(claimed, now));
+    } catch (err) {
+      this.logger.warn(`stale-approval reminder post failed: ${(err as Error).message}`);
+    }
     if (!delivered) {
       for (const r of claimed) {
         try {

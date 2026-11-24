@@ -172,6 +172,15 @@ describe('StaleApprovalSweepService', () => {
       expect(releases(executeRaw).map((c) => c[3])).toEqual(['a', 'b']);
     });
 
+    it('EO168-R2-P3-5: a post that THROWS releases the claims and returns 0', async () => {
+      const rows = [row({ id: 'a' }), row({ id: 'b' })];
+      const notifyText = jest.fn().mockRejectedValue(new Error('webhook unreachable'));
+      const { svc, executeRaw } = makeSweep({ rows, notifyText });
+      expect(await svc.runSweep(NOW)).toBe(0);
+      expect(claims(executeRaw)).toHaveLength(2);
+      expect(releases(executeRaw).map((c) => c[3])).toEqual(['a', 'b']);
+    });
+
     it('two concurrent sweeps post ONE reminder: the second claims zero items (Kit F92)', async () => {
       const rows = [row({ id: 'a' }), row({ id: 'b' })];
       // Sweep A claims both items (count 1); sweep B's conditional claim
