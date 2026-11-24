@@ -32,6 +32,8 @@ import { roleAtLeast } from '../common/workspace/role-rank';
 import { grantToCreator } from '../common/mailbox/member-grants';
 import {
   assertMailboxVisible,
+  isWorkspaceAdmin,
+  mayManageMailbox,
   MailboxOutOfScopeException,
   resolveMailboxScope,
 } from '../common/mailbox/mailbox-scope';
@@ -100,12 +102,23 @@ export class MailboxAccountsService {
     return { status: 'created', mailbox };
   }
 
-  /** All mailboxes in the workspace (default first, then alphabetical). */
-  async listMailboxes(workspaceId: string, ucUid: string | null): Promise<MailboxView[]> {
+  /**
+   * The mailboxes the caller may use (default first, then alphabetical).
+   * EO171-R3-3: `manage` lists every mailbox ACCOUNT an OWNER/ADMIN may manage
+   * (coworkers' HUMAN mailboxes included) for the settings page; it returns
+   * metadata only and opens no mail reader.
+   */
+  async listMailboxes(
+    workspaceId: string,
+    ucUid: string | null,
+    opts: { manage?: boolean } = {},
+  ): Promise<MailboxView[]> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      const everyAccount =
+        !scope.governed || (opts.manage === true && !scope.patScoped && isWorkspaceAdmin(scope));
       const mailboxes = await tx.mailboxAccount.findMany({
-        where: { workspaceId, ...(scope.governed ? { id: { in: scope.ids } } : {}) },
+        where: { workspaceId, ...(everyAccount ? {} : { id: { in: scope.ids } }) },
         orderBy: [{ isDefault: 'desc' }, { emailAddress: 'asc' }],
       });
       return this.toViews(tx, workspaceId, mailboxes);
@@ -468,7 +481,9 @@ export class MailboxAccountsService {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
       const existing = await tx.mailboxAccount.findFirst({ where: { id, workspaceId } });
       if (!existing) return null;
-      if (scope.governed && !scope.ids.includes(existing.id)) {
+      // EO171-R3-3: an OWNER/ADMIN manages (deactivates, reassigns) any
+      // mailbox account of the workspace without reading its mail.
+      if (!mayManageMailbox(scope, existing.id)) {
         if (scope.patScoped) throw new MailboxOutOfScopeException();
         return null;
       }
@@ -591,7 +606,7 @@ export class MailboxAccountsService {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
       const mailbox = await tx.mailboxAccount.findFirst({ where: { id, workspaceId } });
-      if (!mailbox || (scope.governed && !scope.ids.includes(mailbox.id))) return null;
+      if (!mailbox || !mayManageMailbox(scope, mailbox.id)) return null;
 
       const messages = await tx.emailMessage.findMany({
         where: { workspaceId, mailboxAccountId: mailbox.id },

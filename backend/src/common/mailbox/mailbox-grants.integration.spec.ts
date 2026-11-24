@@ -623,6 +623,80 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
     });
   });
 
+  // EO171-R3-3 (Kit recommendation, Aaron deciding): OWNER/ADMIN manage a
+  // coworker's HUMAN mailbox ACCOUNT (list, deactivate, reassign, delete) but
+  // never read its mail, threads or drafts.
+  describe('admins manage a coworker HUMAN mailbox account, never its mail', () => {
+    const accountsSvc = () =>
+      new MailboxAccountsService(runtime, { isConfigured: () => false } as never, {} as never);
+
+    it.each([
+      ['owner', OWNER],
+      ['admin', ADMIN],
+    ])(
+      '%s lists every mailbox account with ?manage, and only usable ones without',
+      async (_n, key) => {
+        const accounts = accountsSvc();
+        const managed = (await accounts.listMailboxes(WS, key, { manage: true })).map((m) => m.id);
+        expect(managed).toEqual(expect.arrayContaining([mb.granted, mb.owner, mb.desk, mb.perry]));
+        const plain = (await accounts.listMailboxes(WS, key)).map((m) => m.id);
+        expect(plain).not.toContain(mb.granted);
+      },
+    );
+
+    it('a member without admin gets no wider list with ?manage', async () => {
+      const accounts = accountsSvc();
+      const ids = (await accounts.listMailboxes(WS, PLAIN, { manage: true })).map((m) => m.id);
+      expect(ids).not.toContain(mb.granted);
+      expect(ids).not.toContain(mb.owner);
+      await expect(
+        accounts.updateMailbox(WS, PLAIN, mb.granted, { active: false }),
+      ).resolves.toBeNull();
+    });
+
+    it('an admin deactivates, reassigns and deletes a coworker HUMAN mailbox account', async () => {
+      const accounts = accountsSvc();
+      const off = await accounts.updateMailbox(WS, ADMIN, mb.granted, { active: false });
+      expect(off).toMatchObject({ id: mb.granted, active: false });
+      await accounts.updateMailbox(WS, ADMIN, mb.granted, { active: true });
+
+      const leaver = await admin.mailboxAccount.create({
+        data: {
+          workspaceId: WS,
+          emailAddress: `leaver-${WS.slice(0, 6)}@example.com`,
+          provider: 'stalwart',
+          ownerKind: MailboxOwnerKind.HUMAN,
+          ownerKey: GRANTED,
+          kind: 'human',
+        },
+      });
+      const moved = await accounts.updateMailbox(WS, OWNER, leaver.id, { ownerKey: PLAIN });
+      expect(moved).toMatchObject({ id: leaver.id, owner_key: PLAIN });
+      await expect(accounts.deleteMailbox(WS, OWNER, leaver.id)).resolves.toEqual({
+        id: leaver.id,
+        deleted: true,
+      });
+    });
+
+    it('managing the account opens none of its mail to the admin (REST and MCP)', async () => {
+      for (const key of [OWNER, ADMIN]) {
+        await expect(
+          email.listThreadMessagesPage(WS, key, 'thr-granted', mb.granted),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        await expect(
+          mcp.getThread(user(key), {
+            workspace_id: WS,
+            thread_id: 'thr-granted',
+            mailbox_id: mb.granted,
+          }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        await expect(
+          email.listMailboxInbox(WS, key, mb.granted, 50, 'inbox', 'subject'),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      }
+    });
+  });
+
   describe('grant management (REST)', () => {
     it('a MEMBER cannot read or change grants', async () => {
       await expect(workspaces.getMemberGrants(WS, user(PLAIN), GRANTED)).rejects.toBeInstanceOf(

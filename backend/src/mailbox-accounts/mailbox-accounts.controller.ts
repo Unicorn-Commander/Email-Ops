@@ -146,10 +146,18 @@ export class MailboxAccountsController {
 
   @Get()
   @ApiOperation({ summary: 'List the workspace mailboxes (human / agent / shared).' })
-  async list(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
+  async list(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Query('manage') manage?: string,
+  ) {
+    // EO171-R3-3: `?manage=true` lists every mailbox account an OWNER/ADMIN
+    // may manage (metadata only); without it, only the mailboxes the caller
+    // may use.
     const items = await this.mailboxes.listMailboxes(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
+      { manage: manage === 'true' || manage === '1' },
     );
     return { items, count: items.length };
   }

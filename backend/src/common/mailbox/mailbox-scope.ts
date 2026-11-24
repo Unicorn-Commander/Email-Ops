@@ -1,5 +1,5 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
-import { MembershipStatus, Prisma } from '@prisma/client';
+import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
 import { assertMayActThroughMailbox } from './mailbox-fence';
 import { currentMailboxPrincipalScope } from './mailbox-principal';
 
@@ -23,6 +23,8 @@ export interface ResolvedMailboxScope {
    * a system source (mail rule, connector). Undefined when not resolved.
    */
   workspaceAgentKeys?: string[];
+  /** The caller's ACTIVE membership role, when one was resolved. */
+  role?: WorkspaceRole;
 }
 
 /** Stable machine-readable denial for a PAT selecting a mailbox outside its allowlist. */
@@ -187,7 +189,26 @@ export async function resolveMailboxScope(
     agentIds: grants.agentIds,
     agentKeys: grants.agentKeys,
     workspaceAgentKeys: grants.workspaceAgentKeys,
+    role: membership.role,
   });
+}
+
+/** OWNER or ADMIN, ACTIVE in the workspace (the scope's resolved role). */
+export function isWorkspaceAdmin(scope: ResolvedMailboxScope): boolean {
+  return scope.role === WorkspaceRole.OWNER || scope.role === WorkspaceRole.ADMIN;
+}
+
+/**
+ * EO171-R3-3: may this caller MANAGE the mailbox ACCOUNT (list its metadata,
+ * deactivate, reassign, delete)? Anyone who may use it, plus an OWNER/ADMIN
+ * for every mailbox of the workspace, a coworker's HUMAN mailbox included.
+ * Management is metadata and lifecycle only: every mail, thread and draft
+ * reader still uses `ids`, which never holds a coworker's HUMAN mailbox. A
+ * mailbox-allowlisted PAT never widens past its allowlist.
+ */
+export function mayManageMailbox(scope: ResolvedMailboxScope, mailboxId: string): boolean {
+  if (!scope.governed || scope.ids.includes(mailboxId)) return true;
+  return !scope.patScoped && isWorkspaceAdmin(scope);
 }
 
 /** The grant rows of one member (EO-VIS-1). A client without the grant models reads none. */
