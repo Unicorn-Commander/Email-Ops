@@ -468,6 +468,7 @@ export class MailboxAccountsService {
       // future caller cannot turn owner_key into a member-level write.
       if (patch.ownerKey !== undefined) {
         const keys = new Set<string>(ucUid ? [ucUid] : []);
+        let canonicalKey: string | null = null;
         if (ucUid) {
           const actor = await tx.user.findFirst({
             where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
@@ -475,18 +476,21 @@ export class MailboxAccountsService {
           });
           if (actor?.id) keys.add(actor.id);
           if (actor?.keycloakId) keys.add(actor.keycloakId);
+          canonicalKey = actor?.keycloakId ?? null;
         }
-        let membership = ucUid
-          ? await tx.membership.findUnique({
-              where: { userKey_workspaceId: { userKey: ucUid, workspaceId } },
-              select: { role: true, status: true },
-            })
-          : null;
-        if (!membership && keys.size > 1) {
-          membership = await tx.membership.findFirst({
-            where: { workspaceId, userKey: { in: [...keys] } },
+        // Dual-row tiebreak (legacy User.id row + keycloakId row): the
+        // keycloakId row is canonical and is tried first; the first row found
+        // decides alone, so the admin check never rides on an arbitrary row.
+        const ordered = [...new Set([canonicalKey ?? ucUid, ucUid, ...keys])].filter(
+          (key): key is string => !!key,
+        );
+        let membership: { role: WorkspaceRole; status: MembershipStatus } | null = null;
+        for (const userKey of ordered) {
+          membership = await tx.membership.findUnique({
+            where: { userKey_workspaceId: { userKey, workspaceId } },
             select: { role: true, status: true },
           });
+          if (membership) break;
         }
         if (
           membership &&

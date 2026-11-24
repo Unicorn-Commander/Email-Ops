@@ -547,15 +547,22 @@ export class WorkspacesService {
     ];
   }
 
-  /** The caller's ACTIVE membership in the org (resolved across the id ambiguity). */
+  /**
+   * The caller's ACTIVE membership in the org (resolved across the id ambiguity).
+   *
+   * A user can hold a row under BOTH keys (legacy User.id and keycloakId). The
+   * tiebreak is fixed: the keycloakId row is canonical and is tried first, the
+   * legacy id row only when no canonical row exists. The chosen row decides
+   * alone: a SUSPENDED/REVOKED canonical row denies even when a stale legacy
+   * row is still ACTIVE (fail closed), so the RBAC fence never depends on the
+   * order the database happens to return rows in.
+   */
   private async callerMembership(workspaceId: string, user: User) {
-    return this.prisma.membership.findFirst({
-      where: {
-        workspaceId,
-        userKey: { in: this.callerKeys(user) },
-        status: MembershipStatus.ACTIVE,
-      },
-    });
+    for (const userKey of this.callerKeys(user)) {
+      const row = await this.prisma.membership.findFirst({ where: { workspaceId, userKey } });
+      if (row) return row.status === MembershipStatus.ACTIVE ? row : null;
+    }
+    return null;
   }
 
   /** The caller's real role, or null if they have no active membership. This is

@@ -83,6 +83,67 @@ describe('mailbox scope resolver', () => {
     }
   });
 
+  describe('dual membership rows (legacy User.id + keycloakId)', () => {
+    function dualDb(rows: Record<string, unknown>) {
+      const base = db(null);
+      return {
+        ...base,
+        user: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'legacy-id', keycloakId: 'member-1' }),
+        },
+        membership: {
+          findUnique: jest.fn(
+            async (args: { where: { userKey_workspaceId: { userKey: string } } }) =>
+              rows[args.where.userKey_workspaceId.userKey] ?? null,
+          ),
+          // Hostile: an unordered multi-key read would hand back the legacy row.
+          findFirst: jest.fn().mockResolvedValue(rows['legacy-id'] ?? null),
+        },
+      };
+    }
+    const owned = {
+      role: WorkspaceRole.MEMBER,
+      status: MembershipStatus.ACTIVE,
+      mailboxScope: MailboxScope.OWNED,
+    };
+    const admin = {
+      role: WorkspaceRole.ADMIN,
+      status: MembershipStatus.ACTIVE,
+      mailboxScope: MailboxScope.ALL,
+    };
+
+    it.each(['member-1', 'legacy-id'])(
+      'uses the keycloakId row whichever key (%s) the auth path passed',
+      async (passedKey) => {
+        const database = dualDb({ 'member-1': owned, 'legacy-id': admin });
+        await expect(resolveMailboxScope(database, workspaceId, passedKey)).resolves.toEqual({
+          governed: true,
+          ids: [human.id],
+          unrestricted: false,
+        });
+      },
+    );
+
+    it('a suspended keycloakId row is not rescued by an ACTIVE legacy row', async () => {
+      const database = dualDb({
+        'member-1': { ...owned, status: MembershipStatus.SUSPENDED },
+        'legacy-id': admin,
+      });
+      await expect(resolveMailboxScope(database, workspaceId, 'legacy-id')).resolves.toEqual({
+        governed: true,
+        ids: [],
+        unrestricted: false,
+      });
+    });
+
+    it('falls back to the legacy row only when no keycloakId row exists', async () => {
+      const database = dualDb({ 'legacy-id': admin });
+      const scope = await resolveMailboxScope(database, workspaceId, 'member-1');
+      expect(scope.unrestricted).toBe(true);
+      expect(scope.ids).toEqual(mailboxes.map((mailbox) => mailbox.id));
+    });
+  });
+
   it('fails closed for a suspended membership', async () => {
     const database = db({
       role: WorkspaceRole.MEMBER,
