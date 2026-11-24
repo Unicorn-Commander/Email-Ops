@@ -41,6 +41,8 @@ const INTEGRATION_SPECS = [
   // correspondent tenant fence (both construct a real PrismaService).
   'email/email.autonomy-wave7.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
+  // Batch B: agent activity/metrics follow the caller's mailbox scope.
+  'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
 ];
 
 const base = {
