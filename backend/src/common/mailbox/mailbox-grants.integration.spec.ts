@@ -21,6 +21,7 @@ import { MailProviderPort } from '../../mail-provider/mail-provider.port';
 import { StalwartPort } from '../../stalwart/stalwart.port';
 import { SmsService } from '../../sms/sms.service';
 import { TwilioPort } from '../../twilio/twilio.port';
+import { MailboxAccountsService } from '../../mailbox-accounts/mailbox-accounts.service';
 
 /**
  * EO-VIS-1 (Aaron, 11-24): "only their own mailbox or mailboxes they have
@@ -556,6 +557,69 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
 
       const rejected = await sms.rejectSmsInboxItem(WS, GRANTED, extra['sms-perry'], 'no');
       expect(rejected?.id).toBe(extra['sms-perry']);
+    });
+  });
+
+  // EO171-R2-4 (decision): the migration backfill is a one-time snapshot of
+  // yesterday's ALL access. A SHARED mailbox or agent created later is granted
+  // to its creator only; everyone else (an ALL-scope member or an admin
+  // included) gets it from an explicit grant. An AGENT mailbox bound later to
+  // an agent the member was granted follows that agent grant with no new row.
+  describe('mailboxes created after the migration', () => {
+    it('a later SHARED mailbox is creator-only until an admin grants it', async () => {
+      const domain = `late-${WS.slice(0, 8)}.example.com`;
+      await admin.mailDomain.create({ data: { workspaceId: WS, domain, verified: true } });
+      const accounts = new MailboxAccountsService(
+        runtime,
+        { isConfigured: () => false } as never,
+        {} as never,
+      );
+      const late = await accounts.createMailbox(WS, OWNER, {
+        emailAddress: `desk2@${domain}`,
+        ownerKind: MailboxOwnerKind.SHARED,
+      });
+      try {
+        const ids = async (key: string) => (await accounts.listMailboxes(WS, key)).map((m) => m.id);
+        await expect(ids(OWNER)).resolves.toContain(late.id);
+        await expect(ids(PLAIN)).resolves.not.toContain(late.id);
+        await expect(ids(ADMIN)).resolves.not.toContain(late.id);
+        await workspaces.setMemberGrants(WS, user(ADMIN), PLAIN, {
+          mailboxIds: [late.id],
+          agentIds: [],
+        });
+        await expect(ids(PLAIN)).resolves.toContain(late.id);
+      } finally {
+        await workspaces.setMemberGrants(WS, user(ADMIN), PLAIN, { mailboxIds: [], agentIds: [] });
+        await admin.mailboxAccount.delete({ where: { id: late.id } });
+      }
+    });
+
+    it('a later AGENT mailbox bound to a granted agent follows the agent grant', async () => {
+      const row = await admin.mailboxAccount.create({
+        data: {
+          workspaceId: WS,
+          emailAddress: `perry2-${WS.slice(0, 6)}@example.com`,
+          provider: 'stalwart',
+          ownerKind: MailboxOwnerKind.AGENT,
+          ownerKey: null,
+          kind: 'agent',
+        },
+      });
+      await admin.agentMailbox.create({
+        data: { workspaceId: WS, agentId: agentIds.perry, mailboxAccountId: row.id },
+      });
+      try {
+        const accounts = new MailboxAccountsService(
+          runtime,
+          { isConfigured: () => false } as never,
+          {} as never,
+        );
+        const ids = async (key: string) => (await accounts.listMailboxes(WS, key)).map((m) => m.id);
+        await expect(ids(GRANTED)).resolves.toContain(row.id);
+        await expect(ids(PLAIN)).resolves.not.toContain(row.id);
+      } finally {
+        await admin.mailboxAccount.delete({ where: { id: row.id } });
+      }
     });
   });
 
