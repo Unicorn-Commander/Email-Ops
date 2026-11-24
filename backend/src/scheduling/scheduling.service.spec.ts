@@ -59,19 +59,22 @@ describe('SchedulingService', () => {
       payload: { sends_at: now.toISOString() }, message: { id: 'message-retry',
         mailboxAccountId: mailbox.id, sendAt: now, status: EmailMessageStatus.FAILED,
         fromAddress: 'sender@example.com', kitId: gate === 'cap' ? 'kit-1' : null, sendAttempts: 1 } };
-    const tx = { emailMessage: { update: jest.fn().mockResolvedValue({}) },
+    const tx = { emailMessage: {
+      findFirst: jest.fn().mockResolvedValue(gate === 'pace'
+        ? { sentAt: new Date(now.getTime() - 60_000) } : null),
+      count: jest.fn().mockResolvedValue(1),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      agentSendKit: { findFirst: jest.fn().mockResolvedValue({ capPerDay: 1 }) },
       agentInboxItem: { update: jest.fn().mockResolvedValue({}) } };
-    const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
-      emailMessage: { findFirst: jest.fn().mockResolvedValue(gate === 'pace'
-        ? { sentAt: new Date(now.getTime() - 60_000) } : null), count: jest.fn().mockResolvedValue(1) },
-      agentSendKit: { findFirst: jest.fn().mockResolvedValue({ capPerDay: 1 }) } };
+    const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) } };
     const { service, email } = make({ tx, systemClient });
     email.approveAgentInboxItem = jest.fn();
     expect(await service.fireDueAgentInboxSends(now)).toBe(0);
     expect(email.approveAgentInboxItem).not.toHaveBeenCalled();
-    expect(tx.emailMessage.update).toHaveBeenCalledWith(expect.objectContaining({
+    expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       data: { sendAt: expect.any(Date) },
     }));
+    expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(1);
   });
 
   function snoozed(overrides: Record<string, unknown> = {}) {
@@ -620,6 +623,16 @@ describe('SchedulingService', () => {
     expect(cancelUpdate).not.toHaveBeenCalled(); // owner gate blocks before the write
   });
 
+  function workerPrisma(locked = false) {
+    return {
+      $queryRawUnsafe: jest.fn((sql: string) =>
+        sql.includes('pg_try_advisory_lock')
+          ? Promise.resolve([{ held: locked }])
+          : Promise.resolve([]),
+      ),
+    } as unknown as PrismaService;
+  }
+
   it('worker runOnce is reentrant-safe', async () => {
     let release!: () => void;
     const service = {
@@ -628,8 +641,15 @@ describe('SchedulingService', () => {
       })),
       fireDueScheduledSends: jest.fn().mockResolvedValue(1),
     };
-    const worker = new SchedulingWorker(service as unknown as SchedulingService);
-
+    const worker = new SchedulingWorker(
+      service as unknown as SchedulingService,
+      workerPrisma(true),
+    ) as any;
+    // Hold the cross-process lock until the in-flight sweep completes, so the
+    // second (synchronous) runOnce sees the lock as taken and skips.
+    worker.acquireCrossProcessLock = () => Promise.resolve(async () => {
+      release = () => {};
+    });
     const first = worker.runOnce();
     const second = await worker.runOnce();
     release();
@@ -638,6 +658,34 @@ describe('SchedulingService', () => {
     expect(second).toEqual({ snoozes: 0, scheduledSends: 0 });
     expect(firstOut).toEqual({ snoozes: 1, scheduledSends: 1 });
     expect(service.surfaceDueSnoozes).toHaveBeenCalledTimes(1);
+  });
+
+  it('two instances against one DB: only the advisory-lock holder runs a tick', async () => {
+    const shared = {
+      surfaceDueSnoozes: jest.fn().mockResolvedValue(0),
+      fireDueScheduledSends: jest.fn().mockResolvedValue(0),
+    };
+    // Instance A holds the lock; instance B's try-lock answers false.
+    const holder = new SchedulingWorker(
+      shared as unknown as SchedulingService,
+      workerPrisma(true),
+    );
+    const other = new SchedulingWorker(
+      shared as unknown as SchedulingService,
+      workerPrisma(false),
+    );
+
+    const [a, b] = await Promise.all([holder.runOnce(), other.runOnce()]);
+    expect(a).toEqual({ snoozes: 0, scheduledSends: 0 });
+    expect(b).toEqual({ snoozes: 0, scheduledSends: 0 });
+    // The holder swept; the other skipped WITHOUT touching the service.
+    expect(shared.surfaceDueSnoozes).toHaveBeenCalledTimes(1);
+    expect(shared.fireDueScheduledSends).toHaveBeenCalledTimes(1);
+    // The holder released its lock after the sweep.
+    const releaseSql = (holder as any).prisma.$queryRawUnsafe.mock.calls.find(
+      (c: string[]) => c[0].includes('pg_advisory_unlock'),
+    );
+    expect(releaseSql).toBeDefined();
   });
 
   it('fires the due agent-inbox rows and skips older, future, and already-sent rows', async () => {

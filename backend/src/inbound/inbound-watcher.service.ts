@@ -3,7 +3,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
-import { InboundPollResult } from '../stalwart/stalwart.types';
+import { InboundPollResult, InboundMessageRef } from '../stalwart/stalwart.types';
 import { MailTriageService } from '../mail-triage/mail-triage.service';
 import { MailRulesService } from '../mail-rules/mail-rules.service';
 import { MailRuleRow } from '../mail-rules/mail-rules.types';
@@ -13,7 +13,7 @@ import {
   inboundWatcherExternalEnabled,
 } from '../common/workspace/feature-flags';
 import { AgentReplyService } from '../agent-reply/agent-reply.service';
-import { MailboxAccount, MessageDisposition } from '@prisma/client';
+import { MailboxAccount, MessageDisposition, Prisma } from '@prisma/client';
 
 /**
  * The inbound half of the agent-email fabric: a per-mailbox JMAP delta poll that
@@ -115,6 +115,44 @@ export class InboundWatcherService {
     return total;
   }
 
+  /**
+   * The per-message dedupe key (Kit F92): the engine message id when the poll
+   * provides one, else the RFC Message-ID, else a synthetic key. The engine id
+   * and the header id are different namespaces, so they are namespaced too —
+   * a collision between the two would silently suppress a real message.
+   */
+  private messageKey(msg: InboundMessageRef): string {
+    if (msg.messageId) return `id:${msg.messageId}`;
+    if (msg.messageIdHeader) return `mid:${msg.messageIdHeader}`;
+    return `syn:${msg.receivedAt}@${msg.threadId}`;
+  }
+
+  /**
+   * Claim this message for processing: insert the per-message record (UNIQUE
+   * per mailbox+key) and return true only for the FIRST writer. A crash
+   * mid-batch re-delivers the same message on the next sweep; the record
+   * (written BEFORE classification) makes the re-run a no-op instead of a
+   * re-draft + re-apply of rules.
+   */
+  private async claimMessage(mb: MailboxAccount, key: string): Promise<boolean> {
+    try {
+      await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+        tx.inboundProcessedMessage.create({
+          data: { workspaceId: mb.workspaceId, mailboxId: mb.id, messageKey: key },
+        }),
+      );
+      return true;
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        return false; // already processed (this or an earlier sweep)
+      }
+      // A record-store failure must not drop the message: process it and let
+      // the next sweep's re-delivery be the one that gets deduped.
+      this.logger.warn(`inbound dedupe record failed for ${mb.emailAddress}: ${(err as Error).message}`);
+      return true;
+    }
+  }
+
   private async pollOne(mb: MailboxAccount, mailboxRules?: MailRuleRow[]): Promise<number> {
     // Route the delta-poll by mailbox kind: external (Gmail/M365) via the
     // provider port, sovereign via James. Both return the same InboundPollResult.
@@ -123,7 +161,14 @@ export class InboundWatcherService {
       : await this.stalwart.pollInbound(mb.emailAddress, mb.inboundCursor);
     if (!result) return 0; // engine dormant / degrade-clean
 
+    let processed = 0;
     for (const msg of result.newMessages) {
+      // Per-message claim BEFORE any side effect (Kit F92): the cursor alone
+      // only protects against re-delivery AFTER a clean batch; a crash mid-batch
+      // re-delivers the tail, and only this record makes the re-run a no-op.
+      if (!(await this.claimMessage(mb, this.messageKey(msg)))) continue;
+      processed += 1;
+
       // The spam/sender-policy seam finally has a caller: ALLOW→INBOX, BLOCK→Spam,
       // else the (dormant-until-engine) SpamPort verdict; stamps the overlay + SoR.
       const classification = await this.triage.classifyInbound(mb.workspaceId, 'inbound-watcher', {
@@ -192,6 +237,6 @@ export class InboundWatcherService {
         tx.mailboxAccount.update({ where: { id: mb.id }, data: { inboundCursor: result.cursor } }),
       );
     }
-    return result.newMessages.length;
+    return processed;
   }
 }

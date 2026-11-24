@@ -620,40 +620,51 @@ export class SchedulingService {
         continue;
       const sender = row.message?.fromAddress;
       if (sender) {
-        const prior = await this.prisma.systemClient.emailMessage.findFirst({
-          where: {
-            workspaceId: row.workspaceId,
-            fromAddress: sender,
-            sentAt: { gte: new Date(now.getTime() - 240_000), lte: now },
-          },
-          orderBy: { sentAt: 'desc' },
-          select: { sentAt: true },
-        });
-        let next = prior?.sentAt ? new Date(prior.sentAt.getTime() + 240_000) : null;
-        if (row.message?.kitId) {
-          const kitId = row.message.kitId;
-          const kit = await this.prisma.systemClient.agentSendKit.findFirst({
-            where: { workspaceId: row.workspaceId, kitId },
-            select: { capPerDay: true },
+        // Per-sender pacing (240 s) + kit capPerDay. The decision and the
+        // claim run in ONE transaction: the cap count (SENT + QUEUED, so an
+        // in-flight send of a concurrent tick is counted) is re-checked right
+        // before the conditional PENDING_APPROVAL/FAILED -> deferral write.
+        // The conditional write is the cross-instance fence: under two
+        // concurrent ticks only ONE can claim the row that pushes the sender
+        // over cap, and the other's count (re-read inside ITS transaction)
+        // then sees the claimed QUEUED row and defers instead of approving.
+        const defer = await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
+          const prior = await tx.emailMessage.findFirst({
+            where: {
+              workspaceId: row.workspaceId,
+              fromAddress: sender,
+              sentAt: { gte: new Date(now.getTime() - 240_000), lte: now },
+            },
+            orderBy: { sentAt: 'desc' },
+            select: { sentAt: true },
           });
-          if (kit?.capPerDay) {
-            const day = businessDayWindow(now);
-            const sentToday = await this.prisma.systemClient.emailMessage.count({
-              where: {
-                workspaceId: row.workspaceId,
-                fromAddress: sender,
-                sentAt: { gte: day.start, lt: day.end },
-              },
+          let next = prior?.sentAt ? new Date(prior.sentAt.getTime() + 240_000) : null;
+          if (row.message?.kitId) {
+            const kit = await tx.agentSendKit.findFirst({
+              where: { workspaceId: row.workspaceId, kitId: row.message.kitId },
+              select: { capPerDay: true },
             });
-            if (sentToday >= kit.capPerDay && (!next || day.end > next)) next = day.end;
+            if (kit?.capPerDay) {
+              const day = businessDayWindow(now);
+              const sentToday = await tx.emailMessage.count({
+                where: {
+                  workspaceId: row.workspaceId,
+                  fromAddress: sender,
+                  sentAt: { gte: day.start, lt: day.end },
+                },
+              });
+              if (sentToday >= kit.capPerDay && (!next || day.end > next)) next = day.end;
+            }
           }
-        }
-        if (next && next > now) {
-          await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
-            await tx.emailMessage.update({
-              where: { id: row.message!.id },
-              data: { sendAt: next },
-            });
+          if (!next || next <= now) return false;
+          const claimed = await tx.emailMessage.updateMany({
+            where: {
+              id: row.message!.id,
+              status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+            },
+            data: { sendAt: next },
+          });
+          if (claimed.count === 1) {
             await tx.agentInboxItem.update({
               where: { id: row.id },
               data: {
@@ -663,9 +674,10 @@ export class SchedulingService {
                 } as Prisma.InputJsonValue,
               },
             });
-          });
-          continue;
-        }
+          }
+          return claimed.count === 1;
+        });
+        if (defer) continue;
       }
       try {
         const result = await this.email.approveAgentInboxItem(
