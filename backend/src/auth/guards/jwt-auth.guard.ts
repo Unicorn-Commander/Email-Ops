@@ -191,7 +191,9 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     // actually chose; an encoded slash inside a param cannot move it. A raw
     // path is used only when no route was matched (tests, or a stub).
     const routePath = (request as Request & { route?: { path?: unknown } }).route?.path;
-    if (typeof routePath === 'string' && routePath) return routePath;
+    // A pattern escapes a literal colon (`app-password\:reset`); drop the
+    // escape so the map sees the literal segment.
+    if (typeof routePath === 'string' && routePath) return routePath.replace(/\\(.)/g, '$1');
     return (
       (typeof request.path === 'string' && request.path) ||
       request.originalUrl?.split('?', 1)[0] ||

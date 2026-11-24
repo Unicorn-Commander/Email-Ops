@@ -5,16 +5,13 @@ import { PatScope } from './pat-scope';
  *
  * MCP tools declare their scope at dispatch (mcp/mcp-scopes.ts); REST routes
  * had no check at all, so a `mail:read` PAT could write over REST. This maps
- * every non-MCP request to ONE required scope from its method and path:
+ * every non-MCP request to ONE required scope from its method and path.
  *
- *   agent inbox        read -> agent-inbox:read   write -> agent-inbox:approve
- *   ui commands        any  -> ui:control
- *   PATs, workspaces,  read -> mail:read           write -> admin:provision
- *   members, invites,
- *   settings,
- *   provisioning
- *   other known routes read -> mail:read           write -> mail:write
- *   anything else      null (deny: the guard refuses the PAT)
+ * EO171-R3-2: a REST route needs the SAME scope as its MCP twin (the tool in
+ * mcp/mcp-scopes.ts that does the same thing). The first matching rule in
+ * REST_SCOPE_RULES wins; `*` is one segment, `**` is any rest. A known
+ * controller with no rule of its own needs mail:read / mail:write. A route
+ * outside the known controllers is null (deny: the guard refuses the PAT).
  *
  * A read is GET/HEAD/OPTIONS; every other method is a write.
  *
@@ -69,8 +66,77 @@ const WORKSPACE_CHILDREN = new Set([
   'ui-commands',
 ]);
 
-/** Admin-owned children of a workspace: a write needs admin:provision. */
-const WORKSPACE_ADMIN_CHILDREN = new Set(['members', 'invites', 'settings']);
+type Rule = {
+  /** Segments after the API prefix; `*` = one segment, `**` = the rest (or none). */
+  pattern: string;
+  read: PatScope;
+  write: PatScope;
+};
+
+const ADMIN = { read: 'mail:read', write: 'admin:provision' } as const;
+const INBOX = { read: 'agent-inbox:read', write: 'agent-inbox:approve' } as const;
+const CLEANER = { read: 'cleaner:run', write: 'cleaner:run' } as const;
+
+/**
+ * Route -> scope, first match wins. The MCP twin of each rule is named so a
+ * reviewer can check the two stay equal.
+ */
+export const REST_SCOPE_RULES: readonly Rule[] = [
+  // Workspace create / rename / settings / members / grants / invites.
+  { pattern: 'workspaces', ...ADMIN },
+  { pattern: 'workspaces/*', ...ADMIN },
+  { pattern: 'workspaces/*/settings/**', ...ADMIN },
+  { pattern: 'workspaces/*/members/**', ...ADMIN },
+  { pattern: 'workspaces/*/invites/**', ...ADMIN },
+  // propose_send_kit: mail:write; list_send_kits: agent-inbox:read.
+  { pattern: 'workspaces/*/agent-inbox/send-kits', read: 'agent-inbox:read', write: 'mail:write' },
+  // list/approve/reject/bulk agent inbox, approve/reject/return send kits.
+  { pattern: 'workspaces/*/agent-inbox/**', ...INBOX },
+  // list/request/approve/revoke_standing_approval.
+  { pattern: 'workspaces/*/standing-approvals/**', ...INBOX },
+  { pattern: 'workspaces/*/ui-commands/**', read: 'ui:control', write: 'ui:control' },
+  // provision_agent, pause_agent, resume_agent (and agent update / bind).
+  { pattern: 'workspaces/*/agents/**', ...ADMIN },
+  // The agent kill switch.
+  { pattern: 'workspaces/*/agent-controls/**', ...ADMIN },
+  // create/update/delete_mail_rule; signatures and vacation are mail writes.
+  { pattern: 'workspaces/*/mailboxes/*/rules/**', read: 'mail:read', write: 'mail:write' },
+  { pattern: 'workspaces/*/mailboxes/*/signatures/**', read: 'mail:read', write: 'mail:write' },
+  { pattern: 'workspaces/*/mailboxes/*/vacation', read: 'mail:read', write: 'mail:write' },
+  // provision_mailbox, remove_mailbox_engine, set_mailbox_quota, app password.
+  { pattern: 'workspaces/*/mailboxes/**', ...ADMIN },
+  // ensure_mail_domain, remove_mail_domain.
+  { pattern: 'workspaces/*/mail-domains/**', ...ADMIN },
+  { pattern: 'workspaces/*/provisioning-policy/**', ...ADMIN },
+  { pattern: 'workspaces/*/provisioning-requests/**', ...ADMIN },
+  // schedule_send: agent-inbox:approve; cancel_scheduled_send: mail:write.
+  {
+    pattern: 'workspaces/*/mail/*/scheduled-sends',
+    read: 'mail:read',
+    write: 'agent-inbox:approve',
+  },
+  // get_inbox_stats, analyze_inbox, plan_cleanup, clean_*, organize_messages,
+  // unsubscribe_sender, undo_batch.
+  { pattern: 'connected-accounts/*/stats', ...CLEANER },
+  { pattern: 'connected-accounts/*/analyze', ...CLEANER },
+  { pattern: 'connected-accounts/*/cleanup/**', ...CLEANER },
+  { pattern: 'connected-accounts/*/organize', ...CLEANER },
+  { pattern: 'connected-accounts/*/unsubscribe', ...CLEANER },
+  { pattern: 'connected-accounts/*/undo', ...CLEANER },
+  { pattern: 'provisioning/**', ...ADMIN },
+  { pattern: 'invites/**', ...ADMIN },
+  { pattern: 'auth/pats/**', ...ADMIN },
+];
+
+function matches(pattern: string, segs: readonly string[]): boolean {
+  const parts = pattern.split('/');
+  for (let i = 0; i < parts.length; i += 1) {
+    if (parts[i] === '**') return true;
+    if (i >= segs.length) return false;
+    if (parts[i] !== '*' && parts[i] !== segs[i]) return false;
+  }
+  return parts.length === segs.length;
+}
 
 /**
  * Canonical form of a request path for the scope lookup: query dropped,
@@ -120,18 +186,8 @@ export function restRequiredScope(method: string, path: string): PatScope | null
   const [top] = segs;
   if (!TOP_LEVEL.has(top)) return null;
 
-  const admin = read ? 'mail:read' : 'admin:provision';
-  if (top === 'workspaces') {
-    // POST /workspaces (create) and PATCH /workspaces/:id (rename).
-    if (segs.length <= 2) return admin;
-    const child = segs[2];
-    if (!WORKSPACE_CHILDREN.has(child)) return null;
-    if (child === 'agent-inbox') return read ? 'agent-inbox:read' : 'agent-inbox:approve';
-    if (child === 'ui-commands') return 'ui:control';
-    if (WORKSPACE_ADMIN_CHILDREN.has(child)) return admin;
-    return read ? 'mail:read' : 'mail:write';
-  }
-  if (top === 'provisioning' || top === 'invites') return admin;
-  if (top === 'auth' && segs[1] === 'pats') return admin;
+  if (top === 'workspaces' && segs.length > 2 && !WORKSPACE_CHILDREN.has(segs[2])) return null;
+  const rule = REST_SCOPE_RULES.find((r) => matches(r.pattern, segs));
+  if (rule) return read ? rule.read : rule.write;
   return read ? 'mail:read' : 'mail:write';
 }
