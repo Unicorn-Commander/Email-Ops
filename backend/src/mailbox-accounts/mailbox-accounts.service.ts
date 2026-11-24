@@ -442,6 +442,29 @@ export class MailboxAccountsService {
     ucUid: string | null,
     input: { provider: 'gmail' | 'microsoft'; emailAddress: string; displayName?: string | null },
   ): Promise<MailboxView> {
+    try {
+      return await this.connectExternalMailboxTx(workspaceId, ucUid, input);
+    } catch (err) {
+      // EO-CONN-2d: the loser of a concurrent first connect hits the unique index.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        await this.recordConnectRefused(
+          workspaceId,
+          ucUid,
+          input.provider,
+          input.emailAddress,
+          'address_owned_by_another_mailbox',
+        );
+        throw new ConflictException('That address is already registered to another owner.');
+      }
+      throw err;
+    }
+  }
+
+  private async connectExternalMailboxTx(
+    workspaceId: string,
+    ucUid: string | null,
+    input: { provider: 'gmail' | 'microsoft'; emailAddress: string; displayName?: string | null },
+  ): Promise<MailboxView> {
     // Stamp the CANONICAL owner key (the uchub sub / keycloakId). ucUid can arrive
     // as the keycloakId OR the local User.id depending on the auth path; resolve the
     // owning user by EITHER and persist the stable keycloakId, so the provider/broker

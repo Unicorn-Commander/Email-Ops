@@ -287,4 +287,57 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       expect(await refusals()).toHaveLength(1);
     });
   });
+
+  describe('2d: the loser of a concurrent first connect', () => {
+    it('gets a 409 (P2002 mapped), audited, and the winner row is untouched', async () => {
+      linked[MEMBER] = 'member@example.com';
+      const real = app.withWorkspace.bind(app);
+      const spy = jest.spyOn(app, 'withWorkspace').mockImplementationOnce(((
+        ws: string,
+        uid: string | null,
+        fn: (tx: never) => unknown,
+      ) =>
+        real(ws, uid, (tx: any) =>
+          fn(
+            new Proxy(tx, {
+              get: (t, k) =>
+                k === 'mailboxAccount'
+                  ? new Proxy(t.mailboxAccount, {
+                      get: (m, n) =>
+                        n === 'create'
+                          ? async (args: unknown) => {
+                              // The winner commits between our read and our create.
+                              await admin.systemClient.mailboxAccount.create({
+                                data: {
+                                  workspaceId: WS,
+                                  emailAddress: 'member@example.com',
+                                  provider: 'gmail',
+                                  kind: 'gmail',
+                                  ownerKind: 'HUMAN',
+                                  ownerKey: BOB,
+                                },
+                              });
+                              return m.create(args);
+                            }
+                          : m[n],
+                    })
+                  : t[k],
+            }) as never,
+          ),
+        )) as never);
+      try {
+        await expect(
+          controller.connect(WS, user(MEMBER), { provider: 'gmail' } as never),
+        ).rejects.toBeInstanceOf(ConflictException);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await rowOf('member@example.com')).toMatchObject({ ownerKey: BOB });
+      expect(
+        await admin.systemClient.agentActionEvent.count({
+          where: { workspaceId: WS, detail: { startsWith: 'connect_refused:' } },
+        }),
+      ).toBe(1);
+    });
+  });
 });
