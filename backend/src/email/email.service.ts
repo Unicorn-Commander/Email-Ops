@@ -643,7 +643,7 @@ export class EmailService {
     const mailbox = readable.find((m) => m.isDefault) ?? readable[0] ?? null;
     const readableIds = readable.map((m) => m.id);
     const address = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-      this.contactAddress(tx, workspaceId, contactId, scope.governed ? scope.ids : undefined),
+      this.contactAddress(tx, workspaceId, contactId, readableIds),
     );
 
     // Live Stalwart threads (degrade-clean: [] when unconfigured), OUTSIDE the
