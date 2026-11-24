@@ -486,14 +486,37 @@ export class MailboxAccountsService {
     } catch (err) {
       // EO-CONN-2d: the loser of a concurrent first connect hits the unique index.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        // A double submit by the SAME user is not another owner's claim.
+        const user = ucUid
+          ? await this.prisma.user.findFirst({
+              where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
+              select: { id: true, keycloakId: true },
+            })
+          : null;
+        const ownKeys = [ucUid, user?.id, user?.keycloakId].filter((k): k is string => !!k);
+        const winner = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+          tx.mailboxAccount.findFirst({
+            where: {
+              workspaceId,
+              emailAddress: { equals: input.emailAddress, mode: 'insensitive' },
+              ownerKind: MailboxOwnerKind.HUMAN,
+              ownerKey: { in: ownKeys },
+            },
+            select: { id: true },
+          }),
+        );
         await this.recordConnectRefused(
           workspaceId,
           ucUid,
           input.provider,
           input.emailAddress,
-          'address_owned_by_another_mailbox',
+          winner ? 'same_owner_race' : 'address_owned_by_another_mailbox',
         );
-        throw new ConflictException('That address is already registered to another owner.');
+        throw new ConflictException(
+          winner
+            ? 'That account is already connected.'
+            : 'That address is already registered to another owner.',
+        );
       }
       throw err;
     }

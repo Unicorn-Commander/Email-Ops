@@ -408,7 +408,7 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
   });
 
   describe('2d: the loser of a concurrent first connect', () => {
-    it('gets a 409 (P2002 mapped), audited, and the winner row is untouched', async () => {
+    const connectLosing = async (winnerKey: string) => {
       linked[MEMBER] = 'member@example.com';
       const real = app.withWorkspace.bind(app);
       const spy = jest.spyOn(app, 'withWorkspace').mockImplementationOnce(((
@@ -433,7 +433,7 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
                                   provider: 'gmail',
                                   kind: 'gmail',
                                   ownerKind: 'HUMAN',
-                                  ownerKey: BOB,
+                                  ownerKey: winnerKey,
                                 },
                               });
                               return m.create(args);
@@ -445,18 +445,34 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
           ),
         )) as never);
       try {
-        await expect(
-          controller.connect(WS, user(MEMBER), { provider: 'gmail' } as never),
-        ).rejects.toBeInstanceOf(ConflictException);
+        return await controller.connect(WS, user(MEMBER), { provider: 'gmail' } as never).then(
+          () => null,
+          (e: unknown) => e,
+        );
       } finally {
         spy.mockRestore();
       }
+    };
+
+    it('gets a 409 (P2002 mapped), audited, and the winner row is untouched', async () => {
+      expect(await connectLosing(BOB)).toBeInstanceOf(ConflictException);
       expect(await rowOf('member@example.com')).toMatchObject({ ownerKey: BOB });
       expect(
         await admin.systemClient.agentActionEvent.count({
           where: { workspaceId: WS, detail: { startsWith: 'connect_refused:' } },
         }),
       ).toBe(1);
+    });
+
+    it('a same-user double submit says "already connected" and audits a same-owner race', async () => {
+      const err = await connectLosing(MEMBER);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect((err as Error).message).toMatch(/already connected/);
+      const rows = await admin.systemClient.agentActionEvent.findMany({
+        where: { workspaceId: WS, detail: { startsWith: 'connect_refused:' } },
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0].detail).toContain('same_owner_race');
     });
   });
 
