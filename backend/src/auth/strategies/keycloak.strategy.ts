@@ -3,6 +3,7 @@ import { PassportStrategy } from '@nestjs/passport';
 import { Strategy } from 'passport-oauth2';
 import { ConfigService } from '@nestjs/config';
 import { AuthService } from '../auth.service';
+import { OAuthStateCookieStore } from './oauth-state-cookie.store';
 
 /**
  * Keycloak OIDC (Authorization Code) strategy for the browser login flow.
@@ -40,7 +41,22 @@ export class KeycloakStrategy extends PassportStrategy(Strategy, 'keycloak') {
       // value registered on the Keycloak client. (Requires `trust proxy` set.)
       proxy: true,
       scope: ['openid', 'profile', 'email', 'offline_access'],
-    });
+      // Login-CSRF + code-injection defence. Without `store`/`state`,
+      // passport-oauth2 uses NullStore and never checks `state`. A per-login
+      // random state and a PKCE S256 verifier live in a sealed, 10 minute,
+      // single-use HttpOnly cookie (see OAuthStateCookieStore). The sealing key
+      // is derived from JWT_SECRET; with no secret every login fails closed.
+      pkce: 'S256',
+      store: new OAuthStateCookieStore({
+        secret: () => configService.get<string>('JWT_SECRET') || undefined,
+        secure: () => {
+          const configured = configService.get<string>('AUTH_COOKIE_SECURE');
+          return configured === undefined
+            ? (configService.get<string>('FRONTEND_URL', '') || '').startsWith('https://')
+            : configured === 'true' || configured === '1';
+        },
+      }),
+    } as any);
 
     this.userinfoURL = `${keycloakUrl}/realms/${realm}/protocol/openid-connect/userinfo`;
   }

@@ -1,10 +1,10 @@
 import { Body, Controller, Get, Post, UseGuards, Req, Res } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiProperty } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
-import { AuthGuard } from '@nestjs/passport';
 import { IsEmail, IsString, MinLength } from 'class-validator';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
+import { KeycloakAuthGuard } from './guards/keycloak-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { User } from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
@@ -35,7 +35,7 @@ export class AuthController {
   ) {}
 
   @Get('keycloak')
-  @UseGuards(AuthGuard('keycloak'))
+  @UseGuards(KeycloakAuthGuard)
   @ApiOperation({ summary: 'Redirect to Keycloak SSO login (uchub realm)' })
   @ApiResponse({ status: 302, description: 'Redirects to Keycloak login page' })
   async keycloakLogin() {
@@ -43,7 +43,7 @@ export class AuthController {
   }
 
   @Get('keycloak/callback')
-  @UseGuards(AuthGuard('keycloak'))
+  @UseGuards(KeycloakAuthGuard)
   @ApiOperation({ summary: 'Keycloak OAuth callback (uchub realm)' })
   @ApiResponse({ status: 302, description: 'Sets the session cookie + redirects to the frontend' })
   async keycloakCallback(@Req() req: any, @Res() res: any) {
