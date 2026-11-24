@@ -634,11 +634,16 @@ export class EmailService {
     const scope = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) =>
       resolveMailboxScope(tx, workspaceId, ucUid),
     );
-    const mailbox = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-      this.defaultMailbox(tx, workspaceId, ucUid),
+    // The same per-user fence as the REST threads routes: only mailboxes the
+    // caller may act through (never another member's HUMAN mailbox), for the
+    // live read AND the SoR rows. Prefer the workspace default when readable.
+    const readable = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.readableMailboxes(tx, workspaceId, ucUid),
     );
+    const mailbox = readable.find((m) => m.isDefault) ?? readable[0] ?? null;
+    const readableIds = readable.map((m) => m.id);
     const address = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-      this.contactAddress(tx, workspaceId, contactId, scope.governed ? scope.ids : undefined),
+      this.contactAddress(tx, workspaceId, contactId, readableIds),
     );
 
     // Live Stalwart threads (degrade-clean: [] when unconfigured), OUTSIDE the
@@ -659,7 +664,10 @@ export class EmailService {
           workspaceId,
           contactId,
           threadId: { not: null },
-          ...(scope.governed ? { mailboxAccountId: { in: scope.ids } } : {}),
+          OR: [
+            { mailboxAccountId: { in: readableIds } },
+            ...(scope.governed ? [] : [{ mailboxAccountId: null }]),
+          ],
         },
         orderBy: { createdAt: 'desc' },
       });
