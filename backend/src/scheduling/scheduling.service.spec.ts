@@ -6,7 +6,7 @@ import {
   SnoozedThreadState,
 } from '@prisma/client';
 import { RECIPIENT_SUPPRESSED } from '../unsubscribe/suppression.service';
-import { EmailService } from '../email/email.service';
+import { EmailService, NO_MAILBOX_TO_SEND_FROM } from '../email/email.service';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
@@ -75,6 +75,25 @@ describe('SchedulingService', () => {
       data: { sendAt: expect.any(Date) },
     }));
     expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('parks a deferred mailbox-less item with the stable reason so it stops retrying', async () => {
+    const now = new Date('2026-11-12T12:00:00Z');
+    const row = { id: 'item-nomb', workspaceId: WS, reviewedByUcUid: UC,
+      payload: { sends_at: now.toISOString() }, message: { id: 'message-nomb',
+        mailboxAccountId: null, sendAt: now, status: EmailMessageStatus.PENDING_APPROVAL,
+        fromAddress: null, kitId: null, sendAttempts: 0 } };
+    const systemClient = {
+      agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+      emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) } };
+    const { service, email } = make({ systemClient });
+    email.approveAgentInboxItem = jest.fn().mockRejectedValue(new Error(NO_MAILBOX_TO_SEND_FROM));
+    expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+    expect(systemClient.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: 'message-nomb' }),
+      data: { status: EmailMessageStatus.FAILED, sendAttempts: 3,
+        sendFailureReason: NO_MAILBOX_TO_SEND_FROM },
+    }));
   });
 
   function snoozed(overrides: Record<string, unknown> = {}) {
