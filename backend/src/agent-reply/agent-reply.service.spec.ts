@@ -1,4 +1,10 @@
 import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import {
   AgentReplyService,
   AGENT_REPLY_SOURCE,
   isAutomatedSender,
@@ -70,6 +76,10 @@ describe('AgentReplyService', () => {
     mailboxComposes?: number;
     /** A stored default signature row for the agent mailbox. */
     signature?: { html: string } | null;
+    /** A reply already staged for this inbound message (idempotency hit). */
+    alreadyStaged?: { id: string } | null;
+    /** The sender is on the workspace suppression list. */
+    suppressed?: boolean;
   }) {
     const workspaceFindUnique = jest
       .fn()
@@ -94,8 +104,14 @@ describe('AgentReplyService', () => {
       agentMailbox: { findFirst: bindingFindFirst },
       agent: { findFirst: agentFindFirst },
       mailboxAccount: { findFirst: mailboxFindFirst },
-      emailMessage: { count: emailMessageCount },
+      emailMessage: {
+        count: emailMessageCount,
+        findUnique: jest.fn().mockResolvedValue(opts?.alreadyStaged ?? null),
+      },
       mailSignature: { findFirst: signatureFindFirst },
+      suppressedRecipient: {
+        findFirst: jest.fn().mockResolvedValue(opts?.suppressed ? { id: 'sup-1' } : null),
+      },
     };
     const withWorkspace = jest.fn((_ws: string, _uc: string | null, cb: any) => cb(tx));
     const prisma = { withWorkspace };
@@ -211,6 +227,94 @@ describe('AgentReplyService', () => {
   it('LLM failure (rejects) → null, nothing staged, no throw', async () => {
     const { svc, compose } = make({ chat: jest.fn().mockRejectedValue(new Error('gateway down')) });
     expect(await svc.draftReplyForInbound('ws1', MAILBOX, MSG)).toBeNull();
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it('EO-SW-1: an LLM failure is a retryable FAILED outcome (not a terminal skip)', async () => {
+    const { svc, compose } = make({ chat: jest.fn().mockRejectedValue(new Error('gateway down')) });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'failed',
+      reason: 'llm_unavailable',
+    });
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it('EO168-R3-P2-1: a suppressed sender is SKIPPED before the thread read and the LLM', async () => {
+    const { svc, chat, compose, getThreadDetail } = make({ suppressed: true });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'skipped',
+      reason: 'recipient_suppressed',
+    });
+    expect(getThreadDetail).not.toHaveBeenCalled();
+    expect(chat).not.toHaveBeenCalled();
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['forbidden (suppression)', new ForbiddenException('RECIPIENT_SUPPRESSED'), 403],
+    ['not found', new NotFoundException('thread'), 404],
+    ['validation', new BadRequestException('bad'), 400],
+  ])('EO168-R3-P2-1: a %s compose refusal is SKIPPED, not retried', async (_n, err, status) => {
+    const { svc } = make({ compose: jest.fn().mockRejectedValue(err) });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'skipped',
+      reason: `refused_${status}`,
+    });
+  });
+
+  it('EO168-R3-P2-1: a transient compose error (503) stays a retryable FAILED', async () => {
+    const { svc } = make({ compose: jest.fn().mockRejectedValue(new ServiceUnavailableException('engine')) });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({ status: 'failed', reason: 'draft_error' });
+  });
+
+  it('EO-SW-1: a compose that throws is FAILED; a dormant runtime is SKIPPED', async () => {
+    const thrown = make({ compose: jest.fn().mockRejectedValue(new Error('engine down')) });
+    expect(await thrown.svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'failed',
+      reason: 'draft_error',
+    });
+    delete process.env.AGENT_REPLY_RUNTIME_ENABLED;
+    const dormant = make();
+    expect(await dormant.svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({ status: 'skipped' });
+  });
+
+  it('EO167-F-8: a reply already staged for this inbound returns it with NO LLM turn and NO compose', async () => {
+    const { svc, chat, compose } = make({ alreadyStaged: { id: 'staged-earlier' } });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'staged',
+      id: 'staged-earlier',
+    });
+    expect(chat).not.toHaveBeenCalled();
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it('EO168-R2-P3-3: an aborted deadline starts no further LLM attempt and stages nothing', async () => {
+    const deadline = new AbortController();
+    // The first attempt fails and the caller's deadline passes meanwhile.
+    const chat = jest.fn(async () => {
+      deadline.abort();
+      return null;
+    });
+    const { svc, compose } = make({ chat });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG, deadline.signal)).toEqual({
+      status: 'failed',
+      reason: 'aborted',
+    });
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it('EO168-R2-P3-3: a deadline passing during the LLM call stops before the compose', async () => {
+    const deadline = new AbortController();
+    const chat = jest.fn(async () => {
+      deadline.abort();
+      return 'A fine reply.';
+    });
+    const { svc, compose } = make({ chat });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG, deadline.signal)).toEqual({
+      status: 'failed',
+      reason: 'aborted',
+    });
     expect(compose).not.toHaveBeenCalled();
   });
 

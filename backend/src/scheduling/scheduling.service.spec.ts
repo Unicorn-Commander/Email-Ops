@@ -59,19 +59,22 @@ describe('SchedulingService', () => {
       payload: { sends_at: now.toISOString() }, message: { id: 'message-retry',
         mailboxAccountId: mailbox.id, sendAt: now, status: EmailMessageStatus.FAILED,
         fromAddress: 'sender@example.com', kitId: gate === 'cap' ? 'kit-1' : null, sendAttempts: 1 } };
-    const tx = { emailMessage: { update: jest.fn().mockResolvedValue({}) },
+    const tx = { emailMessage: {
+      findFirst: jest.fn().mockResolvedValue(gate === 'pace'
+        ? { sentAt: new Date(now.getTime() - 60_000) } : null),
+      count: jest.fn().mockResolvedValue(1),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      agentSendKit: { findFirst: jest.fn().mockResolvedValue({ capPerDay: 1 }) },
       agentInboxItem: { update: jest.fn().mockResolvedValue({}) } };
-    const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
-      emailMessage: { findFirst: jest.fn().mockResolvedValue(gate === 'pace'
-        ? { sentAt: new Date(now.getTime() - 60_000) } : null), count: jest.fn().mockResolvedValue(1) },
-      agentSendKit: { findFirst: jest.fn().mockResolvedValue({ capPerDay: 1 }) } };
+    const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) } };
     const { service, email } = make({ tx, systemClient });
     email.approveAgentInboxItem = jest.fn();
     expect(await service.fireDueAgentInboxSends(now)).toBe(0);
     expect(email.approveAgentInboxItem).not.toHaveBeenCalled();
-    expect(tx.emailMessage.update).toHaveBeenCalledWith(expect.objectContaining({
+    expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       data: { sendAt: expect.any(Date) },
     }));
+    expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(1);
   });
 
   function snoozed(overrides: Record<string, unknown> = {}) {
@@ -560,6 +563,48 @@ describe('SchedulingService', () => {
     expect(stalwart.moveThreadToFolder).toHaveBeenCalledWith('founder@acme.test', 'thr-1', 'inbox');
   });
 
+  describe('EO167-F-11: a claimed snooze whose thread did not move is released', () => {
+    function wake(opts: { move?: boolean; moveThrows?: boolean; mailbox?: boolean; configured?: boolean }) {
+      const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      const systemClient = {
+        snoozedThread: { findMany: jest.fn().mockResolvedValue([snoozed()]), updateMany },
+        scheduledSend: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
+        mailboxAccount: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue(opts.mailbox === false ? null : { emailAddress: 'founder@acme.test' }),
+        },
+      };
+      const made = make({ systemClient, move: opts.move, configured: opts.configured });
+      if (opts.moveThrows) {
+        (made.stalwart.moveThreadToFolder as jest.Mock).mockRejectedValue(new Error('engine down'));
+      }
+      return { ...made, updateMany };
+    }
+    const released = (updateMany: jest.Mock) =>
+      updateMany.mock.calls.some(
+        ([a]) =>
+          a.where.state === SnoozedThreadState.SURFACED && a.data.state === SnoozedThreadState.ACTIVE,
+      );
+
+    it.each([
+      ['the engine refuses the move', { move: false }],
+      ['the move throws', { moveThrows: true }],
+      ['the mailbox is gone', { mailbox: false }],
+      ['the engine is not configured', { configured: false }],
+    ])('%s: SURFACED goes back to ACTIVE', async (_label, opts) => {
+      const { service, updateMany } = wake(opts);
+      expect(await service.surfaceDueSnoozes(new Date('2026-07-18T10:00:00.000Z'))).toBe(0);
+      expect(released(updateMany)).toBe(true);
+    });
+
+    it('a moved thread keeps its SURFACED claim', async () => {
+      const { service, updateMany } = wake({ move: true });
+      expect(await service.surfaceDueSnoozes(new Date('2026-07-18T10:00:00.000Z'))).toBe(1);
+      expect(released(updateMany)).toBe(false);
+    });
+  });
+
   it('reclaims a stale CLAIMED scheduled send and retries it (crash recovery)', async () => {
     const claimedAt = new Date('2026-07-18T09:50:00.000Z'); // 10 min before "now" — past the TTL
     const stale = scheduled({ state: ScheduledSendState.CLAIMED, claimedAt });
@@ -620,6 +665,16 @@ describe('SchedulingService', () => {
     expect(cancelUpdate).not.toHaveBeenCalled(); // owner gate blocks before the write
   });
 
+  function workerPrisma(locked: boolean | Error = false) {
+    const queryRaw = jest.fn(() =>
+      locked instanceof Error ? Promise.reject(locked) : Promise.resolve([{ held: locked }]),
+    );
+    return {
+      $transaction: jest.fn((fn: (tx: unknown) => Promise<unknown>) => fn({ $queryRaw: queryRaw })),
+      queryRaw,
+    } as unknown as PrismaService & { queryRaw: jest.Mock };
+  }
+
   it('worker runOnce is reentrant-safe', async () => {
     let release!: () => void;
     const service = {
@@ -628,16 +683,55 @@ describe('SchedulingService', () => {
       })),
       fireDueScheduledSends: jest.fn().mockResolvedValue(1),
     };
-    const worker = new SchedulingWorker(service as unknown as SchedulingService);
-
+    const worker = new SchedulingWorker(
+      service as unknown as SchedulingService,
+      workerPrisma(true),
+    );
     const first = worker.runOnce();
     const second = await worker.runOnce();
+    await new Promise((r) => setImmediate(r));
     release();
     const firstOut = await first;
 
     expect(second).toEqual({ snoozes: 0, scheduledSends: 0 });
     expect(firstOut).toEqual({ snoozes: 1, scheduledSends: 1 });
     expect(service.surfaceDueSnoozes).toHaveBeenCalledTimes(1);
+  });
+
+  it('the lock is a transaction-scoped advisory lock, never a session lock', async () => {
+    const service = {
+      surfaceDueSnoozes: jest.fn().mockResolvedValue(0),
+      fireDueScheduledSends: jest.fn().mockResolvedValue(0),
+    };
+    const prisma = workerPrisma(true);
+    await new SchedulingWorker(service as unknown as SchedulingService, prisma).runOnce();
+    const sql = (prisma.queryRaw.mock.calls[0] as unknown as [TemplateStringsArray])[0].join('?');
+    expect(sql).toContain('pg_try_advisory_xact_lock');
+    expect(service.surfaceDueSnoozes).toHaveBeenCalledTimes(1);
+  });
+
+  it('a lock held elsewhere skips the tick without touching the service', async () => {
+    const service = {
+      surfaceDueSnoozes: jest.fn().mockResolvedValue(0),
+      fireDueScheduledSends: jest.fn().mockResolvedValue(0),
+    };
+    await new SchedulingWorker(service as unknown as SchedulingService, workerPrisma(false)).runOnce();
+    expect(service.surfaceDueSnoozes).not.toHaveBeenCalled();
+    expect(service.fireDueScheduledSends).not.toHaveBeenCalled();
+  });
+
+  it('a lock query that errors SKIPS the tick (the sweep never runs unlocked)', async () => {
+    const service = {
+      surfaceDueSnoozes: jest.fn().mockResolvedValue(0),
+      fireDueScheduledSends: jest.fn().mockResolvedValue(0),
+    };
+    const out = await new SchedulingWorker(
+      service as unknown as SchedulingService,
+      workerPrisma(new Error('connection refused')),
+    ).runOnce();
+    expect(out).toEqual({ snoozes: 0, scheduledSends: 0 });
+    expect(service.surfaceDueSnoozes).not.toHaveBeenCalled();
+    expect(service.fireDueScheduledSends).not.toHaveBeenCalled();
   });
 
   it('fires the due agent-inbox rows and skips older, future, and already-sent rows', async () => {

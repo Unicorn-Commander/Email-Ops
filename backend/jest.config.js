@@ -45,6 +45,15 @@ const INTEGRATION_SPECS = [
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
   // Batch B: out-of-office engine sync honesty (502 / not available).
   'mailbox-accounts/mail-vacation.integration.spec.ts',
+  // Batch C (EO167): scheduler cross-process lock on real Postgres.
+  'scheduling/scheduling.worker.lock.integration.spec.ts',
+  'scheduling/scheduling.snooze-wake.integration.spec.ts',
+  'provisioning/workspace-caps.integration.spec.ts',
+  'inbound/inbound-watcher.claims.integration.spec.ts',
+  'inbound/inbound-watcher.rls.integration.spec.ts',
+  'inbound/inbound-watcher.draft-idempotency.integration.spec.ts',
+  'inbound/inbound-watcher.draft-retry.integration.spec.ts',
+  'notify/stale-approval-sweep.claims.integration.spec.ts',
 ];
 
 const base = {

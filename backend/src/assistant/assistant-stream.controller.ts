@@ -40,6 +40,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ConnectedAccountsEnginePort } from '../connected-accounts/connected-accounts.port';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
+import { assertContextSize } from '../connected-accounts/assistant.controller';
 import { cleanupTargetsFromPlan, type CleanupTargets } from '../connected-accounts/cleanup-targets';
 import type {
   CleanupPlanResult,
@@ -144,6 +145,11 @@ export class AssistantStreamController {
     @Res() res: Response,
   ): Promise<void> {
     const message = (body?.message ?? '').trim();
+    const context = body?.context && typeof body.context === 'object' ? body.context : {};
+    // Enforce the 32 KB context cap BEFORE opening the SSE stream (size-cap
+    // sweep): an oversize context gets a 400 from the ValidationPipe's
+    // assertContextSize, not a streamed error.
+    assertContextSize(context);
 
     res.set({
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -166,8 +172,11 @@ export class AssistantStreamController {
       return;
     }
 
-    const context = body?.context && typeof body.context === 'object' ? body.context : {};
-    const engineRes = await this.engine.chatStream(message, context);
+    // EO167-F-14: the browser going away (response close) aborts the engine
+    // request for the whole stream, connect AND body.
+    const abort = new AbortController();
+    res.on('close', () => abort.abort());
+    const engineRes = await this.engine.chatStream(message, context, { signal: abort.signal });
     if (!engineRes || !engineRes.body) {
       sse('token', {
         delta:
@@ -204,10 +213,16 @@ export class AssistantStreamController {
         }
       }
     } catch {
-      sse('token', { delta: '\n\n_(The assistant stream was interrupted.)_' });
+      if (!abort.signal.aborted) {
+        sse('token', { delta: '\n\n_(The assistant stream was interrupted.)_' });
+      }
     } finally {
-      sse('done', {});
-      res.end();
+      if (abort.signal.aborted) {
+        void reader.cancel().catch(() => undefined);
+      } else {
+        sse('done', {});
+        res.end();
+      }
     }
   }
 

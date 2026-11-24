@@ -38,10 +38,15 @@ export abstract class ConnectedAccountsEnginePort {
   /**
    * Open a streaming chat turn against the engine. Returns the raw `text/event-stream`
    * Response (SSE `token` / `actions` / `done` frames) so the caller can proxy it, or
-   * null when the engine is dormant/unreachable. No client-side timeout — the caller
-   * owns the stream lifetime.
+   * null when the engine is dormant/unreachable or the connect times out. Only the
+   * connect is timed; `opts.signal` aborts the engine request for the stream's WHOLE
+   * lifetime (connect and body): wire it to the incoming response's close.
    */
-  abstract chatStream(message: string, context?: Record<string, unknown>): Promise<Response | null>;
+  abstract chatStream(
+    message: string,
+    context?: Record<string, unknown>,
+    opts?: { signal?: AbortSignal },
+  ): Promise<Response | null>;
 
   abstract getInboxStats(
     provider: 'gmail' | 'microsoft',

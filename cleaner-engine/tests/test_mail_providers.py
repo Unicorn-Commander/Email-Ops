@@ -1549,3 +1549,51 @@ def test_gmail_authenticate_pins_google_token_uri(monkeypatch):
     })
     assert provider._credentials.token_uri == "https://oauth2.googleapis.com/token"
     assert gp.GOOGLE_TOKEN_URI == "https://oauth2.googleapis.com/token"
+
+
+# ---------------------------------------------------------------------------
+# EO167-F-13: the refresh transport is bounded and constructible
+# ---------------------------------------------------------------------------
+
+
+class _RecordingSession:
+    def __init__(self):
+        self.calls = []
+
+    def request(self, method, url, data=None, headers=None, timeout=None, **kwargs):
+        self.calls.append(timeout)
+
+        class _Resp:
+            status_code = 200
+            headers = {}
+            content = b"{}"
+
+        return _Resp()
+
+
+def test_bounded_request_defaults_and_caps_the_timeout():
+    from providers.gmail_provider import BoundedRequest, REFRESH_TIMEOUT_S
+
+    session = _RecordingSession()
+    req = BoundedRequest(session=session)
+    req("https://example.com/x", method="POST")
+    req("https://example.com/x", method="POST", timeout=600)
+    req("https://example.com/x", method="POST", timeout=5)
+    assert session.calls == [REFRESH_TIMEOUT_S, REFRESH_TIMEOUT_S, 5]
+
+
+def test_authenticate_refreshes_an_expired_token_through_the_bounded_transport(monkeypatch):
+    from providers import gmail_provider
+    from providers.gmail_provider import BoundedRequest
+
+    seen = []
+
+    def fake_refresh(self, request):
+        seen.append(request)
+
+    monkeypatch.setattr(gmail_provider.Credentials, "expired", property(lambda self: True))
+    monkeypatch.setattr(gmail_provider.Credentials, "refresh", fake_refresh)
+    monkeypatch.setattr(gmail_provider, "build", lambda *a, **k: object())
+    provider = GmailProvider()
+    assert provider.authenticate({"token": "t", "refresh_token": "r"}) is True
+    assert len(seen) == 1 and isinstance(seen[0], BoundedRequest)

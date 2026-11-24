@@ -3,6 +3,11 @@ import { ConfigService } from '@nestjs/config';
 import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
+import { fixedTransportErrorText } from '../common/error-category';
+
+const NOT_PUBLIC = 'one-click URL host is not public';
+/** Tags the dial-time pin refusal so the POST catch keeps its fixed text. */
+const NOT_PUBLIC_CODE = 'ERR_ONE_CLICK_NOT_PUBLIC';
 
 /**
  * A List-Unsubscribe URL is attacker-controlled input (anyone who can e-mail the
@@ -117,7 +122,7 @@ export function pinnedLookup(address: string, family: number) {
     if (!cb) return;
     // Defence in depth: the pinned address is re-checked at dial time.
     if (!isPublicAddress(address)) {
-      cb(new Error('one-click URL host is not public'), '', 0);
+      cb(Object.assign(new Error(NOT_PUBLIC), { code: NOT_PUBLIC_CODE }), '', 0);
       return;
     }
     const all =
@@ -182,10 +187,12 @@ export class NativeUnsubscribeHttpClient extends NativeUnsubscribeHttpPort {
       const address = addresses[0].address.split('%', 1)[0];
       pinned = { address, family: isIP(address) };
     } catch (error) {
+      // Fixed category text: a resolver error names the (attacker-chosen) host
+      // and its lookup internals; keep that out of the stored item detail.
       return {
         accepted: false,
         status: null,
-        detail: `one-click URL host did not resolve: ${(error as Error).message}`,
+        detail: 'one-click URL host did not resolve',
       };
     }
 
@@ -202,10 +209,15 @@ export class NativeUnsubscribeHttpClient extends NativeUnsubscribeHttpPort {
           : `one-click POST rejected (HTTP ${status})`,
       };
     } catch (error) {
+      // Fixed text only: a socket error names the host (DNS) or the internal
+      // IP:port; the pin's own refusal is already fixed text.
       return {
         accepted: false,
         status: null,
-        detail: `one-click POST failed: ${(error as Error).message}`,
+        detail:
+          (error as NodeJS.ErrnoException)?.code === NOT_PUBLIC_CODE
+            ? NOT_PUBLIC
+            : fixedTransportErrorText(error, 'one-click POST failed'),
       };
     }
   }

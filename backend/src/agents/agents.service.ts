@@ -21,9 +21,10 @@ import {
   AgentMailbox,
   MailboxAccessLevel,
   Prisma,
+  WorkspaceRole,
 } from '@prisma/client';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
-import { WorkspaceRole } from '@prisma/client';
+import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
 import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
@@ -83,15 +84,9 @@ export class AgentsService {
       return { status: 'pending_approval', request };
     }
     const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
-    if (
-      policy.maxAgentsPerWorkspace != null &&
-      (await this.countAgents(workspaceId, ucUid)) >= policy.maxAgentsPerWorkspace
-    ) {
-      throw new ConflictException(
-        `This workspace has reached its agent limit (${policy.maxAgentsPerWorkspace}).`,
-      );
-    }
-    const agent = await this.createAgent(workspaceId, ucUid, input);
+    const agent = await this.createAgent(workspaceId, ucUid, input, {
+      maxAgentsPerWorkspace: policy.maxAgentsPerWorkspace,
+    });
     return { status: 'created', agent };
   }
 
@@ -123,13 +118,21 @@ export class AgentsService {
     });
   }
 
-  /** Register a new agent. 409 on a duplicate key; 400 on a foreign mailbox. */
+  /**
+   * Register a new agent. 409 on a duplicate key or at the workspace cap; 400 on
+   * a foreign mailbox. The cap (when given) is checked under a per-workspace
+   * lock in the same transaction as the insert.
+   */
   async createAgent(
     workspaceId: string,
     ucUid: string | null,
     input: CreateAgentInput,
+    opts?: { maxAgentsPerWorkspace?: number | null },
   ): Promise<AgentView> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      await assertUnderWorkspaceCap(tx, 'agent', workspaceId, opts?.maxAgentsPerWorkspace, () =>
+        tx.agent.count({ where: { workspaceId } }),
+      );
       if (input.mailboxAccountId) {
         await this.assertMailboxInWorkspace(tx, workspaceId, input.mailboxAccountId);
       }

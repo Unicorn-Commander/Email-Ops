@@ -1012,6 +1012,10 @@ model SnoozedThread {
   subject     String?
   createdBy   String?
   state       SnoozedThreadState @default(ACTIVE)
+  // When the worker claimed this row (ACTIVE to SURFACED). Cleared once the
+  // thread move is confirmed; a SURFACED row still carrying an old value never
+  // had its move confirmed and is re-claimed after the claim TTL.
+  surfacingAt DateTime?
   createdAt   DateTime           @default(now())
 
   workspace Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
@@ -1340,6 +1344,52 @@ model AgentInboxItem {
   // The queue reads pending items newest-first.
   @@index([workspaceId, state, createdAt])
   @@map("agent_inbox_items")
+}
+
+// ============================================================
+// INBOUND PROCESSED MESSAGE (per-message dedupe for the inbound watcher)
+// ============================================================
+//
+// The watcher's high-water cursor advanced only after the whole batch, so a
+// crash mid-batch re-delivered (and re-processed) every message newer than the
+// old cursor. One row per (mailbox, message), UNIQUE, so the FIRST writer
+// wins and every later sweep skips the message, makes the no-duplicate
+// guarantee durable. RLS-fenced on workspaceId (ENABLE + FORCE, grants to
+// email_ops_app / email_ops_ro) like the other scoped mail tables. See
+// migration 20261124120000_inbound_processed_message.
+model InboundProcessedMessage {
+  id          String @id @default(uuid())
+  workspaceId String
+  mailboxId   String
+  // Engine message id, else RFC Message-ID, else a synthetic key; unique per
+  // mailbox so the same key in two mailboxes is two rows.
+  messageKey  String
+  // When the current claim was taken. A claim with no processedAt older than
+  // the watcher's claim TTL is a crashed sweep's and is taken over.
+  claimedAt      DateTime  @default(now())
+  // Set once the rules engine ran for this message (a retry skips the rules).
+  rulesAppliedAt DateTime?
+  // Set once every side effect ran; only then is the message done.
+  processedAt    DateTime?
+  // EO168-R3-P2-1: claims taken for this message (new or takeover). Past the
+  // watcher's cap the message is finished as failed (failedAt) so one poison
+  // message cannot stop its mailbox forever.
+  attempts       Int       @default(0)
+  failedAt       DateTime?
+  // The agent reply draft, retried apart from the message so a failing draft
+  // never holds the cursor: null (no draft), pending, staged, skipped, failed.
+  draftStatus    String?
+  draftAttempts  Int       @default(0)
+  // When a pending draft may be tried again (backoff; a lease while running).
+  draftRetryAt   DateTime?
+  // The inbound message a pending draft answers; cleared once it settles.
+  draftMessage   Json?
+  createdAt   DateTime @default(now())
+
+  @@unique([mailboxId, messageKey])
+  @@index([workspaceId])
+  @@index([mailboxId, draftStatus, draftRetryAt])
+  @@map("inbound_processed_messages")
 }
 
 // ============================================================

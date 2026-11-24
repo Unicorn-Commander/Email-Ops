@@ -437,10 +437,17 @@ export class SchedulingService {
   }
 
   async surfaceDueSnoozes(now = new Date(), take = 100): Promise<number> {
+    // EO168-R2-P2-2: a SURFACED row whose surfacingAt is still set never had
+    // its move confirmed (the process died between the claim and the move, or
+    // before the confirm write). After the claim TTL it is re-claimed and moved
+    // again: moves are idempotent, and a double move beats a lost wake.
+    const staleSurfacingBefore = new Date(now.getTime() - SchedulingService.CLAIM_TTL_MS);
     const rows = await this.prisma.systemClient.snoozedThread.findMany({
       where: {
-        state: SnoozedThreadState.ACTIVE,
-        snoozeUntil: { lte: now },
+        OR: [
+          { state: SnoozedThreadState.ACTIVE, snoozeUntil: { lte: now } },
+          { state: SnoozedThreadState.SURFACED, surfacingAt: { lte: staleSurfacingBefore } },
+        ],
       },
       take,
       orderBy: { snoozeUntil: 'asc' },
@@ -448,6 +455,27 @@ export class SchedulingService {
 
     let surfaced = 0;
     for (const row of rows) {
+      // CLAIM the snooze row FIRST (Kit F92): the conditional update is the
+      // cross-instance fence. A second concurrent sweep claims ZERO rows and
+      // does not move the thread a second time. The claim stamps surfacingAt;
+      // a stale re-claim is conditional on the surfacingAt it read.
+      const claimedAt = new Date();
+      let claimed: { count: number };
+      try {
+        claimed = await this.prisma.systemClient.snoozedThread.updateMany({
+          where:
+            row.state === SnoozedThreadState.SURFACED
+              ? { id: row.id, state: SnoozedThreadState.SURFACED, surfacingAt: row.surfacingAt }
+              : { id: row.id, state: SnoozedThreadState.ACTIVE },
+          data: { state: SnoozedThreadState.SURFACED, surfacingAt: claimedAt },
+        });
+      } catch (err) {
+        this.logger.warn(`snooze wake claim failed row=${row.id}: ${(err as Error).message}`);
+        continue;
+      }
+      if (claimed.count !== 1) continue;
+
+      let restored = false;
       try {
         const mailbox = await this.prisma.systemClient.mailboxAccount.findFirst({
           where: {
@@ -458,22 +486,37 @@ export class SchedulingService {
           },
           select: { emailAddress: true },
         });
-        if (!mailbox || !this.stalwart.isConfigured()) continue;
-        const restored = await this.stalwart.moveThreadToFolder(
-          mailbox.emailAddress,
-          row.threadId,
-          'inbox',
-        );
-        if (!restored) continue;
-
-        const claimed = await this.prisma.systemClient.snoozedThread.updateMany({
-          where: { id: row.id, state: SnoozedThreadState.ACTIVE },
-          data: { state: SnoozedThreadState.SURFACED },
-        });
-        if (claimed.count !== 1) continue;
-        surfaced += 1;
+        if (mailbox && this.stalwart.isConfigured()) {
+          restored = await this.stalwart.moveThreadToFolder(mailbox.emailAddress, row.threadId, 'inbox');
+        }
       } catch (err) {
         this.logger.warn(`snooze wake failed row=${row.id}: ${(err as Error).message}`);
+      }
+      if (restored) {
+        surfaced += 1;
+        // Confirm the move. If this write fails the row is re-claimed after
+        // the TTL and moved once more (idempotent), never lost.
+        try {
+          await this.prisma.systemClient.snoozedThread.updateMany({
+            where: { id: row.id, state: SnoozedThreadState.SURFACED, surfacingAt: claimedAt },
+            data: { surfacingAt: null },
+          });
+        } catch (err) {
+          this.logger.warn(`snooze wake confirm failed row=${row.id}: ${(err as Error).message}`);
+        }
+        continue;
+      }
+      // EO167-F-11: the thread did not move (no mailbox, engine off, move
+      // refused or threw). Release the claim so the next sweep retries it;
+      // never leave a SURFACED row whose thread is still snoozed. If the
+      // release itself fails, the stale-surfacingAt path above retries it.
+      try {
+        await this.prisma.systemClient.snoozedThread.updateMany({
+          where: { id: row.id, state: SnoozedThreadState.SURFACED, surfacingAt: claimedAt },
+          data: { state: SnoozedThreadState.ACTIVE, surfacingAt: null },
+        });
+      } catch (err) {
+        this.logger.warn(`snooze wake release failed row=${row.id}: ${(err as Error).message}`);
       }
     }
     return surfaced;
@@ -620,40 +663,51 @@ export class SchedulingService {
         continue;
       const sender = row.message?.fromAddress;
       if (sender) {
-        const prior = await this.prisma.systemClient.emailMessage.findFirst({
-          where: {
-            workspaceId: row.workspaceId,
-            fromAddress: sender,
-            sentAt: { gte: new Date(now.getTime() - 240_000), lte: now },
-          },
-          orderBy: { sentAt: 'desc' },
-          select: { sentAt: true },
-        });
-        let next = prior?.sentAt ? new Date(prior.sentAt.getTime() + 240_000) : null;
-        if (row.message?.kitId) {
-          const kitId = row.message.kitId;
-          const kit = await this.prisma.systemClient.agentSendKit.findFirst({
-            where: { workspaceId: row.workspaceId, kitId },
-            select: { capPerDay: true },
+        // Per-sender pacing (240 s) + kit capPerDay. The pacing read, the
+        // cap count (messages of this sender with sentAt in today's business
+        // window) and the conditional PENDING_APPROVAL/FAILED -> deferral
+        // write run in ONE transaction. Two ticks never race here: the whole
+        // sweep runs under the scheduler's cross-process advisory xact lock
+        // (SchedulingWorker, EO167-F-1), so only one tick counts and approves
+        // at a time; this transaction keeps the count and the deferral write
+        // consistent with each other, it is not itself a cross-instance fence.
+        const defer = await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
+          const prior = await tx.emailMessage.findFirst({
+            where: {
+              workspaceId: row.workspaceId,
+              fromAddress: sender,
+              sentAt: { gte: new Date(now.getTime() - 240_000), lte: now },
+            },
+            orderBy: { sentAt: 'desc' },
+            select: { sentAt: true },
           });
-          if (kit?.capPerDay) {
-            const day = businessDayWindow(now);
-            const sentToday = await this.prisma.systemClient.emailMessage.count({
-              where: {
-                workspaceId: row.workspaceId,
-                fromAddress: sender,
-                sentAt: { gte: day.start, lt: day.end },
-              },
+          let next = prior?.sentAt ? new Date(prior.sentAt.getTime() + 240_000) : null;
+          if (row.message?.kitId) {
+            const kit = await tx.agentSendKit.findFirst({
+              where: { workspaceId: row.workspaceId, kitId: row.message.kitId },
+              select: { capPerDay: true },
             });
-            if (sentToday >= kit.capPerDay && (!next || day.end > next)) next = day.end;
+            if (kit?.capPerDay) {
+              const day = businessDayWindow(now);
+              const sentToday = await tx.emailMessage.count({
+                where: {
+                  workspaceId: row.workspaceId,
+                  fromAddress: sender,
+                  sentAt: { gte: day.start, lt: day.end },
+                },
+              });
+              if (sentToday >= kit.capPerDay && (!next || day.end > next)) next = day.end;
+            }
           }
-        }
-        if (next && next > now) {
-          await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
-            await tx.emailMessage.update({
-              where: { id: row.message!.id },
-              data: { sendAt: next },
-            });
+          if (!next || next <= now) return false;
+          const claimed = await tx.emailMessage.updateMany({
+            where: {
+              id: row.message!.id,
+              status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+            },
+            data: { sendAt: next },
+          });
+          if (claimed.count === 1) {
             await tx.agentInboxItem.update({
               where: { id: row.id },
               data: {
@@ -663,9 +717,10 @@ export class SchedulingService {
                 } as Prisma.InputJsonValue,
               },
             });
-          });
-          continue;
-        }
+          }
+          return claimed.count === 1;
+        });
+        if (defer) continue;
       }
       try {
         const result = await this.email.approveAgentInboxItem(

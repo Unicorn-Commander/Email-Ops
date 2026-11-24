@@ -114,6 +114,21 @@ def _poll_result(refs: List[dict], since_iso: Optional[str]) -> dict:
     return {'cursor': max_cursor or since_iso, 'new_messages': new_messages}
 
 
+REFRESH_TIMEOUT_S = 30
+
+
+class BoundedRequest(Request):
+    """google-auth transport whose calls default to REFRESH_TIMEOUT_S.
+
+    The refresh calls the transport without a timeout, so the library default
+    (120 s) applied; a caller-supplied timeout is capped at the same bound.
+    """
+
+    def __call__(self, url, method="GET", body=None, headers=None, timeout=None, **kwargs):
+        bounded = REFRESH_TIMEOUT_S if timeout is None else min(timeout, REFRESH_TIMEOUT_S)
+        return super().__call__(url, method=method, body=body, headers=headers, timeout=bounded, **kwargs)
+
+
 class GmailProvider(EmailProvider):
     """Gmail API provider implementation."""
 
@@ -144,7 +159,9 @@ class GmailProvider(EmailProvider):
         )
 
         if self._credentials.expired and self._credentials.refresh_token:
-            self._credentials.refresh(Request())
+            # Bounded refresh transport (Kit F92, EO167-F-13). Request() takes
+            # no timeout argument; its call does, and the default is 120 s.
+            self._credentials.refresh(BoundedRequest())
 
         # Explicit-timeout transport: default httplib2 has no socket timeout, so a
         # stalled TLS handshake would hang the whole request instead of failing

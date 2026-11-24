@@ -199,6 +199,50 @@ describe('StalwartClient', () => {
       await expect(client.listMessages('m', 't')).resolves.toEqual([]);
     });
 
+    it('a Postmark transport failure returns fixed text with no host or IP:port', async () => {
+      global.fetch = jest.fn().mockRejectedValue(
+        Object.assign(new Error('getaddrinfo ENOTFOUND api.postmarkapp.internal'), {
+          code: 'ENOTFOUND',
+        }),
+      ) as any;
+      const client = new StalwartClient(makeConfig(CONFIGURED));
+      const r = await client.send(
+        'desk@x.test',
+        {
+          fromAddress: 'desk@x.test',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+        },
+        true,
+      );
+      expect(r.accepted).toBe(false);
+      expect(r.lane).toBe('postmark');
+      expect(r.reason).toMatch(/name lookup failed/i);
+      expect(r.reason).not.toContain('api.postmarkapp.internal');
+      expect(r.reason).not.toContain('ENOTFOUND');
+    });
+
+    it('a Postmark connection refusal returns the refused category without the target address', async () => {
+      global.fetch = jest.fn().mockRejectedValue(
+        Object.assign(new Error('connect ECONNREFUSED 10.4.0.11:443'), { code: 'ECONNREFUSED' }),
+      ) as any;
+      const client = new StalwartClient(makeConfig(CONFIGURED));
+      const r = await client.send(
+        'desk@x.test',
+        {
+          fromAddress: 'desk@x.test',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+        },
+        true,
+      );
+      expect(r.accepted).toBe(false);
+      expect(r.reason).toMatch(/refused/i);
+      expect(r.reason).not.toContain('10.4.0.11');
+    });
+
     it('DESK-26: a Message-ID header becomes the convenience messageId, never header:Message-ID:asText', async () => {
       const fetchSpy = jest.fn().mockResolvedValue(
         jsonResponse({

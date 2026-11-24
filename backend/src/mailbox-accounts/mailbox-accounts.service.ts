@@ -42,6 +42,7 @@ import {
 } from './device-config.service';
 import { CreateMailboxInput, MailboxView, UpdateMailboxInput } from './mailbox-accounts.types';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
+import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
 
 /**
  * The one outcome of a policy-gated mailbox create, shared by EVERY door (the REST
@@ -92,15 +93,9 @@ export class MailboxAccountsService {
       return { status: 'pending_approval', request };
     }
     const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
-    if (
-      policy.maxMailboxesPerWorkspace != null &&
-      (await this.countMailboxes(workspaceId, ucUid)) >= policy.maxMailboxesPerWorkspace
-    ) {
-      throw new ConflictException(
-        `This workspace has reached its mailbox limit (${policy.maxMailboxesPerWorkspace}).`,
-      );
-    }
-    const mailbox = await this.createMailbox(workspaceId, ucUid, input);
+    const mailbox = await this.createMailbox(workspaceId, ucUid, input, {
+      maxMailboxesPerWorkspace: policy.maxMailboxesPerWorkspace,
+    });
     return { status: 'created', mailbox };
   }
 
@@ -220,15 +215,25 @@ export class MailboxAccountsService {
    * the DB transaction — the real engine account is minted via the admin engine
    * and the row flips to PROVISIONED. Degrade-clean: with no engine wired (or for
    * external accounts) the row stays REGISTERED and this behaves exactly as
-   * before. 409 on a duplicate address.
+   * before. 409 on a duplicate address, or at the workspace cap (when given:
+   * checked under a per-workspace lock in the same transaction as the insert,
+   * and released before the engine call).
    */
   async createMailbox(
     workspaceId: string,
     ucUid: string | null,
     input: CreateMailboxInput,
+    opts?: { maxMailboxesPerWorkspace?: number | null },
   ): Promise<MailboxView> {
     const domain = this.canonicalDomainOf(input.emailAddress);
     const created = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      await assertUnderWorkspaceCap(
+        tx,
+        'mailbox',
+        workspaceId,
+        opts?.maxMailboxesPerWorkspace,
+        () => tx.mailboxAccount.count({ where: { workspaceId } }),
+      );
       // AUD-EO-2: a sovereign mailbox lives on the SHARED engine, so the
       // address's domain must be bound to AND DNS-verified for this workspace
       // (RLS + the explicit workspaceId keep another tenant's binding invisible).

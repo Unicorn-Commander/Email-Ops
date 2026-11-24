@@ -45,6 +45,7 @@
 
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { fixedTransportErrorText } from '../common/error-category';
 import { StalwartPort } from './stalwart.port';
 import { parseSearchQuery, buildJmapFilter } from './search-query';
 import { extractJamesMimePart } from './james.mime';
@@ -1605,7 +1606,9 @@ export class JamesClient extends StalwartPort {
         providerMessageId: null,
         threadId: request.inReplyToThreadId ?? null,
         lane: 'postmark',
-        reason: (err as Error).message,
+        // Fixed category text only: the raw message names the engine host /
+        // internal IP:port and must stay in the log line above.
+        reason: fixedTransportErrorText(err, 'postmark transport error'),
       };
     }
     if (!res.ok) {

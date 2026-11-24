@@ -92,3 +92,52 @@ describe('CleanerEngineClient mail-thread reads (empty vs unavailable)', () => {
     expect(out).toEqual({ messages: [], status: 'engine_unreachable' });
   });
 });
+
+describe('CleanerEngineClient.chatStream abort wiring (EO167-F-14)', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  function streamRes(): Response {
+    return { ok: true, status: 200, body: {} } as unknown as Response;
+  }
+
+  it('the caller signal aborts the engine request AFTER the stream is returned (body phase)', async () => {
+    let engineSignal: AbortSignal | undefined;
+    jest.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
+      engineSignal = (init as RequestInit).signal as AbortSignal;
+      return streamRes();
+    });
+    const caller = new AbortController();
+    const res = await make().chatStream('hi', {}, { signal: caller.signal });
+    expect(res).not.toBeNull();
+    expect(engineSignal?.aborted).toBe(false);
+    caller.abort(); // the browser closed the response mid-stream
+    expect(engineSignal?.aborted).toBe(true);
+  });
+
+  it('a caller that already went away never reaches the engine', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch');
+    const caller = new AbortController();
+    caller.abort();
+    expect(await make().chatStream('hi', {}, { signal: caller.signal })).toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('the connect timeout aborts a request with no status line', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.spyOn(global, 'fetch').mockImplementation(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            ((init as RequestInit).signal as AbortSignal).addEventListener('abort', () =>
+              reject(new Error('aborted')),
+            );
+          }),
+      );
+      const pending = make().chatStream('hi', {});
+      await jest.advanceTimersByTimeAsync(10_001);
+      expect(await pending).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});

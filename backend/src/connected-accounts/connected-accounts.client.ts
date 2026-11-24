@@ -22,6 +22,9 @@ import {
   EngineUnsubscribeResult,
 } from './connected-accounts.types';
 
+/** Time for the engine to send the stream's status line. */
+export const CHAT_STREAM_CONNECT_TIMEOUT_MS = 10_000;
+
 @Injectable()
 export class CleanerEngineClient extends ConnectedAccountsEnginePort {
   private readonly logger = new Logger(CleanerEngineClient.name);
@@ -200,25 +203,39 @@ export class CleanerEngineClient extends ConnectedAccountsEnginePort {
   }
 
   /**
-   * Streaming chat — POSTs to the engine's SSE endpoint and returns the raw Response
+   * Streaming chat: POSTs to the engine's SSE endpoint and returns the raw Response
    * so the controller can proxy the `token`/`actions`/`done` frames to the browser.
-   * Deliberately bypasses `fetchWithTimeout` (a long stream must not be aborted at
-   * the 10s buffered-request timeout); returns null when the engine is dormant.
+   * No buffered-request timeout (a long stream must not be aborted mid-body), but a
+   * CONNECT timeout (until the engine sends the status line), and `opts.signal`
+   * aborts the engine request at ANY point of the stream, body included (the
+   * caller ties it to the browser's response close). Returns null when the engine
+   * is dormant, the connect times out, or the caller already went away.
    */
   async chatStream(
     message: string,
     context: Record<string, unknown> = {},
+    opts?: { signal?: AbortSignal },
   ): Promise<Response | null> {
     const url = this.endpoint('/ai/chat/stream');
     if (!url || !this.token) return null;
+    const caller = opts?.signal;
+    if (caller?.aborted) return null;
+    const controller = new AbortController();
+    const connectTimer = setTimeout(() => controller.abort(), CHAT_STREAM_CONNECT_TIMEOUT_MS);
+    const onCallerAbort = () => controller.abort();
+    // Kept for the stream's lifetime: removed only when no stream is returned.
+    caller?.addEventListener('abort', onCallerAbort, { once: true });
     try {
       const res = await fetch(url, {
         method: 'POST',
         headers: { ...this.headers(), Accept: 'text/event-stream' },
         body: JSON.stringify({ message, context }),
+        signal: controller.signal,
       });
       if (!res.ok) {
         this.logger.warn(`Cleaner Engine HTTP ${res.status} on /ai/chat/stream`);
+        caller?.removeEventListener('abort', onCallerAbort);
+        controller.abort();
         return null;
       }
       return res;
@@ -226,7 +243,10 @@ export class CleanerEngineClient extends ConnectedAccountsEnginePort {
       this.logger.warn(
         `Cleaner Engine transport error on /ai/chat/stream: ${(err as Error).message}`,
       );
+      caller?.removeEventListener('abort', onCallerAbort);
       return null;
+    } finally {
+      clearTimeout(connectTimer);
     }
   }
 

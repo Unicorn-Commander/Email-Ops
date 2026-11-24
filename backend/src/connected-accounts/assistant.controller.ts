@@ -1,18 +1,36 @@
-import { Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { ConnectedAccountsEnginePort } from './connected-accounts.port';
 
-interface AssistantChatBody {
-  /** The user's natural-language message. */
+const MAX_CONTEXT_BYTES = 32 * 1024; // 32 KB serialized cap on the context blob
+
+export class AssistantChatBody {
+  @IsOptional()
+  @IsString()
+  @MaxLength(8000)
   message?: string;
+
   /**
    * A light, caller-supplied context digest (current mailbox, folder, unread
    * count, a few visible thread subjects). Forwarded verbatim to the engine so
    * the model can ground its answer in what the operator is looking at. The
    * frontend never sends message bodies — subjects/snippets only.
+   * Capped at 32 KB serialized (size-cap sweep).
    */
+  @IsOptional()
+  @IsObject()
   context?: Record<string, unknown>;
+}
+
+/** 400 (never 500) for a context over the serialized cap, before any engine call. */
+export function assertContextSize(context: Record<string, unknown> | undefined): void {
+  if (context == null) return;
+  const size = Buffer.byteLength(JSON.stringify(context), 'utf8');
+  if (size > MAX_CONTEXT_BYTES) {
+    throw new BadRequestException(`context exceeds ${MAX_CONTEXT_BYTES / 1024} KB serialized`);
+  }
 }
 
 /**
@@ -40,6 +58,7 @@ export class AssistantController {
     }
 
     const context = body?.context && typeof body.context === 'object' ? body.context : {};
+    assertContextSize(context);
 
     const reply = await this.engine.chat(message, context);
     if (reply == null || reply.startsWith('ai_unavailable')) {

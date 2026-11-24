@@ -627,23 +627,28 @@ export class EmailService {
     ucUid: string | null,
     contactId: string,
   ): Promise<ThreadView[]> {
+    // Resolve the scope + mailbox + address FIRST (outside the transaction) so
+    // the engine call (listThreads) does not hold a DB connection across its
+    // latency (Kit F92, no-timeout sweep). The transaction only does the SoR
+    // read.
+    const scope = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) =>
+      resolveMailboxScope(tx, workspaceId, ucUid),
+    );
+    const mailbox = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.defaultMailbox(tx, workspaceId, ucUid),
+    );
+    const address = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.contactAddress(tx, workspaceId, contactId, scope.governed ? scope.ids : undefined),
+    );
+
+    // Live Stalwart threads (degrade-clean: [] when unconfigured), OUTSIDE the
+    // transaction so the engine latency does not hold a DB connection.
+    let live: StalwartThread[] = [];
+    if (mailbox && address) {
+      live = await this.stalwart.listThreads(mailbox.emailAddress, address);
+    }
+
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      // The deliverable address + default mailbox for the workspace (if any).
-      const mailbox = await this.defaultMailbox(tx, workspaceId, ucUid);
-      const address = await this.contactAddress(
-        tx,
-        workspaceId,
-        contactId,
-        scope.governed ? scope.ids : undefined,
-      );
-
-      // Live Stalwart threads (degrade-clean: [] when unconfigured).
-      let live: StalwartThread[] = [];
-      if (mailbox && address) {
-        live = await this.stalwart.listThreads(mailbox.emailAddress, address);
-      }
-
       // The workspace's own outbound SoR rows for this contact, projected as
       // thin threads (so a brand-new outbound the cockpit just composed shows in
       // the 360 even before the engine surfaces it).
@@ -717,43 +722,52 @@ export class EmailService {
     threadId: string,
     mailboxId?: string,
   ): Promise<{ messages: MessageView[]; status: MailReadStatus }> {
+    // Resolve the scope + mailbox FIRST (outside the transaction) so the
+    // engine call (listThreadMessages / getThreadDetail) does not hold a DB
+    // connection across its latency (Kit F92, no-timeout sweep). The
+    // transaction only does the SoR read.
+    const scope = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) =>
+      resolveMailboxScope(tx, workspaceId, ucUid),
+    );
+    const mailbox = mailboxId
+      ? await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+          this.mailboxForCallerInTx(tx, workspaceId, ucUid, mailboxId),
+        )
+      : await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+          this.defaultMailbox(tx, workspaceId, ucUid),
+        );
+
+    // An ungoverned direct caller still gets the old empty response when it
+    // names another HUMAN mailbox. A governed caller was rejected above with
+    // a 404, before any SoR or provider read.
+    if (mailboxId && !mailbox) return { messages: [], status: 'ok' as const };
+
+    // ⚠️ PER-USER FENCE: before ANY branch, for EVERY mailbox kind. This
+    // method returns FULL MESSAGE BODIES, so an unfenced sovereign path is
+    // the most sensitive read in the service. The check previously sat inside
+    // the external-provider branch only, leaving James-hosted mail readable
+    // by any co-member of the workspace.
+    if (mailbox && !(await this.mayActThroughMailbox(mailbox, ucUid))) {
+      return { messages: [], status: 'ok' as const };
+    }
+
+    // Engine read OUTSIDE the transaction so the engine latency does not hold
+    // a DB connection (Kit F92).
+    let live: MessageView[] = [];
+    let status: MailReadStatus = 'ok';
+    if (mailbox && this.mailProvider.handles(mailbox)) {
+      const raw = await this.mailProvider.listThreadMessages(mailbox, threadId);
+      const parsed = unwrapThreadMessages<MessageView>(raw);
+      live = parsed.messages;
+      status = parsed.status;
+    } else if (mailbox) {
+      // webmail wave: the FULL detail (bodies/cc/threading headers/read
+      // state/attachments), a superset of the previous previews-only read.
+      const details = await this.stalwart.getThreadDetail(mailbox.emailAddress, threadId);
+      live = details.map((m) => this.toDetailedMessageView(m));
+    }
+
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      // When a mailbox is named (the client BFF passes it) use it — so external
-      // (gmail/microsoft) threads read through their provider; otherwise fall
-      // back to the workspace default (the federation/MCP contract path).
-      const mailbox = mailboxId
-        ? await this.mailboxForCallerInTx(tx, workspaceId, ucUid, mailboxId)
-        : await this.defaultMailbox(tx, workspaceId, ucUid);
-
-      // An ungoverned direct caller still gets the old empty response when it
-      // names another HUMAN mailbox. A governed caller was rejected above with
-      // a 404, before any SoR or provider read.
-      if (mailboxId && !mailbox) return { messages: [], status: 'ok' as const };
-
-      // ⚠️ PER-USER FENCE — before ANY branch, for EVERY mailbox kind. This
-      // method returns FULL MESSAGE BODIES, so an unfenced sovereign path is
-      // the most sensitive read in the service. The check previously sat inside
-      // the external-provider branch only, leaving James-hosted mail readable
-      // by any co-member of the workspace.
-      if (mailbox && !(await this.mayActThroughMailbox(mailbox, ucUid))) {
-        return { messages: [], status: 'ok' as const };
-      }
-
-      let live: MessageView[] = [];
-      let status: MailReadStatus = 'ok';
-      if (mailbox && this.mailProvider.handles(mailbox)) {
-        const raw = await this.mailProvider.listThreadMessages(mailbox, threadId);
-        const parsed = unwrapThreadMessages<MessageView>(raw);
-        live = parsed.messages;
-        status = parsed.status;
-      } else if (mailbox) {
-        // webmail wave: the FULL detail (bodies/cc/threading headers/read
-        // state/attachments) — a superset of the previous previews-only read.
-        const details = await this.stalwart.getThreadDetail(mailbox.emailAddress, threadId);
-        live = details.map((m) => this.toDetailedMessageView(m));
-      }
-
       const own = await tx.emailMessage.findMany({
         where: {
           workspaceId,
@@ -3554,7 +3568,10 @@ export class EmailService {
           }),
         );
         it.payload = next; // this response already renders the resolved preview
-      } catch {
+      } catch (err) {
+        this.logger.warn(
+          `email: resolve cleanup preview failed item=${it.id}: ${(err as Error).message}`,
+        );
         /* degrade-clean: the card keeps its count-only line until a later list */
       }
     }

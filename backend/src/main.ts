@@ -6,6 +6,7 @@ import { ConfigService } from '@nestjs/config';
 import compression from 'compression';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { assistantBodyLimit } from './assistant/assistant-body-limit';
 import { tenancyEnabled } from './common/workspace/feature-flags';
 import { createMcpCorsMiddleware } from './auth/oauth-discovery/mcp-cors';
 
@@ -16,6 +17,9 @@ async function bootstrap() {
   // before reaching the handler. Both webhooks (Postmark @Body JSON, Twilio token-auth
   // urlencoded) read the PARSED body, so no raw-body route is affected.
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false });
+  // The assistant chat routes get a small cap of their own, checked BEFORE the
+  // 10 MB parser buffers the body (EO167-F-15).
+  app.use(assistantBodyLimit(app.get(ConfigService).get('API_PREFIX', 'api/v1')));
   app.useBodyParser('json', { limit: '10mb' });
   app.useBodyParser('urlencoded', { limit: '10mb', extended: true });
   const configService = app.get(ConfigService);

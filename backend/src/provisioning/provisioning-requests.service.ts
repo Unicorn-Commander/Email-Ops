@@ -13,12 +13,15 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import {
   AgentActionKind,
   MailboxProvisioningRequest,
+  Prisma,
   ProvisioningRequestState,
   WorkspaceRole,
 } from '@prisma/client';
@@ -31,6 +34,8 @@ import { ProvisioningRequestView } from './provisioning.types';
 
 @Injectable()
 export class ProvisioningRequestsService {
+  private readonly logger = new Logger(ProvisioningRequestsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly policy: ProvisioningPolicyService,
@@ -94,7 +99,19 @@ export class ProvisioningRequestsService {
     try {
       appliedRefId = await this.replay(workspaceId, ucUid, req);
     } catch (err) {
-      failure = err instanceof Error ? err.message : String(err);
+      // The full driver text (it may name the table/columns or the constraint)
+      // belongs in the log; the row's failureReason stays a fixed category.
+      // An HttpException is our own refusal text (a cap reached, a name
+      // taken): it is written for the requester and passes through as is.
+      this.logger.warn(
+        `provisioning replay failed for request ${req.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      failure =
+        err instanceof HttpException
+          ? err.message
+          : err instanceof Prisma.PrismaClientKnownRequestError
+          ? 'provisioning failed (database error)'
+          : 'provisioning failed';
     }
 
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
