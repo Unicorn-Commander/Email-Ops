@@ -35,6 +35,15 @@ export interface CreateMailboxInput {
   isDefault?: boolean;
 }
 
+/**
+ * EO171-R5-1: options of an update. `requestedByUcUid` is the member who FILED
+ * an approval-gated edit; the replay judges the manage-only rule against that
+ * requester (and the approver), not the approver alone.
+ */
+export interface UpdateMailboxOptions {
+  requestedByUcUid?: string | null;
+}
+
 export interface UpdateMailboxInput {
   displayName?: string | null;
   ownerKind?: MailboxOwnerKind;

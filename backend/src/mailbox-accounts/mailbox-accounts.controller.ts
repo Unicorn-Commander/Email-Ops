@@ -500,11 +500,16 @@ export class MailboxAccountsController {
 
     const decision = await this.policy.authorize(workspaceId, ucUid, role, action);
     if (decision === 'requires_approval') {
+      // EO171-R5-1: the manage-only rule runs at FILING time against the
+      // requester (no self-take-over request can exist), and EO171-R5-3: the
+      // summary carries the patch so the approver does not approve blind.
+      const prepared = await this.mailboxes.prepareMailboxPatch(workspaceId, ucUid, id, patch);
+      if (!prepared) throw new NotFoundException('Mailbox not found in this workspace.');
       const filed = await this.policy.fileRequest(workspaceId, ucUid, {
         kind: existing.owner_kind === MailboxOwnerKind.AGENT ? 'AGENT_MAILBOX' : 'HUMAN_MAILBOX',
         action: 'update',
-        payload: { id, patch },
-        summary: `Update mailbox ${existing.email_address}`,
+        payload: { id, patch: prepared.patch },
+        summary: prepared.summary,
       });
       return { provisioning_request: filed };
     }

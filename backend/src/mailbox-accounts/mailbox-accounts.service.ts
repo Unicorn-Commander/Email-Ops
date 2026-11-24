@@ -43,7 +43,12 @@ import {
   DeviceConnectionSettings,
   ManualClientSettings,
 } from './device-config.service';
-import { CreateMailboxInput, MailboxView, UpdateMailboxInput } from './mailbox-accounts.types';
+import {
+  CreateMailboxInput,
+  MailboxView,
+  UpdateMailboxInput,
+  UpdateMailboxOptions,
+} from './mailbox-accounts.types';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
 
@@ -498,6 +503,7 @@ export class MailboxAccountsService {
     ucUid: string | null,
     id: string,
     patch: UpdateMailboxInput,
+    opts: UpdateMailboxOptions = {},
   ): Promise<MailboxView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
@@ -510,76 +516,20 @@ export class MailboxAccountsService {
         return null;
       }
 
+      // EO171-R4-2 / EO171-R5-1: the manage-only rule, judged against the
+      // REQUESTER on an approval replay (not only the approver).
+      patch = await this.guardManagePatch(tx, workspaceId, ucUid, scope, existing, patch, opts);
+
       // Changing ownership is an administrative action even when the caller is
       // otherwise allowed to edit the mailbox through a policy path. Keep the
       // check here as well as in the REST controller so approval replay and any
       // future caller cannot turn owner_key into a member-level write.
-      // EO171-R4-2: a mailbox the caller MANAGES but does not USE (an
-      // OWNER/ADMIN on a coworker's HUMAN mailbox) takes only `active` and
-      // `ownerKey`, never the caller's own key (no self-take-over) and never an
-      // ownerKind change (no HUMAN -> SHARED). Enforced here so every caller
-      // path (REST, approval replay) gets the same refusal.
-      const manageOnly = scope.governed && !scope.ids.includes(existing.id);
-      if (manageOnly) {
-        const allowed = new Set(['active', 'ownerKey']);
-        const refused = (Object.keys(patch) as Array<keyof UpdateMailboxInput>).filter(
-          (field) => patch[field] !== undefined && !allowed.has(field),
-        );
-        if (refused.length) {
-          throw new ForbiddenException(
-            `On a mailbox you manage but do not use, only active and owner_key may change (refused: ${refused.join(', ')}).`,
-          );
-        }
-        if (patch.ownerKey !== undefined) {
-          const own = new Set<string>([...(scope.memberKeys ?? []), ...(ucUid ? [ucUid] : [])]);
-          if (ucUid) {
-            const me = await tx.user.findFirst({
-              where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
-              select: { id: true, keycloakId: true },
-            });
-            if (me?.id) own.add(me.id);
-            if (me?.keycloakId) own.add(me.keycloakId);
-          }
-          if (patch.ownerKey !== null && own.has(patch.ownerKey)) {
-            throw new ForbiddenException('You may not reassign a mailbox you manage to yourself.');
-          }
-        }
-      }
-
       if (patch.ownerKey !== undefined) {
-        const keys = new Set<string>(ucUid ? [ucUid] : []);
-        let canonicalKey: string | null = null;
-        if (ucUid) {
-          const actor = await tx.user.findFirst({
-            where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
-            select: { id: true, keycloakId: true },
-          });
-          if (actor?.id) keys.add(actor.id);
-          if (actor?.keycloakId) keys.add(actor.keycloakId);
-          canonicalKey = actor?.keycloakId ?? null;
-        }
-        // Dual-row tiebreak (legacy User.id row + keycloakId row): the
-        // keycloakId row is canonical and is tried first; the first row found
-        // decides alone, so the admin check never rides on an arbitrary row.
-        const ordered = [...new Set([canonicalKey ?? ucUid, ucUid, ...keys])].filter(
-          (key): key is string => !!key,
-        );
-        let membership: { role: WorkspaceRole; status: MembershipStatus } | null = null;
-        for (const userKey of ordered) {
-          membership = await tx.membership.findUnique({
-            where: { userKey_workspaceId: { userKey, workspaceId } },
-            select: { role: true, status: true },
-          });
-          if (membership) break;
-        }
-        if (
-          membership &&
-          (membership.status !== MembershipStatus.ACTIVE ||
-            !roleAtLeast(membership.role, WorkspaceRole.ADMIN))
-        ) {
-          throw new ForbiddenException(
-            'Only a workspace admin or owner may change mailbox ownership.',
-          );
+        // EO171-R5-1: on an approval replay the REQUESTER must also still be
+        // an admin, so a request filed before a demotion does not apply.
+        const requester = opts.requestedByUcUid?.trim() || null;
+        for (const actorKey of new Set([ucUid, requester])) {
+          if (actorKey) await this.assertMayChangeOwnership(tx, workspaceId, actorKey);
         }
       }
 
@@ -733,6 +683,146 @@ export class MailboxAccountsService {
     });
     const countById = new Map(grouped.map((g) => [g.mailboxAccountId, g._count._all]));
     return mailboxes.map((m) => this.toView(m, countById.get(m.id) ?? 0));
+  }
+
+  /** An ACTIVE OWNER/ADMIN, or no membership at all (legacy single-tenant seam). */
+  private async assertMayChangeOwnership(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string,
+  ): Promise<void> {
+    const keys = new Set<string>([ucUid]);
+    const actor = await tx.user.findFirst({
+      where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
+      select: { id: true, keycloakId: true },
+    });
+    if (actor?.id) keys.add(actor.id);
+    if (actor?.keycloakId) keys.add(actor.keycloakId);
+    const canonicalKey = actor?.keycloakId ?? null;
+    // Dual-row tiebreak (legacy User.id row + keycloakId row): the keycloakId
+    // row is canonical and is tried first; the first row found decides alone,
+    // so the admin check never rides on an arbitrary row.
+    const ordered = [...new Set([canonicalKey ?? ucUid, ucUid, ...keys])];
+    let membership: { role: WorkspaceRole; status: MembershipStatus } | null = null;
+    for (const userKey of ordered) {
+      membership = await tx.membership.findUnique({
+        where: { userKey_workspaceId: { userKey, workspaceId } },
+        select: { role: true, status: true },
+      });
+      if (membership) break;
+    }
+    if (
+      membership &&
+      (membership.status !== MembershipStatus.ACTIVE ||
+        !roleAtLeast(membership.role, WorkspaceRole.ADMIN))
+    ) {
+      throw new ForbiddenException('Only a workspace admin or owner may change mailbox ownership.');
+    }
+  }
+
+  /** Every key a user is known by: the given key, User.id and keycloakId. */
+  private async userKeysOf(tx: WorkspaceTxClient, key: string): Promise<Set<string>> {
+    const keys = new Set<string>([key]);
+    const user = await tx.user.findFirst({
+      where: { OR: [{ keycloakId: key }, { id: key }] },
+      select: { id: true, keycloakId: true },
+    });
+    if (user?.id) keys.add(user.id);
+    if (user?.keycloakId) keys.add(user.keycloakId);
+    return keys;
+  }
+
+  /**
+   * EO171-R4-2 / EO171-R5-1: the manage-only rule. A mailbox the ACTOR
+   * manages but does not use (an OWNER/ADMIN on a coworker's HUMAN mailbox)
+   * takes only `active` and `ownerKey`, never one of the actor's own keys; no
+   * ownerKind change.
+   *
+   * On an approval replay the actor is the REQUESTER: the rule is judged on
+   * the requester's use of the mailbox, and "own keys" covers both the
+   * requester and the approver, so neither takes the mailbox over.
+   */
+  private async guardManagePatch(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+    callerScope: Awaited<ReturnType<typeof resolveMailboxScope>>,
+    existing: MailboxAccount,
+    patch: UpdateMailboxInput,
+    opts: UpdateMailboxOptions,
+  ): Promise<UpdateMailboxInput> {
+    const requester = opts.requestedByUcUid?.trim() || null;
+    const viaApproval = !!requester && requester !== ucUid;
+    let judged = callerScope;
+    if (viaApproval) {
+      const requesterScope = await resolveMailboxScope(tx, workspaceId, requester);
+      if (requesterScope.governed) {
+        // A requester who may no longer manage the mailbox (demoted, removed
+        // from the workspace) gets nothing applied on their behalf.
+        if (!mayManageMailbox(requesterScope, existing.id)) {
+          throw new ForbiddenException('The requester may no longer manage this mailbox.');
+        }
+        judged = requesterScope;
+      }
+    }
+    const manageOnly = judged.governed && !judged.ids.includes(existing.id);
+    if (!manageOnly) return patch;
+
+    const allowed = new Set(['active', 'ownerKey']);
+    const refused = (Object.keys(patch) as Array<keyof UpdateMailboxInput>).filter(
+      (field) => patch[field] !== undefined && !allowed.has(field),
+    );
+    if (refused.length) {
+      throw new ForbiddenException(
+        `On a mailbox you manage but do not use, only active and owner_key may change (refused: ${refused.join(', ')}).`,
+      );
+    }
+    if (patch.ownerKey === undefined) return patch;
+
+    const own = new Set<string>(callerScope.memberKeys ?? []);
+    for (const actorKey of [ucUid, requester]) {
+      if (!actorKey) continue;
+      for (const key of await this.userKeysOf(tx, actorKey)) own.add(key);
+    }
+    if (patch.ownerKey !== null) {
+      const targetKeys = await this.userKeysOf(tx, patch.ownerKey);
+      if ([...targetKeys].some((key) => own.has(key))) {
+        throw new ForbiddenException('You may not reassign a mailbox you manage to yourself.');
+      }
+    }
+    return patch;
+  }
+
+  /**
+   * EO171-R5-1: run the manage-only rule at FILING time, so an
+   * approval-gated edit is refused before a request exists.
+   */
+  async prepareMailboxPatch(
+    workspaceId: string,
+    ucUid: string | null,
+    id: string,
+    patch: UpdateMailboxInput,
+  ): Promise<{ patch: UpdateMailboxInput; summary: string } | null> {
+    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      const existing = await tx.mailboxAccount.findFirst({ where: { id, workspaceId } });
+      if (!existing) return null;
+      if (!mayManageMailbox(scope, existing.id)) {
+        if (scope.patScoped) throw new MailboxOutOfScopeException();
+        return null;
+      }
+      const checked = await this.guardManagePatch(
+        tx,
+        workspaceId,
+        ucUid,
+        scope,
+        existing,
+        patch,
+        {},
+      );
+      const summary = `Update mailbox ${existing.emailAddress}`;
+      return { patch: checked, summary };
+    });
   }
 
   private async toViewOne(tx: WorkspaceTxClient, mailbox: MailboxAccount): Promise<MailboxView> {

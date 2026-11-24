@@ -110,8 +110,8 @@ export class ProvisioningRequestsService {
         err instanceof HttpException
           ? err.message
           : err instanceof Prisma.PrismaClientKnownRequestError
-          ? 'provisioning failed (database error)'
-          : 'provisioning failed';
+            ? 'provisioning failed (database error)'
+            : 'provisioning failed';
     }
 
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
@@ -222,6 +222,8 @@ export class ProvisioningRequestsService {
           ucUid,
           payload.id as string,
           payload.patch as never,
+          // EO171-R5-1: judge the manage-only rule against the REQUESTER too.
+          { requestedByUcUid: req.requestedByUcUid ?? null },
         );
         return mb?.id ?? '';
       }

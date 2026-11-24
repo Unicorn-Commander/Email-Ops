@@ -26,6 +26,7 @@ import { TwilioPort } from '../../twilio/twilio.port';
 import { MailboxAccountsService } from '../../mailbox-accounts/mailbox-accounts.service';
 import { MailboxAccountsController } from '../../mailbox-accounts/mailbox-accounts.controller';
 import { ProvisioningPolicyService } from '../../provisioning/provisioning-policy.service';
+import { ProvisioningRequestsService } from '../../provisioning/provisioning-requests.service';
 import { resolveMailboxScope } from './mailbox-scope';
 
 /**
@@ -1043,6 +1044,159 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
       const row = await admin.mailboxAccount.findUnique({ where: { id: box.id } });
       expect(row?.active).toBe(true);
       await stillUnreadable(PLAIN, box.id, box.emailAddress);
+    });
+  });
+
+  // EO171-R5-1..R5-4: with humanMailboxEditMode = APPROVAL the manage-only
+  // rule judges the REQUESTER (at filing and at replay), a member's edit of
+  // their own HUMAN mailbox still applies, the request summary shows the
+  // patch, and owner_key must name an ACTIVE member of the workspace.
+  describe('approval-gated PATCH of a HUMAN mailbox (controller + approval replay)', () => {
+    const SUSPENDED = `vis-susp-${WS.slice(0, 6)}`;
+    const mailboxesSvc = () =>
+      new MailboxAccountsService(runtime, { isConfigured: () => false } as never, {} as never);
+    const controller = () =>
+      new MailboxAccountsController(
+        mailboxesSvc(),
+        new ProvisioningPolicyService(runtime),
+        provider,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+    const requests = () =>
+      new ProvisioningRequestsService(
+        runtime,
+        new ProvisioningPolicyService(runtime),
+        mailboxesSvc(),
+        {} as never,
+      );
+    const roleOf: Record<string, WorkspaceRole> = {
+      [OWNER]: WorkspaceRole.OWNER,
+      [ADMIN]: WorkspaceRole.ADMIN,
+      [GRANTED]: WorkspaceRole.MEMBER,
+      [PLAIN]: WorkspaceRole.MEMBER,
+    };
+    const patch = (key: string, id: string, body: Record<string, unknown>) =>
+      controller().update(WS, user(key), roleOf[key], id, body as never);
+    const policy = (approverMinRole: WorkspaceRole) =>
+      admin.provisioningPolicy.upsert({
+        where: { workspaceId: WS },
+        create: { workspaceId: WS, humanMailboxEditMode: 'APPROVAL', approverMinRole },
+        update: { humanMailboxEditMode: 'APPROVAL', approverMinRole },
+      });
+    let seq = 0;
+    const humanBox = (ownerKey: string) =>
+      admin.mailboxAccount.create({
+        data: {
+          workspaceId: WS,
+          emailAddress: `apr-${++seq}-${WS.slice(0, 6)}@example.com`,
+          provider: 'stalwart',
+          ownerKind: MailboxOwnerKind.HUMAN,
+          ownerKey,
+          kind: 'human',
+        },
+      });
+
+    beforeAll(async () => {
+      await admin.user.create({
+        data: {
+          id: SUSPENDED,
+          keycloakId: SUSPENDED,
+          email: `${SUSPENDED}@example.com`,
+          username: SUSPENDED,
+          firstName: 'Sam',
+          lastName: 'Example',
+        },
+      });
+      await admin.membership.create({
+        data: {
+          userKey: SUSPENDED,
+          workspaceId: WS,
+          role: WorkspaceRole.MEMBER,
+          status: MembershipStatus.SUSPENDED,
+        },
+      });
+      await admin.user.update({
+        where: { id: PLAIN },
+        data: { firstName: 'Pat', lastName: 'Example' },
+      });
+    });
+    afterAll(async () => {
+      await admin.provisioningPolicy.deleteMany({ where: { workspaceId: WS } });
+    });
+
+    it('R5-1: an ADMIN cannot even file a reassign of a coworker HUMAN mailbox to themselves', async () => {
+      await policy(WorkspaceRole.OWNER);
+      const box = await humanBox(GRANTED);
+      const before = await admin.mailboxProvisioningRequest.count({ where: { workspaceId: WS } });
+      await expect(patch(ADMIN, box.id, { owner_key: ADMIN })).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(await admin.mailboxProvisioningRequest.count({ where: { workspaceId: WS } })).toBe(
+        before,
+      );
+      expect((await admin.mailboxAccount.findUnique({ where: { id: box.id } }))?.ownerKey).toBe(
+        GRANTED,
+      );
+    });
+
+    it('R5-1: a self-reassign request filed earlier FAILS when the OWNER approves it', async () => {
+      await policy(WorkspaceRole.OWNER);
+      const box = await humanBox(GRANTED);
+      // The exact repro: a request as the pre-R5 controller filed it.
+      const req = await admin.mailboxProvisioningRequest.create({
+        data: {
+          workspaceId: WS,
+          kind: 'HUMAN_MAILBOX',
+          action: 'update',
+          state: 'PENDING',
+          payload: { id: box.id, patch: { ownerKey: ADMIN } },
+          summary: `Update mailbox ${box.emailAddress}`,
+          requestedByUcUid: ADMIN,
+        },
+      });
+      const view = await requests().approve(WS, OWNER, WorkspaceRole.OWNER, req.id);
+      expect(view.state).toBe('FAILED');
+      expect(
+        (await admin.mailboxProvisioningRequest.findUnique({ where: { id: req.id } }))
+          ?.failureReason,
+      ).toMatch(/to yourself/);
+      expect((await admin.mailboxAccount.findUnique({ where: { id: box.id } }))?.ownerKey).toBe(
+        GRANTED,
+      );
+      await expect(
+        email.listMailboxInbox(WS, ADMIN, box.id, 50, 'inbox', 'subject'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('R5-1: an ADMIN reassign to a third member is filed, approved and applied', async () => {
+      await policy(WorkspaceRole.OWNER);
+      const box = await humanBox(GRANTED);
+      const filed = (await patch(ADMIN, box.id, { owner_key: PLAIN })) as unknown as {
+        provisioning_request: { id: string; summary: string };
+      };
+      const view = await requests().approve(
+        WS,
+        OWNER,
+        WorkspaceRole.OWNER,
+        filed.provisioning_request.id,
+      );
+      expect(view.state).toBe('APPLIED');
+      expect((await admin.mailboxAccount.findUnique({ where: { id: box.id } }))?.ownerKey).toBe(
+        PLAIN,
+      );
+      await expect(
+        email.listMailboxInbox(WS, ADMIN, box.id, 50, 'inbox', 'subject'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('R5-1: an ADMIN request for display_name on a coworker box is refused at filing', async () => {
+      await policy(WorkspaceRole.OWNER);
+      const box = await humanBox(GRANTED);
+      await expect(patch(ADMIN, box.id, { display_name: 'Taken' })).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
     });
   });
 
