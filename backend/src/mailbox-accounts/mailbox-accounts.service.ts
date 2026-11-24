@@ -80,7 +80,13 @@ export class MailboxAccountsService {
     opts?: { isSelfOwnMailbox?: boolean },
   ): Promise<CreateMailboxOutcome> {
     input = { ...input, emailAddress: input.emailAddress.trim().toLowerCase() };
-    await this.assertCreateOwnerKey(workspaceId, ucUid, callerRole, input.ownerKey ?? null);
+    await this.assertCreateOwnerKey(
+      workspaceId,
+      ucUid,
+      callerRole,
+      input.ownerKind,
+      input.ownerKey ?? null,
+    );
     const decision = await this.policy.authorize(workspaceId, ucUid, callerRole, action, {
       isSelfOwnMailbox: opts?.isSelfOwnMailbox,
     });
@@ -105,15 +111,31 @@ export class MailboxAccountsService {
    * EO-CONN-2b: a create may name an owner_key only when it is the caller or an
    * ACTIVE member of this workspace, and only an OWNER/ADMIN may name someone else.
    * Keys may be a keycloakId or a local User.id; both spellings are matched.
+   * For an AGENT mailbox the key is an Agent.key of this workspace (naming it stays
+   * OWNER/ADMIN).
    */
-  private async assertCreateOwnerKey(
+  async assertCreateOwnerKey(
     workspaceId: string,
     ucUid: string | null,
     callerRole: WorkspaceRole,
+    ownerKind: MailboxOwnerKind | null | undefined,
     ownerKey: string | null,
   ): Promise<void> {
     if (!ownerKey) return;
     await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      if (ownerKind === MailboxOwnerKind.AGENT) {
+        if (!roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
+          throw new ForbiddenException(
+            'Only a workspace admin or owner may name another owner_key.',
+          );
+        }
+        const agent = await tx.agent.findFirst({
+          where: { workspaceId, key: ownerKey },
+          select: { id: true },
+        });
+        if (!agent) throw new BadRequestException('owner_key must be an agent of this workspace.');
+        return;
+      }
       const keysOf = async (key: string | null): Promise<Set<string>> => {
         const keys = new Set<string>(key ? [key] : []);
         if (!key) return keys;

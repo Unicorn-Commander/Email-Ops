@@ -48,6 +48,7 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
     const c = admin.systemClient;
     await c.agentActionEvent.deleteMany({ where: { workspaceId: WS } });
     await c.mailboxAccount.deleteMany({ where: { workspaceId: WS } });
+    await c.agent.deleteMany({ where: { workspaceId: WS } });
     await c.mailDomain.deleteMany({ where: { workspaceId: WS } });
     await c.membership.deleteMany({ where: { workspaceId: WS } });
     await c.workspace.deleteMany({ where: { id: WS } });
@@ -81,6 +82,9 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       role,
       status: status as 'ACTIVE',
       mailboxScope: 'ALL' as const,
+    });
+    await c.agent.create({
+      data: { workspaceId: WS, key: 'support-agent', displayName: 'Support' },
     });
     await c.mailDomain.create({ data: { workspaceId: WS, domain: 'example.com', verified: true } });
     await c.membership.createMany({
@@ -279,6 +283,39 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
           }),
         ).rejects.toBeInstanceOf(ConflictException);
         expect(await c.count({ where: { workspaceId: WS } })).toBe(2);
+      });
+
+      it.each([
+        ['ADMIN', ADMIN, WorkspaceRole.ADMIN],
+        ['OWNER', OWNER, WorkspaceRole.OWNER],
+      ])('%s may create an AGENT mailbox owned by an existing agent key', async (_r, uid, role) => {
+        await create(uid, role, {
+          email_address: `agent-${uid}@example.com`,
+          owner_kind: 'AGENT',
+          owner_key: 'support-agent',
+        });
+        expect(await rowOf(`agent-${uid}@example.com`)).toMatchObject({
+          ownerKind: 'AGENT',
+          ownerKey: 'support-agent',
+        });
+      });
+
+      it('an AGENT owner_key must be an existing agent (400); a manager may not name one (403)', async () => {
+        await expect(
+          create(ADMIN, WorkspaceRole.ADMIN, {
+            email_address: 'ghost@example.com',
+            owner_kind: 'AGENT',
+            owner_key: 'no-such-agent',
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        await expect(
+          create(MANAGER, WorkspaceRole.MANAGER, {
+            email_address: 'ghost@example.com',
+            owner_kind: 'AGENT',
+            owner_key: 'support-agent',
+          }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(await rowOf('ghost@example.com')).toBeNull();
       });
 
       it('the address is trimmed + lower-cased, so Bob@ beside bob@ is a 409', async () => {
