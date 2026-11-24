@@ -733,14 +733,16 @@ export class MailboxAccountsService {
   }
 
   /**
-   * EO171-R4-2 / EO171-R5-1: the manage-only rule. A mailbox the ACTOR
-   * manages but does not use (an OWNER/ADMIN on a coworker's HUMAN mailbox)
-   * takes only `active` and `ownerKey`, never one of the actor's own keys; no
-   * ownerKind change.
+   * EO171-R4-2 / EO171-R5-1 / EO171-R5-4: the manage-only rule. A mailbox the
+   * ACTOR manages but does not use (an OWNER/ADMIN on a coworker's HUMAN
+   * mailbox) takes only `active` and `ownerKey`; the new owner must be an
+   * ACTIVE member of the workspace (trimmed, matched exactly like the scope
+   * match) and never one of the actor's own keys; no ownerKind change.
    *
    * On an approval replay the actor is the REQUESTER: the rule is judged on
    * the requester's use of the mailbox, and "own keys" covers both the
-   * requester and the approver, so neither takes the mailbox over.
+   * requester and the approver, so neither takes the mailbox over. Returns the
+   * patch with `ownerKey` normalised.
    */
   private async guardManagePatch(
     tx: WorkspaceTxClient,
@@ -779,18 +781,31 @@ export class MailboxAccountsService {
     }
     if (patch.ownerKey === undefined) return patch;
 
+    const ownerKey = typeof patch.ownerKey === 'string' ? patch.ownerKey.trim() : '';
+    if (!ownerKey) {
+      throw new BadRequestException(
+        'owner_key must name an ACTIVE member of this workspace on a mailbox you manage.',
+      );
+    }
+    const targetKeys = await this.userKeysOf(tx, ownerKey);
+    const member = await tx.membership.findFirst({
+      where: { workspaceId, status: MembershipStatus.ACTIVE, userKey: { in: [...targetKeys] } },
+      select: { userKey: true },
+    });
+    if (!member) {
+      throw new BadRequestException(
+        'owner_key must name an ACTIVE member of this workspace on a mailbox you manage.',
+      );
+    }
     const own = new Set<string>(callerScope.memberKeys ?? []);
     for (const actorKey of [ucUid, requester]) {
       if (!actorKey) continue;
       for (const key of await this.userKeysOf(tx, actorKey)) own.add(key);
     }
-    if (patch.ownerKey !== null) {
-      const targetKeys = await this.userKeysOf(tx, patch.ownerKey);
-      if ([...targetKeys].some((key) => own.has(key))) {
-        throw new ForbiddenException('You may not reassign a mailbox you manage to yourself.');
-      }
+    if ([...targetKeys].some((key) => own.has(key))) {
+      throw new ForbiddenException('You may not reassign a mailbox you manage to yourself.');
     }
-    return patch;
+    return { ...patch, ownerKey };
   }
 
   /**

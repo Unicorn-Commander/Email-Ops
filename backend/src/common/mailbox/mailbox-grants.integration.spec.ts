@@ -1225,6 +1225,34 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
         ForbiddenException,
       );
     });
+
+    it.each([
+      ['null', null],
+      ['empty', '   '],
+      ['an unknown key', 'nobody-at-all'],
+      ['a case variant of a member', PLAIN.toUpperCase()],
+      ['a SUSPENDED member', SUSPENDED],
+    ])('R5-4: owner_key %s is refused 400 on a managed coworker box', async (_n, ownerKey) => {
+      await admin.provisioningPolicy.deleteMany({ where: { workspaceId: WS } });
+      const box = await humanBox(GRANTED);
+      await expect(patch(ADMIN, box.id, { owner_key: ownerKey })).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect((await admin.mailboxAccount.findUnique({ where: { id: box.id } }))?.ownerKey).toBe(
+        GRANTED,
+      );
+    });
+
+    it('R5-4: owner_key is trimmed; a padded self key is still refused 403', async () => {
+      await admin.provisioningPolicy.deleteMany({ where: { workspaceId: WS } });
+      const box = await humanBox(GRANTED);
+      await expect(patch(ADMIN, box.id, { owner_key: ` ${ADMIN} ` })).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      await expect(patch(ADMIN, box.id, { owner_key: ` ${PLAIN} ` })).resolves.toMatchObject({
+        owner_key: PLAIN,
+      });
+    });
   });
 
   describe('grant management (REST)', () => {
