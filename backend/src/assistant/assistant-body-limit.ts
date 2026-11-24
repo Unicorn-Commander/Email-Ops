@@ -79,12 +79,23 @@ function readCapped(req: ParsedRequest, res: Response, next: NextFunction): void
   req.on('error', onError);
 }
 
+/**
+ * The guarded routes (EO168-R3-P2-2): POST <prefix>/assistant/chat
+ * (AssistantController) and POST <prefix>/workspaces/:workspaceId/assistant/
+ * chat/stream (AssistantStreamController, the route the frontend streams
+ * through), plus the unscoped and scoped twins of each so a route moved
+ * between the two shapes stays covered. Case-insensitive like Express routing.
+ */
+export function assistantChatPathPattern(apiPrefix: string): RegExp {
+  const prefix = `/${apiPrefix.replace(/^\/+|\/+$/g, '')}`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${prefix}(?:/workspaces/[^/]+)?/assistant/chat(?:/stream)?$`, 'i');
+}
+
 export function assistantBodyLimit(apiPrefix: string) {
-  const prefix = `/${apiPrefix.replace(/^\/+|\/+$/g, '')}`;
-  const guarded = new Set([`${prefix}/assistant/chat`, `${prefix}/assistant/chat/stream`]);
+  const guarded = assistantChatPathPattern(apiPrefix);
   return (req: Request, res: Response, next: NextFunction): void => {
     const path = (req.originalUrl ?? req.url ?? '').split('?', 1)[0].replace(/\/+$/, '');
-    if (req.method !== 'POST' || !guarded.has(path)) return next();
+    if (req.method !== 'POST' || !guarded.test(path)) return next();
     const header = req.headers['content-length'];
     if (header === undefined) return readCapped(req as ParsedRequest, res, next);
     const length = Number(header);
