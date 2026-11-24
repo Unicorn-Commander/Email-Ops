@@ -271,6 +271,18 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     expect(ids).toContain(`live-${A_ADDR}`);
   });
 
+  it.each([
+    ['OWNER', O],
+    ['ALL-scope member', M],
+  ])('governed %s: never reads A HUMAN mailbox, still gets the shared one', async (_n, uid) => {
+    const threads = await service.listThreadsWithContact(WS, uid, CONTACT);
+    expect(stalwart.listThreadsCalls).toEqual([SHARED_ADDR]);
+    expect(threads.map((t) => t.id).sort()).toEqual([`live-${SHARED_ADDR}`, 'thr-shared'].sort());
+    const open = await service.listThreadMessages(WS, uid, 'thr-shared');
+    expect(open).toHaveLength(1);
+    expect(await service.listThreadMessages(WS, uid, 'thr-a')).toHaveLength(0);
+  });
+
   it('F1: a caller can open the shared thread it can list, with no mailbox_id', async () => {
     const open = await service.listThreadMessages(WS, B, 'thr-shared');
     expect(open.map((m) => m.subject)).toEqual(['Shared subject']);
