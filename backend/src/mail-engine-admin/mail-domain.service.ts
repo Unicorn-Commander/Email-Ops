@@ -40,7 +40,7 @@ export interface MailDomainVerificationView {
   recordValue: string | null;
 }
 
-const MAX_VERIFICATION_ERROR_LENGTH = 500;
+
 /** AUD-EO-6: an unverified domain claim stops blocking other workspaces after this. */
 export const DEFAULT_UNVERIFIED_DOMAIN_TTL_HOURS = 72;
 const verificationDnsResolver: MailDomainDnsResolver = {
@@ -454,8 +454,12 @@ export class MailDomainService {
   }
 
   private safeError(error: unknown): string {
-    const value = error instanceof Error ? error.message : String(error);
-    return value.slice(0, MAX_VERIFICATION_ERROR_LENGTH) || 'DNS lookup failed.';
+    // A resolver error may carry the internal resolver's diagnostic (server
+    // name, retry path). Truncation is not sanitization: collapse every DNS
+    // failure to the fixed category text; the full error stays in the log at
+    // the call site. The value is otherwise unused by the callers.
+    void error;
+    return 'DNS lookup failed.';
   }
 
   private isDomainUniqueConflict(error: unknown): boolean {

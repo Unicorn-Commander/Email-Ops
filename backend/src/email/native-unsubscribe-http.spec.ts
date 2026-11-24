@@ -105,6 +105,54 @@ describe('native unsubscribe one-click: destination guard', () => {
     stubRequest(200);
   });
 
+  class FailingLookupClient extends NativeUnsubscribeHttpClient {
+    constructor(private readonly lookupError: Error) {
+      super({ get: () => undefined } as never);
+    }
+    protected override lookupHost(): Promise<Array<{ address: string; family: number }>> {
+      return Promise.reject(this.lookupError);
+    }
+  }
+
+  it('a lookup failure stores fixed text without the host or resolver error', async () => {
+    const client = new FailingLookupClient(
+      Object.assign(new Error('getaddrinfo ENOTFOUND unsubscribe.internal.example'), {
+        code: 'ENOTFOUND',
+      }),
+    );
+    const r = await client.postOneClick('https://unsubscribe.example/one-click');
+    expect(r.accepted).toBe(false);
+    expect(r.status).toBeNull();
+    expect(r.detail).toBe('one-click URL host did not resolve');
+    expect(r.detail).not.toContain('unsubscribe.internal.example');
+    expect(r.detail).not.toContain('ENOTFOUND');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('a fetch failure stores a fixed category without host or IP text', async () => {
+    const dnsError = Object.assign(new Error('getaddrinfo ENOTFOUND list.example'), {
+      code: 'ENOTFOUND',
+    });
+    fetchSpy.mockRejectedValue(dnsError);
+    const client = new TestClient([{ address: '203.0.113.10', family: 4 }]);
+    const r = await client.postOneClick('https://list.example/u');
+    expect(r.accepted).toBe(false);
+    expect(r.status).toBeNull();
+    expect(r.detail).toMatch(/name lookup failed/i);
+    expect(r.detail).not.toContain('list.example');
+  });
+
+  it('a refused fetch stores the refused category without the IP:port', async () => {
+    fetchSpy.mockRejectedValue(
+      Object.assign(new Error('connect ECONNREFUSED 10.9.8.7:443'), { code: 'ECONNREFUSED' }),
+    );
+    const client = new TestClient([{ address: '203.0.113.10', family: 4 }]);
+    const r = await client.postOneClick('https://list.example/u');
+    expect(r.accepted).toBe(false);
+    expect(r.detail).toMatch(/refused/i);
+    expect(r.detail).not.toContain('10.9.8.7');
+  });
+
   it.each([
     ['10.1.2.3', false],
     ['172.16.0.9', false],

@@ -323,12 +323,16 @@ describe('MailDomainService', () => {
     );
   });
 
-  it('records a DNS error and preserves an existing verified state', async () => {
+  it('records a DNS error as fixed category text and preserves an existing verified state', async () => {
     const row = await service.bindDomain('ws-a', 'uc-a', 'error.test');
     await service.requestVerification('ws-a', 'uc-a', WorkspaceRole.OWNER, row.id);
     rows[0].verified = true;
     rows[0].verifiedAt = new Date('2026-10-01T00:00:00.000Z');
-    resolver.resolveTxt.mockRejectedValue(new Error('SERVFAIL'));
+    resolver.resolveTxt.mockRejectedValue(
+      Object.assign(new Error('getaddrinfo EAI_AGAIN error.test; SERVFAIL from resolver-1.internal'), {
+        code: 'EAI_AGAIN',
+      }),
+    );
 
     const result = await service.checkVerification(
       'ws-a',
@@ -340,7 +344,10 @@ describe('MailDomainService', () => {
 
     expect(result.verified).toBe(true);
     expect(result.verifiedAt).toBe('2026-10-01T00:00:00.000Z');
-    expect(result.lastVerificationError).toBe('SERVFAIL');
+    // The stored error must never carry the resolver diagnostic (host, server).
+    expect(result.lastVerificationError).toBe('DNS lookup failed.');
+    expect(result.lastVerificationError).not.toContain('error.test');
+    expect(result.lastVerificationError).not.toContain('resolver-1.internal');
   });
 
   it('re-checks verified domains daily without revoking them on failure', async () => {

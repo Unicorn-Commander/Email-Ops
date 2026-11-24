@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
+import { fixedTransportErrorText } from '../common/error-category';
 
 /**
  * A List-Unsubscribe URL is attacker-controlled input (anyone who can e-mail the
@@ -182,10 +183,12 @@ export class NativeUnsubscribeHttpClient extends NativeUnsubscribeHttpPort {
       const address = addresses[0].address.split('%', 1)[0];
       pinned = { address, family: isIP(address) };
     } catch (error) {
+      // Fixed category text: a resolver error names the (attacker-chosen) host
+      // and its lookup internals; keep that out of the stored item detail.
       return {
         accepted: false,
         status: null,
-        detail: `one-click URL host did not resolve: ${(error as Error).message}`,
+        detail: 'one-click URL host did not resolve',
       };
     }
 
@@ -202,10 +205,12 @@ export class NativeUnsubscribeHttpClient extends NativeUnsubscribeHttpPort {
           : `one-click POST rejected (HTTP ${status})`,
       };
     } catch (error) {
+      // Fixed category text: a fetch failure names the host (DNS) or the
+      // TLS state; the raw message stays in the engine logs only.
       return {
         accepted: false,
         status: null,
-        detail: `one-click POST failed: ${(error as Error).message}`,
+        detail: fixedTransportErrorText(error, 'one-click POST failed'),
       };
     }
   }

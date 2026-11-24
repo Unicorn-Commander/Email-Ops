@@ -1044,6 +1044,34 @@ describe('JamesClient', () => {
       });
     });
 
+    it('a Postmark transport failure returns fixed text with no host or IP:port', async () => {
+      const CONFIGURED_WITH_POSTMARK = { ...CONFIGURED, POSTMARK_SERVER_TOKEN: 'pm-token' };
+      const fetchSpy = jest.fn().mockImplementation(async (url: string) => {
+        if (String(url).endsWith('/session')) return jsonResponse(SESSION);
+        throw Object.assign(new Error('getaddrinfo ENOTFOUND api.postmarkapp.internal'), {
+          code: 'ENOTFOUND',
+        });
+      });
+      global.fetch = fetchSpy as any;
+      const client = new JamesClient(makeConfig(CONFIGURED_WITH_POSTMARK));
+
+      const r = await client.send(
+        'sales@unicorncommander.ai',
+        {
+          fromAddress: 'sales@unicorncommander.ai',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+        },
+        true,
+      );
+      expect(r.accepted).toBe(false);
+      expect(r.lane).toBe('postmark');
+      expect(r.reason).toMatch(/name lookup failed/i);
+      expect(r.reason).not.toContain('api.postmarkapp.internal');
+      expect(r.reason).not.toContain('ENOTFOUND');
+    });
+
     it('a NON-transactional plain send routes via James even when Postmark IS configured (the sovereign outreach lane never touches Postmark)', async () => {
       const CONFIGURED_WITH_POSTMARK = { ...CONFIGURED, POSTMARK_SERVER_TOKEN: 'pm-token' };
       const fetchSpy = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
