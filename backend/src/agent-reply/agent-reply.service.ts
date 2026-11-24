@@ -361,7 +361,7 @@ export class AgentReplyService {
             'agent-reply llm',
           );
         } catch (err) {
-          this.logger.debug(
+          this.logger.warn(
             `agent-reply LLM failed (attempt ${attempt}/${LLM_MAX_ATTEMPTS}) for thread=${msg.threadId} ` +
               `(${agentMailbox.emailAddress}): ${(err as Error).message}`,
           );

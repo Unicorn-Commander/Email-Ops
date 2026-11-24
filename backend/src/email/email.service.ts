@@ -3568,7 +3568,10 @@ export class EmailService {
           }),
         );
         it.payload = next; // this response already renders the resolved preview
-      } catch {
+      } catch (err) {
+        this.logger.warn(
+          `email: resolve cleanup preview failed item=${it.id}: ${(err as Error).message}`,
+        );
         /* degrade-clean: the card keeps its count-only line until a later list */
       }
     }
