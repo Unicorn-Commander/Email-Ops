@@ -443,15 +443,36 @@ export class MailboxAccountsController {
     // connected mailbox. The OAuth token stays in the Keycloak broker.
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if (!ucUid) throw new BadRequestException('No identity on the request.');
-    // Resolve the AUTHORITATIVE provider address (so a Gmail/M365 that differs
-    // from the login identity registers correctly); fall back to the client hint.
-    const resolved = await this.mailProvider.resolveOwnAddress(body.provider, ucUid);
-    const emailAddress = resolved ?? body.email_address;
-    if (!emailAddress) {
-      throw new BadRequestException(
-        'Could not determine the account address: re-link the account, then try again.',
+    // EO-CONN-1a: the address comes ONLY from the caller's own linked provider
+    // account. A client-supplied email_address is accepted only when it equals that
+    // linked address; with no linked account there is no fallback to the hint.
+    const linked = (await this.mailProvider.resolveOwnAddress(body.provider, ucUid))
+      ?.trim()
+      .toLowerCase();
+    const claimed = body.email_address?.trim().toLowerCase() || null;
+    if (!linked) {
+      await this.mailboxes.recordConnectRefused(
+        workspaceId,
+        ucUid,
+        body.provider,
+        claimed,
+        'no_linked_account',
+      );
+      throw new ForbiddenException(
+        'No linked account for this provider: link the account, then try again.',
       );
     }
+    if (claimed && claimed !== linked) {
+      await this.mailboxes.recordConnectRefused(
+        workspaceId,
+        ucUid,
+        body.provider,
+        claimed,
+        'address_not_own_linked_account',
+      );
+      throw new ForbiddenException('That address is not your linked account.');
+    }
+    const emailAddress = linked;
     this.mailboxes.assertValidAddress(emailAddress);
     return this.mailboxes.connectExternalMailbox(workspaceId, ucUid, {
       provider: body.provider,

@@ -406,7 +406,7 @@ export class MailboxAccountsService {
       ? await this.prisma.user.findFirst({ where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] } })
       : null;
     const ownerKey = owner?.keycloakId ?? owner?.id ?? ucUid;
-    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+    const result = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const existingDefault = await tx.mailboxAccount.findFirst({
         where: { workspaceId, isDefault: true },
         select: { id: true },
@@ -418,28 +418,42 @@ export class MailboxAccountsService {
           data: { isDefault: false },
         });
       }
-      const mb = await tx.mailboxAccount.upsert({
-        where: { workspaceId_emailAddress: { workspaceId, emailAddress: input.emailAddress } },
-        create: {
-          workspaceId,
-          emailAddress: input.emailAddress,
-          displayName: input.displayName ?? null,
-          provider: input.provider,
-          ownerKind: MailboxOwnerKind.HUMAN,
-          ownerKey,
-          kind: input.provider,
-          postmarkLane: false,
-          isDefault: makeDefault,
-        },
-        update: {
-          provider: input.provider,
-          ownerKind: MailboxOwnerKind.HUMAN,
-          ownerKey,
-          kind: input.provider,
-          active: true,
-          ...(makeDefault ? { isDefault: true } : {}),
-        },
+      // EO-CONN-1b: never take over an existing row. Only the row's own HUMAN owner
+      // may re-connect it (idempotent); SHARED / AGENT / another member's row is a 409.
+      const existing = await tx.mailboxAccount.findFirst({
+        where: { workspaceId, emailAddress: { equals: input.emailAddress, mode: 'insensitive' } },
       });
+      if (existing) {
+        const ownKeys = new Set([ucUid, owner?.id, owner?.keycloakId].filter((k): k is string => !!k));
+        const isOwn =
+          existing.ownerKind === MailboxOwnerKind.HUMAN &&
+          !!existing.ownerKey &&
+          ownKeys.has(existing.ownerKey);
+        if (!isOwn) return 'conflict' as const;
+      }
+      const mb = existing
+        ? await tx.mailboxAccount.update({
+            where: { id: existing.id },
+            data: {
+              provider: input.provider,
+              kind: input.provider,
+              active: true,
+              ...(makeDefault ? { isDefault: true } : {}),
+            },
+          })
+        : await tx.mailboxAccount.create({
+            data: {
+              workspaceId,
+              emailAddress: input.emailAddress,
+              displayName: input.displayName ?? null,
+              provider: input.provider,
+              ownerKind: MailboxOwnerKind.HUMAN,
+              ownerKey,
+              kind: input.provider,
+              postmarkLane: false,
+              isDefault: makeDefault,
+            },
+          });
       await this.recordAction(
         tx,
         workspaceId,
@@ -449,6 +463,41 @@ export class MailboxAccountsService {
       );
       return this.toViewOne(tx, mb);
     });
+    if (result === 'conflict') {
+      await this.recordConnectRefused(
+        workspaceId,
+        ucUid,
+        input.provider,
+        input.emailAddress,
+        'address_owned_by_another_mailbox',
+      );
+      throw new ConflictException('That address is already registered to another owner.');
+    }
+    return result;
+  }
+
+  /**
+   * EO-CONN-1c: audit a refused connect attempt (actor + target address + reason;
+   * never a token). Own transaction so it survives the refusal. Uses the existing
+   * MAILBOX_UPDATED kind (no enum migration on a live release) with a
+   * `connect_refused` detail prefix.
+   */
+  async recordConnectRefused(
+    workspaceId: string,
+    ucUid: string | null,
+    provider: string,
+    address: string | null,
+    reason: string,
+  ): Promise<void> {
+    await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.recordAction(
+        tx,
+        workspaceId,
+        AgentActionKind.MAILBOX_UPDATED,
+        ucUid,
+        `connect_refused:${reason}:${provider}:${address ?? '(none)'}`,
+      ),
+    );
   }
 
   /** Patch a mailbox. Null → 404; explicit null clears a nullable field. */
