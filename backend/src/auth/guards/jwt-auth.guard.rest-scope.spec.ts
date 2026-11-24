@@ -100,4 +100,55 @@ describe('JwtAuthGuard REST PAT scopes (EO-TOK-1)', () => {
     expect(restRequiredScope('POST', `/api/v1/workspaces/${WS}/ui-commands`)).toBe('ui:control');
     expect(restRequiredScope('HEAD', '/api/v1/home-summary')).toBe('mail:read');
   });
+
+  // EO171-R2-1: Express routes case-insensitively and ignores a trailing
+  // slash, so the scope lookup must see the same route the router does.
+  describe('path normalisation and deny by default (EO171-R2-1)', () => {
+    const approveVariants = [
+      `/API/V1/WORKSPACES/${WS}/AGENT-INBOX/x/approve`,
+      `/api/v1/workspaces/${WS}/Agent-Inbox/x/approve`,
+      `/api/v1/workspaces/${WS}/agent-inbox/x/approve/`,
+      `/api/v1//workspaces/${WS}//agent-inbox/x/approve`,
+      `/api/v1/workspaces/${WS}/agent%2Dinbox/x/approve`,
+      `/api/v1/workspaces/${WS}/agent%252Dinbox/bulk`,
+    ];
+
+    it.each(approveVariants)('%s needs agent-inbox:approve', (path) => {
+      expect(restRequiredScope('POST', path)).toBe('agent-inbox:approve');
+    });
+
+    it('a mail:write PAT cannot approve through a case variant', async () => {
+      for (const path of approveVariants) {
+        const err = await guardFor(['mail:write'])
+          .canActivate(ctx('POST', path).context)
+          .catch((e) => e);
+        expect(err).toBeInstanceOf(ForbiddenException);
+      }
+    });
+
+    it('admin routes keep admin:provision under any case', () => {
+      expect(restRequiredScope('DELETE', `/api/v1/Workspaces/${WS}/Members/u`)).toBe(
+        'admin:provision',
+      );
+      expect(restRequiredScope('POST', '/api/v1/Auth/Pats')).toBe('admin:provision');
+      expect(restRequiredScope('POST', '/API/V1/AUTH/PATS/')).toBe('admin:provision');
+      expect(restRequiredScope('PATCH', `/api/v1/workspaces/${WS}`)).toBe('admin:provision');
+      expect(restRequiredScope('PATCH', `/api/v1/workspaces/${WS}/settings`)).toBe(
+        'admin:provision',
+      );
+      expect(restRequiredScope('POST', `/api/v1/workspaces/${WS}/UI-Commands`)).toBe('ui:control');
+    });
+
+    it('an unmapped route is refused for a PAT', async () => {
+      expect(restRequiredScope('GET', '/api/v1/rest-probe')).toBeNull();
+      expect(restRequiredScope('POST', `/api/v1/workspaces/${WS}/not-a-route`)).toBeNull();
+      expect(restRequiredScope('POST', `/api/v1/workspaces/${WS}/../auth/pats`)).toBeNull();
+      expect(restRequiredScope('GET', '/api/v1/%E0%A4%A')).toBeNull();
+      const err = await guardFor(['*'])
+        .canActivate(ctx('POST', '/api/v1/rest-probe').context)
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ForbiddenException);
+      expect(err.getResponse()).toMatchObject({ reason: 'route-not-allowed' });
+    });
+  });
 });

@@ -110,6 +110,16 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     // its own per-tool check at dispatch). A `mail:read` token cannot write.
     if (!isMcpRequest(request)) {
       const required = restRequiredScope(request.method, JwtAuthGuard.pathOf(request));
+      // EO171-R2-1: a route the scope map does not know is refused (deny by
+      // default) rather than guessed at.
+      if (required === null) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          reason: 'route-not-allowed',
+          message: 'This route does not accept a personal access token',
+        });
+      }
       if (!scopeSatisfies(record.scopes, required)) {
         throw new ForbiddenException({
           statusCode: 403,

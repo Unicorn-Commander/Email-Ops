@@ -10,22 +10,115 @@ import { PatScope } from './pat-scope';
  *   agent inbox        read -> agent-inbox:read   write -> agent-inbox:approve
  *   ui commands        any  -> ui:control
  *   PATs, workspaces,  read -> mail:read           write -> admin:provision
+ *   members, invites,
+ *   settings,
  *   provisioning
- *   everything else    read -> mail:read           write -> mail:write
+ *   other known routes read -> mail:read           write -> mail:write
+ *   anything else      null (deny: the guard refuses the PAT)
  *
- * A read is GET/HEAD/OPTIONS; every other method is a write. Unknown routes
- * fall into the strict default, so a new write route is never PAT-open.
+ * A read is GET/HEAD/OPTIONS; every other method is a write.
+ *
+ * EO171-R2-1: Express matches routes case-insensitively and ignores a
+ * trailing slash, so the path is normalised (decoded, lower-cased, `//`
+ * collapsed, trailing slash dropped) BEFORE the lookup. A route this map does
+ * not know is refused (deny by default) instead of falling to a write scope.
  */
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-export function restRequiredScope(method: string, path: string): PatScope {
-  const read = READ_METHODS.has((method || '').toUpperCase());
-  const p = (path || '').split('?', 1)[0];
-  if (/\/agent-inbox(\/|$)/.test(p)) return read ? 'agent-inbox:read' : 'agent-inbox:approve';
-  if (/\/ui-commands(\/|$)/.test(p)) return 'ui:control';
-  if (!read && /\/(auth\/pats|provisioning|workspaces\/[^/]+\/members|invites)(\/|$)/.test(p)) {
-    return 'admin:provision';
+/** Top-level REST controllers a PAT may reach (after the API prefix). */
+const TOP_LEVEL = new Set([
+  'approvals',
+  'assistant',
+  'auth',
+  'connected-accounts',
+  'home-summary',
+  'invites',
+  'lists',
+  'provisioning',
+  'workspaces',
+]);
+
+/** Controllers mounted under `workspaces/:workspaceId/`. */
+const WORKSPACE_CHILDREN = new Set([
+  'agent-activity',
+  'agent-controls',
+  'agent-inbox',
+  'agent-metrics',
+  'agents',
+  'assistant',
+  'calendar',
+  'email-health',
+  'external-imap',
+  'invites',
+  'mail',
+  'mail-domains',
+  'mailboxes',
+  'members',
+  'provisioning-policy',
+  'provisioning-requests',
+  'settings',
+  'spaces',
+  'standing-approvals',
+  'suppressions',
+  'trusted-correspondents',
+  'ui-commands',
+]);
+
+/** Admin-owned children of a workspace: a write needs admin:provision. */
+const WORKSPACE_ADMIN_CHILDREN = new Set(['members', 'invites', 'settings']);
+
+/**
+ * Canonical form of a request path for the scope lookup: query dropped,
+ * percent-decoding applied (until stable, so a double-encoded segment cannot
+ * hide), lower-cased, `//` collapsed, trailing slash removed. Returns null
+ * for a path that does not decode.
+ */
+export function normaliseRestPath(path: string): string | null {
+  let p = (path || '').split('?', 1)[0];
+  for (let i = 0; i < 3; i += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(p);
+    } catch {
+      return null;
+    }
+    if (next === p) break;
+    p = next;
   }
-  if (!read && /\/workspaces\/?$/.test(p)) return 'admin:provision';
+  p = p
+    .toLowerCase()
+    .replace(/\\/g, '/')
+    .replace(/\/{2,}/g, '/');
+  if (p.length > 1) p = p.replace(/\/+$/, '');
+  if (!p.startsWith('/')) p = `/${p}`;
+  return p;
+}
+
+export function restRequiredScope(method: string, path: string): PatScope | null {
+  const read = READ_METHODS.has((method || '').toUpperCase());
+  const normal = normaliseRestPath(path);
+  if (normal === null) return null;
+  // Strip the global API prefix (`api/v1` by default).
+  const segs = normal
+    .replace(/^\/api(\/v\d+)?(?=\/|$)/, '')
+    .split('/')
+    .filter(Boolean);
+  if (segs.length === 0 || segs.some((s) => s === '.' || s === '..')) return null;
+  const [top] = segs;
+  if (!TOP_LEVEL.has(top)) return null;
+
+  const admin = read ? 'mail:read' : 'admin:provision';
+  if (top === 'workspaces') {
+    // POST /workspaces (create) and PATCH /workspaces/:id (rename).
+    if (segs.length <= 2) return admin;
+    const child = segs[2];
+    if (!WORKSPACE_CHILDREN.has(child)) return null;
+    if (child === 'agent-inbox') return read ? 'agent-inbox:read' : 'agent-inbox:approve';
+    if (child === 'ui-commands') return 'ui:control';
+    if (WORKSPACE_ADMIN_CHILDREN.has(child)) return admin;
+    return read ? 'mail:read' : 'mail:write';
+  }
+  if (top === 'provisioning' || top === 'invites') return admin;
+  if (top === 'auth' && segs[1] === 'pats') return admin;
   return read ? 'mail:read' : 'mail:write';
 }
