@@ -135,6 +135,7 @@ export function ApiTokensCard() {
       scopes,
       expiresInDays: parsedDays,
       mailboxIds,
+      workspaceId: activeWorkspaceId,
     });
     if (!isCreatePatBody(body)) {
       setFormError(body.error);

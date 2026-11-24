@@ -13,6 +13,7 @@
  */
 
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -90,8 +91,7 @@ export class CreatePatDto {
    */
   @ApiProperty({
     required: false,
-    description:
-      'The one workspace this token may act in. Defaults to X-Workspace-Id, else your default workspace.',
+    description: 'The one workspace this token may act in (required here or as X-Workspace-Id).',
   })
   @IsOptional()
   @IsString()
@@ -176,24 +176,24 @@ export class PatsController {
   }
 
   /**
-   * EO-TOK-2: the workspace a new token binds: the body, else X-Workspace-Id,
-   * else the caller's default active membership. Always an ACTIVE membership of
-   * the caller, whatever the tenancy flag (the binding is the token's fence).
+   * EO-TOK-2: the workspace a new token binds: the body, else X-Workspace-Id.
+   * Always an ACTIVE membership of the caller, whatever the tenancy flag (the
+   * binding is the token's fence). EO171-R3-6: a mint that names no workspace
+   * is refused (400); it no longer falls back to the default membership, so a
+   * person in two workspaces never gets a token bound to the wrong one.
    */
   private async bindWorkspace(req: Request, user: User, requested?: string): Promise<string> {
     const header = req.headers?.['x-workspace-id'];
     const asked = (requested ?? (Array.isArray(header) ? header[0] : header) ?? '').trim();
-    if (asked) {
-      if (!(await this.membership.isActiveMember(user, asked))) {
-        throw new ForbiddenException('You are not an active member of that workspace.');
-      }
-      return asked;
+    if (!asked) {
+      throw new BadRequestException(
+        'workspace_id is required: a token is bound to exactly one workspace.',
+      );
     }
-    const memberships = await this.membership.listActiveMemberships(user);
-    if (!memberships.length) {
-      throw new ForbiddenException('No workspace to bind this token to: you have no membership.');
+    if (!(await this.membership.isActiveMember(user, asked))) {
+      throw new ForbiddenException('You are not an active member of that workspace.');
     }
-    return (memberships.find((m) => m.isDefault) ?? memberships[0]).workspaceId;
+    return asked;
   }
 
   @Get()

@@ -15,6 +15,8 @@ export interface CreatedPat {
   token_prefix: string;
   scopes: string[];
   mailbox_ids: string[];
+  /** The workspace the token is bound to. */
+  workspace_id: string;
   expires_at: string;
   created_at: string;
 }

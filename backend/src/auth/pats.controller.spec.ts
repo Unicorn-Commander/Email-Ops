@@ -41,7 +41,8 @@ function makeController() {
   return { controller: new PatsController(pats, membership), createPat };
 }
 
-const req = { user: {}, headers: {} } as unknown as Request;
+// EO171-R3-6: a mint names its workspace (here through X-Workspace-Id).
+const req = { user: {}, headers: { 'x-workspace-id': 'ws-1' } } as unknown as Request;
 const user = { id: 'u1' } as User;
 
 async function errorsFor(body: Record<string, unknown>): Promise<string[]> {
@@ -63,9 +64,7 @@ describe('PatsController — mint contract', () => {
     const after = Date.now();
     const passed = createPat.mock.calls[0][2].expiresAt as Date;
     expect(passed).toBeInstanceOf(Date);
-    expect(passed.getTime()).toBeGreaterThanOrEqual(
-      before + PAT_DEFAULT_EXPIRY_DAYS * PAT_DAY_MS,
-    );
+    expect(passed.getTime()).toBeGreaterThanOrEqual(before + PAT_DEFAULT_EXPIRY_DAYS * PAT_DAY_MS);
     expect(passed.getTime()).toBeLessThanOrEqual(after + PAT_DEFAULT_EXPIRY_DAYS * PAT_DAY_MS);
     // It is a real expiry, never null.
     expect(res.expires_at).toBe(passed);
@@ -156,9 +155,9 @@ describe('PatsController — mint contract', () => {
       await expect(errorsFor({ name: 'x', scopes: ['*'], expires_in_days: 0 })).resolves.toContain(
         'expires_in_days',
       );
-      await expect(
-        errorsFor({ name: 'x', scopes: ['*'], expires_in_days: -1 }),
-      ).resolves.toContain('expires_in_days');
+      await expect(errorsFor({ name: 'x', scopes: ['*'], expires_in_days: -1 })).resolves.toContain(
+        'expires_in_days',
+      );
     });
 
     it(`ACCEPTS expires_in_days at the ${PAT_MAX_EXPIRY_DAYS}-day ceiling`, async () => {

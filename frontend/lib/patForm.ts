@@ -39,6 +39,8 @@ export interface CreatePatBody {
   expires_in_days: number;
   /** Empty means every mailbox visible to the signed-in human. */
   mailbox_ids?: string[];
+  /** The one workspace the token is bound to (the selected workspace). */
+  workspace_id: string;
 }
 
 export function buildCreatePatBody(input: {
@@ -46,7 +48,11 @@ export function buildCreatePatBody(input: {
   scopes: readonly string[];
   expiresInDays: number;
   mailboxIds?: readonly string[];
+  /** The selected workspace; a token is always bound to exactly one. */
+  workspaceId?: string | null;
 }): CreatePatBody | { error: string } {
+  const workspaceId = (input.workspaceId ?? '').trim();
+  if (!workspaceId) return { error: 'Pick a workspace before creating a token.' };
   const name = input.name.trim();
   if (!name) return { error: 'Name the token.' };
   if (name.length > 120) return { error: 'Use a name of 120 characters or fewer.' };
@@ -62,6 +68,7 @@ export function buildCreatePatBody(input: {
     scopes,
     expires_in_days: days,
     ...(mailboxIds.length > 0 ? { mailbox_ids: mailboxIds } : {}),
+    workspace_id: workspaceId,
   };
 }
 

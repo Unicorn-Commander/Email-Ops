@@ -63,13 +63,23 @@ describe('EO-TOK-2: PAT workspace binding', () => {
       expect(res.workspace_id).toBe(WS_A);
     });
 
-    it('takes X-Workspace-Id, else the default membership', async () => {
+    it('takes X-Workspace-Id when the body names none', async () => {
       const a = controller([WS_A, WS_B]);
       await a.ctl.create(req({ 'x-workspace-id': WS_B }), ada, body());
       expect(a.createPat.mock.calls[0][2].workspaceId).toBe(WS_B);
+    });
+
+    // EO171-R3-6: no silent fallback to the default membership. A person in two
+    // workspaces minting from B used to get a token bound to A.
+    it('refuses a mint that names no workspace (400), minting nothing', async () => {
       const b = controller([WS_A, WS_B]);
-      await b.ctl.create(req(), ada, body());
-      expect(b.createPat.mock.calls[0][2].workspaceId).toBe(WS_B); // the isDefault row
+      for (const r of [req(), req({ 'x-workspace-id': '  ' })]) {
+        await expect(b.ctl.create(r, ada, body())).rejects.toBeInstanceOf(BadRequestException);
+        await expect(b.ctl.create(r, ada, body({ workspace_id: ' ' }))).rejects.toBeInstanceOf(
+          BadRequestException,
+        );
+      }
+      expect(b.createPat).not.toHaveBeenCalled();
     });
 
     it('refuses a workspace the caller is not a member of (403), minting nothing', async () => {
