@@ -10,7 +10,7 @@ import {
   SnoozedThread,
   SnoozedThreadState,
 } from '@prisma/client';
-import { EmailService } from '../email/email.service';
+import { EmailService, NO_MAILBOX_TO_SEND_FROM } from '../email/email.service';
 import { ExternalImapProvider } from '../external-imap/external-imap.provider';
 import { businessDayWindow } from '../common/business-time';
 import { ComposeInput } from '../email/email.types';
@@ -487,7 +487,11 @@ export class SchedulingService {
           select: { emailAddress: true },
         });
         if (mailbox && this.stalwart.isConfigured()) {
-          restored = await this.stalwart.moveThreadToFolder(mailbox.emailAddress, row.threadId, 'inbox');
+          restored = await this.stalwart.moveThreadToFolder(
+            mailbox.emailAddress,
+            row.threadId,
+            'inbox',
+          );
         }
       } catch (err) {
         this.logger.warn(`snooze wake failed row=${row.id}: ${(err as Error).message}`);
@@ -745,6 +749,21 @@ export class SchedulingService {
         }
       } catch (err) {
         this.logger.warn(`deferred agent send failed row=${row.id}: ${(err as Error).message}`);
+        if (row.message?.id && (err as Error).message === NO_MAILBOX_TO_SEND_FROM) {
+          // Permanent: a mailbox-less draft never becomes sendable by retrying.
+          // Park it as FAILED with the stable reason and exhausted attempts so
+          // the due-set query stops returning it every tick.
+          await this.prisma.systemClient.emailMessage
+            .updateMany({
+              where: { id: row.message.id, status: { not: EmailMessageStatus.SENT } },
+              data: {
+                status: EmailMessageStatus.FAILED,
+                sendAttempts: 3,
+                sendFailureReason: NO_MAILBOX_TO_SEND_FROM,
+              },
+            })
+            .catch(() => undefined);
+        }
       }
       if (sent >= take) break;
     }
@@ -870,10 +889,9 @@ export class SchedulingService {
     };
   }
 
-  private creatorStamp(obj: Record<string, unknown>): Pick<
-    ScheduledSendPayload,
-    'creatorPrincipal' | 'creatorActor'
-  > {
+  private creatorStamp(
+    obj: Record<string, unknown>,
+  ): Pick<ScheduledSendPayload, 'creatorPrincipal' | 'creatorActor'> {
     const principal = obj.creatorPrincipal;
     const creatorPrincipal: ScheduleCreatorPrincipal | undefined =
       principal === 'human-web' || principal === 'agent' || principal === 'federation'

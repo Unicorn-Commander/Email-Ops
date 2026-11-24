@@ -239,6 +239,11 @@ interface SendReq {
   headers?: { name: string; value: string }[];
 }
 
+/** The workspace default when readable, else the first readable one, else null. */
+function pickDefaultMailbox(readable: MailboxAccount[]): MailboxAccount | null {
+  return readable.find((m) => m.isDefault) ?? readable[0] ?? null;
+}
+
 /** AUD-EO-9: the actionable refusal when there is no mailbox to send from. */
 export const NO_MAILBOX_TO_SEND_FROM =
   'No mailbox to send from: connect a mailbox to this workspace first, then send again.';
@@ -737,13 +742,22 @@ export class EmailService {
     const scope = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) =>
       resolveMailboxScope(tx, workspaceId, ucUid),
     );
-    const mailbox = mailboxId
-      ? await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-          this.mailboxForCallerInTx(tx, workspaceId, ucUid, mailboxId),
-        )
-      : await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-          this.defaultMailbox(tx, workspaceId, ucUid),
-        );
+    // F4: the readable set is computed once; the default pick and the SoR
+    // filter are both derived from it. With no mailbox resolved the SoR read
+    // is limited to readable mailboxes (an empty set reads nothing).
+    let mailbox: MailboxAccount | null = null;
+    let readableIds: string[] = [];
+    if (mailboxId) {
+      mailbox = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        this.mailboxForCallerInTx(tx, workspaceId, ucUid, mailboxId),
+      );
+    } else {
+      const readable = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        this.readableMailboxes(tx, workspaceId, ucUid),
+      );
+      mailbox = pickDefaultMailbox(readable);
+      if (!mailbox) readableIds = readable.map((m) => m.id);
+    }
 
     // An ungoverned direct caller still gets the old empty response when it
     // names another HUMAN mailbox. A governed caller was rejected above with
@@ -782,9 +796,7 @@ export class EmailService {
           threadId,
           ...(mailbox
             ? { mailboxAccountId: mailbox.id }
-            : scope.governed
-              ? { mailboxAccountId: { in: scope.ids } }
-              : {}),
+            : { mailboxAccountId: { in: readableIds } }),
         },
         orderBy: { createdAt: 'asc' },
       });
@@ -1176,6 +1188,19 @@ export class EmailService {
       if (await this.mayActThroughMailbox(mb, ucUid)) out.push(mb);
     }
     return out;
+  }
+
+  /**
+   * The mailbox a caller falls back to when none is named: the workspace
+   * default when the caller may read it, else the first readable one, else
+   * null. Never another member's HUMAN mailbox.
+   */
+  private async defaultReadableMailbox(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+  ): Promise<MailboxAccount | null> {
+    return pickDefaultMailbox(await this.readableMailboxes(tx, workspaceId, ucUid));
   }
 
   /**
@@ -4066,11 +4091,13 @@ export class EmailService {
           continue;
         }
 
+        // A mailbox-less item resolves only by its own staged From, else it is
+        // refused (never the workspace default, which may be a HUMAN mailbox).
         const mailbox = row.message.mailboxAccountId
           ? await tx.mailboxAccount.findFirst({
               where: { id: row.message.mailboxAccountId, workspaceId },
             })
-          : await this.defaultMailbox(tx, workspaceId, ucUid);
+          : await this.mailboxByStagedFrom(tx, workspaceId, row.message.fromAddress);
         if (mailbox && !(await mayActThroughMailbox(tx, mailbox, ucUid))) {
           resultById.set(id, { item_id: id, status: 'refused', reason: 'mailbox_owner_required' });
           continue;
@@ -4727,11 +4754,13 @@ export class EmailService {
 
         if (!item.message) return { kind: 'null' };
 
+        // A mailbox-less draft resolves only by its own staged From, else it is
+        // refused below (never the workspace default, which may be a HUMAN mailbox).
         const mailbox = item.message.mailboxAccountId
           ? await tx.mailboxAccount.findFirst({
               where: { id: item.message.mailboxAccountId, workspaceId },
             })
-          : await this.defaultMailbox(tx, workspaceId, ucUid);
+          : await this.mailboxByStagedFrom(tx, workspaceId, item.message.fromAddress);
 
         // Per-user fence: an approved send goes out THROUGH the mailbox owner's
         // identity (for an external box, their KC-broker token). Only the owner may
@@ -6447,7 +6476,16 @@ export class EmailService {
       }
       const byAddress = await this.resolveFromAddress(tx, workspaceId, input.fromAddress, scope);
       if (byAddress) return byAddress;
-      return this.defaultMailbox(tx, workspaceId, ucUid);
+      // Same fallback as the real send (resolveSendMailbox), so the peek and
+      // the send cannot diverge and never reach another member's HUMAN mailbox.
+      const agentKey = input.draftedBy ?? input.externalSource;
+      const agent = agentKey
+        ? await tx.agent.findFirst({
+            where: { workspaceId, key: agentKey, active: true },
+            select: { mailboxAccountId: true },
+          })
+        : null;
+      return this.resolveSendMailbox(tx, workspaceId, agent, ucUid);
     });
   }
 
@@ -6520,7 +6558,8 @@ export class EmailService {
         if (inScope && (await this.mayActThroughMailbox(mb, ucUid))) return mb;
       }
     }
-    return this.defaultMailbox(tx, workspaceId, ucUid);
+    // Never fall back to another member's HUMAN mailbox as the send identity.
+    return this.defaultReadableMailbox(tx, workspaceId, ucUid);
   }
 
   /**
@@ -7075,21 +7114,20 @@ export class EmailService {
     });
   }
 
-  /** The workspace's default mailbox account, or null. Explicitly tenant-scoped
-   * (RLS is inert under the owner role) so a mailbox-less workspace can NEVER fall
-   * back to another tenant's mailbox as its send identity. */
-  private async defaultMailbox(tx: WorkspaceTxClient, workspaceId: string, ucUid?: string | null) {
-    const scope = ucUid === undefined ? null : await resolveMailboxScope(tx, workspaceId, ucUid);
-    const visible = scope?.governed ? { id: { in: scope.ids } } : {};
-    const def = await tx.mailboxAccount.findFirst({
-      where: { workspaceId, isDefault: true, active: true, ...visible },
-      orderBy: { createdAt: 'asc' },
-    });
-    if (def) return def;
-    return tx.mailboxAccount.findFirst({
-      where: { workspaceId, active: true, ...visible },
-      orderBy: { createdAt: 'asc' },
-    });
+  /**
+   * The mailbox a mailbox-less staged draft names by its own From address, or
+   * null. NEVER the workspace default (which may be another member's HUMAN
+   * mailbox): the approval fence then applies to whatever this returns.
+   */
+  private async mailboxByStagedFrom(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    fromAddress: string | null | undefined,
+  ) {
+    const wanted = normalizeAddress(fromAddress ?? '');
+    if (!wanted) return null;
+    const all = await tx.mailboxAccount.findMany({ where: { workspaceId, active: true } });
+    return all.find((m) => normalizeAddress(m.emailAddress) === wanted) ?? null;
   }
 
   private async resolveUserByUcUid(tx: WorkspaceTxClient, ucUid: string | null) {
