@@ -21,9 +21,9 @@ import {
   AgentMailbox,
   MailboxAccessLevel,
   Prisma,
+  WorkspaceRole,
 } from '@prisma/client';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
-import { WorkspaceRole } from '@prisma/client';
 import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
@@ -83,13 +83,21 @@ export class AgentsService {
       return { status: 'pending_approval', request };
     }
     const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
-    if (
-      policy.maxAgentsPerWorkspace != null &&
-      (await this.countAgents(workspaceId, ucUid)) >= policy.maxAgentsPerWorkspace
-    ) {
-      throw new ConflictException(
-        `This workspace has reached its agent limit (${policy.maxAgentsPerWorkspace}).`,
-      );
+    if (policy.maxAgentsPerWorkspace != null) {
+      // Count + create in ONE transaction to close the count-then-create race
+      // (EO-165-P3c): two concurrent creates both see count < cap, both create,
+      // and the cap is exceeded. The unique (workspaceId, key) constraint
+      // dedupes same-key creates; the cap is best-effort under concurrency.
+      const agent = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+        const count = await tx.agent.count({ where: { workspaceId } });
+        if (count >= policy.maxAgentsPerWorkspace!) {
+          throw new ConflictException(
+            `This workspace has reached its agent limit (${policy.maxAgentsPerWorkspace}).`,
+          );
+        }
+        return this.createAgentInTx(tx, workspaceId, ucUid, input);
+      });
+      return { status: 'created', agent };
     }
     const agent = await this.createAgent(workspaceId, ucUid, input);
     return { status: 'created', agent };
@@ -129,59 +137,68 @@ export class AgentsService {
     ucUid: string | null,
     input: CreateAgentInput,
   ): Promise<AgentView> {
-    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      if (input.mailboxAccountId) {
-        await this.assertMailboxInWorkspace(tx, workspaceId, input.mailboxAccountId);
-      }
+    return this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.createAgentInTx(tx, workspaceId, ucUid, input),
+    );
+  }
 
-      const data: Prisma.AgentUncheckedCreateInput = {
-        workspaceId,
-        key: input.key,
-        displayName: input.displayName,
-        description: input.description ?? null,
-        avatarUrl: input.avatarUrl ?? null,
-        autonomyLevel: input.autonomyLevel ?? AgentAutonomyLevel.L1_APPROVE_TO_SEND,
-        managerAgentKey: input.managerAgentKey ?? null,
-      };
-      if (input.tier) data.tier = input.tier;
-      if (input.recipientPolicy != null) {
-        data.recipientPolicy = input.recipientPolicy as Prisma.InputJsonValue;
-      }
+  private async createAgentInTx(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+    input: CreateAgentInput,
+  ): Promise<AgentView> {
+    if (input.mailboxAccountId) {
+      await this.assertMailboxInWorkspace(tx, workspaceId, input.mailboxAccountId);
+    }
 
-      let created: Agent;
-      try {
-        created = await tx.agent.create({ data });
-      } catch (err) {
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          throw new ConflictException(
-            `An agent with key "${input.key}" already exists in this workspace.`,
-          );
-        }
-        throw err;
-      }
+    const data: Prisma.AgentUncheckedCreateInput = {
+      workspaceId,
+      key: input.key,
+      displayName: input.displayName,
+      description: input.description ?? null,
+      avatarUrl: input.avatarUrl ?? null,
+      autonomyLevel: input.autonomyLevel ?? AgentAutonomyLevel.L1_APPROVE_TO_SEND,
+      managerAgentKey: input.managerAgentKey ?? null,
+    };
+    if (input.tier) data.tier = input.tier;
+    if (input.recipientPolicy != null) {
+      data.recipientPolicy = input.recipientPolicy as Prisma.InputJsonValue;
+    }
 
-      // The primary mailbox (if any) goes through the canonical binding path so
-      // the AgentMailbox row + the mailboxAccountId cache stay in sync.
-      if (input.mailboxAccountId) {
-        await this.setPrimaryMailbox(tx, workspaceId, created.id, input.mailboxAccountId);
+    let created: Agent;
+    try {
+      created = await tx.agent.create({ data });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new ConflictException(
+          `An agent with key "${input.key}" already exists in this workspace.`,
+        );
       }
-      await this.recordAgentAction(
-        tx,
-        workspaceId,
-        AgentActionKind.AGENT_CREATED,
-        created.key,
-        ucUid,
-        null,
-      );
+      throw err;
+    }
 
-      const fresh = await tx.agent.findFirstOrThrow({ where: { id: created.id } });
-      return this.toViewOne(
-        tx,
-        workspaceId,
-        fresh,
-        await resolveMailboxScope(tx, workspaceId, ucUid),
-      );
-    });
+    // The primary mailbox (if any) goes through the canonical binding path so
+    // the AgentMailbox row + the mailboxAccountId cache stay in sync.
+    if (input.mailboxAccountId) {
+      await this.setPrimaryMailbox(tx, workspaceId, created.id, input.mailboxAccountId);
+    }
+    await this.recordAgentAction(
+      tx,
+      workspaceId,
+      AgentActionKind.AGENT_CREATED,
+      created.key,
+      ucUid,
+      null,
+    );
+
+    const fresh = await tx.agent.findFirstOrThrow({ where: { id: created.id } });
+    return this.toViewOne(
+      tx,
+      workspaceId,
+      fresh,
+      await resolveMailboxScope(tx, workspaceId, ucUid),
+    );
   }
 
   /** Patch an agent (partial). Null → 404; explicit null clears a nullable field. */
