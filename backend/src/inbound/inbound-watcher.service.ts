@@ -128,7 +128,7 @@ export class InboundWatcherService {
   /**
    * The per-message dedupe key (Kit F92): the engine message id when the poll
    * provides one, else the RFC Message-ID, else a synthetic key. The engine id
-   * and the header id are different namespaces, so they are namespaced too —
+   * and the header id are different namespaces, so they are namespaced too:
    * a collision between the two would silently suppress a real message.
    */
   private messageKey(msg: InboundMessageRef): string {

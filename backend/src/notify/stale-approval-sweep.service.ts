@@ -162,7 +162,7 @@ export class StaleApprovalSweepService {
     // CLAIM the reminder slot FIRST (Kit F92, dormant by default): the per-item
     // conditional update (state still PENDING, lastRemindedAt still null/stale)
     // is the cross-instance fence. A second concurrent sweep claims ZERO items
-    // (the first one already stamped them) and posts nothing — two sweeps can
+    // (the first one already stamped them) and posts nothing: two sweeps can
     // never post two reminders for the same items. The stamp IS the claim, so
     // a failed post leaves the items un-claimed and they re-remind next sweep.
     const claimed: SweepRow[] = [];

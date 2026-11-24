@@ -1349,7 +1349,7 @@ model AgentInboxItem {
 // The watcher's high-water cursor advanced only after the whole batch, so a
 // crash mid-batch re-delivered (and re-processed) every message newer than the
 // old cursor. One row per (mailbox, message), UNIQUE, so the FIRST writer
-// wins and every later sweep skips the message — makes the no-duplicate
+// wins and every later sweep skips the message, makes the no-duplicate
 // guarantee durable. See migration 20261124120000_inbound_processed_message.
 model InboundProcessedMessage {
   id          String @id @default(uuid())

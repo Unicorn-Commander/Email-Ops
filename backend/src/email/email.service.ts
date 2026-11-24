@@ -641,7 +641,7 @@ export class EmailService {
       this.contactAddress(tx, workspaceId, contactId, scope.governed ? scope.ids : undefined),
     );
 
-    // Live Stalwart threads (degrade-clean: [] when unconfigured) — OUTSIDE the
+    // Live Stalwart threads (degrade-clean: [] when unconfigured), OUTSIDE the
     // transaction so the engine latency does not hold a DB connection.
     let live: StalwartThread[] = [];
     if (mailbox && address) {
@@ -742,7 +742,7 @@ export class EmailService {
     // a 404, before any SoR or provider read.
     if (mailboxId && !mailbox) return { messages: [], status: 'ok' as const };
 
-    // ⚠️ PER-USER FENCE — before ANY branch, for EVERY mailbox kind. This
+    // ⚠️ PER-USER FENCE: before ANY branch, for EVERY mailbox kind. This
     // method returns FULL MESSAGE BODIES, so an unfenced sovereign path is
     // the most sensitive read in the service. The check previously sat inside
     // the external-provider branch only, leaving James-hosted mail readable
@@ -762,7 +762,7 @@ export class EmailService {
       status = parsed.status;
     } else if (mailbox) {
       // webmail wave: the FULL detail (bodies/cc/threading headers/read
-      // state/attachments) — a superset of the previous previews-only read.
+      // state/attachments), a superset of the previous previews-only read.
       const details = await this.stalwart.getThreadDetail(mailbox.emailAddress, threadId);
       live = details.map((m) => this.toDetailedMessageView(m));
     }
