@@ -63,7 +63,10 @@ describe('provision_mailbox is_default', () => {
       // AUD-EO-2: createMailbox requires a verified binding for the domain.
       mailDomain: { findFirst: jest.fn().mockResolvedValue({ id: 'domain-1' }) },
       mailboxAccount: {
-        findFirst: jest.fn(async () => workspaceDefault),
+        // The case-insensitive twin lookup (by address) finds nothing; the default lookup does.
+        findFirst: jest.fn(async (args?: { where?: { emailAddress?: unknown } }) =>
+          args?.where?.emailAddress ? null : workspaceDefault,
+        ),
         count: jest.fn().mockResolvedValue(workspaceDefault ? 1 : 0),
         updateMany: jest.fn().mockResolvedValue({ count: workspaceDefault ? 1 : 0 }),
         create: jest.fn(async ({ data }: { data: Partial<MailboxAccount> }) =>

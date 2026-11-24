@@ -443,6 +443,10 @@ export class MailboxAccountsController {
     // connected mailbox. The OAuth token stays in the Keycloak broker.
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if (!ucUid) throw new BadRequestException('No identity on the request.');
+    // EO-CONN-2c: control characters / lone surrogates are a 400 before any audit
+    // write (Postgres rejects them and that used to surface as a 500).
+    this.mailboxes.assertCleanText('email_address', body.email_address);
+    this.mailboxes.assertCleanText('display_name', body.display_name);
     // EO-CONN-1a: the address comes ONLY from the caller's own linked provider
     // account. A client-supplied email_address is accepted only when it equals that
     // linked address; with no linked account there is no fallback to the hint.
@@ -494,7 +498,12 @@ export class MailboxAccountsController {
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     const existing = await this.mailboxes.getMailbox(workspaceId, ucUid, id);
     if (!existing) throw new NotFoundException('Mailbox not found in this workspace.');
-    if (body.owner_key !== undefined && !roleAtLeast(role, WorkspaceRole.ADMIN)) {
+    // EO-CONN-2a: a kind change is an ownership change too (HUMAN -> SHARED would
+    // drop the HUMAN-owner fence), so it takes the same admin gate as owner_key.
+    const changesOwner =
+      body.owner_key !== undefined ||
+      (body.owner_kind !== undefined && body.owner_kind !== existing.owner_kind);
+    if (changesOwner && !roleAtLeast(role, WorkspaceRole.ADMIN)) {
       throw new ForbiddenException('Only a workspace admin or owner may change mailbox ownership.');
     }
     const action =
