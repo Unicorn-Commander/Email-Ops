@@ -70,6 +70,8 @@ describe('AgentReplyService', () => {
     mailboxComposes?: number;
     /** A stored default signature row for the agent mailbox. */
     signature?: { html: string } | null;
+    /** A reply already staged for this inbound message (idempotency hit). */
+    alreadyStaged?: { id: string } | null;
   }) {
     const workspaceFindUnique = jest
       .fn()
@@ -94,7 +96,10 @@ describe('AgentReplyService', () => {
       agentMailbox: { findFirst: bindingFindFirst },
       agent: { findFirst: agentFindFirst },
       mailboxAccount: { findFirst: mailboxFindFirst },
-      emailMessage: { count: emailMessageCount },
+      emailMessage: {
+        count: emailMessageCount,
+        findUnique: jest.fn().mockResolvedValue(opts?.alreadyStaged ?? null),
+      },
       mailSignature: { findFirst: signatureFindFirst },
     };
     const withWorkspace = jest.fn((_ws: string, _uc: string | null, cb: any) => cb(tx));
@@ -211,6 +216,36 @@ describe('AgentReplyService', () => {
   it('LLM failure (rejects) → null, nothing staged, no throw', async () => {
     const { svc, compose } = make({ chat: jest.fn().mockRejectedValue(new Error('gateway down')) });
     expect(await svc.draftReplyForInbound('ws1', MAILBOX, MSG)).toBeNull();
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it('EO-SW-1: an LLM failure is a retryable FAILED outcome (not a terminal skip)', async () => {
+    const { svc, compose } = make({ chat: jest.fn().mockRejectedValue(new Error('gateway down')) });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'failed',
+      reason: 'llm_unavailable',
+    });
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  it('EO-SW-1: a compose that throws is FAILED; a dormant runtime is SKIPPED', async () => {
+    const thrown = make({ compose: jest.fn().mockRejectedValue(new Error('engine down')) });
+    expect(await thrown.svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'failed',
+      reason: 'draft_error',
+    });
+    delete process.env.AGENT_REPLY_RUNTIME_ENABLED;
+    const dormant = make();
+    expect(await dormant.svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({ status: 'skipped' });
+  });
+
+  it('EO167-F-8: a reply already staged for this inbound returns it with NO LLM turn and NO compose', async () => {
+    const { svc, chat, compose } = make({ alreadyStaged: { id: 'staged-earlier' } });
+    expect(await svc.draftReplyOutcome('ws1', MAILBOX, MSG)).toEqual({
+      status: 'staged',
+      id: 'staged-earlier',
+    });
+    expect(chat).not.toHaveBeenCalled();
     expect(compose).not.toHaveBeenCalled();
   });
 

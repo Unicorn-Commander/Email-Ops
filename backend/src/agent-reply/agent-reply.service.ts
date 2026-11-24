@@ -135,6 +135,19 @@ export interface AgentReplyInboundMsg {
   agentAutoreply?: boolean;
 }
 
+/**
+ * What one draft attempt did. `skipped` is a terminal decision (dormant, paused,
+ * loop guard, cap, no sender): the message is done. `failed` is retryable (the
+ * LLM produced nothing usable, or the compose threw): the watcher keeps the
+ * message unprocessed so the next sweep tries again (EO-SW-1).
+ */
+export type AgentReplyOutcome =
+  | { status: 'staged'; id: string }
+  | { status: 'skipped' }
+  | { status: 'failed'; reason: string };
+
+const SKIPPED: AgentReplyOutcome = { status: 'skipped' };
+
 /** The registered-agent identity resolved for the receiving mailbox. */
 interface ResolvedAgent {
   key: string;
@@ -166,20 +179,35 @@ export class AgentReplyService {
   /**
    * Draft a reply to a message that just arrived at an AGENT mailbox and stage
    * it into the agent-inbox approval queue. Returns the staged SoR message id,
-   * or null when skipped/failed (flag off, paused, no sender, LLM failure, …).
-   * NEVER throws (degrade-clean — the watcher fire-and-forgets this).
+   * or null when skipped/failed. NEVER throws. See draftReplyOutcome for the
+   * skipped-vs-failed distinction the inbound watcher needs.
    */
   async draftReplyForInbound(
     workspaceId: string,
     agentMailbox: AgentReplyMailboxRef,
     msg: AgentReplyInboundMsg,
   ): Promise<string | null> {
+    const outcome = await this.draftReplyOutcome(workspaceId, agentMailbox, msg);
+    return outcome.status === 'staged' ? outcome.id : null;
+  }
+
+  /**
+   * The draft, with its outcome. Idempotent per inbound message: the compose's
+   * external_ref is checked BEFORE the LLM turn, so a retried message whose
+   * reply was already staged returns that message and spends no second LLM
+   * call. NEVER throws: an unexpected error is a `failed` outcome.
+   */
+  async draftReplyOutcome(
+    workspaceId: string,
+    agentMailbox: AgentReplyMailboxRef,
+    msg: AgentReplyInboundMsg,
+  ): Promise<AgentReplyOutcome> {
     // DORMANT unless deliberately enabled (checked FIRST — zero work while off).
     if (!agentReplyRuntimeEnabled()) {
       this.logger.debug(
         `agent-reply dormant (AGENT_REPLY_RUNTIME_ENABLED off) — skipping ${agentMailbox.emailAddress} thread=${msg.threadId}`,
       );
-      return null;
+      return SKIPPED;
     }
 
     try {
@@ -190,13 +218,13 @@ export class AgentReplyService {
         this.logger.debug(
           `agent-reply skip: no from-address on thread=${msg.threadId} (${agentMailbox.emailAddress})`,
         );
-        return null;
+        return SKIPPED;
       }
       if (sender.toLowerCase() === agentMailbox.emailAddress.trim().toLowerCase()) {
         this.logger.debug(
           `agent-reply skip: self-addressed message on thread=${msg.threadId} (${agentMailbox.emailAddress})`,
         );
-        return null;
+        return SKIPPED;
       }
       // Automated senders (noreply@, do-not-reply@, bounce plumbing) never get
       // a drafted reply — nobody reads it, and each one pollutes the approval
@@ -205,7 +233,7 @@ export class AgentReplyService {
         this.logger.debug(
           `agent-reply skip: automated sender '${sender}' on thread=${msg.threadId} (${agentMailbox.emailAddress})`,
         );
-        return null;
+        return SKIPPED;
       }
       // Loop guard (b): the inbound is itself a runtime auto-reply (it carries
       // the X-UC-Agent-Autoreply stamp) — answering it would ping-pong forever.
@@ -213,7 +241,7 @@ export class AgentReplyService {
         this.logger.log(
           `agent-reply skip: inbound carries X-UC-Agent-Autoreply (loop guard) on thread=${msg.threadId} (${agentMailbox.emailAddress})`,
         );
-        return null;
+        return SKIPPED;
       }
 
       // Pause switches + agent identity + the Wave-7 loop-protection reads in
@@ -222,6 +250,8 @@ export class AgentReplyService {
       // re-checks it, but checking here first means a paused fleet does no
       // thread read and no LLM call — and we skip quietly instead of catching a
       // ForbiddenException.
+      // external_ref makes the compose idempotent: ONE per inbound message.
+      const externalRef = `${agentMailbox.id}:${msg.threadId}:${msg.receivedAt ?? 'na'}`;
       const now = new Date();
       const capSince = new Date(now.getTime() - THREAD_AUTO_SEND_WINDOW_MS);
       const mailboxSince = new Date(now.getTime() - MAILBOX_DRAFT_WINDOW_MS);
@@ -231,6 +261,18 @@ export class AgentReplyService {
           select: { agentsPaused: true, displayName: true },
         });
         return {
+          // EO167-F-8: this inbound message already has its staged reply (a
+          // retry after a timeout or a crash): return it, no second LLM turn.
+          alreadyStaged: await tx.emailMessage.findUnique({
+            where: {
+              workspaceId_externalSource_externalRef: {
+                workspaceId,
+                externalSource: AGENT_REPLY_SOURCE,
+                externalRef,
+              },
+            },
+            select: { id: true },
+          }),
           agentsPaused: ws?.agentsPaused ?? false,
           workspaceName: ws?.displayName ?? workspaceId,
           agent: await this.resolveAgentForMailbox(
@@ -280,24 +322,30 @@ export class AgentReplyService {
             })),
         };
       });
+      if (gate.alreadyStaged) {
+        this.logger.log(
+          `agent-reply: reply already staged (${gate.alreadyStaged.id}) for message=${externalRef}`,
+        );
+        return { status: 'staged', id: gate.alreadyStaged.id };
+      }
       if (gate.agentsPaused) {
         this.logger.debug(
           `agent-reply skip: agents paused for workspace ${workspaceId} (thread=${msg.threadId})`,
         );
-        return null;
+        return SKIPPED;
       }
       if (gate.agent?.paused) {
         this.logger.debug(
           `agent-reply skip: agent '${gate.agent.key}' is paused (thread=${msg.threadId})`,
         );
-        return null;
+        return SKIPPED;
       }
       // Loop guard (c): inter-agent mail is Brigade's plane, not auto-reply's.
       if (gate.senderIsAgentMailbox) {
         this.logger.log(
           `agent-reply skip: sender '${sender}' is an agent-linked mailbox in this workspace (loop guard) — thread=${msg.threadId}`,
         );
-        return null;
+        return SKIPPED;
       }
       // Wave 9 spam-blast guard: this mailbox has already produced its rolling 24h cap
       // of runtime composes. Skip ENTIRELY here (before the thread read + LLM) so a
@@ -310,7 +358,7 @@ export class AgentReplyService {
           `agent-reply skip: mailbox draft cap reached for ${agentMailbox.emailAddress} ` +
             `(${gate.mailboxComposes24h}/${mailboxCap} runtime composes in any 24-hour window) — thread=${msg.threadId}`,
         );
-        return null;
+        return SKIPPED;
       }
 
       // Defaults when no registered agent is bound to the mailbox: draft under
@@ -372,10 +420,11 @@ export class AgentReplyService {
         if (attempt < LLM_MAX_ATTEMPTS) await this.sleep(LLM_RETRY_DELAY_MS);
       }
       if (!body || body.toLowerCase().startsWith('ai_unavailable')) {
-        this.logger.debug(
-          `agent-reply LLM unavailable/empty for thread=${msg.threadId} (${agentMailbox.emailAddress}) — nothing staged`,
+        this.logger.warn(
+          `agent-reply LLM unavailable/empty for thread=${msg.threadId} message=${externalRef} ` +
+            `(${agentMailbox.emailAddress}): nothing staged, the watcher retries`,
         );
-        return null;
+        return { status: 'failed', reason: 'llm_unavailable' };
       }
 
       // Wave 7/8 outbound quality: clean simple HTML (paragraphs from the LLM
@@ -417,7 +466,6 @@ export class AgentReplyService {
       // per inbound message.
       const overCap = gate.threadAutoSends >= THREAD_AUTO_SEND_CAP;
       const requestedMode: 'send' | 'draft' = gate.agent && !overCap ? 'send' : 'draft';
-      const externalRef = `${agentMailbox.id}:${msg.threadId}:${msg.receivedAt ?? 'na'}`;
       const staged = await this.email.composeEmail(workspaceId, null, {
         contactId: null,
         toAddress: sender,
@@ -458,13 +506,14 @@ export class AgentReplyService {
           `(agent=${draftedBy}, autonomy=${gate.agent?.autonomyLevel ?? 'unregistered'}, ` +
           `requested=${requestedMode}${overCap ? ', thread-rate-cap' : ''})`,
       );
-      return staged.id;
+      return { status: 'staged', id: staged.id };
     } catch (err) {
       // Final backstop: the runtime NEVER throws into the watcher.
       this.logger.warn(
-        `agent-reply draft failed for ${agentMailbox.emailAddress} thread=${msg.threadId}: ${(err as Error).message}`,
+        `agent-reply draft failed for ${agentMailbox.emailAddress} thread=${msg.threadId} ` +
+          `received=${msg.receivedAt ?? 'na'}: ${(err as Error).message}`,
       );
-      return null;
+      return { status: 'failed', reason: 'draft_error' };
     }
   }
 
