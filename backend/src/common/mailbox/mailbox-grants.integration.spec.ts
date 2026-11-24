@@ -300,8 +300,7 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
 
   const personas: Array<[string, string, string[], string[], string[]]> = [
     // [persona, key, visible mailboxes, visible drafts, visible agents]
-    ['owner', OWNER, ['owner'], ['owner'], []],
-    ['admin', ADMIN, [], [], []],
+    // OWNER/ADMIN have their own matrix below (EO171-R3-8).
     [
       'member with grants',
       GRANTED,
@@ -442,6 +441,115 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
     });
   });
 
+  // EO171-R3-8 (Kit recommendation, Aaron deciding): OWNER/ADMIN see every
+  // SHARED/AGENT mailbox and agent dynamically, never a coworker HUMAN box.
+  const adminPersonas: Array<[string, string, string[], string[], string[]]> = [
+    // [persona, key, visible mailboxes, visible drafts, coworker HUMAN boxes]
+    [
+      'owner',
+      OWNER,
+      ['desk', 'ops', 'owner', 'perry', 'zed'],
+      ['desk', 'nomb-perry', 'nomb-zed', 'ops', 'owner', 'perry', 'zed'],
+      ['granted'],
+    ],
+    [
+      'admin',
+      ADMIN,
+      ['desk', 'ops', 'perry', 'zed'],
+      ['desk', 'nomb-perry', 'nomb-zed', 'ops', 'perry', 'zed'],
+      ['granted', 'owner'],
+    ],
+  ];
+
+  describe.each(adminPersonas)('%s (no grant rows)', (_n, key, mailboxes, visibleDrafts, human) => {
+    it('agents: REST and MCP list every agent of the workspace', async () => {
+      const rest = await agents.listAgents(WS, key);
+      expect(rest.map((a) => a.key).sort()).toEqual(['perry', 'zed']);
+      const viaMcp = await mcp.listAgents(user(key), { workspace_id: WS });
+      expect((viaMcp.agents as Array<{ key: string }>).map((a) => a.key).sort()).toEqual([
+        'perry',
+        'zed',
+      ]);
+      await expect(agents.getAgent(WS, key, agentIds.zed)).resolves.not.toBeNull();
+    });
+
+    it('agent inbox: REST and MCP show every SHARED/AGENT draft, no coworker HUMAN one', async () => {
+      const rest = await email.listAgentInbox(WS, key, AgentInboxState.PENDING);
+      expect(draftsSeen(rest)).toEqual(visibleDrafts);
+      const viaMcp = await mcp.listAgentInbox(user(key), { workspace_id: WS, state: 'pending' });
+      expect(draftsSeen(viaMcp.items as Array<{ id: string }>)).toEqual(visibleDrafts);
+      await expect(email.countAgentInboxPending(WS, key)).resolves.toBe(visibleDrafts.length + 2);
+      if (key === ADMIN) {
+        await expect(email.peekAgentInboxKind(WS, key, drafts.owner)).resolves.toBeNull();
+        await expect(email.approveAgentInboxItem(WS, key, drafts.owner)).resolves.toBeNull();
+      }
+    });
+
+    it('threads list + stats: every SHARED/AGENT mailbox and their own', async () => {
+      await email.listAggregateInbox(WS, key, 'inbox', 50);
+      const counts = await email.getWorkspaceMailCounts(WS, key);
+      expect(counts.map((c) => c.mailbox_id).sort()).toEqual(mailboxes.map((m) => mb[m]).sort());
+      const allowed = new Set(mailboxes.map(addr));
+      expect(stalwartCalls.filter((a) => !allowed.has(a))).toEqual([]);
+    });
+
+    it('thread open, search, compose and scheduled sends: a coworker HUMAN box is not found', async () => {
+      for (const name of human) {
+        await expect(
+          email.listThreadMessagesPage(WS, key, `thr-${name}`, mb[name]),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        await expect(
+          mcp.getThread(user(key), {
+            workspace_id: WS,
+            thread_id: `thr-${name}`,
+            mailbox_id: mb[name],
+          }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        await expect(
+          email.listMailboxInbox(WS, key, mb[name], 50, 'inbox', 'subject'),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        await expect(
+          email.composeEmail(WS, key, {
+            contactId: null,
+            toAddress: 'customer@example.com',
+            subject: 's',
+            body: 'b',
+            mode: 'draft',
+            externalSource: 'vis-test',
+            externalRef: randomUUID(),
+            fromMailboxAccountId: mb[name],
+          }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      }
+      await expect(scheduling.listScheduledSends(user(key), WS, mb.ops)).resolves.toHaveLength(1);
+      const kits = await email.listSendKits(WS, key);
+      expect(kits.map((k) => k.kit_id).sort()).toEqual(
+        [`kit-desk-${WS.slice(0, 6)}`, `kit-ops-${WS.slice(0, 6)}`].sort(),
+      );
+    });
+
+    it('list_threads_with_contact: REST and MCP, no coworker HUMAN thread', async () => {
+      const expected = mailboxes.map((m) => `thr-${m}`).sort();
+      const rest = await email.listThreadsWithContact(WS, key, CONTACT);
+      expect(
+        rest
+          .map((t) => t.id)
+          .filter((id) => /^thr-(desk|ops|owner|perry|zed|granted)$/.test(id))
+          .sort(),
+      ).toEqual(expected);
+      const viaMcp = await mcp.listThreadsWithContact(user(key), {
+        workspace_id: WS,
+        contact_id: CONTACT,
+      });
+      expect(
+        (viaMcp.threads as Array<{ id: string }>)
+          .map((t) => t.id)
+          .filter((id) => /^thr-(desk|ops|owner|perry|zed|granted)$/.test(id))
+          .sort(),
+      ).toEqual(expected);
+    });
+  });
+
   it('a granted agent composes through its own AGENT mailbox', async () => {
     const view = await email.composeEmail(WS, GRANTED, {
       contactId: null,
@@ -536,12 +644,22 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
     it.each([
       ['member with grants', GRANTED, ['notice-perry', 'notice-rule']],
       ['member without grants', PLAIN, ['notice-rule']],
-      ['admin', ADMIN, ['notice-rule']],
     ])('%s: the queue shows agent notices only for granted agents', async (_n, key, want) => {
       const rest = await email.listAgentInbox(WS, key, AgentInboxState.PENDING);
       expect(seen(rest).filter((n) => !n.startsWith('sms-'))).toEqual(want);
       await expect(email.peekAgentInboxKind(WS, key, extra['notice-zed'])).resolves.toBeNull();
       await expect(email.peekAgentInboxKind(WS, key, extra['cleanup-zed'])).resolves.toBeNull();
+    });
+
+    // EO171-R3-8: an admin sees every agent, so every agent notice.
+    it('admin: the queue shows every agent notice', async () => {
+      const rest = await email.listAgentInbox(WS, ADMIN, AgentInboxState.PENDING);
+      expect(seen(rest).filter((n) => !n.startsWith('sms-'))).toEqual([
+        'cleanup-zed',
+        'notice-perry',
+        'notice-rule',
+        'notice-zed',
+      ]);
     });
 
     it('SMS inbox: list, approve and reject follow the agent grant', async () => {
@@ -585,7 +703,8 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
         const ids = async (key: string) => (await accounts.listMailboxes(WS, key)).map((m) => m.id);
         await expect(ids(OWNER)).resolves.toContain(late.id);
         await expect(ids(PLAIN)).resolves.not.toContain(late.id);
-        await expect(ids(ADMIN)).resolves.not.toContain(late.id);
+        // EO171-R3-8: an admin sees it with no grant row; a non-admin does not.
+        await expect(ids(ADMIN)).resolves.toContain(late.id);
         await workspaces.setMemberGrants(WS, user(ADMIN), PLAIN, {
           mailboxIds: [late.id],
           agentIds: [],
@@ -799,8 +918,9 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
         });
         expect(rows.map((r) => [r.mailboxAccountId, r.grantedByKey])).toEqual([[mb.ops, ADMIN]]);
         expect(String(warn.mock.calls.at(-1)?.[0])).toContain('member self-grant');
+        // EO171-R3-8: the row is an audit trail; an admin already sees ops/zed.
         const seen = await email.listAgentInbox(WS, ADMIN, AgentInboxState.PENDING);
-        expect(draftsSeen(seen)).toEqual(['nomb-zed', 'ops', 'zed']);
+        expect(draftsSeen(seen)).toEqual(['desk', 'nomb-perry', 'nomb-zed', 'ops', 'perry', 'zed']);
         await expect(
           workspaces.setMemberGrants(WS, user(ADMIN), ADMIN, {
             mailboxIds: [mb.owner],
@@ -869,7 +989,7 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
     });
 
     it('as a superuser grants an ALL member every SHARED/AGENT mailbox and agent, never HUMAN', async () => {
-      let seen: { mailboxes: string[]; agents: string[] } | null = null;
+      let seen: { mailboxes: string[]; agents: string[]; adminRows: number } | null = null;
       await admin
         .$transaction(async (tx) => {
           for (const st of statements) await tx.$executeRawUnsafe(st);
@@ -881,9 +1001,18 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
             where: { workspaceId: WS, memberKey: PLAIN },
             select: { agentId: true },
           });
+          // EO171-R3-8: OWNER/ADMIN see SHARED/AGENT dynamically; no snapshot row.
+          const adminRows =
+            (await tx.mailboxGrant.count({
+              where: { workspaceId: WS, memberKey: { in: [OWNER, ADMIN] } },
+            })) +
+            (await tx.agentGrant.count({
+              where: { workspaceId: WS, memberKey: { in: [OWNER, ADMIN] } },
+            }));
           seen = {
             mailboxes: rows.map((r) => r.mailboxAccountId).sort(),
             agents: agentRows.map((r) => r.agentId).sort(),
+            adminRows,
           };
           throw ROLLBACK;
         })
@@ -893,6 +1022,7 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
       expect(seen).toEqual({
         mailboxes: [mb.desk, mb.ops, mb.perry, mb.zed].sort(),
         agents: [agentIds.perry, agentIds.zed].sort(),
+        adminRows: 0,
       });
     });
   });

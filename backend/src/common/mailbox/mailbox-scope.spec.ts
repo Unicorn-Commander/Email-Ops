@@ -129,23 +129,33 @@ describe('mailbox scope resolver', () => {
     });
   });
 
-  it('EO-VIS-1: ADMIN and OWNER see by grant like anyone else, never a coworker HUMAN box', async () => {
+  // EO171-R3-8: OWNER/ADMIN see every SHARED/AGENT mailbox and every agent
+  // with no grant row (dynamic), and never a coworker's HUMAN mailbox.
+  it('EO171-R3-8: ADMIN and OWNER see every SHARED/AGENT box and agent, never a coworker HUMAN box', async () => {
     for (const role of [WorkspaceRole.ADMIN, WorkspaceRole.OWNER]) {
-      const ungranted = db({
-        role,
+      for (const mailboxScope of [MailboxScope.ALL, MailboxScope.OWNED]) {
+        const scope = await resolveMailboxScope(
+          db({ role, status: MembershipStatus.ACTIVE, mailboxScope }),
+          workspaceId,
+          'member-1',
+        );
+        expect(scope.ids.sort()).toEqual([agent.id, human.id, shared.id].sort());
+        expect(scope.ids).not.toContain(otherHuman.id);
+        expect(scope.agentIds).toEqual(['agent-row-1']);
+        expect(scope.agentKeys).toEqual(['agent-1']);
+      }
+    }
+    const member = await resolveMailboxScope(
+      db({
+        role: WorkspaceRole.MEMBER,
         status: MembershipStatus.ACTIVE,
         mailboxScope: MailboxScope.ALL,
-      });
-      await expect(visibleMailboxIds(ungranted, workspaceId, 'member-1')).resolves.toEqual([
-        human.id,
-      ]);
-      const granted = db(
-        { role, status: MembershipStatus.ACTIVE, mailboxScope: MailboxScope.OWNED },
-        { mailboxIds: [shared.id, agent.id] },
-      );
-      const ids = await visibleMailboxIds(granted, workspaceId, 'member-1');
-      expect(ids.sort()).toEqual([agent.id, human.id, shared.id].sort());
-    }
+      }),
+      workspaceId,
+      'member-1',
+    );
+    expect(member.ids).toEqual([human.id]);
+    expect(member.agentIds).toEqual([]);
   });
 
   describe('dual membership rows (legacy User.id + keycloakId)', () => {
@@ -209,9 +219,11 @@ describe('mailbox scope resolver', () => {
     it('falls back to the legacy row only when no keycloakId row exists', async () => {
       const database = dualDb({ 'legacy-id': admin });
       const scope = await resolveMailboxScope(database, workspaceId, 'member-1');
-      // EO-VIS-1: the legacy ADMIN row decides, and ADMIN reads by grant only.
+      // The legacy ADMIN row decides: every SHARED/AGENT box (EO171-R3-8), never
+      // a coworker HUMAN one, and still governed.
       expect(scope.unrestricted).toBe(false);
-      expect(scope.ids).toEqual([human.id]);
+      expect(scope.role).toBe(WorkspaceRole.ADMIN);
+      expect(scope.ids.sort()).toEqual([agent.id, human.id, shared.id].sort());
     });
   });
 

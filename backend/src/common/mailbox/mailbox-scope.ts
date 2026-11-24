@@ -155,16 +155,28 @@ export async function resolveMailboxScope(
   // EO-VIS-1 (Aaron, 11-24): a member sees and acts through ONLY the HUMAN
   // mailboxes they own, the SHARED/AGENT mailboxes granted to them, and the
   // AGENT mailboxes of the agents granted to them. Role does not widen it:
-  // OWNER/ADMIN manage grants but never read a coworker's private mail, and
-  // the legacy ALL scope no longer means "every mailbox". The migration
-  // 20261124180000_member_grants turned yesterday's ALL access into grants.
+  // OWNER/ADMIN never read a coworker's private mail (see EO171-R3-8 below for
+  // what they do see), and the legacy ALL scope no longer means "every
+  // mailbox": the migration 20261124180000_member_grants turned a non-admin
+  // ALL member's access into grant rows once.
   const grants = await memberGrants(db, workspaceId, membership.userKey ?? userKey!.trim());
+  // EO171-R3-8 (Kit recommendation, Aaron deciding): an OWNER/ADMIN uses every
+  // SHARED/AGENT mailbox and every agent of the workspace DYNAMICALLY,
+  // including ones created after deploy; no grant row is needed. A coworker's
+  // HUMAN mailbox stays out, whatever the role.
+  const adminRole =
+    membership.role === WorkspaceRole.OWNER || membership.role === WorkspaceRole.ADMIN;
+  if (adminRole && grants.workspaceAgents) {
+    grants.agentIds = grants.workspaceAgents.map((a) => a.id);
+    grants.agentKeys = grants.workspaceAgents.map((a) => a.key);
+  }
   const owned =
     (await db.mailboxAccount?.findMany?.({
       where: {
         workspaceId,
         OR: [
           { ownerKind: 'HUMAN', ownerKey: { in: [...keys] } },
+          ...(adminRole ? [{ ownerKind: { in: ['SHARED', 'AGENT'] } }] : []),
           // A grant never opens a HUMAN mailbox: only SHARED/AGENT rows match.
           ...(grants.mailboxIds.length
             ? [{ ownerKind: { in: ['SHARED', 'AGENT'] }, id: { in: grants.mailboxIds } }]
@@ -224,6 +236,7 @@ async function memberGrants(
   agentIds: string[];
   agentKeys: string[];
   workspaceAgentKeys?: string[];
+  workspaceAgents?: Array<{ id: string; key: string }>;
 }> {
   const mailboxRows =
     (await db.mailboxGrant?.findMany?.({
@@ -250,7 +263,9 @@ async function memberGrants(
     mailboxIds: [...new Set(mailboxRows.map((r) => r.mailboxAccountId))],
     agentIds: agents.map((a) => a.id),
     agentKeys: agents.map((a) => a.key),
-    ...(workspaceAgents ? { workspaceAgentKeys: workspaceAgents.map((a) => a.key) } : {}),
+    ...(workspaceAgents
+      ? { workspaceAgentKeys: workspaceAgents.map((a) => a.key), workspaceAgents }
+      : {}),
   };
 }
 

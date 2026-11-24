@@ -170,7 +170,8 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
       data: { workspaceId: wsA, emailAddress: `member-${suffix}@home-summary.example`, ownerKind: MailboxOwnerKind.HUMAN, ownerKey: member.keycloakId! },
     });
 
-    // EO-VIS-1: what migration 20261124180000 grants the OWNER (an ALL member).
+    // EO-VIS-1: a grant row for the OWNER (redundant since EO171-R3-8: an
+    // OWNER sees every SHARED mailbox with no row).
     await prisma.mailboxGrant.create({
       data: { workspaceId: wsA, memberKey: owner.keycloakId!, mailboxAccountId: mbShared.id },
     });

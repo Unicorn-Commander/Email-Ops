@@ -66,8 +66,10 @@ ALTER TABLE "agent_grants" ADD CONSTRAINT "agent_grants_agentId_fkey"
 -- Backfill: keep today's access. Before this migration a member with role
 -- OWNER/ADMIN or mailboxScope ALL (the legacy default) saw every mailbox in the
 -- workspace, and the per-user fence then dropped coworkers' HUMAN mailboxes.
--- So each such member is granted every SHARED and AGENT mailbox and every agent
--- of their workspace. HUMAN mailboxes are NEVER granted: an owner keeps their
+-- EO171-R3-8: an OWNER/ADMIN now sees every SHARED/AGENT mailbox and agent
+-- dynamically (no row needed), so the one-time snapshot is for NON-ADMIN
+-- members with ALL scope: each is granted every SHARED and AGENT mailbox and
+-- every agent of their workspace that exists at deploy time. HUMAN mailboxes are NEVER granted: an owner keeps their
 -- own through ownership, a coworker's was never readable and stays that way.
 -- OWNED members saw only their own HUMAN mailboxes and get no grant.
 -- Only ACTIVE memberships are granted: a suspended or revoked member had no
@@ -79,7 +81,7 @@ INSERT INTO "mailbox_grants" ("id", "workspaceId", "memberKey", "mailboxAccountI
 SELECT gen_random_uuid()::text, m."workspaceId", m."userKey", mb."id", 'migration:20261124180000'
 FROM "memberships" m
 JOIN "mailbox_accounts" mb ON mb."workspaceId" = m."workspaceId"
-WHERE (m."role" IN ('OWNER', 'ADMIN') OR m."mailboxScope" = 'ALL')
+WHERE m."role" NOT IN ('OWNER', 'ADMIN') AND m."mailboxScope" = 'ALL'
   AND m."status" = 'ACTIVE'
   AND mb."ownerKind" IN ('SHARED', 'AGENT')
 ON CONFLICT DO NOTHING;
@@ -88,7 +90,7 @@ INSERT INTO "agent_grants" ("id", "workspaceId", "memberKey", "agentId", "grante
 SELECT gen_random_uuid()::text, m."workspaceId", m."userKey", a."id", 'migration:20261124180000'
 FROM "memberships" m
 JOIN "agents" a ON a."workspaceId" = m."workspaceId"
-WHERE (m."role" IN ('OWNER', 'ADMIN') OR m."mailboxScope" = 'ALL')
+WHERE m."role" NOT IN ('OWNER', 'ADMIN') AND m."mailboxScope" = 'ALL'
   AND m."status" = 'ACTIVE'
 ON CONFLICT DO NOTHING;
 
