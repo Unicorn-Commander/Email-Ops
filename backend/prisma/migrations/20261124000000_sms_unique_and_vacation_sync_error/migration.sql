@@ -1,3 +1,9 @@
+-- Batch B, the one migration of this batch. Two additive changes:
+--   1. EO-WH-1  unique index sms_messages ("providerMessageId", direction)
+--   2. EO-SW2-1 nullable column mail_vacation_settings."syncError"
+-- The duplicate check for (1) runs first; if it stops the migration, nothing
+-- from (2) is applied either (one transaction).
+--
 -- EO-WH-1: make the Twilio inbound idempotency real.
 --
 -- recordInboundSms was find-then-create under READ COMMITTED with only a plain
@@ -11,7 +17,7 @@
 -- Existing duplicates are REPORTED, never deleted. If any exist, this
 -- migration stops with their count and a sample of the ids and changes
 -- nothing; a person then decides which rows to keep, and reruns it after
--- `prisma migrate resolve --rolled-back 20261124000000_sms_provider_message_unique`.
+-- `prisma migrate resolve --rolled-back 20261124000000_sms_unique_and_vacation_sync_error`.
 -- Pre-deploy check (read only):
 --   SELECT "providerMessageId", direction, count(*) FROM sms_messages
 --   WHERE "providerMessageId" IS NOT NULL
@@ -19,7 +25,9 @@
 --
 -- Way back: DROP INDEX "sms_messages_providerMessageId_direction_key"; the
 -- plain "sms_messages_providerMessageId_idx" index is kept, so the previous
--- backend runs unchanged against either state.
+-- backend runs unchanged against either state. The "syncError" column is
+-- nullable and unread by the previous backend, so it can simply stay (or
+-- ALTER TABLE "mail_vacation_settings" DROP COLUMN "syncError").
 DO $$
 DECLARE
   dup_groups integer;
@@ -45,3 +53,8 @@ END $$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS "sms_messages_providerMessageId_direction_key"
   ON "sms_messages" ("providerMessageId", "direction");
+
+-- EO-SW2-1: why the last engine sync of the out-of-office reply failed. NULL
+-- means the stored settings ARE what the mail engine runs. The row itself is
+-- the desired state; this column says whether it took effect.
+ALTER TABLE "mail_vacation_settings" ADD COLUMN IF NOT EXISTS "syncError" TEXT;

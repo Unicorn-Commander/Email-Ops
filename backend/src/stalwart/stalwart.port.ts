@@ -163,6 +163,15 @@ export abstract class StalwartPort {
   abstract setVacation(mailbox: string, state: StalwartVacationState): Promise<boolean>;
 
   /**
+   * Can this engine run an out-of-office auto-reply at all? An engine that
+   * cannot (setVacation always false) must say so here, so the UI disables the
+   * control instead of storing a setting that never takes effect.
+   */
+  supportsVacation(): boolean {
+    return true;
+  }
+
+  /**
    * The Inbox unread/total counts for one mailbox. Returns null when not
    * configured / unknown / the call fails — the caller renders that as a
    * zeroed, `error:true` entry rather than omitting the mailbox.

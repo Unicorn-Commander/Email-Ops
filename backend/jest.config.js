@@ -43,6 +43,8 @@ const INTEGRATION_SPECS = [
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
+  // Batch B: out-of-office engine sync honesty (502 / not available).
+  'mailbox-accounts/mail-vacation.integration.spec.ts',
 ];
 
 const base = {

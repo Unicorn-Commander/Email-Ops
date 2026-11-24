@@ -785,6 +785,9 @@ model MailVacationSetting {
   bodyText         String   @default("")
   startsAt         DateTime?
   endsAt           DateTime?
+  // Why the last mail-engine sync failed; NULL = the engine runs these settings.
+  // The row is the DESIRED state, this says whether it took effect.
+  syncError        String?
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 

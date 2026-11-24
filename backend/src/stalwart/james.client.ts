@@ -1262,6 +1262,11 @@ export class JamesClient extends StalwartPort {
     };
   }
 
+  /** A dormant (unconfigured) engine cannot run an auto-reply. */
+  supportsVacation(): boolean {
+    return !!this.jmapUrl;
+  }
+
   async setVacation(mailbox: string, state: StalwartVacationState): Promise<boolean> {
     if (!this.jmapUrl) return false;
     const responses = await this.jmap(
