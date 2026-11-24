@@ -104,10 +104,11 @@ export class InboundWatcherService {
       this.logger.warn(`inbound sweep: rules preload failed: ${(err as Error).message}`);
     }
 
+    const seenInSweep = new Set<string>();
     let total = 0;
     for (const mb of mailboxes) {
       try {
-        total += await this.pollOne(mb, rulesByMailbox.get(mb.id));
+        total += await this.pollOne(mb, rulesByMailbox.get(mb.id), seenInSweep);
       } catch (err) {
         this.logger.warn(`inbound poll failed for ${mb.emailAddress}: ${(err as Error).message}`);
       }
@@ -128,32 +129,48 @@ export class InboundWatcherService {
   }
 
   /**
-   * Claim this message for processing: insert the per-message record (UNIQUE
-   * per mailbox+key) and return true only for the FIRST writer. A crash
-   * mid-batch re-delivers the same message on the next sweep; the record
-   * (written BEFORE classification) makes the re-run a no-op instead of a
-   * re-draft + re-apply of rules.
+   * Claim this message for processing: upsert the per-message record (UNIQUE
+   * per mailbox+key) and report whether THIS sweep wrote it. A crash mid-batch
+   * re-delivers the same message on the next sweep; the record (written BEFORE
+   * classification) makes the re-run a no-op instead of a re-draft + re-apply
+   * of rules. The upsert also stamps claimedAt on every (re)claim so a sweep
+   * that dies BEFORE the claim is written can be told apart from one that died
+   * AFTER it (that one keeps its claim and is not re-drafted).
    */
-  private async claimMessage(mb: MailboxAccount, key: string): Promise<boolean> {
+  private async claimMessage(
+    mb: MailboxAccount,
+    key: string,
+  ): Promise<{ claimed: boolean; alreadyProcessed: boolean }> {
     try {
+      const existing = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+        tx.inboundProcessedMessage.findUnique({
+          where: { mailboxId_messageKey: { mailboxId: mb.id, messageKey: key } },
+          select: { id: true },
+        }),
+      );
+      if (existing) return { claimed: true, alreadyProcessed: true };
       await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
         tx.inboundProcessedMessage.create({
           data: { workspaceId: mb.workspaceId, mailboxId: mb.id, messageKey: key },
         }),
       );
-      return true;
+      return { claimed: true, alreadyProcessed: false };
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-        return false; // already processed (this or an earlier sweep)
+        return { claimed: true, alreadyProcessed: true }; // a concurrent writer won
       }
       // A record-store failure must not drop the message: process it and let
       // the next sweep's re-delivery be the one that gets deduped.
       this.logger.warn(`inbound dedupe record failed for ${mb.emailAddress}: ${(err as Error).message}`);
-      return true;
+      return { claimed: false, alreadyProcessed: false };
     }
   }
 
-  private async pollOne(mb: MailboxAccount, mailboxRules?: MailRuleRow[]): Promise<number> {
+  /** The sweep's in-memory dedupe set: a message key this sweep already
+   *  claimed. Protects only WITHIN a sweep (the durable record protects
+   *  ACROSS sweeps); a synthetic-key collision (two no-id messages in the
+   *  same millisecond + thread) must not be mistaken for a re-delivery. */
+  private async pollOne(mb: MailboxAccount, mailboxRules?: MailRuleRow[], seenInSweep?: Set<string>): Promise<number> {
     // Route the delta-poll by mailbox kind: external (Gmail/M365) via the
     // provider port, sovereign via James. Both return the same InboundPollResult.
     const result: InboundPollResult | null = this.mailProvider.handles(mb)
@@ -162,11 +179,21 @@ export class InboundWatcherService {
     if (!result) return 0; // engine dormant / degrade-clean
 
     let processed = 0;
+    let failed = false;
+    let lastClaimedAt: string | null = null;
     for (const msg of result.newMessages) {
       // Per-message claim BEFORE any side effect (Kit F92): the cursor alone
       // only protects against re-delivery AFTER a clean batch; a crash mid-batch
       // re-delivers the tail, and only this record makes the re-run a no-op.
-      if (!(await this.claimMessage(mb, this.messageKey(msg)))) continue;
+      // The claim is the UPDERT: it reports whether the record already existed
+      // (this sweep or an earlier one), so a crashed mid-batch re-run skips the
+      // message instead of re-drafting + re-applying rules.
+      const key = this.messageKey(msg);
+      if (seenInSweep?.has(key)) continue; // same message delivered twice in one poll
+      const { claimed, alreadyProcessed } = await this.claimMessage(mb, key);
+      if (!claimed) continue; // store down: process anyway, dedupe on the next sweep
+      if (alreadyProcessed) continue;
+      seenInSweep?.add(key);
       processed += 1;
 
       // The spam/sender-policy seam finally has a caller: ALLOW→INBOX, BLOCK→Spam,
@@ -176,10 +203,13 @@ export class InboundWatcherService {
         fromAddress: msg.fromAddress,
         subject: msg.subject,
       });
+      let rulesOk = true;
       if (mailboxRules?.length) {
-        // The RULES ENGINE seam: applyInbound catches internally (degrade-clean),
-        // and this guard is belt-and-braces — a rules failure must never block
-        // triage of the remaining messages or the cursor advance below.
+        // The RULES ENGINE seam: a rules failure must never block triage of
+        // the remaining messages, so a FAILED apply releases the claim (the
+        // next sweep re-applies) and stops the cursor at the last PROCESSED
+        // message. applyInbound's own catch keeps the common case inside;
+        // this guard is the belt-and-braces net.
         try {
           // Pass the full mailbox so external rule actions route to the provider.
           await this.rules.applyInbound(
@@ -191,15 +221,24 @@ export class InboundWatcherService {
             mb,
           );
         } catch (err) {
+          rulesOk = false;
           this.logger.warn(`rules apply failed for ${mb.emailAddress}: ${(err as Error).message}`);
         }
+        if (!rulesOk) {
+          await this.releaseMessage(mb, key);
+          processed -= 1;
+          failed = true;
+          break;
+        }
       }
+      lastClaimedAt = msg.receivedAt;
       // Public-contact mail must be classified BEFORE it reaches an agent. A
       // spam result is retained in the mailbox's Spam disposition for review,
       // but is never allowed to consume an agent/LLM turn or create a reply
       // draft. This is the actual routing boundary; the reply service's own
       // per-mailbox cap remains a second line of defence for mail classified
       // clean or when the spam engine is dormant.
+      let draftOk = true;
       if (mb.ownerKind === 'AGENT' && classification.disposition !== MessageDisposition.SPAM) {
         // Reply-routing seam: an agent received mail. The AGENT-REPLY RUNTIME
         // consumes this hand-off — it drafts a reply into the approval queue
@@ -207,36 +246,69 @@ export class InboundWatcherService {
         this.logger.log(
           `inbound → AGENT ${mb.emailAddress} thread=${msg.threadId} from=${msg.fromAddress ?? '?'} (reply-routing seam)`,
         );
-        // Fire-and-forget (same doctrine as the rules applicator above): the
-        // service is degrade-clean internally, and this try/catch + .catch is
-        // belt-and-braces — a draft failure (or a slow LLM turn) must NEVER
-        // block triage of the remaining messages or the cursor advance below.
+        // Awaited here (no longer fire-and-forget): a FAILED draft (a THROW)
+        // must not advance the cursor past its message (EO-SW-1) — the claim
+        // is rolled back so the next sweep re-drafts it, and the message id
+        // is in the log line. Triage of the remaining messages still proceeds.
+        // A NULL result is NOT a failure: it means the runtime is dormant,
+        // gated off, or the mail is self-addressed/no-sender, all of which
+        // are terminal decisions, not lost work.
         try {
-          void this.agentReply
-            .draftReplyForInbound(
-              mb.workspaceId,
-              { id: mb.id, emailAddress: mb.emailAddress, workspaceId: mb.workspaceId },
-              msg,
-            )
-            .catch((err) =>
-              this.logger.warn(
-                `agent-reply draft failed for ${mb.emailAddress}: ${(err as Error).message}`,
-              ),
-            );
+          await this.agentReply.draftReplyForInbound(
+            mb.workspaceId,
+            { id: mb.id, emailAddress: mb.emailAddress, workspaceId: mb.workspaceId },
+            msg,
+          );
         } catch (err) {
+          draftOk = false;
           this.logger.warn(
-            `agent-reply hook failed for ${mb.emailAddress}: ${(err as Error).message}`,
+            `agent-reply draft FAILED for ${mb.emailAddress} thread=${msg.threadId} ` +
+              `message=${msg.messageId ?? msg.messageIdHeader ?? msg.receivedAt}: ${(err as Error).message}`,
           );
         }
       }
+      if (!draftOk) {
+        // Undo the claim: the message is NOT processed, so the next sweep
+        // re-delivers it and re-drafts the reply. The messages already
+        // processed before this one keep their claims (idempotent).
+        await this.releaseMessage(mb, key);
+        processed -= 1;
+        failed = true;
+        break;
+      }
     }
 
-    // Advance the persisted high-water mark (baseline included) — fenced write.
-    if (result.cursor && result.cursor !== mb.inboundCursor) {
+    // Advance the persisted high-water mark (baseline included) — fenced
+    // write. Stops at the last PROCESSED message: a failed draft or rules
+    // apply rolls its own claim back, so the cursor never covers an
+    // unprocessed message. The cursor is a timestamp fence, not a message
+    // list: advancing it to the newest PROCESSED message's receivedAt keeps
+    // the next poll window small without re-delivering the failed tail.
+    const cursor = failed
+      ? null
+      : lastClaimedAt && lastClaimedAt >= (mb.inboundCursor ?? '')
+        ? lastClaimedAt
+        : result.cursor;
+    if (cursor && cursor !== mb.inboundCursor) {
       await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
-        tx.mailboxAccount.update({ where: { id: mb.id }, data: { inboundCursor: result.cursor } }),
+        tx.mailboxAccount.update({ where: { id: mb.id }, data: { inboundCursor: cursor } }),
       );
     }
     return processed;
+  }
+
+  /** Roll a per-message claim back so the next sweep re-processes the message. */
+  private async releaseMessage(mb: MailboxAccount, key: string): Promise<void> {
+    try {
+      await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+        tx.inboundProcessedMessage.deleteMany({
+          where: { mailboxId: mb.id, messageKey: key },
+        }),
+      );
+    } catch (err) {
+      // The message stays claimed; the next sweep skips it (dedupe) but the
+      // reply was already attempted. A rare, bounded loss; log for the sweep.
+      this.logger.warn(`inbound dedupe release failed for ${mb.emailAddress}: ${(err as Error).message}`);
+    }
   }
 }

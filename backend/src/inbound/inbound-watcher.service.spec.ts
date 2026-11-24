@@ -29,10 +29,19 @@ describe('InboundWatcherService', () => {
     const findMany = jest.fn().mockResolvedValue(opts.mailboxes);
     const rulesFindMany = opts.rulesFindMany ?? jest.fn().mockResolvedValue(opts.rules ?? []);
     const applyInbound = opts.applyInbound ?? jest.fn().mockResolvedValue({ matched: 0, applied: 0 });
-    const draftReplyForInbound = opts.draftReplyForInbound ?? jest.fn().mockResolvedValue(null);
+    const draftReplyForInbound = opts.draftReplyForInbound ?? jest.fn().mockImplementation(() => Promise.resolve('drafted'));
     const prisma = {
       systemClient: { mailboxAccount: { findMany }, mailRule: { findMany: rulesFindMany } },
-      withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) => cb({ mailboxAccount: { update } })),
+      withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
+        cb({
+          mailboxAccount: { update },
+          inboundProcessedMessage: {
+            findUnique: jest.fn().mockResolvedValue(null),
+            create: jest.fn().mockResolvedValue({}),
+            deleteMany: jest.fn().mockResolvedValue({}),
+          },
+        }),
+      ),
     };
     const stalwart = { pollInbound: jest.fn(opts.poll) };
     // handles() is provider-aware: sovereign/undefined-provider mailboxes take
@@ -98,7 +107,9 @@ describe('InboundWatcherService', () => {
       ],
       poll: async () => ({ cursor: null, newMessages: [] }), // sovereign path (unused here)
       providerPoll: async () => ({
-        cursor: '2026-02-01T00:00:00Z',
+        // The provider's cursor fence is the NEWEST message's id/time, not a
+        // separate epoch: the message below carries the cursor forward.
+        cursor: '2026-01-20T00:00:00Z',
         newMessages: [{ threadId: 'tg', fromAddress: 'sender@ext.com', subject: 'ext', receivedAt: '2026-01-20T00:00:00Z' }],
       }),
     });
@@ -114,7 +125,9 @@ describe('InboundWatcherService', () => {
       fromAddress: 'sender@ext.com',
       subject: 'ext',
     });
-    expect(update).toHaveBeenCalledWith({ where: { id: 'mbx' }, data: { inboundCursor: '2026-02-01T00:00:00Z' } });
+    // The cursor advances to the newest PROCESSED message (the per-message
+    // claim makes a mid-batch crash re-deliver at most the unprocessed tail).
+    expect(update).toHaveBeenCalledWith({ where: { id: 'mbx' }, data: { inboundCursor: '2026-01-20T00:00:00Z' } });
   });
 
   it('baselines a fresh mailbox: advances the cursor, classifies nothing', async () => {
@@ -187,21 +200,31 @@ describe('InboundWatcherService', () => {
     expect(draftReplyForInbound).not.toHaveBeenCalled();
   });
 
-  it('an agent-reply failure is swallowed: triage + the cursor advance are never blocked', async () => {
-    const { svc, classifyInbound, update } = make({
-      mailboxes: [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: 'c', ownerKind: 'AGENT' }],
-      draftReplyForInbound: jest.fn().mockRejectedValue(new Error('llm exploded')),
-      poll: async () => ({
-        cursor: '2026-06-01T00:00:00Z',
-        newMessages: [{ threadId: 'ta', fromAddress: 'human@x.test', subject: 'help', receivedAt: 'd' }],
-      }),
-    });
-    expect(await svc.runSweep()).toBe(1);
+  it('an agent-reply failure does NOT advance the cursor past its message (EO-SW-1)', async () => {
+    const messages = [
+      { threadId: 'ta', fromAddress: 'human@x.test', subject: 'help', receivedAt: '2026-06-01T00:00:00Z' },
+    ];
+    const classifyInbound = jest.fn().mockResolvedValue({});
+    const update = jest.fn().mockResolvedValue({});
+    const prisma = makeDedupePrisma(
+      [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: '2026-05-01T00:00:00Z', ownerKind: 'AGENT' }],
+      update,
+    );
+    const draftReplyForInbound = jest.fn().mockRejectedValue(new Error('llm exploded'));
+    const svc = new InboundWatcherService(
+      prisma as any,
+      { pollInbound: jest.fn().mockResolvedValue({ cursor: '2026-06-01T00:00:00Z', newMessages: messages }) } as any,
+      { handles: jest.fn().mockReturnValue(false) } as any,
+      { classifyInbound } as any,
+      { applyInbound: jest.fn() } as any,
+      { draftReplyForInbound } as any,
+    );
+    expect(await svc.runSweep()).toBe(0);
     expect(classifyInbound).toHaveBeenCalledTimes(1);
-    expect(update).toHaveBeenCalledWith({
-      where: { id: 'mba' },
-      data: { inboundCursor: '2026-06-01T00:00:00Z' },
-    });
+    // The failed draft's message is NOT processed: its claim is rolled back
+    // and the cursor does NOT advance past it, so the next sweep re-drafts it.
+    expect(update).not.toHaveBeenCalled();
+    expect(draftReplyForInbound).toHaveBeenCalledTimes(1);
   });
 
   it('degrade-clean: a null poll classifies nothing and leaves the cursor untouched', async () => {
@@ -214,21 +237,36 @@ describe('InboundWatcherService', () => {
     expect(update).not.toHaveBeenCalled();
   });
 
+  function makeDedupePrisma(mailboxes: any[], update: jest.Mock, rules: any[] = []) {
+    const records = new Map<string, any>();
+    return {
+      systemClient: { mailboxAccount: { findMany: jest.fn().mockResolvedValue(mailboxes) }, mailRule: { findMany: jest.fn().mockResolvedValue(rules) } },
+      withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
+        cb({
+          mailboxAccount: { update },
+          inboundProcessedMessage: {
+            findUnique: jest.fn(({ where }: any) => Promise.resolve(records.get(where.mailboxId_messageKey.messageKey) ?? null)),
+            create: jest.fn(({ data }: any) => {
+              records.set(data.messageKey, data);
+              return Promise.resolve(data);
+            }),
+            deleteMany: jest.fn().mockResolvedValue({}),
+          },
+        }),
+      ),
+    };
+  }
+
   it('one failing mailbox does not fail the whole sweep', async () => {
     const classifyInbound = jest.fn().mockResolvedValue({});
     const update = jest.fn().mockResolvedValue({});
-    const prisma = {
-      systemClient: {
-        mailboxAccount: {
-          findMany: jest.fn().mockResolvedValue([
-            { id: 'mb1', workspaceId: 'ws1', emailAddress: 'bad@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
-            { id: 'mb2', workspaceId: 'ws2', emailAddress: 'ok@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
-          ]),
-        },
-        mailRule: { findMany: jest.fn().mockResolvedValue([]) },
-      },
-      withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) => cb({ mailboxAccount: { update } })),
-    };
+    const prisma = makeDedupePrisma(
+      [
+        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'bad@x.test', inboundCursor: '2026-03-01T00:00:00Z', ownerKind: 'SHARED' },
+        { id: 'mb2', workspaceId: 'ws2', emailAddress: 'ok@x.test', inboundCursor: '2026-03-01T00:00:00Z', ownerKind: 'SHARED' },
+      ],
+      update,
+    );
     const stalwart = {
       pollInbound: jest
         .fn()
@@ -247,6 +285,49 @@ describe('InboundWatcherService', () => {
       { draftReplyForInbound: jest.fn().mockResolvedValue(null) } as any,
     );
     expect(await svc.runSweep()).toBe(1);
+    expect(classifyInbound).toHaveBeenCalledTimes(1);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('a re-sweep of a half-processed batch does not re-draft the claimed message (Kit F92)', async () => {
+    const records = new Map<string, { mailboxId: string; messageKey: string }>();
+    const messages = [
+      { threadId: 'ta', messageId: 'msg-1', fromAddress: 'human@x.test', subject: 'help', receivedAt: '2026-06-01T00:00:00Z' },
+    ];
+    const classifyInbound = jest.fn().mockResolvedValue({});
+    const update = jest.fn().mockResolvedValue({});
+    const findMany = jest.fn().mockResolvedValue([
+      { id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: '2026-05-01T00:00:00Z', ownerKind: 'AGENT' },
+    ]);
+    const findUnique = jest.fn(({ where }: any) =>
+      Promise.resolve(records.get(where.mailboxId_messageKey.messageKey) ?? null),
+    );
+    const create = jest.fn(({ data }: any) => {
+      records.set(data.messageKey, data);
+      return Promise.resolve(data);
+    });
+    const prisma = {
+      systemClient: { mailboxAccount: { findMany }, mailRule: { findMany: jest.fn().mockResolvedValue([]) } },
+      withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
+        cb({ mailboxAccount: { update }, inboundProcessedMessage: { findUnique, create, deleteMany: jest.fn() } }),
+      ),
+    };
+    const draftReplyForInbound = jest.fn().mockResolvedValue('drafted');
+    const svc = new InboundWatcherService(
+      prisma as any,
+      { pollInbound: jest.fn().mockResolvedValue({ cursor: '2026-06-01T00:00:00Z', newMessages: messages }) } as any,
+      { handles: jest.fn().mockReturnValue(false) } as any,
+      { classifyInbound } as any,
+      { applyInbound: jest.fn() } as any,
+      { draftReplyForInbound } as any,
+    );
+    expect(await svc.runSweep()).toBe(1);
+    expect(draftReplyForInbound).toHaveBeenCalledTimes(1);
+    // The crash-recovery re-sweep delivers the SAME message again (the cursor
+    // only advanced after a clean batch, so a mid-batch crash re-delivers it).
+    // The durable claim makes the re-run a no-op: no re-draft, no re-triage.
+    expect(await svc.runSweep()).toBe(0);
+    expect(draftReplyForInbound).toHaveBeenCalledTimes(1);
     expect(classifyInbound).toHaveBeenCalledTimes(1);
   });
 
@@ -322,24 +403,30 @@ describe('InboundWatcherService', () => {
     expect(applyInbound).not.toHaveBeenCalled();
   });
 
-  it('a rules failure never blocks classification or the cursor advance', async () => {
-    const { svc, classifyInbound, update } = make({
-      mailboxes: [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
-      ],
-      rules: [ruleRow],
-      applyInbound: jest.fn().mockRejectedValue(new Error('rules exploded')),
-      poll: async () => ({
-        cursor: '2026-04-01T00:00:00Z',
-        newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: 'd' }],
-      }),
-    });
-    expect(await svc.runSweep()).toBe(1);
+  it('a rules failure does NOT advance the cursor past its message', async () => {
+    const classifyInbound = jest.fn().mockResolvedValue({});
+    const update = jest.fn().mockResolvedValue({});
+    const prisma = makeDedupePrisma(
+      [{ id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: '2026-03-01T00:00:00Z', ownerKind: 'SHARED' }],
+      update,
+      [ruleRow],
+    );
+    const svc = new InboundWatcherService(
+      prisma as any,
+      {
+        pollInbound: jest.fn().mockResolvedValue({
+          cursor: '2026-04-01T00:00:00Z',
+          newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: '2026-04-01T00:00:00Z' }],
+        }),
+      } as any,
+      { handles: jest.fn().mockReturnValue(false) } as any,
+      { classifyInbound } as any,
+      { applyInbound: jest.fn().mockRejectedValue(new Error('rules exploded')) } as any,
+      { draftReplyForInbound: jest.fn() } as any,
+    );
+    expect(await svc.runSweep()).toBe(0);
     expect(classifyInbound).toHaveBeenCalledTimes(1);
-    expect(update).toHaveBeenCalledWith({
-      where: { id: 'mb1' },
-      data: { inboundCursor: '2026-04-01T00:00:00Z' },
-    });
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('a rules PRELOAD failure degrades clean: the sweep still classifies + advances', async () => {
@@ -350,7 +437,7 @@ describe('InboundWatcherService', () => {
       rulesFindMany: jest.fn().mockRejectedValue(new Error('relation "mail_rules" does not exist')),
       poll: async () => ({
         cursor: '2026-05-01T00:00:00Z',
-        newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: 'd' }],
+        newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: '2026-05-01T00:00:00Z' }],
       }),
     });
     expect(await svc.runSweep()).toBe(1);

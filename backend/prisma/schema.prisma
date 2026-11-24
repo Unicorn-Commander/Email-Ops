@@ -1358,6 +1358,10 @@ model InboundProcessedMessage {
   // Engine message id, else RFC Message-ID, else a synthetic key; unique per
   // mailbox so the same key in two mailboxes is two rows.
   messageKey  String
+  // Last claim by the inbound watcher (upsert on every sweep that processes
+  // this message). Lets a sweep that dies BEFORE writing the claim be told
+  // apart from one that died AFTER it.
+  claimedAt   DateTime @default(now())
   createdAt   DateTime @default(now())
 
   @@unique([mailboxId, messageKey])

@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS "inbound_processed_messages" (
     "workspaceId" TEXT NOT NULL,
     "mailboxId" TEXT NOT NULL,
     "messageKey" TEXT NOT NULL,
+    "claimedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT "inbound_processed_messages_pkey" PRIMARY KEY ("id")
 );
