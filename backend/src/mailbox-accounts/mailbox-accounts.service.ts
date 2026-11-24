@@ -41,16 +41,68 @@ import {
   ManualClientSettings,
 } from './device-config.service';
 import { CreateMailboxInput, MailboxView, UpdateMailboxInput } from './mailbox-accounts.types';
+import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
+
+/**
+ * The one outcome of a policy-gated mailbox create, shared by EVERY door (the REST
+ * controller and the MCP provisionMailbox tool) so the cap + gates live in exactly
+ * one place: a created mailbox, or a filed approval request (no mailbox row yet).
+ */
+export type CreateMailboxOutcome =
+  | { status: 'created'; mailbox: MailboxView }
+  | { status: 'pending_approval'; request: unknown };
 
 @Injectable()
 export class MailboxAccountsService {
   private readonly logger = new Logger(MailboxAccountsService.name);
+  private readonly policy = new ProvisioningPolicyService(this.prisma);
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly admin: MailEngineAdminPort,
     private readonly deviceConfig: DeviceConfigService,
   ) {}
+
+  /**
+   * The ONE shared mailbox-create rule the REST POST and the MCP provision_mailbox
+   * tool both run, in order: the kind gate (authorize throws 403 on a hard deny),
+   * approval → file a PENDING request and create nothing, then the per-workspace
+   * maxMailboxesPerWorkspace cap (409). Then the row is created. A door keeps its
+   * own response shape by mapping the returned outcome.
+   */
+  async authorizeAndCreateMailbox(
+    workspaceId: string,
+    ucUid: string | null,
+    callerRole: WorkspaceRole,
+    action: 'agentMailbox.create' | 'humanMailbox.create',
+    input: CreateMailboxInput,
+    opts?: { isSelfOwnMailbox?: boolean },
+  ): Promise<CreateMailboxOutcome> {
+    const decision = await this.policy.authorize(workspaceId, ucUid, callerRole, action, {
+      isSelfOwnMailbox: opts?.isSelfOwnMailbox,
+    });
+    if (decision === 'requires_approval') {
+      const ownerKind = input.ownerKind ?? MailboxOwnerKind.SHARED;
+      const request = await this.policy.fileRequest(workspaceId, ucUid, {
+        kind: ownerKind === MailboxOwnerKind.AGENT ? 'AGENT_MAILBOX' : 'HUMAN_MAILBOX',
+        action: 'create',
+        payload: input,
+        summary: `Create ${ownerKind.toLowerCase()} mailbox ${input.emailAddress}`,
+      });
+      return { status: 'pending_approval', request };
+    }
+    const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
+    if (
+      policy.maxMailboxesPerWorkspace != null &&
+      (await this.countMailboxes(workspaceId, ucUid)) >= policy.maxMailboxesPerWorkspace
+    ) {
+      throw new ConflictException(
+        `This workspace has reached its mailbox limit (${policy.maxMailboxesPerWorkspace}).`,
+      );
+    }
+    const mailbox = await this.createMailbox(workspaceId, ucUid, input);
+    return { status: 'created', mailbox };
+  }
 
   /** All mailboxes in the workspace (default first, then alphabetical). */
   async listMailboxes(workspaceId: string, ucUid: string | null): Promise<MailboxView[]> {

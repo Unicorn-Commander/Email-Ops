@@ -235,20 +235,20 @@ export class EmailOpsTools {
       throw new ForbiddenException(hosting.reason);
     }
 
-    const decision = await this.policy.authorize(workspaceId, ucUid, role, action, {
-      isSelfOwnMailbox,
-    });
-    if (decision === 'requires_approval') {
-      const request = await this.policy.fileRequest(workspaceId, ucUid, {
-        kind: ownerKind === MailboxOwnerKind.AGENT ? 'AGENT_MAILBOX' : 'HUMAN_MAILBOX',
-        action: 'create',
-        payload: input,
-        summary: `Create ${ownerKind.toLowerCase()} mailbox ${args.email_address}`,
-      });
-      return { status: 'pending_approval', request };
-    }
-    const mailbox = await this.mailboxes.createMailbox(workspaceId, ucUid, input);
-    return { status: 'created', mailbox };
+    // The SAME shared rule the REST POST runs: the kind gate, the approval queue,
+    // and the per-workspace maxMailboxesPerWorkspace cap (409). The MCP door keeps
+    // its own response shape.
+    const outcome = await this.mailboxes.authorizeAndCreateMailbox(
+      workspaceId,
+      ucUid,
+      role,
+      action,
+      input,
+      { isSelfOwnMailbox },
+    );
+    return outcome.status === 'pending_approval'
+      ? { status: 'pending_approval', request: outcome.request }
+      : { status: 'created', mailbox: outcome.mailbox };
   }
 
   /** Provision an agent by talking to an agent (policy-gated; may queue for approval). */
@@ -279,18 +279,14 @@ export class EmailOpsTools {
       tier: args.tier as never,
       managerAgentKey: args.manager_agent_key ?? null,
     };
-    const decision = await this.policy.authorize(workspaceId, ucUid, role, 'agent.create');
-    if (decision === 'requires_approval') {
-      const request = await this.policy.fileRequest(workspaceId, ucUid, {
-        kind: 'AGENT',
-        action: 'create',
-        payload: input,
-        summary: `Create agent ${args.key}`,
-      });
-      return { status: 'pending_approval', request };
-    }
-    const agent = await this.agents.createAgent(workspaceId, ucUid, input);
-    return { status: 'created', agent };
+    // The SAME shared rule the REST POST runs: agent.create gate, the higher-trust
+    // agentMailbox.edit gate when a mailbox is wired at create (so a MANAGER can't
+    // stand up an agent already bound to a send mailbox), the approval queue, and
+    // the per-workspace agent cap. The MCP door keeps its own response shape.
+    const outcome = await this.agents.authorizeAndCreateAgent(workspaceId, ucUid, role, input);
+    return outcome.status === 'pending_approval'
+      ? { status: 'pending_approval', request: outcome.request }
+      : { status: 'created', agent: outcome.agent };
   }
 
   // ── Mail triage (write; runs AS the user, member-level) ─────────────────

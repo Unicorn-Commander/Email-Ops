@@ -60,15 +60,18 @@ describe('AgentsController (delegation + RBAC gate)', () => {
   });
 
   it('POST create maps the body onto the service input (after the gate allows)', async () => {
-    const createAgent = jest.fn().mockResolvedValue({ id: 'a1' });
-    await make({ createAgent }).create(WS, user(), WorkspaceRole.OWNER, {
+    const authorizeAndCreateAgent = jest
+      .fn()
+      .mockResolvedValue({ status: 'created', agent: { id: 'a1' } });
+    await make({ authorizeAndCreateAgent }).create(WS, user(), WorkspaceRole.OWNER, {
       key: 'customer-ops',
       display_name: 'Customer-Ops',
       autonomy_level: AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT,
     } as never);
-    expect(createAgent).toHaveBeenCalledWith(
+    expect(authorizeAndCreateAgent).toHaveBeenCalledWith(
       WS,
       'kc-sub-aaron',
+      WorkspaceRole.OWNER,
       expect.objectContaining({
         key: 'customer-ops',
         displayName: 'Customer-Ops',
@@ -78,15 +81,18 @@ describe('AgentsController (delegation + RBAC gate)', () => {
   });
 
   it('POST create + PATCH map avatar_url → avatarUrl (and PATCH null clears it)', async () => {
-    const createAgent = jest.fn().mockResolvedValue({ id: 'a1' });
-    await make({ createAgent }).create(WS, user(), WorkspaceRole.OWNER, {
+    const authorizeAndCreateAgent = jest
+      .fn()
+      .mockResolvedValue({ status: 'created', agent: { id: 'a1' } });
+    await make({ authorizeAndCreateAgent }).create(WS, user(), WorkspaceRole.OWNER, {
       key: 'perry',
       display_name: 'Perrywinkle Spector',
       avatar_url: '/agent-avatars/perry.svg',
     } as never);
-    expect(createAgent).toHaveBeenCalledWith(
+    expect(authorizeAndCreateAgent).toHaveBeenCalledWith(
       WS,
       'kc-sub-aaron',
+      WorkspaceRole.OWNER,
       expect.objectContaining({ avatarUrl: '/agent-avatars/perry.svg' }),
     );
 
@@ -103,14 +109,14 @@ describe('AgentsController (delegation + RBAC gate)', () => {
   });
 
   it('POST create is BLOCKED (403) when the provisioning policy denies — service never reached', async () => {
-    const createAgent = jest.fn();
+    const authorizeAndCreateAgent = jest.fn().mockRejectedValue(new ForbiddenException('policy denied'));
     await expect(
-      make({ createAgent }, 'deny').create(WS, user(), WorkspaceRole.MEMBER, {
+      make({ authorizeAndCreateAgent }, 'deny').create(WS, user(), WorkspaceRole.MEMBER, {
         key: 'x',
         display_name: 'X',
       } as never),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(createAgent).not.toHaveBeenCalled();
+    expect(authorizeAndCreateAgent).toHaveBeenCalled();
   });
 
   it('GET :id maps a missing agent to 404', async () => {

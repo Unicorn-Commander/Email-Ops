@@ -23,8 +23,10 @@ import {
   Prisma,
 } from '@prisma/client';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
+import { WorkspaceRole } from '@prisma/client';
 import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
+import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import {
   AgentMailboxView,
   AgentView,
@@ -35,9 +37,63 @@ import {
 
 type MailboxProjectionScope = Awaited<ReturnType<typeof resolveMailboxScope>>;
 
+/**
+ * The one outcome of a policy-gated agent create, shared by EVERY door (the REST
+ * controller and the MCP provisionAgent tool) so the gates live in exactly one
+ * place: a created agent, or a filed approval request (no agent row yet).
+ */
+export type CreateAgentOutcome =
+  | { status: 'created'; agent: AgentView }
+  | { status: 'pending_approval'; request: unknown };
+
 @Injectable()
 export class AgentsService {
+  private readonly policy = new ProvisioningPolicyService(this.prisma);
+
   constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * The ONE shared agent-create rule the REST POST and the MCP provision_agent
+   * tool both run, in order:
+   *   1. agent.create gate (authorize throws 403 on a hard deny);
+   *   2. the higher-trust agentMailbox.edit gate when a mailbox is wired at
+   *      create (so binding the send identity at create time can't bypass it);
+   *   3. either gate requiring approval → file a PENDING request, create nothing;
+   *   4. the per-workspace maxAgentsPerWorkspace cap (409).
+   * Then the row is created. A door keeps its own response shape by mapping the
+   * returned outcome.
+   */
+  async authorizeAndCreateAgent(
+    workspaceId: string,
+    ucUid: string | null,
+    callerRole: WorkspaceRole,
+    input: CreateAgentInput,
+  ): Promise<CreateAgentOutcome> {
+    const d1 = await this.policy.authorize(workspaceId, ucUid, callerRole, 'agent.create');
+    const d2 = input.mailboxAccountId
+      ? await this.policy.authorize(workspaceId, ucUid, callerRole, 'agentMailbox.edit')
+      : 'allow';
+    if (d1 === 'requires_approval' || d2 === 'requires_approval') {
+      const request = await this.policy.fileRequest(workspaceId, ucUid, {
+        kind: 'AGENT',
+        action: 'create',
+        payload: input,
+        summary: `Create agent ${input.key}`,
+      });
+      return { status: 'pending_approval', request };
+    }
+    const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
+    if (
+      policy.maxAgentsPerWorkspace != null &&
+      (await this.countAgents(workspaceId, ucUid)) >= policy.maxAgentsPerWorkspace
+    ) {
+      throw new ConflictException(
+        `This workspace has reached its agent limit (${policy.maxAgentsPerWorkspace}).`,
+      );
+    }
+    const agent = await this.createAgent(workspaceId, ucUid, input);
+    return { status: 'created', agent };
+  }
 
   /** The workspace's agents — active first, then alphabetical. */
   async listAgents(workspaceId: string, ucUid: string | null): Promise<AgentView[]> {

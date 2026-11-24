@@ -15,7 +15,6 @@
 import {
   BadRequestException,
   Body,
-  ConflictException,
   Controller,
   Delete,
   ForbiddenException,
@@ -413,30 +412,19 @@ export class MailboxAccountsController {
     });
     if (!hosting.allowed) throw new ForbiddenException(hosting.reason);
 
-    const decision = await this.policy.authorize(workspaceId, ucUid, role, action, {
-      isSelfOwnMailbox,
-    });
-    if (decision === 'requires_approval') {
-      // APPROVAL mode: file a request instead of applying; an approver replays it.
-      const filed = await this.policy.fileRequest(workspaceId, ucUid, {
-        kind: ownerKind === MailboxOwnerKind.AGENT ? 'AGENT_MAILBOX' : 'HUMAN_MAILBOX',
-        action: 'create',
-        payload: input,
-        summary: `Create ${ownerKind.toLowerCase()} mailbox ${body.email_address}`,
-      });
-      return { provisioning_request: filed };
-    }
-    // Enforce the per-workspace cap (soft quota; the policy persists it).
-    const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
-    if (
-      policy.maxMailboxesPerWorkspace != null &&
-      (await this.mailboxes.countMailboxes(workspaceId, ucUid)) >= policy.maxMailboxesPerWorkspace
-    ) {
-      throw new ConflictException(
-        `This workspace has reached its mailbox limit (${policy.maxMailboxesPerWorkspace}).`,
-      );
-    }
-    return this.mailboxes.createMailbox(workspaceId, ucUid, input);
+    // The kind gate + approval queue + per-workspace cap all live in the ONE shared
+    // authorizeAndCreateMailbox the MCP provision_mailbox door also calls.
+    const outcome = await this.mailboxes.authorizeAndCreateMailbox(
+      workspaceId,
+      ucUid,
+      role,
+      action,
+      input,
+      { isSelfOwnMailbox },
+    );
+    return outcome.status === 'pending_approval'
+      ? { provisioning_request: outcome.request }
+      : outcome.mailbox;
   }
 
   @Post('connected')
