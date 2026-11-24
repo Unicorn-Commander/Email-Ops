@@ -247,6 +247,40 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
         expect(await rowOf('mgr@example.com')).toMatchObject({ ownerKey: MANAGER });
       });
 
+      it('a stored mixed-case twin blocks the create in both directions: 409, no row', async () => {
+        const c = admin.systemClient.mailboxAccount;
+        // Main stored addresses as typed: seed rows the way main would have.
+        await c.create({
+          data: {
+            workspaceId: WS,
+            emailAddress: 'Carol@Example.com',
+            provider: 'gmail',
+            kind: 'human',
+            ownerKind: 'HUMAN',
+            ownerKey: BOB,
+          },
+        });
+        await expect(
+          create(MANAGER, WorkspaceRole.MANAGER, {
+            email_address: 'carol@example.com',
+            owner_kind: 'HUMAN',
+            owner_key: MANAGER,
+          }),
+        ).rejects.toBeInstanceOf(ConflictException);
+        expect(
+          await c.count({ where: { workspaceId: WS, emailAddress: 'carol@example.com' } }),
+        ).toBe(0);
+        // The reverse: a lower-case row already there, a mixed-case create.
+        await expect(
+          create(MANAGER, WorkspaceRole.MANAGER, {
+            email_address: 'BOB@example.com',
+            owner_kind: 'HUMAN',
+            owner_key: MANAGER,
+          }),
+        ).rejects.toBeInstanceOf(ConflictException);
+        expect(await c.count({ where: { workspaceId: WS } })).toBe(2);
+      });
+
       it('the address is trimmed + lower-cased, so Bob@ beside bob@ is a 409', async () => {
         await expect(
           create(ADMIN, WorkspaceRole.ADMIN, { email_address: 'Bob@Example.com' }),

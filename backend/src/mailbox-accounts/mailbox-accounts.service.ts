@@ -291,6 +291,17 @@ export class MailboxAccountsService {
             'bind it and complete DNS verification before creating mailboxes on it.',
         );
       }
+      // EO-CONN-2b: main stored addresses as typed, so a mixed-case twin may already
+      // exist; the unique index is case-sensitive, so check case-insensitively.
+      const twin = await tx.mailboxAccount.findFirst({
+        where: { workspaceId, emailAddress: { equals: input.emailAddress, mode: 'insensitive' } },
+        select: { id: true },
+      });
+      if (twin) {
+        throw new ConflictException(
+          `A mailbox "${input.emailAddress}" already exists in this workspace.`,
+        );
+      }
       const ownerKind = input.ownerKind ?? MailboxOwnerKind.SHARED;
       const existingDefault = await tx.mailboxAccount.findFirst({
         where: { workspaceId, isDefault: true },
