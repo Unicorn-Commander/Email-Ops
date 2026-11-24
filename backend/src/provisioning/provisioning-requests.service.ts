@@ -13,6 +13,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
   NotFoundException,
@@ -100,11 +101,15 @@ export class ProvisioningRequestsService {
     } catch (err) {
       // The full driver text (it may name the table/columns or the constraint)
       // belongs in the log; the row's failureReason stays a fixed category.
+      // An HttpException is our own refusal text (a cap reached, a name
+      // taken): it is written for the requester and passes through as is.
       this.logger.warn(
         `provisioning replay failed for request ${req.id}: ${err instanceof Error ? err.message : String(err)}`,
       );
       failure =
-        err instanceof Prisma.PrismaClientKnownRequestError
+        err instanceof HttpException
+          ? err.message
+          : err instanceof Prisma.PrismaClientKnownRequestError
           ? 'provisioning failed (database error)'
           : 'provisioning failed';
     }

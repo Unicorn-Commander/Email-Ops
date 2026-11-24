@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { Prisma, ProvisioningRequestState, WorkspaceRole } from '@prisma/client';
 import { ProvisioningRequestsService } from './provisioning-requests.service';
 
@@ -75,5 +76,12 @@ describe('ProvisioningRequestsService.approve failure path', () => {
     expect(view.failure_reason).toBe('provisioning failed');
     expect(String(view.failure_reason)).not.toContain('mail.internal.example');
     expect(String(view.failure_reason)).not.toContain('10.4.0.11');
+  });
+
+  it('EO168-R3-P3-2: our own refusal (an HttpException) passes through as the reason', async () => {
+    const { service } = run(new ConflictException('Mailbox cap reached for this workspace (5).'));
+    const view = await service.approve('ws-1', 'uc-1', WorkspaceRole.OWNER, 'req-1');
+    expect(view.state).toBe('FAILED');
+    expect(view.failure_reason).toBe('Mailbox cap reached for this workspace (5).');
   });
 });

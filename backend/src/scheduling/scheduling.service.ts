@@ -663,14 +663,14 @@ export class SchedulingService {
         continue;
       const sender = row.message?.fromAddress;
       if (sender) {
-        // Per-sender pacing (240 s) + kit capPerDay. The decision and the
-        // claim run in ONE transaction: the cap count (SENT + QUEUED, so an
-        // in-flight send of a concurrent tick is counted) is re-checked right
-        // before the conditional PENDING_APPROVAL/FAILED -> deferral write.
-        // The conditional write is the cross-instance fence: under two
-        // concurrent ticks only ONE can claim the row that pushes the sender
-        // over cap, and the other's count (re-read inside ITS transaction)
-        // then sees the claimed QUEUED row and defers instead of approving.
+        // Per-sender pacing (240 s) + kit capPerDay. The pacing read, the
+        // cap count (messages of this sender with sentAt in today's business
+        // window) and the conditional PENDING_APPROVAL/FAILED -> deferral
+        // write run in ONE transaction. Two ticks never race here: the whole
+        // sweep runs under the scheduler's cross-process advisory xact lock
+        // (SchedulingWorker, EO167-F-1), so only one tick counts and approves
+        // at a time; this transaction keeps the count and the deferral write
+        // consistent with each other, it is not itself a cross-instance fence.
         const defer = await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
           const prior = await tx.emailMessage.findFirst({
             where: {

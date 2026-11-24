@@ -40,7 +40,6 @@ export interface MailDomainVerificationView {
   recordValue: string | null;
 }
 
-
 /** AUD-EO-6: an unverified domain claim stops blocking other workspaces after this. */
 export const DEFAULT_UNVERIFIED_DOMAIN_TTL_HOURS = 72;
 const verificationDnsResolver: MailDomainDnsResolver = {
@@ -241,7 +240,7 @@ export class MailDomainService {
       const checked = await this.runVerificationSweep();
       if (checked > 0) this.logger.log(`mail-domain verification sweep: checked=${checked}`);
     } catch (error) {
-      this.logger.warn(`mail-domain verification sweep failed: ${this.safeError(error)}`);
+      this.logger.warn(`mail-domain verification sweep failed: ${this.rawError(error)}`);
     } finally {
       this.verificationSweepRunning = false;
     }
@@ -261,7 +260,7 @@ export class MailDomainService {
         checked += 1;
       } catch (error) {
         this.logger.warn(
-          `mail-domain verification re-check failed for domain=${row.id}: ${this.safeError(error)}`,
+          `mail-domain verification re-check failed for domain=${row.id}: ${this.rawError(error)}`,
         );
       }
     }
@@ -385,6 +384,9 @@ export class MailDomainService {
           error = `TXT record ${recordName} did not contain the expected verification value.`;
         }
       } catch (dnsError) {
+        // The stored (and API-visible) value is the fixed text; the log keeps
+        // the resolver's own message for operators.
+        this.logger.warn(`mail-domain TXT lookup failed for ${recordName}: ${this.rawError(dnsError)}`);
         error = this.safeError(dnsError);
       }
     }
@@ -451,6 +453,11 @@ export class MailDomainService {
         'Mail domain verification requires workspace ADMIN or OWNER role.',
       );
     }
+  }
+
+  /** The full error text, for the log only (never stored or returned). */
+  private rawError(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
   }
 
   private safeError(error: unknown): string {

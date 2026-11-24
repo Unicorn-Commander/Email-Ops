@@ -350,6 +350,17 @@ describe('MailDomainService', () => {
     expect(result.lastVerificationError).not.toContain('resolver-1.internal');
   });
 
+  it('EO168-R3-P3-1: the log keeps the raw resolver message; only the stored value is fixed', async () => {
+    const row = await service.bindDomain('ws-a', 'uc-a', 'logged.test');
+    await service.requestVerification('ws-a', 'uc-a', WorkspaceRole.OWNER, row.id);
+    resolver.resolveTxt.mockRejectedValue(new Error('querySrv SERVFAIL resolver-2.internal'));
+    const warn = jest.spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn');
+    warn.mockImplementation(() => undefined);
+    const result = await service.checkVerification('ws-a', 'scheduler', WorkspaceRole.OWNER, row.id);
+    expect(result.lastVerificationError).toBe('DNS lookup failed.');
+    expect(warn.mock.calls.flat().join(' ')).toContain('querySrv SERVFAIL resolver-2.internal');
+  });
+
   it('re-checks verified domains daily without revoking them on failure', async () => {
     const row = await service.bindDomain('ws-a', 'uc-a', 'daily.test');
     await service.requestVerification('ws-a', 'uc-a', WorkspaceRole.OWNER, row.id);

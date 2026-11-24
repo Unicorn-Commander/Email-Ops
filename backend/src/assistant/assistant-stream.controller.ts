@@ -28,7 +28,7 @@
  * interceptor buffering); the guards still run before the handler.
  */
 import { randomUUID } from 'crypto';
-import { Body, Controller, HttpCode, Post, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Post, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import type { Response } from 'express';
