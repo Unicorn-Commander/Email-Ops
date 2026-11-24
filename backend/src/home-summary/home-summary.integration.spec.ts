@@ -267,11 +267,12 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
     expect(body.metrics.length).toBeLessThanOrEqual(4);
     const drafts = body.metrics.find((m: any) => m.label === 'Drafts waiting your approval');
     const scheduled = body.metrics.find((m: any) => m.label === 'Scheduled sends');
-    // EO-VIS-1: the OWNER counts the 2 shared drafts + the message-less item.
-    // The member's own HUMAN mailbox draft and the mailbox-less draft (no
-    // granted agent) are not the OWNER's to approve; same for the member's
+    // EO-VIS-1: the OWNER counts the 2 shared drafts + the message-less item
+    // + the draft staged with no mailbox and no drafter (EO171-R3-4: an
+    // OWNER/ADMIN sees it, so it is never orphaned). The member's own HUMAN
+    // mailbox draft is not the OWNER's to approve; same for the member's
     // scheduled send.
-    expect(drafts.value).toBe(3);
+    expect(drafts.value).toBe(4);
     expect(scheduled.value).toBe(1);
     for (const metric of body.metrics) {
       expect(metric.href).toMatch(/^https:\/\/email\.example\.test\//);
@@ -287,7 +288,7 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
     expect(status).toBe(200);
     expect(body.state).toBe('ok');
     const drafts = body.metrics.find((m: any) => m.label === 'Drafts waiting your approval');
-    expect(drafts.value).toBe(3);
+    expect(drafts.value).toBe(4);
   });
 
   it('matches the person case-insensitively and trimmed', async () => {
