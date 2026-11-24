@@ -79,6 +79,8 @@ export class MailboxAccountsService {
     input: CreateMailboxInput,
     opts?: { isSelfOwnMailbox?: boolean },
   ): Promise<CreateMailboxOutcome> {
+    input = { ...input, emailAddress: input.emailAddress.trim().toLowerCase() };
+    await this.assertCreateOwnerKey(workspaceId, ucUid, callerRole, input.ownerKey ?? null);
     const decision = await this.policy.authorize(workspaceId, ucUid, callerRole, action, {
       isSelfOwnMailbox: opts?.isSelfOwnMailbox,
     });
@@ -97,6 +99,46 @@ export class MailboxAccountsService {
       maxMailboxesPerWorkspace: policy.maxMailboxesPerWorkspace,
     });
     return { status: 'created', mailbox };
+  }
+
+  /**
+   * EO-CONN-2b: a create may name an owner_key only when it is the caller or an
+   * ACTIVE member of this workspace, and only an OWNER/ADMIN may name someone else.
+   * Keys may be a keycloakId or a local User.id; both spellings are matched.
+   */
+  private async assertCreateOwnerKey(
+    workspaceId: string,
+    ucUid: string | null,
+    callerRole: WorkspaceRole,
+    ownerKey: string | null,
+  ): Promise<void> {
+    if (!ownerKey) return;
+    await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      const keysOf = async (key: string | null): Promise<Set<string>> => {
+        const keys = new Set<string>(key ? [key] : []);
+        if (!key) return keys;
+        const u = await tx.user.findFirst({
+          where: { OR: [{ keycloakId: key }, { id: key }] },
+          select: { id: true, keycloakId: true },
+        });
+        if (u?.id) keys.add(u.id);
+        if (u?.keycloakId) keys.add(u.keycloakId);
+        return keys;
+      };
+      const target = await keysOf(ownerKey);
+      const callerKeys = await keysOf(ucUid);
+      const isCaller = [...target].some((k) => callerKeys.has(k));
+      if (!isCaller && !roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
+        throw new ForbiddenException('Only a workspace admin or owner may name another owner_key.');
+      }
+      const member = await tx.membership.findFirst({
+        where: { workspaceId, userKey: { in: [...target] }, status: MembershipStatus.ACTIVE },
+        select: { userKey: true },
+      });
+      if (!member) {
+        throw new BadRequestException('owner_key must be an active member of this workspace.');
+      }
+    });
   }
 
   /** All mailboxes in the workspace (default first, then alphabetical). */
@@ -225,6 +267,8 @@ export class MailboxAccountsService {
     input: CreateMailboxInput,
     opts?: { maxMailboxesPerWorkspace?: number | null },
   ): Promise<MailboxView> {
+    // EO-CONN-2b: the unique index is case-sensitive, so fold the address first.
+    input = { ...input, emailAddress: input.emailAddress.trim().toLowerCase() };
     const domain = this.canonicalDomainOf(input.emailAddress);
     const created = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       await assertUnderWorkspaceCap(
@@ -424,7 +468,9 @@ export class MailboxAccountsService {
         where: { workspaceId, emailAddress: { equals: input.emailAddress, mode: 'insensitive' } },
       });
       if (existing) {
-        const ownKeys = new Set([ucUid, owner?.id, owner?.keycloakId].filter((k): k is string => !!k));
+        const ownKeys = new Set(
+          [ucUid, owner?.id, owner?.keycloakId].filter((k): k is string => !!k),
+        );
         const isOwn =
           existing.ownerKind === MailboxOwnerKind.HUMAN &&
           !!existing.ownerKey &&

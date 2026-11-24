@@ -1,5 +1,6 @@
-import { ForbiddenException } from '@nestjs/common';
-import { User } from '@prisma/client';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { User, WorkspaceRole } from '@prisma/client';
+import { EmailOpsTools } from '../mcp/mcp.tools';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { PrismaService } from '../prisma/prisma.service';
 import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
@@ -35,6 +36,7 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       id: `local-${uid}`,
       keycloakId: uid,
       __ucUid: uid,
+      __entitlements: ['email-ops:mailbox'],
       __workspaceClaim: WS,
     }) as WithWorkspaceClaim as User;
   const rowOf = (address: string) =>
@@ -46,6 +48,7 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
     const c = admin.systemClient;
     await c.agentActionEvent.deleteMany({ where: { workspaceId: WS } });
     await c.mailboxAccount.deleteMany({ where: { workspaceId: WS } });
+    await c.mailDomain.deleteMany({ where: { workspaceId: WS } });
     await c.membership.deleteMany({ where: { workspaceId: WS } });
     await c.workspace.deleteMany({ where: { id: WS } });
   }
@@ -79,6 +82,7 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       status: status as 'ACTIVE',
       mailboxScope: 'ALL' as const,
     });
+    await c.mailDomain.create({ data: { workspaceId: WS, domain: 'example.com', verified: true } });
     await c.membership.createMany({
       data: [
         m(OWNER, 'OWNER'),
@@ -89,7 +93,7 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       ],
     });
 
-    service = new MailboxAccountsService(app, {} as never, {} as never);
+    service = new MailboxAccountsService(app, { isConfigured: () => false } as never, {} as never);
     const mailProvider = {
       resolveOwnAddress: async (_p: string, uid: string) => linked[uid] ?? null,
     } as unknown as MailProviderPort;
@@ -166,6 +170,93 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       });
       const out = await patch(MANAGER, 'MANAGER', { display_name: 'Mine', owner_kind: 'HUMAN' });
       expect(out).toMatchObject({ display_name: 'Mine' });
+    });
+  });
+
+  describe('2b: create owner_key + address case', () => {
+    const post = (uid: string, role: WorkspaceRole, body: Record<string, unknown>) =>
+      controller.create(WS, user(uid), role, body as never);
+    const mcpCreate = (uid: string, role: WorkspaceRole, args: Record<string, unknown>) => {
+      const tools = new EmailOpsTools(
+        { resolveWithRole: async () => ({ workspaceId: WS, role }) } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        new ProvisioningPolicyService(app),
+        service,
+        {} as never,
+        {} as never,
+        { isConfigured: () => false } as never,
+        {} as never,
+      );
+      return tools.provisionMailbox(user(uid), args as never);
+    };
+    const doors = [
+      ['REST', post],
+      ['MCP', mcpCreate],
+    ] as const;
+
+    describe.each(doors)('%s', (_door, create) => {
+      it("a manager cannot name a coworker's owner_key: 403, nothing created", async () => {
+        await expect(
+          create(MANAGER, WorkspaceRole.MANAGER, {
+            email_address: 'carol@example.com',
+            owner_kind: 'HUMAN',
+            owner_key: MEMBER,
+          }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(await rowOf('carol@example.com')).toBeNull();
+      });
+
+      it('an admin cannot name a non-member or an inactive member: 400', async () => {
+        await admin.systemClient.membership.update({
+          where: { userKey_workspaceId: { userKey: MEMBER, workspaceId: WS } },
+          data: { status: 'SUSPENDED' as never },
+        });
+        try {
+          for (const key of ['conn2-stranger-uid', MEMBER]) {
+            await expect(
+              create(ADMIN, WorkspaceRole.ADMIN, {
+                email_address: 'dave@example.com',
+                owner_kind: 'HUMAN',
+                owner_key: key,
+              }),
+            ).rejects.toBeInstanceOf(BadRequestException);
+          }
+        } finally {
+          await admin.systemClient.membership.update({
+            where: { userKey_workspaceId: { userKey: MEMBER, workspaceId: WS } },
+            data: { status: 'ACTIVE' },
+          });
+        }
+        expect(await rowOf('dave@example.com')).toBeNull();
+      });
+
+      it('an admin may name an active member; a manager may own their own', async () => {
+        await create(ADMIN, WorkspaceRole.ADMIN, {
+          email_address: 'erin@example.com',
+          owner_kind: 'HUMAN',
+          owner_key: BOB,
+        });
+        expect(await rowOf('erin@example.com')).toMatchObject({ ownerKey: BOB });
+        await create(MANAGER, WorkspaceRole.MANAGER, {
+          email_address: 'mgr@example.com',
+          owner_kind: 'HUMAN',
+          owner_key: MANAGER,
+        });
+        expect(await rowOf('mgr@example.com')).toMatchObject({ ownerKey: MANAGER });
+      });
+
+      it('the address is trimmed + lower-cased, so Bob@ beside bob@ is a 409', async () => {
+        await expect(
+          create(ADMIN, WorkspaceRole.ADMIN, { email_address: 'Bob@Example.com' }),
+        ).rejects.toBeInstanceOf(ConflictException);
+        expect(await admin.systemClient.mailboxAccount.count({ where: { workspaceId: WS } })).toBe(
+          1,
+        );
+        await create(ADMIN, WorkspaceRole.ADMIN, { email_address: 'Desk@Example.com' });
+        expect(await rowOf('desk@example.com')).not.toBeNull();
+      });
     });
   });
 });
