@@ -281,4 +281,20 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     expect(await service.listThreadMessages(WS, A, 'thr-a')).toHaveLength(1);
   });
 
+  it('F4: with no active mailbox the SoR read does not return rows by thread id', async () => {
+    await prisma.mailboxAccount.updateMany({
+      where: { workspaceId: WS2 },
+      data: { active: false },
+    });
+    try {
+      expect(await service.listThreadMessages(WS2, B, 'thr-a2')).toHaveLength(0);
+    } finally {
+      await prisma.mailboxAccount.updateMany({
+        where: { workspaceId: WS2 },
+        data: { active: true },
+      });
+    }
+    expect(await service.listThreadMessages(WS2, A, 'thr-a2')).toHaveLength(1);
+  });
+
 });

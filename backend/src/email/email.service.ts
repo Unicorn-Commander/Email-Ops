@@ -745,6 +745,15 @@ export class EmailService {
           this.defaultReadableMailbox(tx, workspaceId, ucUid),
         );
 
+    // F4: with no mailbox resolved the SoR read is limited to readable ones.
+    const readableIds = mailbox
+      ? []
+      : (
+          await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+            this.readableMailboxes(tx, workspaceId, ucUid),
+          )
+        ).map((m) => m.id);
+
     // An ungoverned direct caller still gets the old empty response when it
     // names another HUMAN mailbox. A governed caller was rejected above with
     // a 404, before any SoR or provider read.
@@ -782,9 +791,7 @@ export class EmailService {
           threadId,
           ...(mailbox
             ? { mailboxAccountId: mailbox.id }
-            : scope.governed
-              ? { mailboxAccountId: { in: scope.ids } }
-              : {}),
+            : { mailboxAccountId: { in: readableIds } }),
         },
         orderBy: { createdAt: 'asc' },
       });
