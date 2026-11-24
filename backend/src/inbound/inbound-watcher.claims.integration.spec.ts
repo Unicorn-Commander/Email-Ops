@@ -135,4 +135,36 @@ describe('InboundWatcherService claims (integration)', () => {
     await sweep(a);
     expect(draftedKeys(draft).sort()).toEqual(['m1', 'm2', 'm3']);
   });
+
+  it('P2-3: the rules stamp fails once after the rules ran; the retry does not re-apply them', async () => {
+    const draft = jest.fn().mockResolvedValue({ status: 'staged', id: 'r' });
+    const svc = watcher(draft, [BATCH[0]]);
+    const applyInbound = jest.fn().mockResolvedValue({ matched: 1, applied: 1 });
+    (svc as unknown as { rules: { applyInbound: jest.Mock } }).rules.applyInbound = applyInbound;
+    const target = svc as unknown as { markMessage: (...a: unknown[]) => Promise<void> };
+    const realMark = target.markMessage;
+    let failed = false;
+    jest.spyOn(target, 'markMessage').mockImplementation(async (...a: unknown[]) => {
+      if (a[2] === 'rulesAppliedAt' && !failed) {
+        failed = true;
+        throw new Error('connection reset');
+      }
+      return realMark.apply(svc, a);
+    });
+    const rule = { id: 'r1', mailboxId } as never;
+    const mb = async () => prisma.mailboxAccount.findUniqueOrThrow({ where: { id: mailboxId } });
+    const pollOne = (svc as unknown as { pollOne: (m: unknown, r: unknown[]) => Promise<number> }).pollOne.bind(svc);
+
+    expect(await pollOne(await mb(), [rule])).toBe(0); // stamp failed: held, released
+    expect(await cursor()).toBe('2026-08-01T09:00:00Z');
+    expect(await pollOne(await mb(), [rule])).toBe(1);
+    expect(applyInbound).toHaveBeenCalledTimes(1);
+    expect(draftedKeys(draft)).toEqual(['m1']);
+    const row = await prisma.inboundProcessedMessage.findFirstOrThrow({ where: { mailboxId } });
+    expect(row.rulesAppliedAt).not.toBeNull();
+    expect(row.processedAt).not.toBeNull();
+    // A later sweep sees it done and runs nothing.
+    expect(await pollOne(await mb(), [rule])).toBe(0);
+    expect(applyInbound).toHaveBeenCalledTimes(1);
+  });
 });

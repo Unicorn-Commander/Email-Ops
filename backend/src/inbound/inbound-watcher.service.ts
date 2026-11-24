@@ -43,6 +43,13 @@ export const DRAFT_TIMEOUT_MS = 120_000;
 export class InboundWatcherService {
   private readonly logger = new Logger(InboundWatcherService.name);
   private running = false;
+  /**
+   * EO168-R2-P2-3: messages whose rules RAN but whose rulesAppliedAt stamp
+   * failed, keyed `${mailboxId}|${messageKey}`. The retry skips the rules and
+   * only re-tries the stamp. Per process: a restart in that window can apply
+   * the rules a second time (the stamp is the durable record).
+   */
+  private readonly rulesRanUnstamped = new Set<string>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -231,10 +238,9 @@ export class InboundWatcherService {
     let cursor: string | null = result.cursor;
     if (stoppedAt) {
       const stop = stoppedAt.receivedAt;
-      cursor = finished.filter((at) => at < stop).reduce<string | null>(
-        (mx, at) => (mx == null || at > mx ? at : mx),
-        null,
-      );
+      cursor = finished
+        .filter((at) => at < stop)
+        .reduce<string | null>((mx, at) => (mx == null || at > mx ? at : mx), null);
     }
     if (cursor && cursor !== mb.inboundCursor) {
       await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
@@ -274,16 +280,38 @@ export class InboundWatcherService {
       fromAddress: msg.fromAddress,
       subject: msg.subject,
     });
+    const rulesKey = `${mb.id}|${key}`;
+    if (claim.rulesDone) this.rulesRanUnstamped.delete(rulesKey);
     if (mailboxRules?.length && !claim.rulesDone) {
       // The RULES ENGINE seam: a failed apply leaves the message unfinished
       // and stops the mailbox here (the next sweep retries it). applyInbound's
       // own catch keeps the common case inside; this guard is the net.
+      if (!this.rulesRanUnstamped.has(rulesKey)) {
+        try {
+          // Pass the full mailbox so external rule actions route to the provider.
+          await this.rules.applyInbound(
+            mb.workspaceId,
+            mb.id,
+            mb.emailAddress,
+            msg,
+            mailboxRules,
+            mb,
+          );
+        } catch (err) {
+          this.logger.warn(`rules apply failed for ${ref}: ${(err as Error).message}`);
+          return this.release(mb, key, ref);
+        }
+        this.rulesRanUnstamped.add(rulesKey);
+      }
+      // EO168-R2-P2-3: the rules ran; a failed STAMP is not a failed apply.
+      // Remember it so the retry stamps without applying the rules again.
       try {
-        // Pass the full mailbox so external rule actions route to the provider.
-        await this.rules.applyInbound(mb.workspaceId, mb.id, mb.emailAddress, msg, mailboxRules, mb);
         await this.markMessage(mb, key, 'rulesAppliedAt');
+        this.rulesRanUnstamped.delete(rulesKey);
       } catch (err) {
-        this.logger.warn(`rules apply failed for ${ref}: ${(err as Error).message}`);
+        this.logger.warn(
+          `rules ran but the rules stamp failed for ${ref}: ${(err as Error).message}; rules will not re-run`,
+        );
         return this.release(mb, key, ref);
       }
     }
