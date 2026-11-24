@@ -144,7 +144,10 @@ class GmailProvider(EmailProvider):
         )
 
         if self._credentials.expired and self._credentials.refresh_token:
-            self._credentials.refresh(Request())
+            # Explicit-timeout transport for the OAuth refresh: the default
+            # Request() has no socket timeout, so a stalled token endpoint would
+            # hang the whole connect (Kit F92, no-timeout sweep).
+            self._credentials.refresh(Request(timeout=30))
 
         # Explicit-timeout transport: default httplib2 has no socket timeout, so a
         # stalled TLS handshake would hang the whole request instead of failing

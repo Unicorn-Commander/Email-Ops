@@ -40,9 +40,14 @@ class LLMAnalyzer:
         if self._client is None:
             if not self.base_url:
                 raise RuntimeError("AI unavailable: LITELLM_BASE_URL is not configured")
+            # Explicit timeout + bounded retries (Kit F92, no-timeout sweep):
+            # the OpenAI client's defaults (600s timeout, 2 retries) would hang
+            # a stalled LLM gateway for 30+ minutes per call.
             self._client = OpenAI(
                 base_url=self.base_url,
                 api_key=self.api_key or "EMPTY",
+                timeout=60.0,
+                max_retries=1,
             )
         return self._client
 
