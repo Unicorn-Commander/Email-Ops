@@ -24,6 +24,7 @@ import { StalwartPort } from '../../stalwart/stalwart.port';
 import { SmsService } from '../../sms/sms.service';
 import { TwilioPort } from '../../twilio/twilio.port';
 import { MailboxAccountsService } from '../../mailbox-accounts/mailbox-accounts.service';
+import { resolveMailboxScope } from './mailbox-scope';
 
 /**
  * EO-VIS-1 (Aaron, 11-24): "only their own mailbox or mailboxes they have
@@ -892,6 +893,118 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
       expect(seen).toEqual({
         mailboxes: [mb.desk, mb.ops, mb.perry, mb.zed].sort(),
         agents: [agentIds.perry, agentIds.zed].sort(),
+      });
+    });
+  });
+
+  // EO171-R3-7 (Kit recommendation, Aaron deciding): an OWNED non-admin keeps
+  // every agent they CREATED; other agents only by grant.
+  describe('migration 20261124200000_agent_creator_grants', () => {
+    const WS3 = randomUUID();
+    const MAKER = `vis-maker-${WS3.slice(0, 6)}`;
+    const OTHER = `vis-other-${WS3.slice(0, 6)}`;
+    const LEGACY = `vis-legacy-${WS3.slice(0, 6)}`;
+    const ids: Record<string, string> = {};
+    const sql = readFileSync(
+      join(
+        __dirname,
+        '../../../prisma/migrations/20261124200000_agent_creator_grants/migration.sql',
+      ),
+      'utf8',
+    );
+    const statements = sql
+      .slice(sql.indexOf('-- BACKFILL:BEGIN'), sql.indexOf('-- BACKFILL:END'))
+      .split(/;\s*\n/)
+      .map((st) => st.replace(/^\s*--.*$/gm, '').trim())
+      .filter(Boolean);
+    const ROLLBACK = new Error('rollback');
+
+    beforeAll(async () => {
+      await admin.workspace.create({
+        data: { id: WS3, slug: `vis-${WS3.slice(0, 8)}`, displayName: 'EO171-R3-7' },
+      });
+      for (const key of [MAKER, OTHER]) {
+        await admin.user.create({
+          data: { id: key, keycloakId: key, email: `${key}@example.com`, username: key },
+        });
+      }
+      // LEGACY's audit row names the legacy User.id; the membership uses keycloakId.
+      await admin.user.create({
+        data: {
+          id: LEGACY,
+          keycloakId: `kc-${LEGACY}`,
+          email: `${LEGACY}@example.com`,
+          username: LEGACY,
+        },
+      });
+      await admin.membership.createMany({
+        data: [
+          {
+            userKey: MAKER,
+            workspaceId: WS3,
+            role: WorkspaceRole.MEMBER,
+            mailboxScope: MailboxScope.OWNED,
+          },
+          {
+            userKey: OTHER,
+            workspaceId: WS3,
+            role: WorkspaceRole.MEMBER,
+            mailboxScope: MailboxScope.OWNED,
+          },
+          {
+            userKey: `kc-${LEGACY}`,
+            workspaceId: WS3,
+            role: WorkspaceRole.MEMBER,
+            mailboxScope: MailboxScope.OWNED,
+          },
+        ],
+      });
+      for (const [key, actor] of [
+        ['made-by-maker', MAKER],
+        ['made-by-other', OTHER],
+        ['made-by-legacy', LEGACY],
+        ['seeded', null],
+      ] as Array<[string, string | null]>) {
+        ids[key] = (
+          await admin.agent.create({ data: { workspaceId: WS3, key, displayName: key } })
+        ).id;
+        if (actor) {
+          await admin.agentActionEvent.create({
+            data: { workspaceId: WS3, kind: 'AGENT_CREATED', agentKey: key, actorUcUid: actor },
+          });
+        }
+      }
+    });
+    afterAll(async () => {
+      await admin.workspace.deleteMany({ where: { id: WS3 } });
+      await admin.user.deleteMany({ where: { id: { in: [MAKER, OTHER, LEGACY] } } });
+    });
+
+    it('fails loudly as a role row level security would filter', async () => {
+      const run = admin.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe('SET LOCAL ROLE email_ops_app');
+        for (const st of statements) await tx.$executeRawUnsafe(st);
+      });
+      await expect(run).rejects.toThrow(/row-level security/);
+    });
+
+    it('an OWNED member keeps the agents they created, and only those', async () => {
+      const seen: Record<string, string[]> = {};
+      await admin
+        .$transaction(async (tx) => {
+          for (const st of statements) await tx.$executeRawUnsafe(st);
+          for (const key of [MAKER, OTHER, `kc-${LEGACY}`]) {
+            seen[key] = ((await resolveMailboxScope(tx, WS3, key)).agentIds ?? []).sort();
+          }
+          throw ROLLBACK;
+        })
+        .catch((e) => {
+          if (e !== ROLLBACK) throw e;
+        });
+      expect(seen).toEqual({
+        [MAKER]: [ids['made-by-maker']],
+        [OTHER]: [ids['made-by-other']],
+        [`kc-${LEGACY}`]: [ids['made-by-legacy']],
       });
     });
   });
