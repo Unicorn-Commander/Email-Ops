@@ -1,11 +1,18 @@
-import { ExecutionContext, Injectable, Optional, UnauthorizedException } from '@nestjs/common';
+import {
+  ExecutionContext,
+  ForbiddenException,
+  Injectable,
+  Optional,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { Reflector } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
 import { User } from '@prisma/client';
 import { PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
-import { checkPat, PatRecord } from '../pat-scope';
+import { checkPat, PatRecord, scopeSatisfies } from '../pat-scope';
+import { restRequiredScope } from '../rest-pat-scope';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
 import { MembershipService } from '../../common/workspace/membership.service';
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
@@ -78,12 +85,25 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     }
 
     // Authentication freshness is global, including non-MCP protected routes.
-    // Scope authorization remains at the MCP dispatch choke point.
     const validity = checkPat(record, '*', new Date().toISOString());
     if (!validity.ok && validity.reason !== 'missing-scope') {
       const response = context.switchToHttp().getResponse<Response>();
       setMcpUnauthorizedHeader(request, response, this.configService, true);
       throw new UnauthorizedException(`Personal access token ${validity.reason}`);
+    }
+
+    // EO-TOK-1: a PAT on a REST route must hold the route's scope (MCP keeps
+    // its own per-tool check at dispatch). A `mail:read` token cannot write.
+    if (!isMcpRequest(request)) {
+      const required = restRequiredScope(request.method, JwtAuthGuard.pathOf(request));
+      if (!scopeSatisfies(record.scopes, required)) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          reason: 'missing-scope',
+          message: `Personal access token requires scope ${required}`,
+        });
+      }
     }
 
     const augmented = record.user as PatAuthenticatedUser;
@@ -138,6 +158,15 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     const response = context.switchToHttp().getResponse<Response>();
     setMcpInsufficientScopeHeader(request, response, this.configService);
     throw new NoWorkspaceAccessException();
+  }
+
+  private static pathOf(request: Request): string {
+    return (
+      (typeof request.path === 'string' && request.path) ||
+      request.originalUrl?.split('?', 1)[0] ||
+      request.url?.split('?', 1)[0] ||
+      ''
+    );
   }
 
   private static extractBearer(request: Request): string | null {
