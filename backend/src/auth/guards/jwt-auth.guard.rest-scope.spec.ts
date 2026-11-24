@@ -33,6 +33,7 @@ function guardFor(scopes: string[]) {
     user: { id: 'u1', email: 'ada@example.com' },
     scopes,
     mailboxIds: [],
+    workspaceId: WS,
     expiresAt: FUTURE,
     revokedAt: null,
   });

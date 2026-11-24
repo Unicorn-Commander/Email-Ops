@@ -1,6 +1,7 @@
 import { NotFoundException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import {
+  legacyPatRefusal,
   PatService,
   PAT_DAY_MS,
   PAT_DEFAULT_EXPIRY_DAYS,
@@ -37,6 +38,7 @@ function makePrisma(users: Record<string, { id: string; isActive: boolean }>) {
           tokenPrefix: data.tokenPrefix,
           scopes: data.scopes,
           mailboxIds: data.mailboxIds ?? [],
+          workspaceId: data.workspaceId ?? null,
           expiresAt: data.expiresAt,
           lastUsedAt: null as Date | null,
           createdAt: new Date(),
@@ -484,7 +486,8 @@ describe('PatService — mint-side hardening', () => {
    * it is BOTH never-expiring AND wildcard-scoped and NOT revoked. The mint-side
    * fix must never reach back and invalidate it.
    */
-  describe('REGRESSION — already-issued legacy tokens keep verifying', () => {
+  // EO-TOK-3: legacy (never-expiring) tokens were honored; they are refused now.
+  describe('EO-TOK-3: already-issued legacy tokens are refused', () => {
     const LEGACY = 'eo_pat_LEGACY000000000000000000000000000A';
 
     async function withLegacyToken() {
@@ -500,17 +503,31 @@ describe('PatService — mint-side hardening', () => {
       return { prisma, store, svc };
     }
 
-    it('a NULL-expiry, wildcard-scoped, unrevoked token still resolves and verifies', async () => {
+    it('a NULL-expiry, wildcard-scoped, unrevoked token resolves (so the guard can explain) but never verifies', async () => {
       const { svc } = await withLegacyToken();
 
-      await expect(svc.resolvePatRecord(LEGACY)).resolves.toMatchObject({
+      const record = await svc.resolvePatRecord(LEGACY);
+      expect(record).toMatchObject({
         user: { id: 'u1' },
         scopes: ['*'],
         expiresAt: null,
+        workspaceId: null,
         revokedAt: null,
       });
-      // The legacy resolver (and therefore the guard) must still ACCEPT it.
-      await expect(svc.resolvePat(LEGACY)).resolves.toMatchObject({ id: 'u1' });
+      expect(legacyPatRefusal(record!)).toContain('never expires');
+      await expect(svc.resolvePat(LEGACY)).resolves.toBeNull();
+    });
+
+    it('an expiring token with no bound workspace is refused too', () => {
+      expect(
+        legacyPatRefusal({ expiresAt: new Date(Date.now() + PAT_DAY_MS).toISOString() }),
+      ).toContain('not bound to a workspace');
+      expect(
+        legacyPatRefusal({
+          expiresAt: new Date(Date.now() + PAT_DAY_MS).toISOString(),
+          workspaceId: 'ws-1',
+        }),
+      ).toBeNull();
     });
 
     it('still stamps lastUsedAt for the legacy token (verification path unchanged)', async () => {
@@ -522,15 +539,16 @@ describe('PatService — mint-side hardening', () => {
       expect(prisma.personalAccessToken.update as jest.Mock).toHaveBeenCalled();
     });
 
-    it('WARNS (never denies) when a legacy credential is used, and leaks no secret', async () => {
+    it('WARNS and refuses when a legacy credential is used, and leaks no secret', async () => {
       const { svc } = await withLegacyToken();
       const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
 
-      await expect(svc.resolvePat(LEGACY)).resolves.toMatchObject({ id: 'u1' });
+      await expect(svc.resolvePat(LEGACY)).resolves.toBeNull();
 
       expect(warn).toHaveBeenCalled();
       const line = warn.mock.calls.map((c) => String(c[0])).join('\n');
       expect(line).toContain('no expiry');
+      expect(line).toContain('Refused');
       expect(line).toContain('wildcard scope');
       // Display prefix only — never the plaintext, never the sha256 hash.
       expect(line).toContain(LEGACY.slice(0, 12));
@@ -581,7 +599,7 @@ describe('PatService — mint-side hardening', () => {
       const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
 
       for (let i = 0; i < 5; i++) {
-        await expect(svc.resolvePat(LEGACY)).resolves.toMatchObject({ id: 'u1' });
+        await expect(svc.resolvePat(LEGACY)).resolves.toBeNull();
       }
 
       const legacyLines = warn.mock.calls

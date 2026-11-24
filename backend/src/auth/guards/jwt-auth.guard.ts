@@ -10,7 +10,7 @@ import { Reflector } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
 import { User } from '@prisma/client';
-import { PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
+import { legacyPatRefusal, PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
 import { checkPat, PatRecord, scopeSatisfies } from '../pat-scope';
 import { restRequiredScope } from '../rest-pat-scope';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
@@ -90,6 +90,20 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       const response = context.switchToHttp().getResponse<Response>();
       setMcpUnauthorizedHeader(request, response, this.configService, true);
       throw new UnauthorizedException(`Personal access token ${validity.reason}`);
+    }
+
+    // EO-TOK-3: a legacy token (no expiry, or no bound workspace) is refused
+    // with the reason and the fix, on every route including MCP.
+    const legacy = legacyPatRefusal(record);
+    if (legacy) {
+      const response = context.switchToHttp().getResponse<Response>();
+      setMcpUnauthorizedHeader(request, response, this.configService, true);
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'Unauthorized',
+        reason: 'legacy-token',
+        message: legacy,
+      });
     }
 
     // EO-TOK-1: a PAT on a REST route must hold the route's scope (MCP keeps
