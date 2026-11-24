@@ -97,16 +97,25 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
 
   const prev = { db: process.env.DATABASE_URL, admin: process.env.ADMIN_DATABASE_URL };
 
-  async function counts() {
-    const [users, memberships, inbox, scheduled, messages, mailboxes] = await Promise.all([
-      prisma.user.count(),
-      prisma.membership.count(),
-      prisma.agentInboxItem.count(),
-      prisma.scheduledSend.count(),
-      prisma.emailMessage.count(),
-      prisma.mailboxAccount.count(),
+  /**
+   * Every row this suite owns (its three workspaces and its own users), in full.
+   * Scoped on purpose: other integration suites write to the same database in
+   * parallel, so a whole-table count flips for reasons unrelated to this call.
+   * Comparing the full rows is also stricter than a count: an UPDATE shows up.
+   */
+  async function ownRows() {
+    const inWorkspaces = { workspaceId: { in: [wsA, wsB, wsC] } };
+    const emails = [ownerEmail, memberEmail, viewerEmail, outsiderEmail, ghostEmail, dupAEmail, dupBEmail, memberBEmail];
+    const [workspaces, users, memberships, inbox, scheduled, messages, mailboxes] = await Promise.all([
+      prisma.workspace.findMany({ where: { id: { in: [wsA, wsB, wsC] } }, orderBy: { id: 'asc' } }),
+      prisma.user.findMany({ where: { email: { in: emails } }, orderBy: { id: 'asc' } }),
+      prisma.membership.findMany({ where: inWorkspaces, orderBy: [{ workspaceId: 'asc' }, { userKey: 'asc' }] }),
+      prisma.agentInboxItem.findMany({ where: inWorkspaces, orderBy: { id: 'asc' } }),
+      prisma.scheduledSend.findMany({ where: inWorkspaces, orderBy: { id: 'asc' } }),
+      prisma.emailMessage.findMany({ where: inWorkspaces, orderBy: { id: 'asc' } }),
+      prisma.mailboxAccount.findMany({ where: inWorkspaces, orderBy: { id: 'asc' } }),
     ]);
-    return { users, memberships, inbox, scheduled, messages, mailboxes };
+    return { workspaces, users, memberships, inbox, scheduled, messages, mailboxes };
   }
 
   async function seedUser(email: string, isActive = true) {
@@ -414,10 +423,18 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
   });
 
   it('read-only: a full ok call changes no row counts', async () => {
-    const before = await counts();
+    const before = await ownRows();
+    // The seed is really in the snapshot, so "unchanged" is not vacuous.
+    expect(before.workspaces).toHaveLength(3);
+    expect(before.users).toHaveLength(8);
+    expect(before.memberships).toHaveLength(6);
+    expect(before.inbox).toHaveLength(6);
+    expect(before.scheduled).toHaveLength(3);
+    expect(before.messages).toHaveLength(4);
+    expect(before.mailboxes).toHaveLength(2);
     const { status } = await home(okParams(), serviceToken());
     expect(status).toBe(200);
-    expect(await counts()).toEqual(before);
+    expect(await ownRows()).toEqual(before);
   });
 
   it('audit line: azp + workspace + sha256(email)[:12] + state + ms, never the raw email', async () => {
