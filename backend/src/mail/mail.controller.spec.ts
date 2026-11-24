@@ -204,30 +204,66 @@ describe('MailController (webmail wave)', () => {
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
-    it('streams the bytes with Content-Type from the query and a filename Content-Disposition', async () => {
+    it('streams the bytes with the STORED part type and a filename Content-Disposition', async () => {
       const data = Buffer.from('PDFDATA');
-      const downloadAttachment = jest.fn().mockResolvedValue({ data, contentType: 'application/pdf' });
+      const downloadAttachment = jest
+        .fn()
+        .mockResolvedValue({ data, contentType: 'Application/PDF; name="x"' });
       const res = fakeRes();
-      await make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'report q3.pdf', 'application/pdf');
+      await make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'report q3.pdf', 'image/png');
       expect(downloadAttachment).toHaveBeenCalledWith(WS, 'kc-aaron', 'mb-1', 'blob-1');
       expect(res.set).toHaveBeenCalledWith(
         expect.objectContaining({
           'Content-Type': 'application/pdf',
-          'Content-Disposition': expect.stringContaining('filename="report q3.pdf"'),
+          'Content-Disposition': expect.stringContaining('attachment; filename="report q3.pdf"'),
           'Content-Length': String(data.length),
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': expect.stringMatching(/^sandbox/),
         }),
       );
       expect(res.send).toHaveBeenCalledWith(data);
     });
 
-    it('defaults Content-Type to application/octet-stream when no type param', async () => {
+    it('defaults Content-Type to application/octet-stream when the part has no stored type', async () => {
       const downloadAttachment = jest.fn().mockResolvedValue({ data: Buffer.from('x'), contentType: null });
       const res = fakeRes();
       await make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, undefined, undefined);
       expect(res.set).toHaveBeenCalledWith(
-        expect.objectContaining({ 'Content-Type': 'application/octet-stream' }),
+        expect.objectContaining({
+          'Content-Type': 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+        }),
       );
     });
+
+    // EO-UP-1: the client must never choose the response Content-Type.
+    it.each([
+      ['no stored type', null],
+      ['a safe stored type', 'image/png'],
+    ])('ignores ?type=text/html (%s): never text/html, always nosniff + sandbox', async (_n, stored) => {
+      const downloadAttachment = jest
+        .fn()
+        .mockResolvedValue({ data: Buffer.from('<script>alert(1)</script>'), contentType: stored });
+      const res = fakeRes();
+      await make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'x.html', 'text/html');
+      const headers = res.set.mock.calls[0][0];
+      expect(headers['Content-Type']).toBe(stored ?? 'application/octet-stream');
+      expect(headers['X-Content-Type-Options']).toBe('nosniff');
+      expect(headers['Content-Security-Policy']).toBe("sandbox; default-src 'none'");
+      expect(headers['Content-Disposition']).toMatch(/^attachment;/);
+    });
+
+    it.each(['text/html', 'image/svg+xml', 'application/xhtml+xml', 'text/javascript', 'weird'])(
+      'serves a stored %s part as application/octet-stream',
+      async (stored) => {
+        const downloadAttachment = jest
+          .fn()
+          .mockResolvedValue({ data: Buffer.from('x'), contentType: stored });
+        const res = fakeRes();
+        await make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'a', stored);
+        expect(res.set.mock.calls[0][0]['Content-Type']).toBe('application/octet-stream');
+      },
+    );
   });
 
   describe('POST .../attachments', () => {

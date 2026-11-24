@@ -210,6 +210,17 @@ function parseComposePayload(body: ComposeMailDto) {
   return { toAddresses, attachments };
 }
 
+/** Stored part types a blob download may be labelled with; all else is octet-stream. */
+const SAFE_BLOB_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+]);
+
 @ApiTags('mail')
 @ApiBearerAuth()
 @Controller('workspaces/:workspaceId/mail')
@@ -614,7 +625,8 @@ export class MailController {
   })
   @ApiResponse({
     status: 200,
-    description: 'The blob bytes (Content-Type/-Disposition from the query params).',
+    description:
+      'The blob bytes. Content-Type is the stored part type when on the safe list, else octet-stream.',
   })
   @ApiResponse({
     status: 404,
@@ -627,7 +639,7 @@ export class MailController {
     @Param('blobId') blobId: string,
     @Res() res: Response,
     @Query('name') name?: string,
-    @Query('type') type?: string,
+    @Query('type') _ignoredType?: string,
   ) {
     const blob = await this.email.downloadAttachment(
       workspaceId,
@@ -639,14 +651,22 @@ export class MailController {
       throw new NotFoundException(
         'Attachment blob not found (or the mail engine cannot serve it).',
       );
-    const contentType = (type && type.trim()) || blob.contentType || 'application/octet-stream';
+    // The type comes from the STORED message part and only when it is on the
+    // safe list; anything else (text/html, image/svg+xml, unknown) is served
+    // as application/octet-stream. The `type` query parameter is accepted for
+    // old clients and ignored: a caller-chosen Content-Type on an authenticated
+    // same-origin response is a stored-XSS vector.
+    const stored = (blob.contentType ?? '').split(';')[0].trim().toLowerCase();
+    const contentType = SAFE_BLOB_TYPES.has(stored) ? stored : 'application/octet-stream';
     // RFC 5987 filename* so any unicode name survives; a plain fallback too.
     const safeName = (name && name.trim()) || 'attachment';
-    const asciiName = safeName.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, "'");
+    const asciiName = safeName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, "'");
     res.set({
       'Content-Type': contentType,
       'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
       'Content-Length': String(blob.data.length),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
     });
     res.send(blob.data);
   }
