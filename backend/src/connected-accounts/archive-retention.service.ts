@@ -8,6 +8,10 @@ import { ArchiveStorageService } from './archive-storage.service';
 @Injectable()
 export class ArchiveRetentionService {
   private readonly logger = new Logger(ArchiveRetentionService.name);
+  // PER-PROCESS latch only (EO167-F-12): stops this process overlapping a slow
+  // sweep with its own next tick. Two backend processes can still both run the
+  // 3 AM sweep; each row mutation below is idempotent, so that is a duplicate
+  // scan, not a double delete.
   private running = false;
 
   constructor(

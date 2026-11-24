@@ -32,6 +32,22 @@ describe('categorizeTransportError', () => {
     expect(categorizeTransportError({ code: 'EHOSTUNREACH', message: 'connect EHOSTUNREACH 10.1.1.1:25' })).toBe('network');
   });
 
+  it('EO167-F-17: reads the socket error from an undici fetch cause chain', () => {
+    const err = new TypeError('fetch failed');
+    (err as any).cause = { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 10.4.0.11:443' };
+    expect(categorizeTransportError(err)).toBe('refused');
+    const tls = new TypeError('fetch failed');
+    (tls as any).cause = new Error('self-signed certificate in certificate chain');
+    expect(categorizeTransportError(tls)).toBe('tls');
+  });
+
+  it('EO167-F-17: does not reclassify text that merely contains tls/ssl/timeout', () => {
+    expect(categorizeTransportError(new Error('Postmark 422: settlsmentId is invalid'))).toBeNull();
+    expect(categorizeTransportError(new Error('HTTP 400: timeoutSeconds must be positive'))).toBeNull();
+    expect(categorizeTransportError(new Error('sslMode=require is not supported'))).toBeNull();
+    expect(categorizeTransportError({ code: 'ENETRESETX', message: 'x' })).toBeNull();
+  });
+
   it('returns null for errors outside the transport categories', () => {
     expect(categorizeTransportError({ code: 'P2002', message: 'Unique constraint failed' })).toBeNull();
     expect(categorizeTransportError(new Error('HTTP 502'))).toBeNull();

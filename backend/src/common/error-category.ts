@@ -48,43 +48,55 @@ const TIMEOUT_CODES = new Set([
  * domain-level rejection, or already-fixed text stays as is).
  */
 export function categorizeTransportError(err: unknown): TransportErrorCategory | null {
-  const error = err as { code?: unknown; message?: unknown; name?: unknown } | null;
-  if (!error || typeof error !== 'object') return null;
-  const code = typeof error.code === 'string' ? error.code : null;
-  if (code) {
-    if (DNS_CODES.has(code)) return 'dns';
-    if (REFUSED_CODES.has(code)) return 'refused';
-    if (TLS_CODES.has(code)) return 'tls';
-    if (TIMEOUT_CODES.has(code)) return 'timeout';
-    if (code.startsWith('ENET') || code === 'EHOSTUNREACH' || code === 'EHOSTDOWN') return 'network';
+  // undici's fetch throws `TypeError: fetch failed` with the socket error in
+  // `cause` (EO167-F-17): walk a short cause chain, codes first.
+  const chain: Array<{ code?: unknown; message?: unknown; name?: unknown }> = [];
+  let cur: unknown = err;
+  for (let i = 0; i < 4 && cur && typeof cur === 'object'; i += 1) {
+    chain.push(cur as { code?: unknown; message?: unknown; name?: unknown });
+    cur = (cur as { cause?: unknown }).cause;
   }
-  const text =
-    (typeof error.message === 'string' ? error.message : '') +
-    (typeof error.name === 'string' ? ` ${error.name}` : '');
-  const lower = text.toLowerCase();
-  if (
-    lower.includes('enotfound') ||
-    lower.includes('getaddrinfo') ||
-    lower.includes('temporary failure in name resolution') ||
-    lower.includes('name or service not known') ||
-    lower.includes('no address associated with hostname')
-  )
-    return 'dns';
-  if (
-    lower.includes('econnrefused') ||
-    lower.includes('connection refused') ||
-    lower.includes('econnreset') ||
-    lower.includes('socket hang up')
-  )
-    return 'refused';
-  if (
-    lower.includes('certificate') ||
-    lower.includes('tls') ||
-    lower.includes('ssl') ||
-    lower.includes('handshake')
-  )
-    return 'tls';
-  if (lower.includes('timed out') || lower.includes('timeout')) return 'timeout';
+  if (chain.length === 0) return null;
+  for (const e of chain) {
+    const byCode = categoryOfCode(typeof e.code === 'string' ? e.code : null);
+    if (byCode) return byCode;
+  }
+  for (const e of chain) {
+    const byText = categoryOfText(typeof e.message === 'string' ? e.message : '');
+    if (byText) return byText;
+  }
+  return null;
+}
+
+function categoryOfCode(code: string | null): TransportErrorCategory | null {
+  if (!code) return null;
+  if (DNS_CODES.has(code)) return 'dns';
+  if (REFUSED_CODES.has(code)) return 'refused';
+  if (TLS_CODES.has(code)) return 'tls';
+  if (TIMEOUT_CODES.has(code)) return 'timeout';
+  if (code === 'ENETUNREACH' || code === 'ENETDOWN' || code === 'EHOSTUNREACH' || code === 'EHOSTDOWN')
+    return 'network';
+  return null;
+}
+
+/**
+ * Text fallback, anchored on whole words / the socket-error shapes Node prints,
+ * so an unrelated message that merely contains "tls" or "timeout" inside another
+ * word (or a provider's own HTTP-level text) is not reclassified.
+ */
+const DNS_TEXT =
+  /\b(?:getaddrinfo|ENOTFOUND|EAI_AGAIN)\b|temporary failure in name resolution|name or service not known|no address associated with hostname/i;
+const REFUSED_TEXT = /\b(?:ECONNREFUSED|ECONNRESET)\b|\bconnection refused\b|\bsocket hang up\b/i;
+const TLS_TEXT =
+  /\b(?:self[- ]signed certificate|certificate has expired|unable to verify the first certificate|wrong version number|(?:tls|ssl) handshake|ERR_TLS_\w+|ERR_SSL_\w+)\b/i;
+const TIMEOUT_TEXT = /\b(?:ETIMEDOUT|ESOCKETTIMEDOUT|UND_ERR_\w*TIMEOUT|timed out)\b/i;
+
+function categoryOfText(text: string): TransportErrorCategory | null {
+  if (!text) return null;
+  if (DNS_TEXT.test(text)) return 'dns';
+  if (REFUSED_TEXT.test(text)) return 'refused';
+  if (TLS_TEXT.test(text)) return 'tls';
+  if (TIMEOUT_TEXT.test(text)) return 'timeout';
   return null;
 }
 
