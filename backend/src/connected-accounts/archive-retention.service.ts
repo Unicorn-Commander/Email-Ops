@@ -8,6 +8,7 @@ import { ArchiveStorageService } from './archive-storage.service';
 @Injectable()
 export class ArchiveRetentionService {
   private readonly logger = new Logger(ArchiveRetentionService.name);
+  private running = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -16,6 +17,16 @@ export class ArchiveRetentionService {
 
   @Cron(CronExpression.EVERY_DAY_AT_3AM, { timeZone: BUSINESS_TIME_ZONE })
   async sweepExpiredArchives(): Promise<void> {
+    if (this.running) return; // never overlap a slow sweep with the next tick
+    this.running = true;
+    try {
+      await this.runSweep();
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async runSweep(): Promise<void> {
     const now = new Date();
     // Cross-workspace maintenance scan: intentionally uses the documented
     // ADMIN_DATABASE_URL / BYPASSRLS system connection. Every per-row mutation

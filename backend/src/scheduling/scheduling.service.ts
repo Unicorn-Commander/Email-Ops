@@ -449,6 +449,18 @@ export class SchedulingService {
     let surfaced = 0;
     for (const row of rows) {
       try {
+        // CLAIM the snooze row FIRST (Kit F92): the conditional ACTIVE to
+        // SURFACED update is the cross-instance fence. A second concurrent
+        // sweep claims ZERO rows (the first one already flipped the state)
+        // and does not move the thread a second time. A failed move leaves
+        // the row un-claimed (the state is still ACTIVE) so it re-surfaces
+        // on the next sweep.
+        const claimed = await this.prisma.systemClient.snoozedThread.updateMany({
+          where: { id: row.id, state: SnoozedThreadState.ACTIVE },
+          data: { state: SnoozedThreadState.SURFACED },
+        });
+        if (claimed.count !== 1) continue;
+
         const mailbox = await this.prisma.systemClient.mailboxAccount.findFirst({
           where: {
             id: row.mailboxId,
@@ -465,12 +477,6 @@ export class SchedulingService {
           'inbox',
         );
         if (!restored) continue;
-
-        const claimed = await this.prisma.systemClient.snoozedThread.updateMany({
-          where: { id: row.id, state: SnoozedThreadState.ACTIVE },
-          data: { state: SnoozedThreadState.SURFACED },
-        });
-        if (claimed.count !== 1) continue;
         surfaced += 1;
       } catch (err) {
         this.logger.warn(`snooze wake failed row=${row.id}: ${(err as Error).message}`);
