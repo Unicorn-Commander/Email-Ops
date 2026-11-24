@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, unquote
 
 import requests
 
+from providers.pinned_http import pinned_session
 from providers.strict_url import UnsafeURL, strict_parse
 
 logger = logging.getLogger(__name__)
@@ -210,17 +211,19 @@ def _resolve_host(host: str) -> list[str]:
     return [info[4][0] for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)]
 
 
-def _public_url_refusal(url: str) -> Optional[str]:
-    """None when url is http(s) to a host whose EVERY address is public, else why not."""
+def _checked_public_address(url: str) -> tuple[Optional[str], Optional[str]]:
+    """(ip, None) when url is http(s) to a host whose EVERY address is public,
+    else (None, why not). ``ip`` is the address the caller must connect to: the
+    host is resolved exactly once, here, and never again at connect time."""
     try:
         parsed = strict_parse(url)
     except UnsafeURL:
-        return "one-click URL is invalid"
+        return None, "one-click URL is invalid"
     if parsed.scheme not in ("https", "http"):
-        return "one-click URL is not http(s)"
+        return None, "one-click URL is not http(s)"
     host = parsed.host.rstrip(".")
     if not host or host == "localhost" or host.endswith(".localhost"):
-        return "one-click URL host is not public"
+        return None, "one-click URL host is not public"
     try:
         ipaddress.ip_address(host.split("%", 1)[0])
         addresses = [host]
@@ -228,10 +231,26 @@ def _public_url_refusal(url: str) -> Optional[str]:
         try:
             addresses = _resolve_host(host)
         except (OSError, UnicodeError) as exc:
-            return f"one-click URL host did not resolve: {exc}"
+            return None, f"one-click URL host did not resolve: {exc}"
     if not addresses or not all(is_public_address(a) for a in addresses):
-        return "one-click URL host is not public"
-    return None
+        return None, "one-click URL host is not public"
+    return addresses[0].split("%", 1)[0], None
+
+
+def _public_url_refusal(url: str) -> Optional[str]:
+    """None when url is http(s) to a host whose EVERY address is public, else why not."""
+    return _checked_public_address(url)[1]
+
+
+def _pinned_post(url: str, ip: str, **kwargs: Any) -> requests.Response:
+    """POST ``url`` over a connection to the already-checked ``ip`` (seam for tests).
+
+    No second DNS lookup happens (DNS-rebinding TOCTOU): the socket dials the
+    IP literal while Host, TLS SNI and certificate verification keep the
+    original hostname. Proxy env vars and .netrc are ignored (trust_env off).
+    """
+    with pinned_session(url, ip) as session:
+        return session.post(url, **kwargs)
 
 
 def _one_click_post(url: str, timeout: float = 15.0) -> tuple[bool, str]:
@@ -240,20 +259,22 @@ def _one_click_post(url: str, timeout: float = 15.0) -> tuple[bool, str]:
     ``allow_redirects`` MUST stay False. requests downgrades POST -> GET on a
     301/302/303, which would silently perform the arbitrary GET fetch this
     module exists to refuse (tracker confirmation / SSRF via an attacker-chosen
-    Location). A 3xx is still counted as accepted below — RFC 8058 endpoints
+    Location). A 3xx is still counted as accepted below: RFC 8058 endpoints
     commonly answer a successful one-click with a redirect to a confirmation
-    page — we simply decline to follow it.
+    page, and we simply decline to follow it.
 
     The URL comes from a sender-chosen header, so the host must resolve only to
     public addresses (no loopback / RFC 1918 / link-local / CGNAT / IPv6 local)
-    before anything is sent.
+    before anything is sent, and the POST connects to the address that was
+    checked, not to a fresh resolution of the name.
     """
-    refusal = _public_url_refusal(url)
-    if refusal:
-        return False, refusal
+    ip, refusal = _checked_public_address(url)
+    if refusal or not ip:
+        return False, refusal or "one-click URL host is not public"
     try:
-        resp = requests.post(
+        resp = _pinned_post(
             url,
+            ip,
             data={"List-Unsubscribe": "One-Click"},
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
