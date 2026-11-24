@@ -151,30 +151,66 @@ export class StaleApprovalSweepService {
     });
     if (due.length === 0) return 0;
 
-    // ONE grouped message; post FIRST and only stamp on a confirmed delivery.
-    const delivered = await this.notifier.notifyText(this.formatDigest(due, now));
-    if (!delivered) return 0;
-
-    let stamped = 0;
+    // CLAIM the reminder slot FIRST (Kit F92, dormant by default): the per-item
+    // conditional update (state still PENDING, lastRemindedAt still null/stale)
+    // is the cross-instance fence. A second concurrent sweep claims ZERO items
+    // (the first one already stamped them) and posts nothing — two sweeps can
+    // never post two reminders for the same items. The stamp IS the claim, so
+    // a failed post leaves the items un-claimed and they re-remind next sweep.
+    const claimed: SweepRow[] = [];
     for (const r of due) {
       try {
+        const last = readLastReminded(r.payload);
         const next = mergeNotifyStamp(r.payload, now);
-        await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
-          // Fenced by id+workspace+state: never restamps a foreign or already-
-          // reviewed item (an approval may have raced this sweep).
+        const res = await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
+          // Fenced by id+workspace+state: never claims a foreign or already-
+          // reviewed item (an approval may have raced this sweep). The
+          // lastRemindedAt predicate is the cross-sweep claim.
           tx.agentInboxItem.updateMany({
-            where: { id: r.id, workspaceId: r.workspaceId, state: AgentInboxState.PENDING },
+            where: {
+              id: r.id,
+              workspaceId: r.workspaceId,
+              state: AgentInboxState.PENDING,
+              ...(last
+                ? { payload: { path: ['notify', 'lastRemindedAt'], equals: last.toISOString() } }
+                : { payload: { path: ['notify', 'lastRemindedAt'], equals: Prisma.JsonNull } }),
+            },
             data: { payload: next as Prisma.InputJsonValue },
           }),
         );
-        stamped += 1;
+        if (res.count === 1) claimed.push(r);
       } catch (err) {
-        // Degrade-clean: a stamp failure just means this item may re-remind next
+        // Degrade-clean: a claim failure just means this item may re-remind next
         // sweep — never fatal to the rest.
-        this.logger.warn(`stale-approval stamp failed for item ${r.id}: ${(err as Error).message}`);
+        this.logger.warn(`stale-approval claim failed for item ${r.id}: ${(err as Error).message}`);
       }
     }
-    return stamped;
+    if (claimed.length === 0) return 0;
+
+    // ONE grouped message for the CLAIMED items. A failed post releases the
+    // claims (restores the old stamp) so the items re-remind next sweep.
+    const delivered = await this.notifier.notifyText(this.formatDigest(claimed, now));
+    if (!delivered) {
+      for (const r of claimed) {
+        try {
+          await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
+            tx.agentInboxItem.updateMany({
+              where: {
+                id: r.id,
+                workspaceId: r.workspaceId,
+                state: AgentInboxState.PENDING,
+                payload: { path: ['notify', 'lastRemindedAt'], equals: now.toISOString() },
+              },
+              data: { payload: (r.payload ?? undefined) as Prisma.InputJsonValue },
+            }),
+          );
+        } catch (err) {
+          this.logger.warn(`stale-approval release failed for item ${r.id}: ${(err as Error).message}`);
+        }
+      }
+      return 0;
+    }
+    return claimed.length;
   }
 
   /** The grouped reminder: header + up to MAX_BULLETS lines + overflow + deep link. */
