@@ -17,6 +17,12 @@ export interface ResolvedMailboxScope {
    */
   agentIds?: string[];
   agentKeys?: string[];
+  /**
+   * EO171-R2-2: every agent key of the workspace, so a mailbox-less queue item
+   * (SMS, notice, cleanup) staged by an agent is told apart from one raised by
+   * a system source (mail rule, connector). Undefined when not resolved.
+   */
+  workspaceAgentKeys?: string[];
 }
 
 /** Stable machine-readable denial for a PAT selecting a mailbox outside its allowlist. */
@@ -180,6 +186,7 @@ export async function resolveMailboxScope(
     unrestricted: false,
     agentIds: grants.agentIds,
     agentKeys: grants.agentKeys,
+    workspaceAgentKeys: grants.workspaceAgentKeys,
   });
 }
 
@@ -188,7 +195,12 @@ async function memberGrants(
   db: MailboxScopeDbShape,
   workspaceId: string,
   memberKey: string,
-): Promise<{ mailboxIds: string[]; agentIds: string[]; agentKeys: string[] }> {
+): Promise<{
+  mailboxIds: string[];
+  agentIds: string[];
+  agentKeys: string[];
+  workspaceAgentKeys?: string[];
+}> {
   const mailboxRows =
     (await db.mailboxGrant?.findMany?.({
       where: { workspaceId, memberKey },
@@ -206,19 +218,28 @@ async function memberGrants(
         select: { id: true, key: true },
       })) ?? [])
     : [];
+  const workspaceAgents = await db.agent?.findMany?.({
+    where: { workspaceId },
+    select: { id: true, key: true },
+  });
   return {
     mailboxIds: [...new Set(mailboxRows.map((r) => r.mailboxAccountId))],
     agentIds: agents.map((a) => a.id),
     agentKeys: agents.map((a) => a.key),
+    ...(workspaceAgents ? { workspaceAgentKeys: workspaceAgents.map((a) => a.key) } : {}),
   };
 }
 
 /**
  * EO-VIS-1: the agent-inbox predicate for a resolved scope, shared by the queue
  * (list/get/approve/reject/bulk), the home summary and the stats readers.
- * Non-email items (cleanup/notice/SMS, no message) keep their own owner checks.
  * An email draft follows its staged mailbox; a draft staged without a mailbox is
  * visible only to members granted the agent that drafted it.
+ *
+ * EO171-R2-2: an item with no email message (SMS, notice, cleanup) staged by
+ * an AGENT follows that agent's grant, like an email draft. An item raised by
+ * a system source that is not an agent of the workspace (a mail rule, a
+ * connector, no drafter) keeps its own owner/approval-tier checks.
  */
 export function agentInboxVisibleWhere(
   scope: ResolvedMailboxScope,
@@ -227,13 +248,22 @@ export function agentInboxVisibleWhere(
   const agentKeys = scope.agentKeys ?? [];
   return {
     OR: [
-      { messageId: null },
+      ...(agentKeys.length ? [{ messageId: null, draftedBy: { in: agentKeys } }] : []),
+      ...nonAgentDrafter(scope.workspaceAgentKeys).map((d) => ({ messageId: null, ...d })),
       { message: { is: { mailboxAccountId: { in: scope.ids } } } },
       ...(agentKeys.length
         ? [{ draftedBy: { in: agentKeys }, message: { is: { mailboxAccountId: null } } }]
         : []),
     ],
   };
+}
+
+/** Drafter predicates for "not an agent of this workspace". */
+function nonAgentDrafter(
+  workspaceAgentKeys: string[] | undefined,
+): Prisma.AgentInboxItemWhereInput[] {
+  if (!workspaceAgentKeys || workspaceAgentKeys.length === 0) return [{}];
+  return [{ draftedBy: null }, { draftedBy: { notIn: workspaceAgentKeys } }];
 }
 
 /** EO-VIS-1: the agent rows a resolved scope may see (granted agents only). */

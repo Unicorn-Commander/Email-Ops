@@ -2748,8 +2748,9 @@ export class EmailService {
 
   /**
    * Agent-inbox email drafts inherit the mailbox scope of their staged message.
-   * Cleanup/SMS items have no email mailbox and remain visible to the normal
-   * workspace queue. A governed OWNED member therefore cannot even probe a
+   * Cleanup/SMS/notice items have no email mailbox: one staged by an agent
+   * follows that agent's grant; one raised by a system source stays in the
+   * normal workspace queue. A governed OWNED member therefore cannot even probe a
    * foreign draft id; the caller sees the same null/404 as an unknown id.
    */
   private agentInboxScopeWhere(

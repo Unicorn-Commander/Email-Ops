@@ -61,7 +61,7 @@ describe('mailbox scope resolver', () => {
       },
       agent: {
         findMany: jest.fn(async (args: any) =>
-          agents.filter((a) => args.where.id.in.includes(a.id)),
+          agents.filter((a) => !args.where.id || args.where.id.in.includes(a.id)),
         ),
       },
       mailboxAccount: {
@@ -84,6 +84,7 @@ describe('mailbox scope resolver', () => {
       unrestricted: false,
       agentIds: [],
       agentKeys: [],
+      workspaceAgentKeys: ['agent-1'],
     });
   });
 
@@ -186,6 +187,7 @@ describe('mailbox scope resolver', () => {
           unrestricted: false,
           agentIds: [],
           agentKeys: [],
+          workspaceAgentKeys: ['agent-1'],
         });
       },
     );
@@ -243,6 +245,7 @@ describe('mailbox scope resolver', () => {
         patScoped: true,
         agentIds: [],
         agentKeys: [],
+        workspaceAgentKeys: ['agent-1'],
       });
       await expect(visibleMailboxIds(database, workspaceId, 'member-1')).resolves.toEqual([
         human.id,
@@ -265,6 +268,7 @@ describe('mailbox scope resolver', () => {
         patScoped: true,
         agentIds: [],
         agentKeys: [],
+        workspaceAgentKeys: ['agent-1'],
       });
     });
   });

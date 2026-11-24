@@ -19,6 +19,8 @@ import { WorkspacesService } from '../../workspaces/workspaces.service';
 import { ConnectedAccountsService } from '../../connected-accounts/connected-accounts.service';
 import { MailProviderPort } from '../../mail-provider/mail-provider.port';
 import { StalwartPort } from '../../stalwart/stalwart.port';
+import { SmsService } from '../../sms/sms.service';
+import { TwilioPort } from '../../twilio/twilio.port';
 
 /**
  * EO-VIS-1 (Aaron, 11-24): "only their own mailbox or mailboxes they have
@@ -454,6 +456,107 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
     await expect(
       agents.bindMailbox(WS, GRANTED, agentIds.perry, { mailboxAccountId: mb.owner }),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  // EO171-R2-2: a queue item with no email message (SMS, notice, cleanup)
+  // staged by an agent follows that agent's grant, like an email draft. An
+  // item raised by a system source (a mail rule) is not an agent's draft.
+  describe('mailbox-less agent-inbox items and the SMS inbox follow the agent grant', () => {
+    const extra: Record<string, string> = {};
+    let sms: SmsService;
+    const twilioSends: unknown[] = [];
+
+    beforeAll(async () => {
+      const notice = async (name: string, draftedBy: string, kind: AgentInboxKind) => {
+        extra[name] = (
+          await admin.agentInboxItem.create({
+            data: {
+              workspaceId: WS,
+              messageId: null,
+              kind,
+              state: AgentInboxState.PENDING,
+              draftedBy,
+              summary: name,
+              payload: {},
+            },
+          })
+        ).id;
+      };
+      await notice('notice-perry', 'perry', AgentInboxKind.NOTICE);
+      await notice('notice-zed', 'zed', AgentInboxKind.NOTICE);
+      await notice('cleanup-zed', 'zed', AgentInboxKind.CLEANUP);
+      await notice('notice-rule', 'mail-rule:r-1', AgentInboxKind.NOTICE);
+      for (const key of ['perry', 'zed']) {
+        const msg = await admin.smsMessage.create({
+          data: {
+            workspaceId: WS,
+            mode: 'SEND',
+            status: 'PENDING_APPROVAL',
+            fromPhoneNumber: '+15550000001',
+            toPhoneNumber: '+15550000002',
+            body: `sms from ${key}`,
+          } as never,
+        });
+        extra[`sms-${key}`] = (
+          await admin.agentInboxItem.create({
+            data: {
+              workspaceId: WS,
+              smsMessageId: msg.id,
+              kind: AgentInboxKind.EMAIL,
+              state: AgentInboxState.PENDING,
+              draftedBy: key,
+            },
+          })
+        ).id;
+      }
+      const twilio = {
+        isConfigured: () => true,
+        send: async (req: unknown) => {
+          twilioSends.push(req);
+          return { accepted: true, providerMessageId: `SM-${randomUUID()}`, lane: 'twilio' };
+        },
+      } as unknown as TwilioPort;
+      sms = new SmsService(runtime, twilio);
+    });
+
+    afterAll(async () => {
+      await admin.agentInboxItem.deleteMany({ where: { id: { in: Object.values(extra) } } });
+    });
+
+    const seen = (items: Array<{ id: string }>) =>
+      Object.entries(extra)
+        .filter(([, id]) => items.some((i) => i.id === id))
+        .map(([name]) => name)
+        .sort();
+
+    it.each([
+      ['member with grants', GRANTED, ['notice-perry', 'notice-rule']],
+      ['member without grants', PLAIN, ['notice-rule']],
+      ['admin', ADMIN, ['notice-rule']],
+    ])('%s: the queue shows agent notices only for granted agents', async (_n, key, want) => {
+      const rest = await email.listAgentInbox(WS, key, AgentInboxState.PENDING);
+      expect(seen(rest).filter((n) => !n.startsWith('sms-'))).toEqual(want);
+      await expect(email.peekAgentInboxKind(WS, key, extra['notice-zed'])).resolves.toBeNull();
+      await expect(email.peekAgentInboxKind(WS, key, extra['cleanup-zed'])).resolves.toBeNull();
+    });
+
+    it('SMS inbox: list, approve and reject follow the agent grant', async () => {
+      const listed = await sms.listSmsInbox(WS, GRANTED);
+      expect(seen(listed)).toEqual(['sms-perry']);
+      await expect(sms.listSmsInbox(WS, PLAIN)).resolves.toEqual([]);
+
+      await expect(sms.approveSmsInboxItem(WS, GRANTED, extra['sms-zed'])).resolves.toBeNull();
+      await expect(sms.rejectSmsInboxItem(WS, GRANTED, extra['sms-zed'])).resolves.toBeNull();
+      await expect(sms.rejectSmsInboxItem(WS, PLAIN, extra['sms-perry'])).resolves.toBeNull();
+      expect(twilioSends).toHaveLength(0);
+      const rows = await admin.agentInboxItem.findMany({
+        where: { id: { in: [extra['sms-zed'], extra['sms-perry']] } },
+      });
+      expect(rows.every((r) => r.state === AgentInboxState.PENDING)).toBe(true);
+
+      const rejected = await sms.rejectSmsInboxItem(WS, GRANTED, extra['sms-perry'], 'no');
+      expect(rejected?.id).toBe(extra['sms-perry']);
+    });
   });
 
   describe('grant management (REST)', () => {
