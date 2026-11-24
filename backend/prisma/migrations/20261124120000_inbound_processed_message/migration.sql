@@ -35,3 +35,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS "inbound_processed_messages_mailboxId_messageK
 
 CREATE INDEX IF NOT EXISTS "inbound_processed_messages_workspaceId_idx"
     ON "inbound_processed_messages" ("workspaceId");
+
+-- EO168-R2-P2-1: a tenant table like every other scoped mail table. The
+-- watcher reads and writes it only through withWorkspace, so the runtime
+-- role needs DML and the policy fences each row to its workspace. Grants are
+-- guarded so local/dev databases without the runtime roles still migrate.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'email_ops_app') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON "inbound_processed_messages" TO email_ops_app;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'email_ops_ro') THEN
+    GRANT SELECT ON "inbound_processed_messages" TO email_ops_ro;
+  END IF;
+END
+$$;
+
+ALTER TABLE "inbound_processed_messages" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "inbound_processed_messages" FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS workspace_isolation ON "inbound_processed_messages";
+CREATE POLICY workspace_isolation ON "inbound_processed_messages"
+  USING ("workspaceId" = current_workspace_id())
+  WITH CHECK ("workspaceId" = current_workspace_id());
