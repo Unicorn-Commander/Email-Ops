@@ -1,6 +1,6 @@
-import { Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { IsObject, IsOptional, IsString, MaxLength, MaxLength as _ML } from 'class-validator';
+import { IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { ConnectedAccountsEnginePort } from './connected-accounts.port';
 
@@ -24,11 +24,12 @@ export class AssistantChatBody {
   context?: Record<string, unknown>;
 }
 
+/** 400 (never 500) for a context over the serialized cap, before any engine call. */
 export function assertContextSize(context: Record<string, unknown> | undefined): void {
   if (context == null) return;
   const size = Buffer.byteLength(JSON.stringify(context), 'utf8');
   if (size > MAX_CONTEXT_BYTES) {
-    throw new Error(`context exceeds ${MAX_CONTEXT_BYTES / 1024} KB serialized (got ${size} bytes)`);
+    throw new BadRequestException(`context exceeds ${MAX_CONTEXT_BYTES / 1024} KB serialized`);
   }
 }
 
