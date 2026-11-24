@@ -12,6 +12,7 @@ import { ConfigService } from '@nestjs/config';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { MailEngineAdminPort } from '../mail-engine-admin/mail-engine-admin.port';
+import { Public } from '../common/decorators/public.decorator';
 import { DeviceConfigService } from './device-config.service';
 
 function normalizeEmail(value: unknown): string | null {
@@ -30,6 +31,7 @@ function normalizeDomain(value: string): string | null {
 }
 
 @ApiTags('mail-autoconfig')
+@Public()
 @Controller()
 export class MailAutoconfigController {
   constructor(

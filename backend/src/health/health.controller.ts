@@ -5,11 +5,13 @@ import { SkipThrottle } from '@nestjs/throttler';
 import { SKIP_ALL_THROTTLERS } from '../auth/identity-throttle';
 import { HealthCheck, HealthCheckService, MemoryHealthIndicator } from '@nestjs/terminus';
 import { PrismaHealthIndicator } from './prisma.health';
+import { Public } from '../common/decorators/public.decorator';
 
 @ApiTags('health')
 // Named throttlers require an explicit map in @nestjs/throttler v5 — a bare
 // @SkipThrottle() is a no-op, and omitting `ip` would still enforce the ceiling.
 @SkipThrottle(SKIP_ALL_THROTTLERS)
+@Public()
 @Controller('health')
 export class HealthController {
   private readonly logger = new Logger(HealthController.name);

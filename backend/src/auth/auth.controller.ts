@@ -6,6 +6,7 @@ import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { KeycloakAuthGuard } from './guards/keycloak-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { Public } from '../common/decorators/public.decorator';
 import { User } from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
 import { listMyWorkspaces } from '../common/workspace/list-my-workspaces';
@@ -64,6 +65,7 @@ export class AuthController {
     return res.redirect(`${frontendUrl}/auth/sso-callback`);
   }
 
+  @Public()
   @Get('local/enabled')
   @ApiOperation({ summary: 'Report whether self-host local login is configured' })
   @ApiResponse({ status: 200, description: '{ enabled: boolean }' })
@@ -71,6 +73,7 @@ export class AuthController {
     return { enabled: this.authService.isLocalLoginEnabled() };
   }
 
+  @Public()
   @Post('local/login')
   @ApiOperation({ summary: 'Sign in with the self-host bootstrap admin' })
   @ApiResponse({
@@ -84,6 +87,7 @@ export class AuthController {
     return res.json(tokenData);
   }
 
+  @Public()
   @Post('logout')
   @ApiOperation({ summary: 'Clear the session cookie (sign out).' })
   @ApiResponse({ status: 200, description: '{ ok: true } — the access_token cookie is cleared.' })
