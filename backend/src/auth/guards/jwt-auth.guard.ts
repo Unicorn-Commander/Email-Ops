@@ -114,6 +114,7 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       scopes: record.scopes,
 
       ...(record.mailboxIds?.length ? { mailboxIds: record.mailboxIds } : {}),
+      ...(record.workspaceId ? { workspaceId: record.workspaceId } : {}),
       expiresAt: record.expiresAt,
       revokedAt: record.revokedAt,
     };

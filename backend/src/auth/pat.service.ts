@@ -37,6 +37,8 @@ export interface MintedPat {
   tokenPrefix: string;
   scopes: string[];
   mailboxIds: string[];
+  /** EO-TOK-2: the one workspace the token may act in. */
+  workspaceId: string;
   expiresAt: Date;
   createdAt: Date;
 }
@@ -52,6 +54,11 @@ export interface CreatePatOptions {
   mailboxIds?: string[];
   /** REQUIRED. A never-expiring PAT cannot be minted (max PAT_MAX_EXPIRY_DAYS). */
   expiresAt: Date;
+  /**
+   * REQUIRED (EO-TOK-2). The one workspace the token may act in. The route
+   * authorizes the caller's membership of it before minting.
+   */
+  workspaceId: string;
 }
 
 export interface ResolvedPatRecord {
@@ -61,6 +68,8 @@ export interface ResolvedPatRecord {
 
   scopes: string[];
   mailboxIds: string[];
+  /** EO-TOK-2: the bound workspace; null only on tokens minted before binding. */
+  workspaceId: string | null;
   expiresAt: string | null;
   revokedAt: string | null;
 }
@@ -72,6 +81,7 @@ export type PatSummary = Pick<
   | 'tokenPrefix'
   | 'scopes'
   | 'mailboxIds'
+  | 'workspaceId'
   | 'expiresAt'
   | 'lastUsedAt'
   | 'createdAt'
@@ -132,12 +142,16 @@ export class PatService {
     const scopes = PatService.normalizeScopes(opts?.scopes);
     const mailboxIds = PatService.normalizeMailboxIds(opts?.mailboxIds);
     const expiresAt = PatService.normalizeExpiry(opts?.expiresAt);
+    const workspaceId = opts?.workspaceId?.trim();
+    if (!workspaceId) {
+      throw new BadRequestException('PAT workspace is required: a token binds one workspace');
+    }
     const plaintext = `${PAT_PREFIX}${PatService.randomBody(PAT_BODY_LENGTH)}`;
     const tokenHash = PatService.hash(plaintext);
     const tokenPrefix = plaintext.slice(0, PAT_DISPLAY_PREFIX_LENGTH);
 
     const row = await this.prisma.personalAccessToken.create({
-      data: { userId, name, tokenHash, tokenPrefix, scopes, mailboxIds, expiresAt },
+      data: { userId, name, tokenHash, tokenPrefix, scopes, mailboxIds, workspaceId, expiresAt },
     });
 
     return {
@@ -147,6 +161,7 @@ export class PatService {
       tokenPrefix: row.tokenPrefix,
       scopes,
       mailboxIds,
+      workspaceId,
       expiresAt,
       createdAt: row.createdAt,
     };
@@ -272,6 +287,7 @@ export class PatService {
       // Tokens minted before mailbox scoping have no column value in older
       // fixtures/clients; treat that shape exactly like an empty allowlist.
       mailboxIds: Array.isArray(record.mailboxIds) ? record.mailboxIds : [],
+      workspaceId: record.workspaceId ?? null,
       expiresAt: record.expiresAt?.toISOString() ?? null,
       revokedAt: record.revokedAt?.toISOString() ?? null,
     };
@@ -357,6 +373,7 @@ export class PatService {
         tokenPrefix: true,
         scopes: true,
         mailboxIds: true,
+        workspaceId: true,
         expiresAt: true,
         lastUsedAt: true,
         createdAt: true,

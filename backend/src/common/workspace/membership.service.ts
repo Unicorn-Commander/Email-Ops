@@ -98,6 +98,19 @@ export class MembershipService {
   async resolveAndAuthorize(user: User, requestedWorkspaceId?: string | null): Promise<string> {
     const fallback = this.bootstrapWorkspaceId;
 
+    // EO-TOK-2: a PAT acts in the ONE workspace recorded at mint. No requested
+    // workspace means that one; any other is a 403, whatever the owner's
+    // memberships. The membership check below still applies to the bound id.
+    const patWorkspace = (user as { __patAuth?: { workspaceId?: string } }).__patAuth?.workspaceId;
+    if (patWorkspace) {
+      const asked = requestedWorkspaceId?.trim();
+      if (asked && asked !== patWorkspace) {
+        this.logger.warn(`403 PAT workspace for ${user.email}: token bound to another workspace`);
+        throw new ForbiddenException('This personal access token is bound to another workspace.');
+      }
+      requestedWorkspaceId = patWorkspace;
+    }
+
     if (!this.enabled) {
       // Inert: behave exactly as before — claim/requested wins, else default.
       return requestedWorkspaceId?.trim() || fallback;

@@ -13,6 +13,7 @@ import { validate } from 'class-validator';
 import { Request } from 'express';
 import { User } from '@prisma/client';
 import { CreatePatDto, PatsController } from './pats.controller';
+import { MembershipService } from '../common/workspace/membership.service';
 import {
   PatService,
   PAT_DAY_MS,
@@ -32,10 +33,15 @@ function makeController() {
     createdAt: new Date(),
   }));
   const pats = { createPat } as unknown as PatService;
-  return { controller: new PatsController(pats), createPat };
+  // EO-TOK-2: the caller is a member of one default workspace the token binds.
+  const membership = {
+    isActiveMember: jest.fn(async () => true),
+    listActiveMemberships: jest.fn(async () => [{ workspaceId: 'ws-1', isDefault: true }]),
+  } as unknown as MembershipService;
+  return { controller: new PatsController(pats, membership), createPat };
 }
 
-const req = { user: {} } as unknown as Request;
+const req = { user: {}, headers: {} } as unknown as Request;
 const user = { id: 'u1' } as User;
 
 async function errorsFor(body: Record<string, unknown>): Promise<string[]> {

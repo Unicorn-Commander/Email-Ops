@@ -605,6 +605,9 @@ model PersonalAccessToken {
   // Empty means the token retains the legacy workspace-visible mailbox set;
   // otherwise requests are narrowed to these mailbox account ids.
   mailboxIds  String[]  @default([])
+  // EO-TOK-2: the ONE workspace this token may act in, recorded at mint. NULL
+  // only on tokens minted before 20261124190000 (refused, see EO-TOK-3).
+  workspaceId String?
   expiresAt   DateTime?
   lastUsedAt  DateTime?
   createdAt   DateTime  @default(now())
