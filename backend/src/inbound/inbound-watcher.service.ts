@@ -20,6 +20,13 @@ import { MailboxAccount, MessageDisposition } from '@prisma/client';
  * A claim older than this that never finished belongs to a crashed sweep and is
  * taken over (EO167-F-5). Well above DRAFT_TIMEOUT_MS so a live sweep is never
  * overtaken mid-message.
+ *
+ * Known cost (EO168-R2-P3-2): if the process dies between claiming a message
+ * and finishing (or releasing) it, every later sweep finds that live claim,
+ * stops the mailbox there and holds its cursor, so the mailbox's newer mail
+ * waits up to CLAIM_TTL_MS (15 min) before the takeover. Nothing is lost or
+ * duplicated. Failures the sweep survives (a failed draft or rules apply)
+ * release the claim at once and do not wait.
  */
 export const CLAIM_TTL_MS = 15 * 60_000;
 /** Upper bound on one awaited reply draft (two LLM turns + retry + compose). */

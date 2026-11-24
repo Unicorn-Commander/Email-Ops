@@ -11,6 +11,8 @@ of record (`email-ops.example.com`).
 ### Added
 - Mail rules support NOTICE and FORWARD_COPY actions. NOTICE items are acknowledged in the agent inbox, and sovereign forwards use James with loop and duplicate-delivery guards.
 - An application can withdraw a draft it staged: MCP tools `withdraw_agent_inbox_draft` and `get_agent_inbox_draft` (scope `mail:write`, bound to the authenticated credential that staged the draft: a PAT by its token id, a service account by its client id, never the user; reviewer credentials reject instead), a `WITHDRAWN` state on agent-inbox items and messages so a withdrawal is never mistaken for a person's rejection, and `state=withdrawn` on the inbox listing. Migration `20261116120000_agent_inbox_withdrawn` (enum values plus the nullable `agent_inbox_items.stagedByCredential`; way-back SQL in `docs/ops/migration-20261116-agent-inbox-withdrawn.md`). Drafts staged before the column cannot be withdrawn by API.
+- Inbound watcher: each message is claimed in `inbound_processed_messages` (new tenant table, RLS-fenced; migration `20261124120000_inbound_processed_message`, rollback in its `down.sql`) so a crash mid-batch never re-drafts a reply or re-applies rules. Known limit: if a backend process dies between claiming a message and finishing it, that mailbox's new mail waits up to the claim TTL (15 minutes) before another sweep takes the claim over; nothing is lost or duplicated. A failed reply draft or rules apply releases its claim at once and does not wait.
+- Snooze wake: the worker stamps `snoozed_threads.surfacingAt` on its claim; a wake whose thread move was never confirmed (a crash between claim and move) is re-claimed after 5 minutes and moved again.
 
 
 ## [0.6.0] — 2026-07-17
