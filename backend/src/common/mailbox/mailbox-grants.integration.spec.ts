@@ -1191,6 +1191,27 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
+    it('R5-2: a MEMBER edit of their OWN HUMAN mailbox applies when an ADMIN approves', async () => {
+      await policy(WorkspaceRole.ADMIN);
+      const box = await humanBox(GRANTED);
+      const filed = (await patch(GRANTED, box.id, {
+        display_name: 'Greta Example',
+        postmark_lane: true,
+      })) as unknown as { provisioning_request: { id: string; summary: string } };
+      const view = await requests().approve(
+        WS,
+        ADMIN,
+        WorkspaceRole.ADMIN,
+        filed.provisioning_request.id,
+      );
+      expect(view.state).toBe('APPLIED');
+      expect(await admin.mailboxAccount.findUnique({ where: { id: box.id } })).toMatchObject({
+        displayName: 'Greta Example',
+        postmarkLane: true,
+        ownerKey: GRANTED,
+      });
+    });
+
     it('R5-1: an ADMIN request for display_name on a coworker box is refused at filing', async () => {
       await policy(WorkspaceRole.OWNER);
       const box = await humanBox(GRANTED);
