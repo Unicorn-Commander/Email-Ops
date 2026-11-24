@@ -135,5 +135,22 @@ describe('EO-TOK-2: PAT workspace binding', () => {
     it('a session login (no PAT) keeps choosing among its memberships', async () => {
       await expect(svc('true').resolveAndAuthorize(ada, WS_B)).resolves.toBe(WS_B);
     });
+
+    // EO171-R2-5 (P3-3): the 403 log names no email address.
+    it.each(['true', 'false'] as const)('tenancy %s: the 403 log carries no email', async (t) => {
+      const s = svc(t);
+      const warn = jest.spyOn((s as any).logger, 'warn').mockImplementation(() => undefined);
+      await s.resolveAndAuthorize(patUser(WS_A), WS_B).catch(() => undefined);
+      expect(warn).toHaveBeenCalled();
+      for (const call of warn.mock.calls) expect(String(call[0])).not.toContain('@');
+    });
+
+    it('tenancy off: a non-member 403 log carries no email', async () => {
+      const s = svc('false');
+      (s as any).prisma.membership.findUnique = jest.fn(async () => null);
+      const warn = jest.spyOn((s as any).logger, 'warn').mockImplementation(() => undefined);
+      await expect(s.resolveAndAuthorize(ada, WS_B)).rejects.toBeInstanceOf(ForbiddenException);
+      for (const call of warn.mock.calls) expect(String(call[0])).not.toContain('@');
+    });
   });
 });

@@ -118,7 +118,7 @@ export class MembershipService implements OnModuleInit {
     if (patWorkspace) {
       const asked = requestedWorkspaceId?.trim();
       if (asked && asked !== patWorkspace) {
-        this.logger.warn(`403 PAT workspace for ${user.email}: token bound to another workspace`);
+        this.logger.warn(`403 PAT workspace for user ${user.id}: token bound to another workspace`);
         throw new ForbiddenException('This personal access token is bound to another workspace.');
       }
       requestedWorkspaceId = patWorkspace;
@@ -133,7 +133,7 @@ export class MembershipService implements OnModuleInit {
       if (!asked || asked === fallback) return fallback;
       if (await this.isActiveMember(user, asked)) return asked;
       this.logger.warn(
-        `403 workspace access for ${user.email} (tenancy off): not a member of ${asked}`,
+        `403 workspace access for user ${user.id} (tenancy off): not a member of ${asked}`,
       );
       throw new ForbiddenException('Not a member of the requested workspace.');
     }
