@@ -158,6 +158,28 @@ export class MailboxAccountsService {
     });
   }
 
+  /**
+   * EO171-R4-1: the mailbox ACCOUNT the caller may manage (metadata only), a
+   * coworker's HUMAN mailbox included for an OWNER/ADMIN. Used by the PATCH
+   * route to reach the manage check; it opens no mail reader.
+   */
+  async getManagedMailbox(
+    workspaceId: string,
+    ucUid: string | null,
+    id: string,
+  ): Promise<MailboxView | null> {
+    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      const mb = await tx.mailboxAccount.findFirst({ where: { id, workspaceId } });
+      if (!mb) return null;
+      if (!mayManageMailbox(scope, mb.id)) {
+        if (scope.patScoped) throw new MailboxOutOfScopeException();
+        return null;
+      }
+      return this.toViewOne(tx, mb);
+    });
+  }
+
   async getOwnConnectionSettings(
     workspaceId: string,
     ucUid: string | null,
@@ -519,9 +541,7 @@ export class MailboxAccountsService {
             if (me?.keycloakId) own.add(me.keycloakId);
           }
           if (patch.ownerKey !== null && own.has(patch.ownerKey)) {
-            throw new ForbiddenException(
-              'You may not reassign a mailbox you manage to yourself.',
-            );
+            throw new ForbiddenException('You may not reassign a mailbox you manage to yourself.');
           }
         }
       }

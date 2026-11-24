@@ -479,7 +479,10 @@ export class MailboxAccountsController {
     @Body() body: UpdateMailboxDto,
   ) {
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
-    const existing = await this.mailboxes.getMailbox(workspaceId, ucUid, id);
+    // EO171-R4-1: a manage-aware lookup, so an OWNER/ADMIN reaches the
+    // service's manage check for a coworker's HUMAN mailbox; the service
+    // allows only active/owner_key there (EO171-R4-2).
+    const existing = await this.mailboxes.getManagedMailbox(workspaceId, ucUid, id);
     if (!existing) throw new NotFoundException('Mailbox not found in this workspace.');
     if (body.owner_key !== undefined && !roleAtLeast(role, WorkspaceRole.ADMIN)) {
       throw new ForbiddenException('Only a workspace admin or owner may change mailbox ownership.');

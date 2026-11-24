@@ -24,6 +24,8 @@ import { StalwartPort } from '../../stalwart/stalwart.port';
 import { SmsService } from '../../sms/sms.service';
 import { TwilioPort } from '../../twilio/twilio.port';
 import { MailboxAccountsService } from '../../mailbox-accounts/mailbox-accounts.service';
+import { MailboxAccountsController } from '../../mailbox-accounts/mailbox-accounts.controller';
+import { ProvisioningPolicyService } from '../../provisioning/provisioning-policy.service';
 import { resolveMailboxScope } from './mailbox-scope';
 
 /**
@@ -927,6 +929,120 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
           email.listMailboxInbox(WS, key, mb.granted, 50, 'inbox', 'subject'),
         ).rejects.toBeInstanceOf(NotFoundException);
       }
+    });
+  });
+
+  // EO171-R4-1/R4-2: drive the real PATCH controller. For a coworker's HUMAN
+  // mailbox an OWNER/ADMIN may change only active and owner_key, never to
+  // themselves and never the owner kind; the audit row names old and new owner;
+  // and none of it opens the mailbox's mail to the admin.
+  describe('PATCH /mailboxes/:id on a coworker HUMAN mailbox (controller)', () => {
+    const controller = () =>
+      new MailboxAccountsController(
+        new MailboxAccountsService(runtime, { isConfigured: () => false } as never, {} as never),
+        new ProvisioningPolicyService(runtime),
+        provider,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+    const roleOf: Record<string, WorkspaceRole> = {
+      [OWNER]: WorkspaceRole.OWNER,
+      [ADMIN]: WorkspaceRole.ADMIN,
+      [PLAIN]: WorkspaceRole.MEMBER,
+    };
+    const patch = (key: string, id: string, body: Record<string, unknown>) =>
+      controller().update(WS, user(key), roleOf[key], id, body as never);
+
+    let seq = 0;
+    const coworkerBox = async () => {
+      const row = await admin.mailboxAccount.create({
+        data: {
+          workspaceId: WS,
+          emailAddress: `cw-${++seq}-${WS.slice(0, 6)}@example.com`,
+          provider: 'stalwart',
+          ownerKind: MailboxOwnerKind.HUMAN,
+          ownerKey: GRANTED,
+          kind: 'human',
+        },
+      });
+      return row;
+    };
+    /** The admin still reads none of the mailbox's mail. */
+    const stillUnreadable = async (key: string, id: string, address: string) => {
+      const before = stalwartCalls.length;
+      await expect(
+        email.listMailboxInbox(WS, key, id, 50, 'inbox', 'subject'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(email.listThreadMessagesPage(WS, key, 'thr-granted', id)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(stalwartCalls.slice(before)).not.toContain(address);
+    };
+
+    it.each([
+      ['admin', ADMIN],
+      ['owner', OWNER],
+    ])('%s deactivates it (200) and still cannot read it', async (_n, key) => {
+      const box = await coworkerBox();
+      await expect(patch(key, box.id, { active: false })).resolves.toMatchObject({
+        id: box.id,
+        active: false,
+      });
+      await stillUnreadable(key, box.id, box.emailAddress);
+    });
+
+    it('an admin reassigns it to a third member (200), audited with old and new owner', async () => {
+      const box = await coworkerBox();
+      await expect(patch(ADMIN, box.id, { owner_key: PLAIN })).resolves.toMatchObject({
+        id: box.id,
+        owner_key: PLAIN,
+      });
+      const event = await admin.agentActionEvent.findFirst({
+        where: { workspaceId: WS, actorUcUid: ADMIN, detail: { startsWith: box.emailAddress } },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(event?.detail).toBe(`${box.emailAddress} owner HUMAN:${GRANTED} -> HUMAN:${PLAIN}`);
+      await stillUnreadable(ADMIN, box.id, box.emailAddress);
+    });
+
+    it.each([
+      ['admin', ADMIN],
+      ['owner', OWNER],
+    ])('%s may not reassign it to themselves (403)', async (_n, key) => {
+      const box = await coworkerBox();
+      await expect(patch(key, box.id, { owner_key: key })).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      const row = await admin.mailboxAccount.findUnique({ where: { id: box.id } });
+      expect(row?.ownerKey).toBe(GRANTED);
+      await stillUnreadable(key, box.id, box.emailAddress);
+    });
+
+    it.each([
+      ['owner_kind', { owner_kind: MailboxOwnerKind.SHARED }],
+      ['display_name', { display_name: 'Taken' }],
+      ['is_default', { is_default: true }],
+    ])('an admin may not change %s (403)', async (_n, body) => {
+      const box = await coworkerBox();
+      await expect(patch(ADMIN, box.id, body)).rejects.toBeInstanceOf(ForbiddenException);
+      const row = await admin.mailboxAccount.findUnique({ where: { id: box.id } });
+      expect(row).toMatchObject({
+        ownerKind: MailboxOwnerKind.HUMAN,
+        displayName: null,
+        isDefault: false,
+      });
+      await stillUnreadable(ADMIN, box.id, box.emailAddress);
+    });
+
+    it('a plain member gets 404 and the row is unchanged', async () => {
+      const box = await coworkerBox();
+      await expect(patch(PLAIN, box.id, { active: false })).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      const row = await admin.mailboxAccount.findUnique({ where: { id: box.id } });
+      expect(row?.active).toBe(true);
+      await stillUnreadable(PLAIN, box.id, box.emailAddress);
     });
   });
 
