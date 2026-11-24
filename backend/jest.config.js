@@ -48,6 +48,7 @@ const INTEGRATION_SPECS = [
   // Batch C (EO167): scheduler cross-process lock on real Postgres.
   'scheduling/scheduling.worker.lock.integration.spec.ts',
   'provisioning/workspace-caps.integration.spec.ts',
+  'inbound/inbound-watcher.claims.integration.spec.ts',
 ];
 
 const base = {

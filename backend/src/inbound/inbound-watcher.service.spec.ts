@@ -1,4 +1,4 @@
-import { InboundWatcherService } from './inbound-watcher.service';
+import { DRAFT_TIMEOUT_MS, InboundWatcherService } from './inbound-watcher.service';
 import { BUSINESS_TIME_ZONE } from '../common/business-time';
 
 /**
@@ -15,6 +15,38 @@ describe('InboundWatcherService', () => {
     expect(options.timeZone).toBe(BUSINESS_TIME_ZONE);
   });
 
+  /** In-memory inbound_processed_messages (the real-PG spec covers the SQL). */
+  function claimStore() {
+    const rows = new Map<string, any>();
+    const k = (w: any) => `${w.mailboxId}|${w.messageKey}`;
+    return {
+      rows,
+      createMany: jest.fn(async ({ data }: any) => {
+        let count = 0;
+        for (const d of data) {
+          if (rows.has(k(d))) continue;
+          rows.set(k(d), { id: k(d), rulesAppliedAt: null, processedAt: null, ...d });
+          count += 1;
+        }
+        return { count };
+      }),
+      findUnique: jest.fn(async ({ where }: any) => rows.get(k(where.mailboxId_messageKey)) ?? null),
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        let count = 0;
+        for (const r of rows.values()) {
+          if (where.id && r.id !== where.id) continue;
+          if (where.mailboxId && r.mailboxId !== where.mailboxId) continue;
+          if (where.messageKey && r.messageKey !== where.messageKey) continue;
+          if (where.processedAt === null && r.processedAt != null) continue;
+          if (where.claimedAt && r.claimedAt.getTime() !== where.claimedAt.getTime()) continue;
+          Object.assign(r, data);
+          count += 1;
+        }
+        return { count };
+      }),
+    };
+  }
+
   function make(opts: {
     mailboxes: any[];
     poll: (mb: string, since: string | null) => any;
@@ -29,17 +61,15 @@ describe('InboundWatcherService', () => {
     const findMany = jest.fn().mockResolvedValue(opts.mailboxes);
     const rulesFindMany = opts.rulesFindMany ?? jest.fn().mockResolvedValue(opts.rules ?? []);
     const applyInbound = opts.applyInbound ?? jest.fn().mockResolvedValue({ matched: 0, applied: 0 });
-    const draftReplyForInbound = opts.draftReplyForInbound ?? jest.fn().mockImplementation(() => Promise.resolve('drafted'));
+    const draftReplyForInbound =
+      opts.draftReplyForInbound ?? jest.fn().mockResolvedValue({ status: 'staged', id: 'drafted' });
+    const claims = claimStore();
     const prisma = {
       systemClient: { mailboxAccount: { findMany }, mailRule: { findMany: rulesFindMany } },
       withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
         cb({
           mailboxAccount: { update },
-          inboundProcessedMessage: {
-            findUnique: jest.fn().mockResolvedValue(null),
-            create: jest.fn().mockResolvedValue({}),
-            deleteMany: jest.fn().mockResolvedValue({}),
-          },
+          inboundProcessedMessage: claims,
         }),
       ),
     };
@@ -56,9 +86,9 @@ describe('InboundWatcherService', () => {
       mailProvider as any,
       { classifyInbound } as any,
       { applyInbound } as any,
-      { draftReplyForInbound } as any,
+      { draftReplyOutcome: draftReplyForInbound } as any,
     );
-    return { svc, classifyInbound, update, findMany, stalwart, mailProvider, rulesFindMany, applyInbound, draftReplyForInbound };
+    return { svc, claims, classifyInbound, update, findMany, stalwart, mailProvider, rulesFindMany, applyInbound, draftReplyForInbound };
   }
 
   afterEach(() => {
@@ -158,7 +188,7 @@ describe('InboundWatcherService', () => {
 
   // ------------------------------------------------- agent-reply runtime wiring
 
-  it('hands an AGENT-mailbox message to the agent-reply runtime (fire-and-forget)', async () => {
+  it('hands an AGENT-mailbox message to the agent-reply runtime', async () => {
     const { svc, draftReplyForInbound } = make({
       mailboxes: [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: 'c', ownerKind: 'AGENT' }],
       poll: async () => ({
@@ -217,7 +247,7 @@ describe('InboundWatcherService', () => {
       { handles: jest.fn().mockReturnValue(false) } as any,
       { classifyInbound } as any,
       { applyInbound: jest.fn() } as any,
-      { draftReplyForInbound } as any,
+      { draftReplyOutcome: draftReplyForInbound } as any,
     );
     expect(await svc.runSweep()).toBe(0);
     expect(classifyInbound).toHaveBeenCalledTimes(1);
@@ -238,21 +268,12 @@ describe('InboundWatcherService', () => {
   });
 
   function makeDedupePrisma(mailboxes: any[], update: jest.Mock, rules: any[] = []) {
-    const records = new Map<string, any>();
+    const claims = claimStore();
     return {
+      claims,
       systemClient: { mailboxAccount: { findMany: jest.fn().mockResolvedValue(mailboxes) }, mailRule: { findMany: jest.fn().mockResolvedValue(rules) } },
       withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
-        cb({
-          mailboxAccount: { update },
-          inboundProcessedMessage: {
-            findUnique: jest.fn(({ where }: any) => Promise.resolve(records.get(where.mailboxId_messageKey.messageKey) ?? null)),
-            create: jest.fn(({ data }: any) => {
-              records.set(data.messageKey, data);
-              return Promise.resolve(data);
-            }),
-            deleteMany: jest.fn().mockResolvedValue({}),
-          },
-        }),
+        cb({ mailboxAccount: { update }, inboundProcessedMessage: claims }),
       ),
     };
   }
@@ -282,7 +303,7 @@ describe('InboundWatcherService', () => {
       { handles: jest.fn().mockReturnValue(false), pollInbound: jest.fn() } as any,
       { classifyInbound } as any,
       { applyInbound: jest.fn() } as any,
-      { draftReplyForInbound: jest.fn().mockResolvedValue(null) } as any,
+      { draftReplyOutcome: jest.fn().mockResolvedValue({ status: 'skipped' }) } as any,
     );
     expect(await svc.runSweep()).toBe(1);
     expect(classifyInbound).toHaveBeenCalledTimes(1);
@@ -290,36 +311,23 @@ describe('InboundWatcherService', () => {
   });
 
   it('a re-sweep of a half-processed batch does not re-draft the claimed message (Kit F92)', async () => {
-    const records = new Map<string, { mailboxId: string; messageKey: string }>();
     const messages = [
       { threadId: 'ta', messageId: 'msg-1', fromAddress: 'human@x.test', subject: 'help', receivedAt: '2026-06-01T00:00:00Z' },
     ];
     const classifyInbound = jest.fn().mockResolvedValue({});
     const update = jest.fn().mockResolvedValue({});
-    const findMany = jest.fn().mockResolvedValue([
-      { id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: '2026-05-01T00:00:00Z', ownerKind: 'AGENT' },
-    ]);
-    const findUnique = jest.fn(({ where }: any) =>
-      Promise.resolve(records.get(where.mailboxId_messageKey.messageKey) ?? null),
+    const prisma = makeDedupePrisma(
+      [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: '2026-05-01T00:00:00Z', ownerKind: 'AGENT' }],
+      update,
     );
-    const create = jest.fn(({ data }: any) => {
-      records.set(data.messageKey, data);
-      return Promise.resolve(data);
-    });
-    const prisma = {
-      systemClient: { mailboxAccount: { findMany }, mailRule: { findMany: jest.fn().mockResolvedValue([]) } },
-      withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
-        cb({ mailboxAccount: { update }, inboundProcessedMessage: { findUnique, create, deleteMany: jest.fn() } }),
-      ),
-    };
-    const draftReplyForInbound = jest.fn().mockResolvedValue('drafted');
+    const draftReplyForInbound = jest.fn().mockResolvedValue({ status: 'staged', id: 'drafted' });
     const svc = new InboundWatcherService(
       prisma as any,
       { pollInbound: jest.fn().mockResolvedValue({ cursor: '2026-06-01T00:00:00Z', newMessages: messages }) } as any,
       { handles: jest.fn().mockReturnValue(false) } as any,
       { classifyInbound } as any,
       { applyInbound: jest.fn() } as any,
-      { draftReplyForInbound } as any,
+      { draftReplyOutcome: draftReplyForInbound } as any,
     );
     expect(await svc.runSweep()).toBe(1);
     expect(draftReplyForInbound).toHaveBeenCalledTimes(1);
@@ -422,7 +430,7 @@ describe('InboundWatcherService', () => {
       { handles: jest.fn().mockReturnValue(false) } as any,
       { classifyInbound } as any,
       { applyInbound: jest.fn().mockRejectedValue(new Error('rules exploded')) } as any,
-      { draftReplyForInbound: jest.fn() } as any,
+      { draftReplyOutcome: jest.fn() } as any,
     );
     expect(await svc.runSweep()).toBe(0);
     expect(classifyInbound).toHaveBeenCalledTimes(1);
@@ -447,5 +455,97 @@ describe('InboundWatcherService', () => {
       where: { id: 'mb1' },
       data: { inboundCursor: '2026-05-01T00:00:00Z' },
     });
+  });
+
+  // ------------------------------------------- EO167: claims, cursor, drafts
+
+  const agentBox = (cursor = '2026-07-01T00:00:00Z') => ({
+    id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: cursor, ownerKind: 'AGENT',
+  });
+  const m = (id: string, at: string) => ({
+    threadId: `t-${id}`, messageId: id, fromAddress: 'human@x.test', subject: id, receivedAt: at,
+  });
+
+  it('F-4: a claim-store error stops the mailbox there; the message is never skipped past', async () => {
+    const msgs = [m('a', '2026-07-02T00:00:00Z'), m('b', '2026-07-03T00:00:00Z'), m('c', '2026-07-04T00:00:00Z')];
+    const { svc, claims, update, draftReplyForInbound } = make({
+      mailboxes: [agentBox()],
+      poll: async () => ({ cursor: '2026-07-04T00:00:00Z', newMessages: msgs }),
+    });
+    // a: ok; b: the claim store throws.
+    const real = claims.createMany.getMockImplementation()!;
+    claims.createMany.mockReset();
+    claims.createMany
+      .mockImplementationOnce(real)
+      .mockRejectedValueOnce(new Error('connection reset'))
+      .mockImplementation(real);
+    expect(await svc.runSweep()).toBe(1);
+    // c was NOT processed (no skip past b), and the cursor stops at a.
+    expect(draftReplyForInbound).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith({ where: { id: 'mba' }, data: { inboundCursor: '2026-07-02T00:00:00Z' } });
+  });
+
+  it('F-6: the same message key in two mailboxes is processed in BOTH', async () => {
+    const shared = { threadId: 't', messageIdHeader: '<same@example.com>', fromAddress: 'p@q.test', subject: 's', receivedAt: '2026-07-02T00:00:00Z' };
+    const { svc, classifyInbound } = make({
+      mailboxes: [
+        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: '2026-07-01T00:00:00Z', ownerKind: 'SHARED' },
+        { id: 'mb2', workspaceId: 'ws1', emailAddress: 'b@x.test', inboundCursor: '2026-07-01T00:00:00Z', ownerKind: 'SHARED' },
+      ],
+      poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: [shared] }),
+    });
+    expect(await svc.runSweep()).toBe(2);
+    expect(classifyInbound).toHaveBeenCalledTimes(2);
+  });
+
+  it('F-7: a failed draft holds the cursor at the newest processed receivedAt strictly older than it', async () => {
+    // b and c share a receivedAt: the cursor must stay BELOW c's time, or the
+    // poll filter (receivedAt > cursor) would never deliver c again.
+    const msgs = [m('a', '2026-07-02T00:00:00Z'), m('b', '2026-07-03T00:00:00Z'), m('c', '2026-07-03T00:00:00Z')];
+    const draft = jest.fn()
+      .mockResolvedValueOnce({ status: 'staged', id: 'x' })
+      .mockResolvedValueOnce({ status: 'staged', id: 'y' })
+      .mockResolvedValueOnce({ status: 'failed', reason: 'llm_unavailable' });
+    const { svc, update } = make({
+      mailboxes: [agentBox()],
+      poll: async () => ({ cursor: '2026-07-03T00:00:00Z', newMessages: msgs }),
+      draftReplyForInbound: draft,
+    });
+    expect(await svc.runSweep()).toBe(2);
+    expect(update).toHaveBeenCalledWith({ where: { id: 'mba' }, data: { inboundCursor: '2026-07-02T00:00:00Z' } });
+  });
+
+  it('EO-SW-1: a FAILED draft outcome is retried on the next sweep and drafted once', async () => {
+    const msgs = [m('a', '2026-07-02T00:00:00Z')];
+    const draft = jest.fn()
+      .mockResolvedValueOnce({ status: 'failed', reason: 'llm_unavailable' })
+      .mockResolvedValueOnce({ status: 'staged', id: 'x' });
+    const { svc, update } = make({
+      mailboxes: [agentBox()],
+      poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: msgs }),
+      draftReplyForInbound: draft,
+    });
+    expect(await svc.runSweep()).toBe(0);
+    expect(update).not.toHaveBeenCalled();
+    expect(await svc.runSweep()).toBe(1);
+    expect(await svc.runSweep()).toBe(0);
+    expect(draft).toHaveBeenCalledTimes(2);
+  });
+
+  it('F-8: a draft that never settles is bounded by DRAFT_TIMEOUT_MS and holds the cursor', async () => {
+    jest.useFakeTimers();
+    try {
+      const { svc, update } = make({
+        mailboxes: [agentBox()],
+        poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: [m('a', '2026-07-02T00:00:00Z')] }),
+        draftReplyForInbound: jest.fn(() => new Promise(() => undefined)),
+      });
+      const run = svc.runSweep();
+      await jest.advanceTimersByTimeAsync(DRAFT_TIMEOUT_MS + 1);
+      expect(await run).toBe(0);
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
