@@ -1509,6 +1509,29 @@ def test_ms_real_graph_next_link_still_pages(monkeypatch, method):
     assert nxt == next_link + "0"
 
 
+# EO-161-F2: equivalent spellings of the real Graph host stay accepted.
+@pytest.mark.parametrize(
+    "next_link",
+    [
+        "https://graph.microsoft.com:443/v1.0/me/messages?%24skip=50",
+        "https://GRAPH.MICROSOFT.COM/v1.0/me/messages?%24skip=50",
+        "HTTPS://Graph.Microsoft.Com:443/v1.0/me/mailFolders/inbox/messages?%24skip=50",
+    ],
+)
+@pytest.mark.parametrize("method", ["list_messages", "list_threads"])
+def test_ms_port_443_and_uppercase_host_next_link_accepted(monkeypatch, next_link, method):
+    seen = {}
+
+    def fake_get(url, headers=None, params=None, timeout=None, allow_redirects=True):
+        seen.update(url=url, allow_redirects=allow_redirects)
+        return _FakeResp(json_data={"value": []})
+
+    provider, _ = _make_ms(monkeypatch)
+    monkeypatch.setattr("providers.microsoft_provider.requests.get", fake_get)
+    getattr(provider, method)(page_token=next_link)
+    assert seen == {"url": next_link, "allow_redirects": False}
+
+
 # ---------------------------------------------------------------------------
 # E3: the Gmail refresh endpoint is pinned; a token_uri in the credentials
 # blob would otherwise receive refresh_token + client_secret.

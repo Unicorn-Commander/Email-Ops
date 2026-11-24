@@ -177,6 +177,7 @@ _BLOCKED_NETWORKS = tuple(
         "192.168.0.0/16",
         "224.0.0.0/3",  # multicast + reserved + broadcast
         "::/96",  # IPv4-compatible (deprecated), includes :: and ::1
+        "::ffff:0:0:0/96",  # SIIT IPv4-translated (RFC 2765): embeds any IPv4
         "fc00::/7",
         "fe80::/10",
         "fec0::/10",  # site-local (deprecated); is_global says True

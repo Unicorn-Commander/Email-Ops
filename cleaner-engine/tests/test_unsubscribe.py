@@ -563,3 +563,29 @@ def test_pinned_https_sends_sni_and_verifies_the_cert_for_the_original_name(tmp_
         server.shutdown()
         server.server_close()
 
+# EO-161-F2: translated / mapped IPv6 forms of non-public IPv4 space.
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "64:ff9b::7f00:1",        # NAT64 of 127.0.0.1
+        "64:ff9b::a9fe:a9fe",     # NAT64 of 169.254.169.254
+        "64:ff9b::a00:1",         # NAT64 of 10.0.0.1
+        "::ffff:127.0.0.1",       # IPv4-mapped loopback
+        "::ffff:169.254.169.254", # IPv4-mapped metadata
+        "::ffff:10.0.0.1",        # IPv4-mapped RFC 1918
+        "::ffff:0:7f00:1",        # SIIT ::ffff:0:0:0/96 of 127.0.0.1
+        "::ffff:0:a9fe:a9fe",     # SIIT of 169.254.169.254
+        "::ffff:0:5db8:d70e",     # SIIT of a public v4: the range is refused whole
+    ],
+)
+def test_is_public_address_refuses_translated_and_mapped_v6(ip):
+    from cleanup.unsubscribe import is_public_address
+
+    assert is_public_address(ip) is False
+
+
+def test_is_public_address_keeps_public_mapped_and_nat64_forms():
+    from cleanup.unsubscribe import is_public_address
+
+    assert is_public_address("::ffff:93.184.215.14") is True
+    assert is_public_address("64:ff9b::5db8:d70e") is True
