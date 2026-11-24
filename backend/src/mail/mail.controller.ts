@@ -651,6 +651,7 @@ export class MailController {
       throw new NotFoundException(
         'Attachment blob not found (or the mail engine cannot serve it).',
       );
+    void _ignoredType; // accepted for old clients, deliberately unused
     // The type comes from the STORED message part and only when it is on the
     // safe list; anything else (text/html, image/svg+xml, unknown) is served
     // as application/octet-stream. The `type` query parameter is accepted for
