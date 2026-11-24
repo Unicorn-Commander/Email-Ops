@@ -623,14 +623,14 @@ describe('SchedulingService', () => {
     expect(cancelUpdate).not.toHaveBeenCalled(); // owner gate blocks before the write
   });
 
-  function workerPrisma(locked = false) {
+  function workerPrisma(locked: boolean | Error = false) {
+    const queryRaw = jest.fn(() =>
+      locked instanceof Error ? Promise.reject(locked) : Promise.resolve([{ held: locked }]),
+    );
     return {
-      $queryRawUnsafe: jest.fn((sql: string) =>
-        sql.includes('pg_try_advisory_lock')
-          ? Promise.resolve([{ held: locked }])
-          : Promise.resolve([]),
-      ),
-    } as unknown as PrismaService;
+      $transaction: jest.fn((fn: (tx: unknown) => Promise<unknown>) => fn({ $queryRaw: queryRaw })),
+      queryRaw,
+    } as unknown as PrismaService & { queryRaw: jest.Mock };
   }
 
   it('worker runOnce is reentrant-safe', async () => {
@@ -644,14 +644,10 @@ describe('SchedulingService', () => {
     const worker = new SchedulingWorker(
       service as unknown as SchedulingService,
       workerPrisma(true),
-    ) as any;
-    // Hold the cross-process lock until the in-flight sweep completes, so the
-    // second (synchronous) runOnce sees the lock as taken and skips.
-    worker.acquireCrossProcessLock = () => Promise.resolve(async () => {
-      release = () => {};
-    });
+    );
     const first = worker.runOnce();
     const second = await worker.runOnce();
+    await new Promise((r) => setImmediate(r));
     release();
     const firstOut = await first;
 
@@ -660,32 +656,40 @@ describe('SchedulingService', () => {
     expect(service.surfaceDueSnoozes).toHaveBeenCalledTimes(1);
   });
 
-  it('two instances against one DB: only the advisory-lock holder runs a tick', async () => {
-    const shared = {
+  it('the lock is a transaction-scoped advisory lock, never a session lock', async () => {
+    const service = {
       surfaceDueSnoozes: jest.fn().mockResolvedValue(0),
       fireDueScheduledSends: jest.fn().mockResolvedValue(0),
     };
-    // Instance A holds the lock; instance B's try-lock answers false.
-    const holder = new SchedulingWorker(
-      shared as unknown as SchedulingService,
-      workerPrisma(true),
-    );
-    const other = new SchedulingWorker(
-      shared as unknown as SchedulingService,
-      workerPrisma(false),
-    );
+    const prisma = workerPrisma(true);
+    await new SchedulingWorker(service as unknown as SchedulingService, prisma).runOnce();
+    const sql = (prisma.queryRaw.mock.calls[0] as unknown as [TemplateStringsArray])[0].join('?');
+    expect(sql).toContain('pg_try_advisory_xact_lock');
+    expect(service.surfaceDueSnoozes).toHaveBeenCalledTimes(1);
+  });
 
-    const [a, b] = await Promise.all([holder.runOnce(), other.runOnce()]);
-    expect(a).toEqual({ snoozes: 0, scheduledSends: 0 });
-    expect(b).toEqual({ snoozes: 0, scheduledSends: 0 });
-    // The holder swept; the other skipped WITHOUT touching the service.
-    expect(shared.surfaceDueSnoozes).toHaveBeenCalledTimes(1);
-    expect(shared.fireDueScheduledSends).toHaveBeenCalledTimes(1);
-    // The holder released its lock after the sweep.
-    const releaseSql = (holder as any).prisma.$queryRawUnsafe.mock.calls.find(
-      (c: string[]) => c[0].includes('pg_advisory_unlock'),
-    );
-    expect(releaseSql).toBeDefined();
+  it('a lock held elsewhere skips the tick without touching the service', async () => {
+    const service = {
+      surfaceDueSnoozes: jest.fn().mockResolvedValue(0),
+      fireDueScheduledSends: jest.fn().mockResolvedValue(0),
+    };
+    await new SchedulingWorker(service as unknown as SchedulingService, workerPrisma(false)).runOnce();
+    expect(service.surfaceDueSnoozes).not.toHaveBeenCalled();
+    expect(service.fireDueScheduledSends).not.toHaveBeenCalled();
+  });
+
+  it('a lock query that errors SKIPS the tick (the sweep never runs unlocked)', async () => {
+    const service = {
+      surfaceDueSnoozes: jest.fn().mockResolvedValue(0),
+      fireDueScheduledSends: jest.fn().mockResolvedValue(0),
+    };
+    const out = await new SchedulingWorker(
+      service as unknown as SchedulingService,
+      workerPrisma(new Error('connection refused')),
+    ).runOnce();
+    expect(out).toEqual({ snoozes: 0, scheduledSends: 0 });
+    expect(service.surfaceDueSnoozes).not.toHaveBeenCalled();
+    expect(service.fireDueScheduledSends).not.toHaveBeenCalled();
   });
 
   it('fires the due agent-inbox rows and skips older, future, and already-sent rows', async () => {
