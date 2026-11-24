@@ -49,6 +49,7 @@ const INTEGRATION_SPECS = [
   'scheduling/scheduling.worker.lock.integration.spec.ts',
   'provisioning/workspace-caps.integration.spec.ts',
   'inbound/inbound-watcher.claims.integration.spec.ts',
+  'notify/stale-approval-sweep.claims.integration.spec.ts',
 ];
 
 const base = {

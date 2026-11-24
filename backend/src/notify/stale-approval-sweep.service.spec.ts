@@ -42,18 +42,29 @@ describe('StaleApprovalSweepService', () => {
     rows?: any[];
     notifyText?: jest.Mock;
     dormant?: boolean;
+    claimCount?: number;
   }) {
     const findMany = jest.fn().mockResolvedValue(opts.rows ?? []);
-    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
-    const withWorkspace = jest.fn((_ws: string, _uc: string | null, cb: any) =>
-      cb({ agentInboxItem: { updateMany } }),
-    );
-    const prisma = { systemClient: { agentInboxItem: { findMany } }, withWorkspace };
+    const { executeRaw, prisma: base } = rawPrisma(opts.claimCount ?? 1);
+    const prisma = { systemClient: { agentInboxItem: { findMany } }, withWorkspace: base.withWorkspace };
     const notifyText = opts.notifyText ?? jest.fn().mockResolvedValue(true);
     const notifier = { isDormant: () => opts.dormant ?? false, notifyText };
     const svc = new StaleApprovalSweepService(prisma as any, notifier as any);
-    return { svc, findMany, updateMany, withWorkspace, notifyText };
+    return { svc, findMany, executeRaw, withWorkspace: base.withWorkspace, notifyText };
   }
+
+  /** The claim/release SQL is exercised on real PG in the .claims.integration spec. */
+  function rawPrisma(claimCount: number) {
+    const executeRaw = jest.fn((strings: TemplateStringsArray, ...values: unknown[]) =>
+      Promise.resolve(strings.join('?').includes('jsonb_build_object') ? claimCount : 1),
+    );
+    const withWorkspace = jest.fn((_ws: string, _uc: string | null, cb: any) => cb({ $executeRaw: executeRaw }));
+    return { executeRaw, prisma: { withWorkspace } };
+  }
+  const isClaim = (c: unknown[]) => (c[0] as TemplateStringsArray).join('?').includes('jsonb_build_object');
+  // Claim values: [now, id, workspaceId, seen]; release values: [seen, seen, id, workspaceId, now].
+  const claims = (m: jest.Mock) => m.mock.calls.filter(isClaim);
+  const releases = (m: jest.Mock) => m.mock.calls.filter((c) => !isClaim(c));
 
   describe('pure helpers', () => {
     it('readLastReminded parses payload.notify.lastRemindedAt (null on absence/garbage)', () => {
@@ -90,7 +101,7 @@ describe('StaleApprovalSweepService', () => {
         row({ id: 'b', createdAt: hoursAgo(48), summary: 'Re: B' }),
         row({ id: 'c', workspaceId: 'ws2', createdAt: hoursAgo(30), summary: 'Archive 4 threads', kind: 'CLEANUP' }),
       ];
-      const { svc, notifyText, updateMany, withWorkspace } = makeSweep({ rows });
+      const { svc, notifyText, executeRaw, withWorkspace } = makeSweep({ rows });
       const reminded = await svc.runSweep(NOW);
 
       expect(reminded).toBe(3);
@@ -102,11 +113,10 @@ describe('StaleApprovalSweepService', () => {
       expect(msg).toContain(AGENT_INBOX_DEEP_LINK);
 
       // Each due item is stamped, fenced by its own workspace.
-      expect(updateMany).toHaveBeenCalledTimes(3);
+      expect(claims(executeRaw)).toHaveLength(3);
       expect(withWorkspace).toHaveBeenCalledWith('ws2', 'notify-sweep', expect.any(Function));
-      const stamp = updateMany.mock.calls[0][0];
-      expect(stamp.where).toMatchObject({ id: 'a', workspaceId: 'ws1', state: 'PENDING' });
-      expect((stamp.data.payload as any).notify.lastRemindedAt).toBe(NOW.toISOString());
+      const [, ...values] = claims(executeRaw)[0];
+      expect(values).toEqual([NOW.toISOString(), 'a', 'ws1', null]);
     });
 
     it('filters out items reminded <24h ago; keeps never-reminded and >24h-ago', async () => {
@@ -115,23 +125,25 @@ describe('StaleApprovalSweepService', () => {
         row({ id: 'stale', payload: { notify: { lastRemindedAt: hoursAgo(30).toISOString() } } }),
         row({ id: 'never', payload: { policy: { decision: 'hold' } } }),
       ];
-      const { svc, notifyText, updateMany } = makeSweep({ rows });
+      const { svc, notifyText, executeRaw } = makeSweep({ rows });
       const reminded = await svc.runSweep(NOW);
 
       expect(reminded).toBe(2);
       const msg = notifyText.mock.calls[0][0] as string;
       expect(msg).toContain('2 approvals waiting');
-      const stampedIds = updateMany.mock.calls.map((c) => c[0].where.id);
+      const stampedIds = claims(executeRaw).map((c) => c[2]);
       expect(stampedIds.sort()).toEqual(['never', 'stale']);
     });
 
-    it('preserves payload.policy when stamping a held item', async () => {
-      const rows = [row({ id: 'held', payload: { policy: { decision: 'hold', reasons: [{ code: 'thread-rate-cap' }] } } })];
-      const { svc, updateMany } = makeSweep({ rows });
+    it('claims with the stamp it read (absent = null), so a changed stamp is not overwritten', async () => {
+      const prior = hoursAgo(30).toISOString();
+      const rows = [
+        row({ id: 'held', payload: { policy: { decision: 'hold' } } }),
+        row({ id: 'again', payload: { notify: { lastRemindedAt: prior } } }),
+      ];
+      const { svc, executeRaw } = makeSweep({ rows });
       await svc.runSweep(NOW);
-      const payload = updateMany.mock.calls[0][0].data.payload as any;
-      expect(payload.policy).toEqual({ decision: 'hold', reasons: [{ code: 'thread-rate-cap' }] });
-      expect(payload.notify.lastRemindedAt).toBe(NOW.toISOString());
+      expect(claims(executeRaw).map((c) => c[4])).toEqual([null, prior]);
     });
 
     it('caps the bullet list at 8 + "…and N more"', async () => {
@@ -150,50 +162,46 @@ describe('StaleApprovalSweepService', () => {
     it('confirm-on-success: a FAILED post releases the claim (restores the old stamp) and returns 0', async () => {
       const rows = [row({ id: 'a' }), row({ id: 'b' })];
       const notifyText = jest.fn().mockResolvedValue(false);
-      const { svc, updateMany } = makeSweep({ rows, notifyText });
+      const { svc, executeRaw } = makeSweep({ rows, notifyText });
       const reminded = await svc.runSweep(NOW);
       expect(reminded).toBe(0);
       expect(notifyText).toHaveBeenCalledTimes(1);
       // 2 claims + 2 releases (the failed post restores the old stamp so the
       // items re-remind next hour).
-      expect(updateMany).toHaveBeenCalledTimes(4);
+      expect(claims(executeRaw)).toHaveLength(2);
+      expect(releases(executeRaw).map((c) => c[3])).toEqual(['a', 'b']);
     });
 
     it('two concurrent sweeps post ONE reminder: the second claims zero items (Kit F92)', async () => {
       const rows = [row({ id: 'a' }), row({ id: 'b' })];
       // Sweep A claims both items (count 1); sweep B's conditional claim
       // matches nothing (count 0) because A already stamped them.
-      const updateManyA = jest.fn().mockResolvedValue({ count: 1 });
-      const updateManyB = jest.fn().mockResolvedValue({ count: 0 });
-      const prismaA = {
-        systemClient: { agentInboxItem: { findMany: jest.fn().mockResolvedValue(rows) } },
-        withWorkspace: jest.fn((_ws: string, _uc: string | null, cb: any) => cb({ agentInboxItem: { updateMany: updateManyA } })),
-      };
-      const prismaB = {
-        systemClient: { agentInboxItem: { findMany: jest.fn().mockResolvedValue(rows) } },
-        withWorkspace: jest.fn((_ws: string, _uc: string | null, cb: any) => cb({ agentInboxItem: { updateMany: updateManyB } })),
-      };
+      const a = rawPrisma(1);
+      const b = rawPrisma(0);
+      const find = () => ({ agentInboxItem: { findMany: jest.fn().mockResolvedValue(rows) } });
       const notifyTextA = jest.fn().mockResolvedValue(true);
       const notifyTextB = jest.fn().mockResolvedValue(true);
-      const svcA = new StaleApprovalSweepService(prismaA as any, { isDormant: () => false, notifyText: notifyTextA } as any);
-      const svcB = new StaleApprovalSweepService(prismaB as any, { isDormant: () => false, notifyText: notifyTextB } as any);
-      const [a, b] = await Promise.all([svcA.runSweep(NOW), svcB.runSweep(NOW)]);
-      expect(a).toBe(2);
-      expect(b).toBe(0); // B claimed zero items, posted nothing
+      const svcA = new StaleApprovalSweepService(
+        { systemClient: find(), withWorkspace: a.prisma.withWorkspace } as any,
+        { isDormant: () => false, notifyText: notifyTextA } as any,
+      );
+      const svcB = new StaleApprovalSweepService(
+        { systemClient: find(), withWorkspace: b.prisma.withWorkspace } as any,
+        { isDormant: () => false, notifyText: notifyTextB } as any,
+      );
+      const [ra, rb] = await Promise.all([svcA.runSweep(NOW), svcB.runSweep(NOW)]);
+      expect(ra).toBe(2);
+      expect(rb).toBe(0); // B claimed zero items, posted nothing
       expect(notifyTextA).toHaveBeenCalledTimes(1);
       expect(notifyTextB).not.toHaveBeenCalled();
-      // A claimed 2 + released 2 (the failed post path is not taken here,
-      // but the mock returns count 1 for every call, so the release path is
-      // not exercised; the claim path is what the test asserts).
-      expect(updateManyA).toHaveBeenCalled();
-      expect(updateManyB).toHaveBeenCalled(); // B tried to claim, matched nothing
+      expect(claims(b.executeRaw)).toHaveLength(2); // B tried to claim, matched nothing
     });
 
     it('nothing due → no notify, no stamp, returns 0', async () => {
-      const { svc, notifyText, updateMany } = makeSweep({ rows: [] });
+      const { svc, notifyText, executeRaw } = makeSweep({ rows: [] });
       expect(await svc.runSweep(NOW)).toBe(0);
       expect(notifyText).not.toHaveBeenCalled();
-      expect(updateMany).not.toHaveBeenCalled();
+      expect(executeRaw).not.toHaveBeenCalled();
     });
   });
 

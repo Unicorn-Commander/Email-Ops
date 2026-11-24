@@ -67,6 +67,14 @@ export function readLastReminded(payload: unknown): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
+/** The stored notify.lastRemindedAt as Postgres `#>>` renders it (null = absent). */
+export function rawLastReminded(payload: unknown): string | null {
+  if (!isRecord(payload) || !isRecord(payload.notify)) return null;
+  const raw = payload.notify.lastRemindedAt;
+  if (raw === undefined || raw === null) return null;
+  return typeof raw === 'string' ? raw : JSON.stringify(raw);
+}
+
 /**
  * Merge the reminder stamp into a payload WITHOUT clobbering payload.policy or any
  * other key: shallow-clones the payload + its notify sub-object and sets only
@@ -160,50 +168,22 @@ export class StaleApprovalSweepService {
     const claimed: SweepRow[] = [];
     for (const r of due) {
       try {
-        const last = readLastReminded(r.payload);
-        const next = mergeNotifyStamp(r.payload, now);
-        const res = await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
-          // Fenced by id+workspace+state: never claims a foreign or already-
-          // reviewed item (an approval may have raced this sweep). The
-          // lastRemindedAt predicate is the cross-sweep claim.
-          tx.agentInboxItem.updateMany({
-            where: {
-              id: r.id,
-              workspaceId: r.workspaceId,
-              state: AgentInboxState.PENDING,
-              ...(last
-                ? { payload: { path: ['notify', 'lastRemindedAt'], equals: last.toISOString() } }
-                : { payload: { path: ['notify', 'lastRemindedAt'], equals: Prisma.JsonNull } }),
-            },
-            data: { payload: next as Prisma.InputJsonValue },
-          }),
-        );
-        if (res.count === 1) claimed.push(r);
+        if (await this.claimReminder(r, now)) claimed.push(r);
       } catch (err) {
         // Degrade-clean: a claim failure just means this item may re-remind next
-        // sweep — never fatal to the rest.
+        // sweep, never fatal to the rest.
         this.logger.warn(`stale-approval claim failed for item ${r.id}: ${(err as Error).message}`);
       }
     }
     if (claimed.length === 0) return 0;
 
     // ONE grouped message for the CLAIMED items. A failed post releases the
-    // claims (restores the old stamp) so the items re-remind next sweep.
+    // claims so the items re-remind next sweep.
     const delivered = await this.notifier.notifyText(this.formatDigest(claimed, now));
     if (!delivered) {
       for (const r of claimed) {
         try {
-          await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
-            tx.agentInboxItem.updateMany({
-              where: {
-                id: r.id,
-                workspaceId: r.workspaceId,
-                state: AgentInboxState.PENDING,
-                payload: { path: ['notify', 'lastRemindedAt'], equals: now.toISOString() },
-              },
-              data: { payload: (r.payload ?? undefined) as Prisma.InputJsonValue },
-            }),
-          );
+          await this.releaseReminder(r, now);
         } catch (err) {
           this.logger.warn(`stale-approval release failed for item ${r.id}: ${(err as Error).message}`);
         }
@@ -211,6 +191,54 @@ export class StaleApprovalSweepService {
       return 0;
     }
     return claimed.length;
+  }
+
+  /**
+   * Claim one item's reminder slot: stamp notify.lastRemindedAt = now only if
+   * the item is still PENDING and the stamp is still the one this sweep read
+   * (absent counts as null). SQL, not a Prisma JSON path filter: `equals:
+   * JsonNull` does not match a MISSING path, so a never-reminded item (no
+   * `notify` key) could never be claimed (EO167-F-9). Only that one key is
+   * written; the rest of the payload is left as stored.
+   */
+  async claimReminder(r: SweepRow, now: Date): Promise<boolean> {
+    const seen = rawLastReminded(r.payload);
+    const count = await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
+      tx.$executeRaw`
+        UPDATE "agent_inbox_items"
+        SET "payload" = jsonb_set(
+          CASE WHEN jsonb_typeof("payload") = 'object' THEN "payload" ELSE '{}'::jsonb END,
+          '{notify}',
+          CASE WHEN jsonb_typeof("payload"->'notify') = 'object' THEN "payload"->'notify' ELSE '{}'::jsonb END
+            || jsonb_build_object('lastRemindedAt', ${now.toISOString()}::text)
+        )
+        WHERE "id" = ${r.id}
+          AND "workspaceId" = ${r.workspaceId}
+          AND "state" = 'PENDING'
+          AND ("payload" #>> '{notify,lastRemindedAt}') IS NOT DISTINCT FROM ${seen}::text`,
+    );
+    return count === 1;
+  }
+
+  /**
+   * Undo this sweep's claim after a failed post: put back the stamp it replaced
+   * (or drop the key when there was none). Touches only notify.lastRemindedAt,
+   * and only while it is still this sweep's stamp (EO167-F-10).
+   */
+  async releaseReminder(r: SweepRow, now: Date): Promise<void> {
+    const seen = rawLastReminded(r.payload);
+    await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
+      tx.$executeRaw`
+        UPDATE "agent_inbox_items"
+        SET "payload" = CASE
+          WHEN ${seen}::text IS NULL THEN "payload" #- '{notify,lastRemindedAt}'
+          ELSE jsonb_set("payload", '{notify,lastRemindedAt}', to_jsonb(${seen}::text))
+        END
+        WHERE "id" = ${r.id}
+          AND "workspaceId" = ${r.workspaceId}
+          AND "state" = 'PENDING'
+          AND ("payload" #>> '{notify,lastRemindedAt}') = ${now.toISOString()}::text`,
+    );
   }
 
   /** The grouped reminder: header + up to MAX_BULLETS lines + overflow + deep link. */
