@@ -8,12 +8,17 @@
  */
 
 import { Injectable, Logger } from '@nestjs/common';
-import { AgentActionKind, AgentInboxState, AgentSendKitState } from '@prisma/client';
+import { AgentActionKind, AgentInboxState, AgentSendKitState, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { AgentActivityView, AgentControlsView, AgentMetricsView } from './agent-controls.types';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
+/** A scoped member's feed scans at most this many newest events to fill a page. */
+const SCOPED_SCAN_PAGES = 5;
+/** Upper bound on rows read to compute a scoped member's windowed counts. */
+const SCOPED_COUNT_CAP = 10_000;
 
 /** Metrics window bounds (days). Default a week; clamp so a hostile query can't scan forever. */
 const DEFAULT_WINDOW_DAYS = 7;
@@ -79,7 +84,17 @@ export class AgentControlsService {
     });
   }
 
-  /** Recent agent-mail activity (the audit feed), newest-first. */
+  /**
+   * Recent agent-mail activity (the audit feed), newest-first.
+   *
+   * The feed carries message subjects (AUTONOMOUS_SEND detail) and SMS
+   * recipient numbers, so it follows the caller's mailbox scope like
+   * listAutoSentFeed: a member whose scope is restricted (mailbox_scope=OWNED,
+   * or a PAT allowlist) sees only events whose email message was sent through
+   * a mailbox in scope. Events with no email message behind them (SMS sends,
+   * pause/resume, mailbox admin) are workspace-level and shown only to
+   * ADMIN/OWNER/ALL-scope callers.
+   */
   async listActivity(
     workspaceId: string,
     ucUid: string | null,
@@ -87,11 +102,42 @@ export class AgentControlsService {
   ): Promise<AgentActivityView[]> {
     const take = Math.min(Math.max(Math.trunc(limit) || DEFAULT_LIMIT, 1), MAX_LIMIT);
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const rows = await tx.agentActionEvent.findMany({
-        where: { workspaceId },
-        orderBy: { createdAt: 'desc' },
-        take,
-      });
+      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      const restricted = scope.governed && !scope.unrestricted;
+      // Restricted callers scan in full pages so a small `limit` still finds
+      // their events behind newer foreign ones.
+      const pageSize = restricted ? MAX_LIMIT : take;
+      const readPage = (skip: number) =>
+        tx.agentActionEvent.findMany({
+          where: { workspaceId },
+          orderBy: { createdAt: 'desc' },
+          take: pageSize,
+          ...(skip ? { skip } : {}),
+        });
+      let rows = await readPage(0);
+      if (restricted) {
+        // messageId is a soft reference (no FK), so the fence is applied here:
+        // scan newest-first in bounded pages and keep only in-scope events.
+        const visible: typeof rows = [];
+        let page = rows;
+        for (let scanned = 1; page.length > 0; scanned++) {
+          const ids = [...new Set(page.map((e) => e.messageId).filter((v): v is string => !!v))];
+          const inScope =
+            ids.length && scope.ids.length
+              ? await tx.emailMessage.findMany({
+                  where: { workspaceId, id: { in: ids }, mailboxAccountId: { in: scope.ids } },
+                  select: { id: true },
+                })
+              : [];
+          const allowed = new Set(inScope.map((m) => m.id));
+          visible.push(...page.filter((e) => !!e.messageId && allowed.has(e.messageId)));
+          if (visible.length >= take || page.length < pageSize || scanned >= SCOPED_SCAN_PAGES) {
+            break;
+          }
+          page = await readPage(scanned * pageSize);
+        }
+        rows = visible.slice(0, take);
+      }
       return rows.map((r) => ({
         id: r.id,
         kind: r.kind,
@@ -118,6 +164,14 @@ export class AgentControlsService {
    *   awaiting — CURRENT pending agent-inbox items (not windowed): the same value
    *              the nav badge reads. "How many drafts still need a human?"
    *
+   * Mailbox scope: a restricted caller (mailbox_scope=OWNED or a PAT allowlist)
+   * gets counts for their own mailboxes only, like home-summary and
+   * email-health. `sent` counts events whose email message is in scope;
+   * `awaiting` uses the email-health predicates; `triaged` counts agent-filed
+   * threads that have a stored message in an in-scope mailbox (a disposition
+   * has no mailbox column, so a thread with no stored message is not counted
+   * for a restricted caller: undercount, never a leak).
+   *
    * Every predicate carries an explicit `workspaceId` (defense-in-depth: RLS is
    * inert under the owner role today, so the predicate is the real tenant fence —
    * the command-center hardening lesson). Degrade-clean: any failure logs and
@@ -135,6 +189,10 @@ export class AgentControlsService {
     const since = new Date(Date.now() - window * 24 * 60 * 60 * 1000);
     try {
       return await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+        const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+        if (scope.governed && !scope.unrestricted) {
+          return this.scopedMetrics(tx, workspaceId, scope.ids, since, window);
+        }
         const [triaged, sent, awaiting, proposedKits] = await Promise.all([
           tx.threadDisposition.count({
             where: {
@@ -166,5 +224,74 @@ export class AgentControlsService {
       );
       return { triaged: 0, sent: 0, awaiting: 0, window_days: window };
     }
+  }
+
+  /** getMetrics for a caller restricted to `mailboxIds` (see getMetrics doc). */
+  private async scopedMetrics(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    mailboxIds: string[],
+    since: Date,
+    window: number,
+  ): Promise<AgentMetricsView> {
+    if (mailboxIds.length === 0) return { triaged: 0, sent: 0, awaiting: 0, window_days: window };
+    const inScope = { mailboxAccountId: { in: mailboxIds } };
+    const [dispositions, sentEvents, mailboxes, awaiting] = await Promise.all([
+      tx.threadDisposition.findMany({
+        where: { workspaceId, setByAgentKey: { not: null }, updatedAt: { gte: since } },
+        select: { threadId: true },
+        orderBy: { updatedAt: 'desc' },
+        take: SCOPED_COUNT_CAP,
+      }),
+      tx.agentActionEvent.findMany({
+        where: {
+          workspaceId,
+          kind: { in: SENT_KINDS },
+          createdAt: { gte: since },
+          messageId: { not: null },
+        },
+        select: { messageId: true },
+        orderBy: { createdAt: 'desc' },
+        take: SCOPED_COUNT_CAP,
+      }),
+      tx.mailboxAccount.findMany({
+        where: { workspaceId, id: { in: mailboxIds } },
+        select: { emailAddress: true },
+      }),
+      tx.agentInboxItem.count({
+        where: { workspaceId, state: AgentInboxState.PENDING, message: { is: inScope } },
+      }),
+    ]);
+    const threadIds = dispositions.map((d) => d.threadId);
+    const messageIds = [...new Set(sentEvents.map((e) => e.messageId as string))];
+    const [threads, messages, proposedKits] = await Promise.all([
+      threadIds.length
+        ? tx.emailMessage.findMany({
+            where: { workspaceId, threadId: { in: threadIds }, ...inScope },
+            select: { threadId: true },
+            distinct: ['threadId'],
+          })
+        : Promise.resolve([]),
+      messageIds.length
+        ? tx.emailMessage.findMany({
+            where: { workspaceId, id: { in: messageIds }, ...inScope },
+            select: { id: true },
+          })
+        : Promise.resolve([]),
+      tx.agentSendKit.count({
+        where: {
+          workspaceId,
+          state: AgentSendKitState.PROPOSED,
+          fromAddress: { in: mailboxes.map((m) => m.emailAddress) },
+        },
+      }),
+    ]);
+    const visible = new Set(messages.map((m) => m.id));
+    return {
+      triaged: threads.length,
+      sent: sentEvents.filter((e) => visible.has(e.messageId as string)).length,
+      awaiting: awaiting + proposedKits,
+      window_days: window,
+    };
   }
 }

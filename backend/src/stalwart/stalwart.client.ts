@@ -328,6 +328,11 @@ export class StalwartClient extends StalwartPort {
     return false;
   }
 
+  /** NOT SUPPORTED on the Stalwart lane: no VacationResponse is ever written. */
+  supportsVacation(): boolean {
+    return false;
+  }
+
   /** NOT SUPPORTED on Stalwart (webmail-wave counts surface) — degrade-clean null. */
   async getMailboxCounts(_mailbox: string): Promise<StalwartMailboxCounts | null> {
     return null;

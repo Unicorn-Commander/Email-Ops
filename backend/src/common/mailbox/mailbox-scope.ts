@@ -76,6 +76,7 @@ export async function resolveMailboxScope(
     };
   };
   const keys = new Set<string>();
+  let canonicalKey: string | null = null;
   if (userKey?.trim()) keys.add(userKey.trim());
   if (userKey?.trim() && db.user?.findFirst) {
     const user = await db.user.findFirst({
@@ -84,19 +85,24 @@ export async function resolveMailboxScope(
     });
     if (user?.id) keys.add(user.id);
     if (user?.keycloakId) keys.add(user.keycloakId);
+    canonicalKey = user?.keycloakId ?? null;
   }
 
+  // A user can hold a membership row under BOTH keys (legacy User.id and
+  // keycloakId) with different roles/scopes. Fixed tiebreak: the keycloakId row
+  // is canonical and is tried first, whichever key the auth path handed us; the
+  // other keys are consulted only when no canonical row exists. The first row
+  // found decides alone (a suspended canonical row is not rescued by a stale
+  // legacy row).
   let membership: any = null;
   if (db.membership?.findUnique && userKey?.trim()) {
-    membership = await db.membership.findUnique({
-      where: { userKey_workspaceId: { userKey: userKey.trim(), workspaceId } },
-      select: { role: true, status: true, mailboxScope: true, userKey: true },
-    });
-    if (!membership && db.membership.findFirst && keys.size > 1) {
-      membership = await db.membership.findFirst({
-        where: { workspaceId, userKey: { in: [...keys] } },
+    const ordered = [...new Set([canonicalKey ?? userKey.trim(), userKey.trim(), ...keys])];
+    for (const key of ordered) {
+      membership = await db.membership.findUnique({
+        where: { userKey_workspaceId: { userKey: key, workspaceId } },
         select: { role: true, status: true, mailboxScope: true, userKey: true },
       });
+      if (membership) break;
     }
   }
 

@@ -43,6 +43,7 @@ import { NotifyModule } from './notify/notify.module';
 import { CalendarModule } from './calendar/calendar.module';
 import { UnsubscribeModule } from './unsubscribe/unsubscribe.module';
 import { HomeSummaryModule } from './home-summary/home-summary.module';
+import { DefaultDenyGuard } from './auth/guards/default-deny.guard';
 import { MailboxPrincipalInterceptor } from './common/mailbox/mailbox-principal';
 
 @Module({
@@ -159,6 +160,13 @@ import { MailboxPrincipalInterceptor } from './common/mailbox/mailbox-principal'
     {
       provide: APP_GUARD,
       useClass: ProfiledThrottlerGuard,
+    },
+    // Default deny: a route with neither an authenticating guard nor an
+    // explicit @Public() is refused (see DefaultDenyGuard). Runs after the
+    // throttler so an unprotected route cannot be probed without a rate limit.
+    {
+      provide: APP_GUARD,
+      useClass: DefaultDenyGuard,
     },
     {
       provide: APP_INTERCEPTOR,

@@ -8,6 +8,7 @@ import { PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
 import { checkPat, PatRecord } from '../pat-scope';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
 import { MembershipService } from '../../common/workspace/membership.service';
+import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
 import { tenancyEnabled } from '../../common/workspace/feature-flags';
 import {
   hasBearerToken,
@@ -44,7 +45,7 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
   }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const isPublic = this.reflector.getAllAndOverride<boolean>('isPublic', [
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
       context.getHandler(),
       context.getClass(),
     ]);

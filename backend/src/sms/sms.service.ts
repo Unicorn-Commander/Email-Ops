@@ -361,23 +361,31 @@ export class SmsService {
       return { outcome: 'unmatched', workspaceId: null, smsMessageId: null };
     }
 
-    // 2. RLS-scoped write, idempotent on the provider id.
-    return this.prisma.withWorkspace(account.workspaceId, null, async (tx) => {
-      const already = await tx.smsMessage.findFirst({
-        where: { providerMessageId: input.providerMessageId, direction: 'RECEIVED' },
-        select: { id: true },
-      });
-      if (already) {
-        return {
-          outcome: 'duplicate' as const,
-          workspaceId: account.workspaceId,
-          smsMessageId: already.id,
-        };
-      }
-      try {
+    // 2. RLS-scoped write, idempotent on the provider id. Idempotency key:
+    // (providerMessageId = Twilio MessageSid, direction = RECEIVED), enforced by
+    // the unique index sms_messages_providerMessageId_direction_key. The
+    // find-first below is only the cheap path: under READ COMMITTED two racing
+    // deliveries both pass it, and the unique index refuses the second insert.
+    const workspaceId = account.workspaceId;
+    const findExisting = () =>
+      this.prisma.withWorkspace(workspaceId, null, (tx) =>
+        tx.smsMessage.findFirst({
+          where: { providerMessageId: input.providerMessageId, direction: 'RECEIVED' },
+          select: { id: true },
+        }),
+      );
+    try {
+      return await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+        const already = await tx.smsMessage.findFirst({
+          where: { providerMessageId: input.providerMessageId, direction: 'RECEIVED' },
+          select: { id: true },
+        });
+        if (already) {
+          return { outcome: 'duplicate' as const, workspaceId, smsMessageId: already.id };
+        }
         const msg = await tx.smsMessage.create({
           data: {
-            workspaceId: account.workspaceId,
+            workspaceId,
             smsAccountId: account.id,
             mode: SmsMode.SEND,
             status: SmsDeliveryStatus.DELIVERED,
@@ -390,26 +398,18 @@ export class SmsService {
             receivedAt: input.occurredAt ?? new Date(),
           },
         });
-        return {
-          outcome: 'recorded' as const,
-          workspaceId: account.workspaceId,
-          smsMessageId: msg.id,
-        };
-      } catch (err) {
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          const dup = await tx.smsMessage.findFirst({
-            where: { providerMessageId: input.providerMessageId, direction: 'RECEIVED' },
-            select: { id: true },
-          });
-          return {
-            outcome: 'duplicate' as const,
-            workspaceId: account.workspaceId,
-            smsMessageId: dup?.id ?? null,
-          };
-        }
-        throw err;
+        return { outcome: 'recorded' as const, workspaceId, smsMessageId: msg.id };
+      });
+    } catch (err) {
+      // The losing racer. The unique violation aborted its transaction, so the
+      // winner's row is read in a FRESH transaction (a read inside the aborted
+      // one would itself fail). Any other error still propagates.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        const dup = await findExisting();
+        return { outcome: 'duplicate' as const, workspaceId, smsMessageId: dup?.id ?? null };
       }
-    });
+      throw err;
+    }
   }
 
   // ── helpers ─────────────────────────────────────────────────────────────

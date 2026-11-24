@@ -35,8 +35,10 @@ import { Controller, Get, Logger, Req, Res } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { MCP_MANIFEST_CATALOG } from './mcp-manifest.catalog';
+import { Public } from '../common/decorators/public.decorator';
 
 @ApiTags('mcp')
+@Public()
 @Controller()
 export class McpManifestController {
   private readonly logger = new Logger(McpManifestController.name);

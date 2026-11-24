@@ -410,6 +410,9 @@ function VacationSection({ workspaceId }: { workspaceId: string }) {
   const [endsAt, setEndsAt] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  // Null = available. A mailbox whose engine cannot auto-reply gets the control
+  // disabled with this reason instead of a switch that does nothing.
+  const [unavailable, setUnavailable] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -435,7 +438,12 @@ function VacationSection({ workspaceId }: { workspaceId: string }) {
       try {
         const settings = await getMailVacation(workspaceId, mailboxId);
         if (!alive) return;
-        if (!settings) {
+        setUnavailable(
+          settings?.available === false
+            ? settings.unavailable_reason || 'Out-of-office replies are not available on this mailbox.'
+            : null,
+        );
+        if (!settings || !settings.id) {
           setEnabled(false);
           setSubject('Out of office');
           setBodyHtml('<p>I am away and will reply when I return.</p>');
@@ -449,7 +457,7 @@ function VacationSection({ workspaceId }: { workspaceId: string }) {
         setBodyHtml(settings.body_html);
         setStartsAt(localInputValue(settings.starts_at));
         setEndsAt(localInputValue(settings.ends_at));
-        setMessage(null);
+        setMessage(settings.sync_error ? `Auto-reply is NOT active: ${settings.sync_error}` : null);
       } catch (e) {
         if (alive) setMessage(e instanceof Error ? e.message : 'Could not load vacation settings.');
       }
@@ -460,7 +468,7 @@ function VacationSection({ workspaceId }: { workspaceId: string }) {
   }, [workspaceId, mailboxId]);
 
   async function save() {
-    if (!mailboxId || !subject.trim()) return;
+    if (!mailboxId || !subject.trim() || unavailable) return;
     const start = startsAt ? new Date(startsAt) : null;
     const end = endsAt ? new Date(endsAt) : null;
     if (start && end && start > end) {
@@ -500,8 +508,8 @@ function VacationSection({ workspaceId }: { workspaceId: string }) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant={enabled ? 'success' : 'warning'} dot>
-            {enabled ? 'Enabled' : 'Disabled'}
+          <Badge variant={enabled && !unavailable ? 'success' : 'warning'} dot>
+            {unavailable ? 'Not available' : enabled ? 'Enabled' : 'Disabled'}
           </Badge>
           <select
             value={mailboxId}
@@ -538,8 +546,18 @@ function VacationSection({ workspaceId }: { workspaceId: string }) {
         </div>
 
         <div className="space-y-3">
+          {unavailable && (
+            <p role="status" className="rounded-token border border-subtle bg-surface-overlay px-3 py-2 text-sm text-secondary">
+              {unavailable}
+            </p>
+          )}
           <label className="flex items-center gap-2 text-sm text-secondary">
-            <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={enabled && !unavailable}
+              disabled={!!unavailable}
+              onChange={(e) => setEnabled(e.target.checked)}
+            />
             Enable auto-reply
           </label>
 
@@ -585,7 +603,7 @@ function VacationSection({ workspaceId }: { workspaceId: string }) {
           </label>
 
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" onClick={() => void save()} disabled={busy || !mailboxId || !subject.trim()}>
+            <Button size="sm" onClick={() => void save()} disabled={busy || !mailboxId || !subject.trim() || !!unavailable}>
               {busy ? 'Saving...' : 'Save'}
             </Button>
           </div>

@@ -348,9 +348,8 @@ export class WorkspacesService {
         existingUser.id,
         existingUser.keycloakId ?? '',
       ].filter(Boolean);
-      const member = await this.prisma.membership.findFirst({
-        where: { workspaceId, userKey: { in: keys } },
-      });
+      // Canonical (keycloakId) row first, so the answer never depends on row order.
+      const member = await this.membershipByKeys(this.prisma, workspaceId, keys);
       if (member) {
         throw new BadRequestException(
           member.status === MembershipStatus.ACTIVE
@@ -499,9 +498,9 @@ export class WorkspacesService {
         throw new ForbiddenException('This organization is not active.');
       }
       const userKey = MembershipService.membershipKey(user);
-      const existing = await tx.membership.findFirst({
-        where: { workspaceId: invite.workspaceId, userKey: { in: this.callerKeys(user) } },
-      });
+      // Same tiebreak as callerMembership: the canonical row decides alone, so
+      // a SUSPENDED keycloakId row refuses even beside a stale ACTIVE legacy row.
+      const existing = await this.membershipByKeys(tx, invite.workspaceId, this.callerKeys(user));
       // An outstanding invite is never a suspension/revocation override.
       if (existing && existing.status !== MembershipStatus.ACTIVE) {
         throw new ForbiddenException(
@@ -547,15 +546,36 @@ export class WorkspacesService {
     ];
   }
 
-  /** The caller's ACTIVE membership in the org (resolved across the id ambiguity). */
+  /**
+   * The caller's ACTIVE membership in the org (resolved across the id ambiguity).
+   *
+   * A user can hold a row under BOTH keys (legacy User.id and keycloakId). The
+   * tiebreak is fixed: the keycloakId row is canonical and is tried first, the
+   * legacy id row only when no canonical row exists. The chosen row decides
+   * alone: a SUSPENDED/REVOKED canonical row denies even when a stale legacy
+   * row is still ACTIVE (fail closed), so the RBAC fence never depends on the
+   * order the database happens to return rows in.
+   */
   private async callerMembership(workspaceId: string, user: User) {
-    return this.prisma.membership.findFirst({
-      where: {
-        workspaceId,
-        userKey: { in: this.callerKeys(user) },
-        status: MembershipStatus.ACTIVE,
-      },
-    });
+    const row = await this.membershipByKeys(this.prisma, workspaceId, this.callerKeys(user));
+    return row && row.status === MembershipStatus.ACTIVE ? row : null;
+  }
+
+  /**
+   * The ONE membership row for a person in an org, any status: the first key
+   * in `keys` that has a row wins (callers pass the canonical keycloakId key
+   * first). Never a single unordered lookup across both keys.
+   */
+  private async membershipByKeys(
+    client: Pick<Prisma.TransactionClient, 'membership'>,
+    workspaceId: string,
+    keys: string[],
+  ) {
+    for (const userKey of [...new Set(keys)]) {
+      const row = await client.membership.findFirst({ where: { workspaceId, userKey } });
+      if (row) return row;
+    }
+    return null;
   }
 
   /** The caller's real role, or null if they have no active membership. This is

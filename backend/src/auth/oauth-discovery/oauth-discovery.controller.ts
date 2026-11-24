@@ -2,8 +2,10 @@ import { Controller, Get, Options, Req, Res } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import { Request, Response } from 'express';
 import { OAuthDiscoveryService, PROTECTED_RESOURCE_PATH } from './oauth-discovery.service';
+import { Public } from '../../common/decorators/public.decorator';
 
 /** Public RFC 9728 metadata; this controller is intentionally outside auth. */
+@Public()
 @Controller()
 @SkipThrottle()
 export class OAuthDiscoveryController {

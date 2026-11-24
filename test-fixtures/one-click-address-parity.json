@@ -1,0 +1,373 @@
+{
+  "_comment": [
+    "One address list for BOTH one-click unsubscribe destination guards:",
+    "backend/src/email/native-unsubscribe-http.ts isPublicAddress and",
+    "cleaner-engine/cleanup/unsubscribe.py is_public_address.",
+    "public is the verdict both lanes must give. python_public is present only",
+    "where the Python lane is stricter by design; it may never be true where",
+    "public is false. Add an address here when a range is added to either lane."
+  ],
+  "addresses": [
+    {
+      "address": "10.1.2.3",
+      "public": false,
+      "note": "RFC 1918"
+    },
+    {
+      "address": "172.16.0.9",
+      "public": false,
+      "note": "RFC 1918"
+    },
+    {
+      "address": "172.32.0.1",
+      "public": true,
+      "note": "just above 172.16.0.0/12"
+    },
+    {
+      "address": "192.168.1.1",
+      "public": false,
+      "note": "RFC 1918"
+    },
+    {
+      "address": "127.0.0.1",
+      "public": false,
+      "note": "loopback"
+    },
+    {
+      "address": "0.0.0.0",
+      "public": false,
+      "note": "this network"
+    },
+    {
+      "address": "169.254.169.254",
+      "public": false,
+      "note": "link-local, cloud metadata"
+    },
+    {
+      "address": "100.64.0.7",
+      "public": false,
+      "note": "CGNAT"
+    },
+    {
+      "address": "100.128.0.1",
+      "public": true,
+      "note": "just above 100.64.0.0/10"
+    },
+    {
+      "address": "192.0.0.1",
+      "public": false,
+      "note": "IETF protocol assignments"
+    },
+    {
+      "address": "192.0.0.10",
+      "public": false,
+      "note": "192.0.0.0/24 refused whole (is_global says True)"
+    },
+    {
+      "address": "192.0.2.7",
+      "public": false,
+      "note": "documentation"
+    },
+    {
+      "address": "192.88.99.1",
+      "public": false,
+      "note": "6to4 relay anycast (is_global says True)"
+    },
+    {
+      "address": "198.18.0.1",
+      "public": false,
+      "note": "benchmark"
+    },
+    {
+      "address": "198.51.100.7",
+      "public": false,
+      "note": "documentation"
+    },
+    {
+      "address": "203.0.113.7",
+      "public": false,
+      "note": "documentation"
+    },
+    {
+      "address": "224.0.0.1",
+      "public": false,
+      "note": "multicast"
+    },
+    {
+      "address": "240.0.0.1",
+      "public": false,
+      "note": "reserved"
+    },
+    {
+      "address": "255.255.255.255",
+      "public": false,
+      "note": "broadcast"
+    },
+    {
+      "address": "8.8.8.8",
+      "public": true,
+      "note": "public IPv4"
+    },
+    {
+      "address": "93.184.215.14",
+      "public": true,
+      "note": "public IPv4"
+    },
+    {
+      "address": "::",
+      "public": false,
+      "note": "unspecified"
+    },
+    {
+      "address": "::1",
+      "public": false,
+      "note": "loopback"
+    },
+    {
+      "address": "::7f00:1",
+      "public": false,
+      "note": "IPv4-compatible 127.0.0.1"
+    },
+    {
+      "address": "::5db8:d70e",
+      "public": false,
+      "note": "IPv4-compatible of a public IPv4: ::/96 refused whole"
+    },
+    {
+      "address": "fd12::1",
+      "public": false,
+      "note": "unique-local"
+    },
+    {
+      "address": "fc00::1",
+      "public": false,
+      "note": "unique-local"
+    },
+    {
+      "address": "fe80::1",
+      "public": false,
+      "note": "link-local"
+    },
+    {
+      "address": "fe80::1%eth0",
+      "public": false,
+      "note": "link-local with a zone id"
+    },
+    {
+      "address": "fec0::1",
+      "public": false,
+      "note": "site-local (is_global says True)"
+    },
+    {
+      "address": "feff:ffff::1",
+      "public": false,
+      "note": "top of fec0::/10"
+    },
+    {
+      "address": "ff02::1",
+      "public": false,
+      "note": "multicast"
+    },
+    {
+      "address": "ff0e::1",
+      "public": false,
+      "note": "global-scope multicast"
+    },
+    {
+      "address": "::ffff:10.0.0.1",
+      "public": false,
+      "note": "IPv4-mapped RFC 1918"
+    },
+    {
+      "address": "::ffff:7f00:1",
+      "public": false,
+      "note": "IPv4-mapped loopback, hex form"
+    },
+    {
+      "address": "::ffff:a9fe:a9fe",
+      "public": false,
+      "note": "IPv4-mapped metadata, hex form"
+    },
+    {
+      "address": "0:0:0:0:0:FFFF:7F00:0001",
+      "public": false,
+      "note": "IPv4-mapped loopback, long form"
+    },
+    {
+      "address": "::ffff:0:7f00:1",
+      "public": false,
+      "note": "SIIT of 127.0.0.1"
+    },
+    {
+      "address": "::ffff:0:808:808",
+      "public": false,
+      "note": "SIIT of a public IPv4: refused whole"
+    },
+    {
+      "address": "64:ff9b::7f00:1",
+      "public": false,
+      "note": "NAT64 of 127.0.0.1"
+    },
+    {
+      "address": "64:ff9b::a9fe:a9fe",
+      "public": false,
+      "note": "NAT64 of 169.254.169.254"
+    },
+    {
+      "address": "64:ff9b::a00:1",
+      "public": false,
+      "note": "NAT64 of 10.0.0.1"
+    },
+    {
+      "address": "64:ff9b:1::a00:1",
+      "public": false,
+      "note": "local-use NAT64 (RFC 8215) of 10.0.0.1"
+    },
+    {
+      "address": "64:ff9b:1::8.8.8.8",
+      "public": false,
+      "note": "local-use NAT64 of a public IPv4: refused whole"
+    },
+    {
+      "address": "64:ff9b:1:ffff::1",
+      "public": false,
+      "note": "top of 64:ff9b:1::/48"
+    },
+    {
+      "address": "64:ff9b:2::1",
+      "public": true,
+      "note": "just above 64:ff9b:1::/48, ordinary unicast space"
+    },
+    {
+      "address": "100::1",
+      "public": false,
+      "note": "discard-only"
+    },
+    {
+      "address": "2001:0:1::1",
+      "public": false,
+      "note": "Teredo"
+    },
+    {
+      "address": "2001:2::1",
+      "public": false,
+      "note": "benchmarking"
+    },
+    {
+      "address": "2001:10::1",
+      "public": false,
+      "note": "ORCHID"
+    },
+    {
+      "address": "2001:1::1",
+      "public": false,
+      "note": "PCP anycast: 2001::/23 refused whole (is_global says True)"
+    },
+    {
+      "address": "2001:3::1",
+      "public": false,
+      "note": "AMT: 2001::/23 refused whole (is_global says True)"
+    },
+    {
+      "address": "2001:20::1",
+      "public": false,
+      "note": "ORCHIDv2: 2001::/23 refused whole (is_global says True)"
+    },
+    {
+      "address": "2001:1ff:ffff::1",
+      "public": false,
+      "note": "top of 2001::/23"
+    },
+    {
+      "address": "2001:200::1",
+      "public": true,
+      "note": "just above 2001::/23, allocated unicast"
+    },
+    {
+      "address": "2001:db8::1",
+      "public": false,
+      "note": "documentation"
+    },
+    {
+      "address": "3fff::1",
+      "public": false,
+      "note": "documentation (RFC 9637)"
+    },
+    {
+      "address": "3fff:fff:ffff::1",
+      "public": false,
+      "note": "top of 3fff::/20"
+    },
+    {
+      "address": "5f00::1",
+      "public": false,
+      "note": "SRv6 SIDs (RFC 9602)"
+    },
+    {
+      "address": "2002:7f00:1::",
+      "public": false,
+      "note": "6to4 of 127.0.0.1"
+    },
+    {
+      "address": "2002:a9fe:a9fe::1",
+      "public": false,
+      "note": "6to4 of 169.254.169.254"
+    },
+    {
+      "address": "2002:a00:1::1",
+      "public": false,
+      "note": "6to4 of 10.0.0.1"
+    },
+    {
+      "address": "2002:c0a8:101::1",
+      "public": false,
+      "note": "6to4 of 192.168.1.1"
+    },
+    {
+      "address": "2002:808:808::1",
+      "public": true,
+      "python_public": false,
+      "note": "6to4 of a public IPv4: Python refuses all of 2002::/16 by design"
+    },
+    {
+      "address": "::ffff:8.8.8.8",
+      "public": true,
+      "note": "IPv4-mapped public IPv4"
+    },
+    {
+      "address": "::ffff:808:808",
+      "public": true,
+      "note": "IPv4-mapped public IPv4, hex form"
+    },
+    {
+      "address": "64:ff9b::808:808",
+      "public": true,
+      "note": "NAT64 of a public IPv4"
+    },
+    {
+      "address": "64:ff9b::5db8:d70e",
+      "public": true,
+      "note": "NAT64 of a public IPv4"
+    },
+    {
+      "address": "2606:4700::1",
+      "public": true,
+      "note": "public IPv6"
+    },
+    {
+      "address": "2606:4700::1111",
+      "public": true,
+      "note": "public IPv6"
+    },
+    {
+      "address": "not-an-ip",
+      "public": false,
+      "note": "not an address"
+    },
+    {
+      "address": "",
+      "public": false,
+      "note": "empty"
+    }
+  ]
+}

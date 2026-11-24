@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, unquote
 
 import requests
 
+from providers.pinned_http import pinned_session
 from providers.strict_url import UnsafeURL, strict_parse
 
 logger = logging.getLogger(__name__)
@@ -163,6 +164,9 @@ def _find_message_for_sender(provider: Any, sender: str) -> Optional[Any]:
 
 # Never a public destination, even where ipaddress.is_global disagrees
 # (Python 3.12+ treats 192.0.0.9/.10 as global; we refuse all of 192.0.0.0/24).
+# The same table as BLOCKED_V4 / BLOCKED_V6 in the backend twin, spelled out so
+# the verdict does not depend on which Python release's is_global table runs.
+# Both lanes are held to test-fixtures/one-click-address-parity.json.
 _BLOCKED_NETWORKS = tuple(
     ipaddress.ip_network(n)
     for n in (
@@ -173,9 +177,23 @@ _BLOCKED_NETWORKS = tuple(
         "169.254.0.0/16",
         "172.16.0.0/12",
         "192.0.0.0/24",
+        "192.0.2.0/24",  # documentation
+        "192.88.99.0/24",  # 6to4 relay anycast (deprecated); is_global says True
         "192.168.0.0/16",
+        "198.18.0.0/15",  # benchmark
+        "198.51.100.0/24",  # documentation
+        "203.0.113.0/24",  # documentation
         "224.0.0.0/3",  # multicast + reserved + broadcast
         "::/96",  # IPv4-compatible (deprecated), includes :: and ::1
+        "::ffff:0:0:0/96",  # SIIT IPv4-translated (RFC 2765): embeds any IPv4
+        "64:ff9b:1::/48",  # local-use NAT64 (RFC 8215): refused whole, never decoded
+        "100::/64",  # discard-only
+        # IETF protocol assignments, refused whole (is_global lets a few
+        # sub-ranges through): Teredo, benchmarking 2001:2::/48, ORCHID.
+        "2001::/23",
+        "2001:db8::/32",  # documentation
+        "3fff::/20",  # documentation (RFC 9637); not in every is_global table
+        "5f00::/16",  # SRv6 SIDs (RFC 9602); not in is_global's table
         "fc00::/7",
         "fe80::/10",
         "fec0::/10",  # site-local (deprecated); is_global says True
@@ -186,7 +204,11 @@ _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 
 def is_public_address(ip: str) -> bool:
-    """Python twin of backend native-unsubscribe-http.ts isPublicAddress (stricter)."""
+    """Python twin of backend native-unsubscribe-http.ts isPublicAddress.
+
+    Stricter in one place by design: all of 6to4 2002::/16 is refused here
+    (is_global), the backend refuses it only when the embedded IPv4 is not public.
+    """
     try:
         addr = ipaddress.ip_address(ip.split("%", 1)[0])
     except ValueError:
@@ -210,17 +232,19 @@ def _resolve_host(host: str) -> list[str]:
     return [info[4][0] for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)]
 
 
-def _public_url_refusal(url: str) -> Optional[str]:
-    """None when url is http(s) to a host whose EVERY address is public, else why not."""
+def _checked_public_address(url: str) -> tuple[Optional[str], Optional[str]]:
+    """(ip, None) when url is http(s) to a host whose EVERY address is public,
+    else (None, why not). ``ip`` is the address the caller must connect to: the
+    host is resolved exactly once, here, and never again at connect time."""
     try:
         parsed = strict_parse(url)
     except UnsafeURL:
-        return "one-click URL is invalid"
+        return None, "one-click URL is invalid"
     if parsed.scheme not in ("https", "http"):
-        return "one-click URL is not http(s)"
+        return None, "one-click URL is not http(s)"
     host = parsed.host.rstrip(".")
     if not host or host == "localhost" or host.endswith(".localhost"):
-        return "one-click URL host is not public"
+        return None, "one-click URL host is not public"
     try:
         ipaddress.ip_address(host.split("%", 1)[0])
         addresses = [host]
@@ -228,10 +252,26 @@ def _public_url_refusal(url: str) -> Optional[str]:
         try:
             addresses = _resolve_host(host)
         except (OSError, UnicodeError) as exc:
-            return f"one-click URL host did not resolve: {exc}"
+            return None, f"one-click URL host did not resolve: {exc}"
     if not addresses or not all(is_public_address(a) for a in addresses):
-        return "one-click URL host is not public"
-    return None
+        return None, "one-click URL host is not public"
+    return addresses[0].split("%", 1)[0], None
+
+
+def _public_url_refusal(url: str) -> Optional[str]:
+    """None when url is http(s) to a host whose EVERY address is public, else why not."""
+    return _checked_public_address(url)[1]
+
+
+def _pinned_post(url: str, ip: str, **kwargs: Any) -> requests.Response:
+    """POST ``url`` over a connection to the already-checked ``ip`` (seam for tests).
+
+    No second DNS lookup happens (DNS-rebinding TOCTOU): the socket dials the
+    IP literal while Host, TLS SNI and certificate verification keep the
+    original hostname. Proxy env vars and .netrc are ignored (trust_env off).
+    """
+    with pinned_session(url, ip) as session:
+        return session.post(url, **kwargs)
 
 
 def _one_click_post(url: str, timeout: float = 15.0) -> tuple[bool, str]:
@@ -240,20 +280,22 @@ def _one_click_post(url: str, timeout: float = 15.0) -> tuple[bool, str]:
     ``allow_redirects`` MUST stay False. requests downgrades POST -> GET on a
     301/302/303, which would silently perform the arbitrary GET fetch this
     module exists to refuse (tracker confirmation / SSRF via an attacker-chosen
-    Location). A 3xx is still counted as accepted below — RFC 8058 endpoints
+    Location). A 3xx is still counted as accepted below: RFC 8058 endpoints
     commonly answer a successful one-click with a redirect to a confirmation
-    page — we simply decline to follow it.
+    page, and we simply decline to follow it.
 
     The URL comes from a sender-chosen header, so the host must resolve only to
     public addresses (no loopback / RFC 1918 / link-local / CGNAT / IPv6 local)
-    before anything is sent.
+    before anything is sent, and the POST connects to the address that was
+    checked, not to a fresh resolution of the name.
     """
-    refusal = _public_url_refusal(url)
-    if refusal:
-        return False, refusal
+    ip, refusal = _checked_public_address(url)
+    if refusal or not ip:
+        return False, refusal or "one-click URL host is not public"
     try:
-        resp = requests.post(
+        resp = _pinned_post(
             url,
+            ip,
             data={"List-Unsubscribe": "One-Click"},
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",

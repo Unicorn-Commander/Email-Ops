@@ -28,6 +28,7 @@ import { Response } from 'express';
 import { SuppressedRecipientReason, User } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { Public } from '../common/decorators/public.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { MembershipService } from '../common/workspace/membership.service';
@@ -63,6 +64,7 @@ const CONFIRMATION_HTML = `<!doctype html>
 
 /** RFC 8058 public one-click endpoint. It intentionally has no identity/session guard. */
 @ApiTags('unsubscribe')
+@Public()
 @Controller('u')
 @Throttle({
   short: { ttl: 60_000, limit: 5 },

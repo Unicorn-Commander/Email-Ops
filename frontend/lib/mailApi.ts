@@ -179,7 +179,8 @@ export interface DraftSaveResponse {
 }
 
 export interface MailVacationSettings {
-  id: string;
+  /** Null when nothing is stored (only sent for a mailbox that cannot auto-reply). */
+  id: string | null;
   mailbox_account_id: string;
   enabled: boolean;
   subject: string;
@@ -187,8 +188,13 @@ export interface MailVacationSettings {
   body_text: string;
   starts_at: string | null;
   ends_at: string | null;
-  created_at: string;
-  updated_at: string;
+  created_at: string | null;
+  updated_at: string | null;
+  /** False when this mailbox's mail engine cannot run an auto-reply at all. */
+  available?: boolean;
+  unavailable_reason?: string | null;
+  /** Set when the saved settings are NOT what the mail server is running. */
+  sync_error?: string | null;
 }
 
 /** A sender-policy rule targets a single ADDRESS or a whole DOMAIN. */

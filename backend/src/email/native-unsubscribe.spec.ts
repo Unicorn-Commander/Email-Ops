@@ -225,49 +225,44 @@ describe('native unsubscribe target resolution and execution', () => {
 });
 
 describe('NativeUnsubscribeHttpClient', () => {
-  const originalFetch = global.fetch;
   let lookupSpy: jest.SpyInstance;
+  let postSpy: jest.SpyInstance;
 
   beforeEach(() => {
     // The client refuses non-public destinations; resolve the test host to a public address.
     lookupSpy = jest
       .spyOn(NativeUnsubscribeHttpClient.prototype as any, 'lookupHost')
-      .mockResolvedValue([{ address: '203.0.113.5', family: 4 }]);
+      .mockResolvedValue([{ address: '8.8.8.8', family: 4 }]);
+    // The pinned connection itself is covered in native-unsubscribe-http.spec.ts.
+    postSpy = jest
+      .spyOn(NativeUnsubscribeHttpClient.prototype as any, 'pinnedPost')
+      .mockResolvedValue(302);
   });
 
   afterEach(() => {
-    global.fetch = originalFetch;
     lookupSpy.mockRestore();
+    postSpy.mockRestore();
   });
 
-  it('uses an HTTPS form POST and never follows redirects', async () => {
-    const fetchSpy = jest.fn().mockResolvedValue({ status: 302 });
-    global.fetch = fetchSpy as unknown as typeof fetch;
+  it('uses an HTTPS POST to the checked address and never follows redirects', async () => {
     const client = new NativeUnsubscribeHttpClient({ get: () => undefined } as any);
 
     await expect(client.postOneClick('https://example.test/u')).resolves.toMatchObject({
       accepted: true,
       status: 302,
     });
-    expect(fetchSpy).toHaveBeenCalledWith(
-      'https://example.test/u',
-      expect.objectContaining({
-        method: 'POST',
-        body: 'List-Unsubscribe=One-Click',
-        redirect: 'manual',
-      }),
-    );
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(String(postSpy.mock.calls[0][0])).toBe('https://example.test/u');
+    expect(postSpy.mock.calls[0][1]).toEqual({ address: '8.8.8.8', family: 4 });
   });
 
-  it('rejects a non-HTTPS one-click URL without fetching it', async () => {
-    const fetchSpy = jest.fn();
-    global.fetch = fetchSpy as unknown as typeof fetch;
+  it('rejects a non-HTTPS one-click URL without connecting', async () => {
     const client = new NativeUnsubscribeHttpClient({ get: () => undefined } as any);
 
     await expect(client.postOneClick('http://example.test/u')).resolves.toMatchObject({
       accepted: false,
       detail: 'one-click URL is not HTTPS',
     });
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(postSpy).not.toHaveBeenCalled();
   });
 });
