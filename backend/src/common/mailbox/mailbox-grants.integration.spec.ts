@@ -623,6 +623,77 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
     });
   });
 
+  // EO171-R3-4: an email draft staged with no mailbox by a drafter that is not
+  // an agent of the workspace is visible to its drafter and to OWNER/ADMIN,
+  // never orphaned.
+  describe('mailbox-less drafts by a non-agent drafter', () => {
+    const made: Record<string, string> = {};
+    beforeAll(async () => {
+      for (const [name, draftedBy] of [
+        ['writer', 'brigade-writer'],
+        ['nobody', null],
+        ['by-plain', PLAIN],
+      ] as Array<[string, string | null]>) {
+        const msg = await admin.emailMessage.create({
+          data: {
+            workspaceId: WS,
+            mailboxAccountId: null,
+            threadId: `thr-orphan-${name}`,
+            toAddress: 'customer@example.com',
+            subject: `orphan-${name}`,
+            body: 'b',
+            status: 'PENDING_APPROVAL',
+          },
+        });
+        made[name] = (
+          await admin.agentInboxItem.create({
+            data: {
+              workspaceId: WS,
+              messageId: msg.id,
+              kind: AgentInboxKind.EMAIL,
+              state: AgentInboxState.PENDING,
+              draftedBy,
+            },
+          })
+        ).id;
+      }
+    });
+    afterAll(async () => {
+      const items = await admin.agentInboxItem.findMany({
+        where: { id: { in: Object.values(made) } },
+      });
+      await admin.agentInboxItem.deleteMany({ where: { id: { in: Object.values(made) } } });
+      await admin.emailMessage.deleteMany({
+        where: { id: { in: items.map((i) => i.messageId!).filter(Boolean) } },
+      });
+    });
+    const seen = async (key: string) => {
+      const rest = await email.listAgentInbox(WS, key, AgentInboxState.PENDING);
+      const mcpList = await mcp.listAgentInbox(user(key), { workspace_id: WS, state: 'pending' });
+      const names = (items: Array<{ id: string }>) =>
+        Object.entries(made)
+          .filter(([, id]) => items.some((i) => i.id === id))
+          .map(([n]) => n)
+          .sort();
+      return { rest: names(rest), mcp: names(mcpList.items as Array<{ id: string }>) };
+    };
+
+    it.each([
+      ['owner', OWNER, ['by-plain', 'nobody', 'writer']],
+      ['admin', ADMIN, ['by-plain', 'nobody', 'writer']],
+      ['member with grants', GRANTED, []],
+      ['the drafter', PLAIN, ['by-plain']],
+    ])('%s sees the expected orphan drafts on REST and MCP', async (_n, key, expected) => {
+      await expect(seen(key)).resolves.toEqual({ rest: expected, mcp: expected });
+    });
+
+    it('an admin can reject one, so it never stays PENDING forever', async () => {
+      await email.rejectAgentInboxItem(WS, ADMIN, made.nobody, 'stale');
+      const row = await admin.agentInboxItem.findUnique({ where: { id: made.nobody } });
+      expect(row?.state).toBe(AgentInboxState.REJECTED);
+    });
+  });
+
   // EO171-R3-3 (Kit recommendation, Aaron deciding): OWNER/ADMIN manage a
   // coworker's HUMAN mailbox ACCOUNT (list, deactivate, reassign, delete) but
   // never read its mail, threads or drafts.

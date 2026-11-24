@@ -3178,7 +3178,8 @@ export class EmailService {
       const visible = message.mailboxAccountId
         ? scope.ids.includes(message.mailboxAccountId)
         : !!message.agentInbox.draftedBy &&
-          (scope.agentKeys ?? []).includes(message.agentInbox.draftedBy);
+          ((scope.agentKeys ?? []).includes(message.agentInbox.draftedBy) ||
+            (scope.memberKeys ?? []).includes(message.agentInbox.draftedBy));
       if (!visible) return null;
     }
     return { item: message.agentInbox, message };

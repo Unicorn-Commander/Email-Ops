@@ -78,7 +78,7 @@ describe('mailbox scope resolver', () => {
       status: MembershipStatus.ACTIVE,
       mailboxScope: MailboxScope.ALL,
     });
-    await expect(resolveMailboxScope(database, workspaceId, 'member-1')).resolves.toEqual({
+    await expect(resolveMailboxScope(database, workspaceId, 'member-1')).resolves.toMatchObject({
       governed: true,
       ids: [human.id],
       unrestricted: false,
@@ -181,7 +181,7 @@ describe('mailbox scope resolver', () => {
       'uses the keycloakId row whichever key (%s) the auth path passed',
       async (passedKey) => {
         const database = dualDb({ 'member-1': owned, 'legacy-id': admin });
-        await expect(resolveMailboxScope(database, workspaceId, passedKey)).resolves.toEqual({
+        await expect(resolveMailboxScope(database, workspaceId, passedKey)).resolves.toMatchObject({
           governed: true,
           ids: [human.id],
           unrestricted: false,
@@ -197,7 +197,7 @@ describe('mailbox scope resolver', () => {
         'member-1': { ...owned, status: MembershipStatus.SUSPENDED },
         'legacy-id': admin,
       });
-      await expect(resolveMailboxScope(database, workspaceId, 'legacy-id')).resolves.toEqual({
+      await expect(resolveMailboxScope(database, workspaceId, 'legacy-id')).resolves.toMatchObject({
         governed: true,
         ids: [],
         unrestricted: false,
@@ -221,7 +221,7 @@ describe('mailbox scope resolver', () => {
       status: MembershipStatus.SUSPENDED,
       mailboxScope: MailboxScope.ALL,
     });
-    await expect(resolveMailboxScope(database, workspaceId, 'member-1')).resolves.toEqual({
+    await expect(resolveMailboxScope(database, workspaceId, 'member-1')).resolves.toMatchObject({
       governed: true,
       ids: [],
       unrestricted: false,
@@ -238,7 +238,7 @@ describe('mailbox scope resolver', () => {
     });
 
     await withMailboxPrincipalScope(['human-mailbox'], async () => {
-      await expect(resolveMailboxScope(database, workspaceId, 'member-1')).resolves.toEqual({
+      await expect(resolveMailboxScope(database, workspaceId, 'member-1')).resolves.toMatchObject({
         governed: true,
         ids: [human.id],
         unrestricted: false,
@@ -261,7 +261,7 @@ describe('mailbox scope resolver', () => {
     });
 
     await withMailboxPrincipalScope([otherHuman.id], async () => {
-      await expect(resolveMailboxScope(database, workspaceId, 'member-1')).resolves.toEqual({
+      await expect(resolveMailboxScope(database, workspaceId, 'member-1')).resolves.toMatchObject({
         governed: true,
         ids: [],
         unrestricted: false,

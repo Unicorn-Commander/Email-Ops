@@ -25,6 +25,8 @@ export interface ResolvedMailboxScope {
   workspaceAgentKeys?: string[];
   /** The caller's ACTIVE membership role, when one was resolved. */
   role?: WorkspaceRole;
+  /** Every key the caller is known by (membership key, User.id, keycloakId). */
+  memberKeys?: string[];
 }
 
 /** Stable machine-readable denial for a PAT selecting a mailbox outside its allowlist. */
@@ -190,6 +192,7 @@ export async function resolveMailboxScope(
     agentKeys: grants.agentKeys,
     workspaceAgentKeys: grants.workspaceAgentKeys,
     role: membership.role,
+    memberKeys: [...keys],
   });
 }
 
@@ -255,7 +258,7 @@ async function memberGrants(
  * EO-VIS-1: the agent-inbox predicate for a resolved scope, shared by the queue
  * (list/get/approve/reject/bulk), the home summary and the stats readers.
  * An email draft follows its staged mailbox; a draft staged without a mailbox is
- * visible only to members granted the agent that drafted it.
+ * visible to members granted the agent that drafted it (and see EO171-R3-4).
  *
  * EO171-R2-2: an item with no email message (SMS, notice, cleanup) staged by
  * an AGENT follows that agent's grant, like an email draft. An item raised by
@@ -274,6 +277,18 @@ export function agentInboxVisibleWhere(
       { message: { is: { mailboxAccountId: { in: scope.ids } } } },
       ...(agentKeys.length
         ? [{ draftedBy: { in: agentKeys }, message: { is: { mailboxAccountId: null } } }]
+        : []),
+      // EO171-R3-4: an email draft staged with no mailbox by a drafter that is
+      // not an agent of the workspace (or by no one) is never orphaned: its
+      // drafter sees it, and so does every OWNER/ADMIN.
+      ...(scope.memberKeys?.length
+        ? [{ draftedBy: { in: scope.memberKeys }, message: { is: { mailboxAccountId: null } } }]
+        : []),
+      ...(isWorkspaceAdmin(scope)
+        ? nonAgentDrafter(scope.workspaceAgentKeys).map((d) => ({
+            ...d,
+            message: { is: { mailboxAccountId: null } },
+          }))
         : []),
     ],
   };
