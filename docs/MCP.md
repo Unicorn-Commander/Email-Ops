@@ -362,6 +362,18 @@ address, then scope every other call to one of them.
   `email-ops` entitlement, re-derived from the verified token.
 - **PAT scope:** a PAT authenticates as its owner but cannot manage tokens
   (403 on `/auth/pats`); revocation is immediate (soft-revoke).
+- **PAT on REST routes (EO-PATSCOPE-1):** outside `/mcp` a PAT is held to a
+  route -> scope map (`backend/src/auth/pat-rest-scopes.ts`, matched on the
+  Express route pattern, not the raw URL). Reads need `mail:read` (or
+  `agent-inbox:read`, `ui:control`, `cleaner:run` per area); mail/calendar
+  writes `mail:write`; anything that puts mail on the wire (compose, scheduled
+  sends, vacation auto-responder, approve/reject) `agent-inbox:approve`;
+  mailbox create/edit and mail domains `admin:provision`. Two 403 codes:
+  `PAT_HUMAN_SESSION_REQUIRED` (route changes who has access: members,
+  workspaces, tokens, grants, mailbox `owner_kind`/`owner_key`, credentials;
+  PATs are always refused) and `PAT_ROUTE_NOT_SCOPED` (no map entry: refused).
+  A token lacking the scope gets 403 `missing-scope`. `GET .../members` is
+  deliberately on `mail:read`.
 - **Human-in-the-loop:** `mode=draft` and L0/L1 agents stage into the agent
   inbox; nothing leaves until a human approves. Autonomous (L2) sends are
   recorded in the activity rail (see the in-app **Help**, `?` in the mail top

@@ -1,4 +1,5 @@
 import { Body, Controller, ForbiddenException, Param, Post, UseGuards } from '@nestjs/common';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsISO8601, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { User } from '@prisma/client';
@@ -63,6 +64,7 @@ export class SendKitController {
     private readonly membership: MembershipService,
   ) {}
 
+  @HumanSessionOnly()
   @Post('send-kits/:kitId/extend')
   @UseGuards(ExplicitCredentialGuard)
   @ApiOperation({ summary: 'Human-only extension of a send-kit expiry.' })
@@ -82,6 +84,7 @@ export class SendKitController {
     return this.email.extendSendKit(workspaceId, ucUidOf(user as WithWorkspaceClaim), input);
   }
 
+  @HumanSessionOnly()
   @Post('send-kits/:kitId/re-propose')
   @UseGuards(ExplicitCredentialGuard)
   @ApiOperation({ summary: 'Human-only re-proposal of the unsent send-kit recipients.' })
@@ -101,6 +104,7 @@ export class SendKitController {
     return this.email.reproposeSendKit(workspaceId, ucUidOf(user as WithWorkspaceClaim), input);
   }
 
+  @HumanSessionOnly()
   @Post('send-kits/:kitId/return')
   @UseGuards(ExplicitCredentialGuard)
   @ApiOperation({ summary: 'Human-only return of a send kit to its drafting agent.' })

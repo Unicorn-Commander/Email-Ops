@@ -60,8 +60,14 @@ export const PAT_REST_RULES: Rule[] = [
   },
   {
     methods: WRITE,
-    path: rx(`${W}/mailboxes/${S}/(signatures(/${S}(/default)?)?|vacation|rules(/${S})?)`),
+    path: rx(`${W}/mailboxes/${S}/(signatures(/${S}(/default)?)?|rules(/${S})?)`),
     scopes: ['mail:write'],
+  },
+  // The vacation auto-responder puts mail on the wire: it costs what sending costs.
+  {
+    methods: ['PUT'],
+    path: rx(`${W}/mailboxes/${S}/vacation`),
+    scopes: ['agent-inbox:approve'],
   },
   {
     methods: ['POST', 'PATCH'],
@@ -96,7 +102,14 @@ export const PAT_REST_RULES: Rule[] = [
     scopes: ['mail:write'],
   },
   { methods: READ, path: new RegExp(`^${W}/agent-inbox(/.*)?$`), scopes: ['agent-inbox:read'] },
-  { methods: ['POST'], path: new RegExp(`^${W}/agent-inbox/.*$`), scopes: ['agent-inbox:approve'] },
+  {
+    // Send-kit extend / re-propose / return are human-only handlers: not listed.
+    methods: ['POST'],
+    path: rx(
+      `${W}/agent-inbox/(send-kits/approve|send-kits/${S}/(approve|reject)|bulk-approve|${S}/(approve|reject))`,
+    ),
+    scopes: ['agent-inbox:approve'],
+  },
   { methods: READ, path: rx(`${W}/standing-approvals`), scopes: ['agent-inbox:read'] },
   {
     methods: ['POST'],
@@ -108,9 +121,11 @@ export const PAT_REST_RULES: Rule[] = [
   { methods: READ, path: rx(`${W}/(trusted-correspondents|suppressions)`), scopes: ['mail:read'] },
   {
     methods: WRITE,
-    path: rx(`${W}/(trusted-correspondents|suppressions)(/${S})?`),
+    path: rx(`${W}/trusted-correspondents(/${S})?`),
     scopes: ['mail:write'],
   },
+  // DELETE suppressions/:id is human-only (@HumanSessionOnly); create is a write.
+  { methods: ['POST'], path: rx(`${W}/suppressions`), scopes: ['mail:write'] },
   { methods: ['POST'], path: rx(`${W}/suppressions/sweep-bounces`), scopes: ['mail:write'] },
 
   // health, activity, metrics (reads)

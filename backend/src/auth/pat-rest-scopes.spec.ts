@@ -12,7 +12,12 @@ import { MailController } from '../mail/mail.controller';
 const WS = '/api/v1/workspaces/ws1';
 
 function run(method: string, path: string, scopes: string[], bearer = 'eo_pat_ABCDEFGHJKMN') {
-  const req: any = { method, path, route: { path }, headers: { authorization: `Bearer ${bearer}` } };
+  const req: any = {
+    method,
+    path,
+    route: { path },
+    headers: { authorization: `Bearer ${bearer}` },
+  };
   const context: any = {
     getHandler: () => ({}),
     getClass: () => ({}),
@@ -130,5 +135,35 @@ describe('REST PAT scope enforcement', () => {
       expect(requiredRestScopes(verb, concrete)).not.toBeNull();
     }
     expect(seen).toBeGreaterThan(15);
+  });
+
+  describe('F5 map hygiene', () => {
+    it('vacation PUT costs agent-inbox:approve; a mail:write PAT is refused, GET stays mail:read', async () => {
+      expect(requiredRestScopes('PUT', `${WS}/mailboxes/mb1/vacation`)).toEqual([
+        'agent-inbox:approve',
+      ]);
+      await expect(
+        run('PUT', `${WS}/mailboxes/mb1/vacation`, ['mail:write']),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(requiredRestScopes('GET', `${WS}/mailboxes/mb1/vacation`)).toEqual(['mail:read']);
+    });
+
+    it.each([
+      ['DELETE', `${WS}/suppressions/s1`],
+      ['POST', `${WS}/agent-inbox/send-kits/k1/extend`],
+      ['POST', `${WS}/agent-inbox/send-kits/k1/re-propose`],
+      ['POST', `${WS}/agent-inbox/send-kits/k1/return`],
+    ])('%s %s has no map entry (human-only handler)', (m, p) => {
+      expect(requiredRestScopes(m, p)).toBeNull();
+    });
+
+    it('approve/reject routes keep agent-inbox:approve; suppression create stays mail:write', () => {
+      for (const t of ['send-kits/approve', 'send-kits/k1/approve', 'k1/reject', 'bulk-approve']) {
+        expect(requiredRestScopes('POST', `${WS}/agent-inbox/${t}`)).toEqual([
+          'agent-inbox:approve',
+        ]);
+      }
+      expect(requiredRestScopes('POST', `${WS}/suppressions`)).toEqual(['mail:write']);
+    });
   });
 });
