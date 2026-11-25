@@ -150,3 +150,38 @@ describe('EO-ABUSE-2 bounded literal alternation', () => {
     expect(big).toBeLessThan(small * 30 + 50); // ~4x input, not quadratic
   });
 });
+
+describe('EO-ABUSE-2 F1/F3 long-rule allowance follows the parsed shape', () => {
+  const build = (rule: string) =>
+    buildAgentSendKitDefinition({
+      ...base,
+      bodyTemplate: 'Hi {x}!',
+      placeholderRules: { x: rule },
+    });
+
+  it.each(['\\(' + 'a'.repeat(64), '[(]' + 'a'.repeat(64), 'a'.repeat(64) + '\\('])(
+    'a non-group rule holding a paren (%#) over 64 chars is refused on new input',
+    (rule) => {
+      expect(() => build(rule)).toThrow(
+        /at most 64 characters unless it holds one literal-alternation group/,
+      );
+    },
+  );
+
+  it('a stored non-group rule over 200 chars with an escaped paren no longer parses', () => {
+    expect(parsePlaceholderRule('\\(' + 'a'.repeat(250))).toBeNull();
+  });
+
+  it('the group form over 64 chars is still accepted, and over 1024 names the 1024 allowance', () => {
+    const alts = Array.from(
+      { length: 32 },
+      (_, i) => `Metro${String(i).padStart(2, '0')}${'x'.repeat(20)}`,
+    );
+    expect(() => build(`(${alts.join('|')})`)).not.toThrow();
+    expect(() => build(`(${alts.join('|')}${'y'.repeat(100)})`)).toThrow(/1024/);
+  });
+
+  it('the refusal text names the alternation form', () => {
+    expect(() => build('a+')).toThrow(/group of 2-32 plain literals/);
+  });
+});

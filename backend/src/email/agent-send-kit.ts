@@ -131,7 +131,6 @@ const ALTERNATIVE_RE = /^[A-Za-z0-9 ,.'&/-]+$/;
 /** Parse a rule into single-atom items, or null when it is outside the safe subset. */
 export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
   if (rule.length === 0 || rule.length > AGENT_SEND_KIT_MAX_ALT_RULE_CHARS) return null;
-  if (rule.length > MAX_RULE_SOURCE_CHARS && !rule.includes('(')) return null;
   const escapeAt = (i: number): number => {
     // returns index after a single escape starting at rule[i] === '\\', or -1
     const c = rule[i + 1];
@@ -213,6 +212,9 @@ export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
     }
     atoms.push({ src, lo, hi });
   }
+  // EO-ABUSE-2 F1: the long allowance belongs to the parsed shape (a group), not
+  // to a `(` substring, which `\(` or `[(]` would also contain.
+  if (rule.length > MAX_RULE_SOURCE_CHARS && !atoms.some((a) => a.alts)) return null;
   return atoms;
 }
 
@@ -220,7 +222,12 @@ export function isSafePlaceholderRule(rule: string): boolean {
   return parsePlaceholderRule(rule) !== null;
 }
 
-/** Size-only check of a raw rule map; cheap enough to run before any parsing (DTO and build). */
+/** True when the rule parses and holds the one literal-alternation group (the only long form). */
+export function holdsAlternationGroup(rule: string): boolean {
+  return parsePlaceholderRule(rule)?.some((a) => a.alts) === true;
+}
+
+/** Size check of a raw rule map; cheap enough to run before any parsing (DTO and build). */
 export function assertPlaceholderRulesSize(raw: unknown): void {
   if (raw === undefined) return;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -234,15 +241,14 @@ export function assertPlaceholderRulesSize(raw: unknown): void {
     if (count > AGENT_SEND_KIT_MAX_RULES) {
       throw new Error(`placeholder_rules may hold at most ${AGENT_SEND_KIT_MAX_RULES} rules.`);
     }
-    if (
-      typeof rule !== 'string' ||
-      rule.length >
-        (rule.includes('(')
-          ? AGENT_SEND_KIT_MAX_ALT_RULE_CHARS
-          : AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS)
-    ) {
+    if (typeof rule !== 'string' || rule.length > AGENT_SEND_KIT_MAX_ALT_RULE_CHARS) {
       throw new Error(
-        `placeholder_rules.${key.slice(0, 40)} must be a string of at most ${AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS} characters.`,
+        `placeholder_rules.${key.slice(0, 40)} must be a string of at most ${AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS} characters (${AGENT_SEND_KIT_MAX_ALT_RULE_CHARS} for a rule with one literal-alternation group).`,
+      );
+    }
+    if (rule.length > AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS && !holdsAlternationGroup(rule)) {
+      throw new Error(
+        `placeholder_rules.${key.slice(0, 40)} must be a string of at most ${AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS} characters unless it holds one literal-alternation group (then at most ${AGENT_SEND_KIT_MAX_ALT_RULE_CHARS}).`,
       );
     }
     bytes += Buffer.byteLength(key) + Buffer.byteLength(rule);
@@ -293,7 +299,7 @@ function sortedRules(
     }
     if (!isSafePlaceholderRule(rule)) {
       throw new Error(
-        `placeholder_rules.${name} must be literals, character classes, \\d \\w \\s and bounded {m,n} (n <= 200) quantifiers only.`,
+        `placeholder_rules.${name} must be literals, character classes, \\d \\w \\s, bounded {m,n} (n <= 200) quantifiers, or one group of 2-32 plain literals separated by | ((a|b)) only.`,
       );
     }
     try {
