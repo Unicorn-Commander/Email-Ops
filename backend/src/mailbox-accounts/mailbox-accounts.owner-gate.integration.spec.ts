@@ -1,4 +1,9 @@
-import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { User, WorkspaceRole } from '@prisma/client';
 import { EmailOpsTools } from '../mcp/mcp.tools';
 import { TEST_DATABASE_URL } from '../../test/test-db';
@@ -144,24 +149,55 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       bobId = (await rowOf(BOB_ADDR))!.id;
     });
 
+    // EO-VIS-1 (#171): a non-admin cannot see a coworker's HUMAN mailbox at all,
+    // so the PATCH is a 404 before any ownership rule runs.
     it.each([
       ['MANAGER', MANAGER],
       ['MEMBER', MEMBER],
     ])(
-      '%s cannot flip a coworker HUMAN mailbox to SHARED: 403, row unchanged',
+      '%s cannot flip a coworker HUMAN mailbox to SHARED: 404, row unchanged',
       async (role, uid) => {
         await expect(patch(uid, role, { owner_kind: 'SHARED' })).rejects.toBeInstanceOf(
-          ForbiddenException,
+          NotFoundException,
         );
         expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: BOB });
       },
     );
 
+    // EO-CONN-2a on a mailbox the caller DOES use: a kind change is still an
+    // ownership change and needs an admin.
+    it.each([
+      ['MANAGER', MANAGER],
+      ['MEMBER', MEMBER],
+    ])(
+      '%s cannot flip their OWN HUMAN mailbox to SHARED: 403, row unchanged',
+      async (role, uid) => {
+        await admin.systemClient.mailboxAccount.update({
+          where: { id: bobId },
+          data: { ownerKey: uid },
+        });
+        await expect(patch(uid, role, { owner_kind: 'SHARED' })).rejects.toBeInstanceOf(
+          ForbiddenException,
+        );
+        expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: uid });
+      },
+    );
+
     it('the service refuses it too (approval replay / other callers)', async () => {
+      // Not visible to a non-admin: no write.
+      await expect(
+        service.updateMailbox(WS, MANAGER, bobId, { ownerKind: 'AGENT' as never }),
+      ).resolves.toBeNull();
+      expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: BOB });
+      // Visible (own mailbox): the EO-CONN-2a service gate refuses.
+      await admin.systemClient.mailboxAccount.update({
+        where: { id: bobId },
+        data: { ownerKey: MANAGER },
+      });
       await expect(
         service.updateMailbox(WS, MANAGER, bobId, { ownerKind: 'AGENT' as never }),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: BOB });
+      expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: MANAGER });
     });
 
     it('the service fails closed when the actor has no membership row', async () => {
@@ -173,9 +209,22 @@ describe('EO-CONN-2 owner paths (integration, email_ops_app)', () => {
       expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: BOB });
     });
 
-    it('an admin may change the kind', async () => {
+    it('an admin may change the kind of a mailbox they use', async () => {
+      await admin.systemClient.mailboxAccount.update({
+        where: { id: bobId },
+        data: { ownerKey: ADMIN },
+      });
       await patch(ADMIN, 'ADMIN', { owner_kind: 'SHARED' });
       expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'SHARED' });
+    });
+
+    // EO171-R4-2 (#171): on a coworker's HUMAN mailbox the admin only manages
+    // (active, owner_key); a kind flip would open the mail, so it is a 403.
+    it("an admin may not change the kind of a coworker's HUMAN mailbox: 403", async () => {
+      await expect(patch(ADMIN, 'ADMIN', { owner_kind: 'SHARED' })).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(await rowOf(BOB_ADDR)).toMatchObject({ ownerKind: 'HUMAN', ownerKey: BOB });
     });
 
     it("the owner's own allowed edits still work (display name, same kind)", async () => {
