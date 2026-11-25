@@ -87,6 +87,80 @@ export function normalizeCrLf(value: string): string {
   return value.replace(/\r\n/g, '\n');
 }
 
+/** Longest agent body evaluated against a kit; matches the 100000-char template cap. */
+export const AGENT_SEND_KIT_MAX_BODY_CHARS = 100000;
+const MAX_RULE_SOURCE_CHARS = 200;
+const MAX_RULE_REPEAT = 200;
+const MAX_RULE_QUANTIFIERS = 4;
+
+/**
+ * EO-ABUSE-1a: a placeholder rule is spliced into one regex that runs on the
+ * event loop, so only a linear-safe subset is accepted: literals, `.`, classes,
+ * \d \w \s (and negations), \p{..}, and a bounded {m,n} / {n} / ? quantifier
+ * (n <= 200) on a single atom. No groups, alternation, anchors, lookarounds,
+ * backreferences, unbounded * or +, and no quantifier on a quantifier.
+ */
+export function isSafePlaceholderRule(rule: string): boolean {
+  if (rule.length === 0 || rule.length > MAX_RULE_SOURCE_CHARS) return false;
+  const escapeAt = (i: number): number => {
+    // returns index after a single escape starting at rule[i] === '\\', or -1
+    const c = rule[i + 1];
+    if (c === undefined) return -1;
+    if ('dwsDWS'.includes(c) || /[\\^$.*+?()[\]{}|/-]/.test(c)) return i + 2;
+    if (c === 'p' || c === 'P') {
+      const m = /^\{[A-Za-z_=]{1,40}\}/.exec(rule.slice(i + 2));
+      return m ? i + 2 + m[0].length : -1;
+    }
+    return -1;
+  };
+  let i = 0;
+  let quantifiers = 0;
+  while (i < rule.length) {
+    const c = rule[i];
+    if (c === '\\') {
+      i = escapeAt(i);
+      if (i < 0) return false;
+    } else if (c === '[') {
+      i += 1;
+      if (rule[i] === '^') i += 1;
+      let items = 0;
+      while (i < rule.length && rule[i] !== ']') {
+        if (rule[i] === '[') return false;
+        if (rule[i] === '\\') {
+          i = escapeAt(i);
+          if (i < 0) return false;
+        } else {
+          i += 1;
+        }
+        items += 1;
+      }
+      if (rule[i] !== ']' || items === 0) return false;
+      i += 1;
+    } else if ('^$*+?(){}|]'.includes(c)) {
+      return false;
+    } else {
+      i += c.codePointAt(0)! > 0xffff ? 2 : 1;
+    }
+    const q = rule[i];
+    if (q === '?') {
+      i += 1;
+    } else if (q === '{') {
+      const m = /^\{(\d{1,3})(?:,(\d{1,3}))?\}/.exec(rule.slice(i));
+      if (!m) return false;
+      const lo = Number(m[1]);
+      const hi = m[2] === undefined ? lo : Number(m[2]);
+      if (hi > MAX_RULE_REPEAT || lo > hi || hi === 0) return false;
+      i += m[0].length;
+    } else {
+      continue;
+    }
+    quantifiers += 1;
+    if (quantifiers > MAX_RULE_QUANTIFIERS) return false;
+    if (i < rule.length && '?*+{'.includes(rule[i])) return false;
+  }
+  return true;
+}
+
 function sortedRules(raw: Record<string, string> | undefined): Record<string, string> {
   const source = raw === undefined ? DEFAULT_PLACEHOLDER_RULES : raw;
   if (!source || typeof source !== 'object' || Array.isArray(source)) {
@@ -97,6 +171,11 @@ function sortedRules(raw: Record<string, string> | undefined): Record<string, st
   for (const [name, rule] of entries) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || typeof rule !== 'string') {
       throw new Error('placeholder_rules contains an invalid entry.');
+    }
+    if (!isSafePlaceholderRule(rule)) {
+      throw new Error(
+        `placeholder_rules.${name} must be literals, character classes, \\d \\w \\s and bounded {m,n} (n <= 200) quantifiers only.`,
+      );
     }
     try {
       // Validate the source now so a human cannot approve a kit that can never
@@ -207,6 +286,10 @@ export function agentSendKitBodyRegex(definition: AgentSendKitDefinition): RegEx
   const normalized = normalizeCrLf(definition.bodyTemplate);
   const lines = normalized.split('\n');
   validateOptionalLines(normalized, definition.optionalLines);
+  for (const rule of Object.values(definition.placeholderRules)) {
+    // Fail closed: a stored kit approved before EO-ABUSE-1a may hold an unsafe rule.
+    if (!isSafePlaceholderRule(rule)) throw new Error('Unsafe placeholder rule.');
+  }
   const optional = new Set(definition.optionalLines);
   const parts: string[] = [];
   for (let line = 0; line < lines.length; ) {
@@ -228,7 +311,7 @@ export function agentSendKitBodyMatches(
   definition: AgentSendKitDefinition,
   body: string | null,
 ): boolean {
-  if (body === null) return false;
+  if (body === null || body.length > AGENT_SEND_KIT_MAX_BODY_CHARS) return false;
   try {
     return agentSendKitBodyRegex(definition).test(normalizeCrLf(body));
   } catch {
