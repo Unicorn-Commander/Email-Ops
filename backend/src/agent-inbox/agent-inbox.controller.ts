@@ -140,7 +140,10 @@ class ApproveSendKitDto {
   @IsString() @MaxLength(200) kit_id!: string;
   @IsString() @Matches(/^[0-9a-f]{64}$/i) template_sha256!: string;
   @IsOptional() @IsString() @MaxLength(100000) body_template?: string;
-  @IsOptional() @IsObject() @Validate(PlaceholderRulesSizeConstraint) placeholder_rules?: Record<string, string>;
+  @IsOptional() @IsObject() @Validate(PlaceholderRulesSizeConstraint) placeholder_rules?: Record<
+    string,
+    string
+  >;
   @IsOptional()
   @IsArray()
   @IsInt({ each: true })
@@ -170,7 +173,10 @@ class ProposeSendKitDto {
   @IsString() @MaxLength(200) kit_id!: string;
   @IsString() @MaxLength(200) title!: string;
   @IsString() @MaxLength(100000) body_template!: string;
-  @IsOptional() @IsObject() @Validate(PlaceholderRulesSizeConstraint) placeholder_rules?: Record<string, string>;
+  @IsOptional() @IsObject() @Validate(PlaceholderRulesSizeConstraint) placeholder_rules?: Record<
+    string,
+    string
+  >;
   @IsOptional()
   @IsArray()
   @IsInt({ each: true })
