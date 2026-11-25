@@ -445,3 +445,110 @@ describe('EO-ABUSE-1-F2 build compiles the kit', () => {
     expect(() => build('Hi {first_name}, code {token}')).not.toThrow();
   });
 });
+
+describe('EO-ABUSE-1 round 6', () => {
+  const stored = (bodyTemplate: string, rules: Record<string, string>) => ({
+    ...buildAgentSendKitDefinition({ ...base, bodyTemplate: 'x', placeholderRules: undefined }),
+    bodyTemplate,
+    placeholderRules: rules,
+  });
+
+  it('NEW1: allowUnusedRules re-validates a stored default-rule kit without {token}', () => {
+    const input = {
+      ...base,
+      bodyTemplate: '{first_name},\n\nYour secure link is ready.',
+      placeholderRules: { ...DEFAULT_PLACEHOLDER_RULES },
+    };
+    expect(() => buildAgentSendKitDefinition(input)).toThrow(/not used by body_template/);
+    expect(() => buildAgentSendKitDefinition({ ...input, allowUnusedRules: true })).not.toThrow();
+  });
+
+  it('NEW2: a stored rule longer than the new 64-char cap still builds and matches', () => {
+    const rule = 'a'.repeat(74);
+    expect(() =>
+      buildAgentSendKitDefinition({ ...base, bodyTemplate: '{x}', placeholderRules: { x: rule } }),
+    ).toThrow(/at most 64/);
+    const d = buildAgentSendKitDefinition({
+      ...base,
+      bodyTemplate: 'Hi {x}',
+      placeholderRules: { x: rule },
+      allowUnusedRules: true,
+    });
+    expect(agentSendKitBodyMatches(d, `Hi ${rule}`)).toBe(true);
+  });
+
+  it('NEW3: a placeholder used only in the subject counts as used', () => {
+    const input = {
+      ...base,
+      bodyTemplate: 'Hello there',
+      subjects: ['Hi {first_name}'],
+      placeholderRules: { first_name: '[A-Za-z]{1,20}' },
+    };
+    expect(() => buildAgentSendKitDefinition(input)).not.toThrow();
+    expect(() => buildAgentSendKitDefinition({ ...input, subjects: ['Hi'] })).toThrow(/not used/);
+  });
+
+  it('F1d: two rules of distinct single-char literals are capped at 64 distinct sources', () => {
+    const chars = (from: number, n: number) =>
+      Array.from({ length: n }, (_v, i) => String.fromCodePoint(0x4e00 + from + i)).join('');
+    const mk = (n: number) =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: '{a}{b}',
+        placeholderRules: { a: chars(0, n), b: chars(100, n) },
+      });
+    expect(() => mk(32)).not.toThrow();
+    expect(() => mk(33)).toThrow(/more than 64 distinct/);
+  });
+
+  it('F1d: a refused kit is cached, so a repeat throws the same error', () => {
+    const d = stored('{a}'.repeat(2), { a: 'a{0,200}' });
+    const bad = { ...d, bodyTemplate: 'x'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS + 1) + '{a}' };
+    let first: unknown;
+    let second: unknown;
+    try {
+      compileAgentSendKitBody(bad);
+    } catch (e) {
+      first = e;
+    }
+    try {
+      compileAgentSendKitBody(bad);
+    } catch (e) {
+      second = e;
+    }
+    expect(first).toBeInstanceOf(Error);
+    expect(second).toBe(first);
+  });
+
+  it('N4: an emoji in a rule is one atom and matches', () => {
+    const d = stored('{x}', { x: '[ab]😀{0,1}' });
+    expect(agentSendKitBodyMatches(d, 'a')).toBe(true);
+    expect(agentSendKitBodyMatches(d, 'b😀')).toBe(true);
+    expect(agentSendKitBodyMatches(d, '😀')).toBe(false);
+    const lit = stored('{x}', { x: '😀{2}' });
+    expect(agentSendKitBodyMatches(lit, '😀😀')).toBe(true);
+  });
+
+  it('N4: minimum width and the body cap count the same unit (UTF-16)', () => {
+    // 10,001 emoji literals = 10,001 code points but 20,002 units > cap: can never match.
+    expect(() =>
+      buildAgentSendKitDefinition({ ...base, bodyTemplate: '😀'.repeat(10001) + '{token}' }),
+    ).toThrow();
+    const ok = '😀'.repeat(10000);
+    expect(() =>
+      buildAgentSendKitDefinition({ ...base, bodyTemplate: ok, placeholderRules: {} }),
+    ).not.toThrow();
+  });
+
+  it('NEW-7: {__proto__} is not a placeholder rule lookup', () => {
+    const d = stored('Hi {__proto__}', {});
+    expect(() => compileAgentSendKitBody(d)).toThrow(/No rule exists/);
+    expect(
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: 'Hi {__proto__}',
+        placeholderRules: JSON.parse('{"__proto__":"[a-z]{1,5}"}'),
+      }),
+    ).toBeDefined();
+  });
+});

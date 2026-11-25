@@ -53,6 +53,22 @@ const message = (overrides: Record<string, unknown> = {}): any => ({
 });
 
 describe('standing campaign matching', () => {
+  it('NEW2: a stored 74-char rule (over the new 64 cap) still re-validates and matches', () => {
+    const rule = 'a'.repeat(74);
+    const stored = standingTemplate({
+      bodyTemplate: 'Hello {code}',
+      subjects: ['Preview invitation'],
+      placeholderRules: { code: rule },
+      allowUnusedRules: true,
+    });
+    const row = approval({
+      ...stored,
+      fromAddress: 'team@example.org',
+      templateSha256: standingTemplateSha256(stored),
+    });
+    expect(standingRefusalReason(row, message({ body: `Hello ${rule}` }), 0, NOW)).toBeNull();
+  });
+
   it('matches new recipients without binding a batch hash', () => {
     expect(standingRefusalReason(approval(), message(), 0, NOW)).toBeNull();
     expect(
@@ -358,7 +374,12 @@ describe('human campaign lifecycle', () => {
   afterEach(() => jest.useRealTimers());
 
   function lifecycle() {
-    const user: any = { id: 'human-1', keycloakId: 'reviewer-sub', isActive: true, __humanSession: true };
+    const user: any = {
+      id: 'human-1',
+      keycloakId: 'reviewer-sub',
+      isActive: true,
+      __humanSession: true,
+    };
     const row = approval({ approvedAt: null });
     const tx: any = {
       $executeRaw: jest.fn().mockResolvedValue(1),

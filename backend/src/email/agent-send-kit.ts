@@ -32,7 +32,7 @@ export interface AgentSendKitDefinitionInput {
   recipients: string[];
   fromAddress: string;
   capPerDay: number;
-  /** Re-validating a stored definition: tolerate rules older requests stored unused. */
+  /** Re-validating a STORED definition: skips the new-input size and unused-rule limits. */
   allowUnusedRules?: boolean;
 }
 
@@ -99,7 +99,7 @@ export const AGENT_SEND_KIT_MAX_BODY_CHARS = 20000;
 export const AGENT_SEND_KIT_MAX_RULES = 32;
 export const AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS = 64;
 export const AGENT_SEND_KIT_MAX_RULE_BYTES = 2048;
-// Evaluation still accepts older stored rules up to 200; new input is capped at 64 (B2).
+// Evaluation (stored rows) accepts rules up to 200 chars; only NEW input is capped at 64 (B2).
 const MAX_RULE_SOURCE_CHARS = 200;
 const MAX_RULE_REPEAT = 200;
 const MAX_RULE_QUANTIFIERS = 4;
@@ -151,7 +151,7 @@ export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
           i = escapeAt(i);
           if (i < 0) return null;
         } else {
-          i += 1;
+          i += rule.codePointAt(i)! > 0xffff ? 2 : 1;
         }
         items += 1;
       }
@@ -160,7 +160,7 @@ export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
     } else if ('^$*+?(){}|]'.includes(c)) {
       return null;
     } else {
-      i += c.codePointAt(0)! > 0xffff ? 2 : 1;
+      i += rule.codePointAt(i)! > 0xffff ? 2 : 1;
     }
     const src = rule.slice(start, i);
     let lo = 1;
@@ -222,14 +222,22 @@ export function assertPlaceholderRulesSize(raw: unknown): void {
 function sortedRules(
   raw: Record<string, string> | undefined,
   bodyTemplate: string,
+  subjects: string[],
   allowUnused: boolean,
 ): Record<string, string> {
-  assertPlaceholderRulesSize(raw);
+  // Size and unused-rule limits bind NEW input only; a stored row re-validates
+  // with allowUnused (the evaluation budgets still apply).
+  if (!allowUnused) assertPlaceholderRulesSize(raw);
   const source = raw === undefined ? DEFAULT_PLACEHOLDER_RULES : raw;
   if (raw !== undefined && !allowUnused) {
     // EO-ABUSE-1-B2: a rule the template never references is dead weight an
     // attacker can pad; refuse it instead of storing and re-compiling it.
-    const used = new Set((bodyTemplate.match(PLACEHOLDER_RE) ?? []).map((m) => m.slice(1, -1)));
+    const used = new Set(
+      [bodyTemplate, ...(Array.isArray(subjects) ? subjects : [])]
+        .filter((t): t is string => typeof t === 'string')
+        .flatMap((t) => t.match(PLACEHOLDER_RE) ?? [])
+        .map((m) => m.slice(1, -1)),
+    );
     for (const name of Object.keys(raw)) {
       if (!used.has(name)) {
         throw new Error(`placeholder_rules.${name.slice(0, 40)} is not used by body_template.`);
@@ -237,7 +245,7 @@ function sortedRules(
     }
   }
   const entries = Object.entries(source).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   for (const [name, rule] of entries) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || typeof rule !== 'string') {
       throw new Error('placeholder_rules contains an invalid entry.');
@@ -301,6 +309,7 @@ export function buildAgentSendKitDefinition(
   const placeholderRules = sortedRules(
     input.placeholderRules,
     input.bodyTemplate,
+    input.subjects,
     input.allowUnusedRules === true,
   );
   if (optionalLines.length > AGENT_SEND_KIT_MAX_OPTIONAL_LINES) {
@@ -414,7 +423,10 @@ function templateItems(
   const re = new RegExp(PLACEHOLDER_RE.source, 'g');
   while ((match = re.exec(value)) !== null) {
     pushItems(items, litItem(value.slice(cursor, match.index)));
-    const rule = rules[match[1]];
+    // Own-property lookup: `{__proto__}` must not resolve to Object.prototype (NEW-7).
+    const rule = Object.prototype.hasOwnProperty.call(rules, match[1])
+      ? rules[match[1]]
+      : undefined;
     if (rule === undefined) throw new Error(`No rule exists for placeholder ${match[1]}.`);
     const atoms = parsePlaceholderRule(rule);
     // Fail closed: a stored kit approved before EO-ABUSE-1a may hold an unsafe rule.
@@ -446,10 +458,15 @@ interface KitShape {
   distinct: Set<string>;
 }
 
+/** UTF-16 units, the unit the body cap counts (an atom is at least one unit). */
+function litUnits(cps: number[]): number {
+  return cps.reduce((n, cp) => n + (cp > 0xffff ? 2 : 1), 0);
+}
+
 function walkShape(items: KitItem[], shape: KitShape): void {
   for (const item of items) {
     if (item.kind === 'lit') {
-      shape.minWidth += item.cps.length;
+      shape.minWidth += litUnits(item.cps);
     } else if (item.kind === 'atom') {
       shape.atoms += 1;
       shape.minWidth += item.lo;
@@ -465,7 +482,7 @@ function walkShape(items: KitItem[], shape: KitShape): void {
 function optionalMinWidth(items: KitItem[]): number {
   let w = 0;
   for (const item of items) {
-    if (item.kind === 'lit') w += item.cps.length;
+    if (item.kind === 'lit') w += litUnits(item.cps);
     else if (item.kind === 'atom') w += item.lo;
     else w += 0;
   }

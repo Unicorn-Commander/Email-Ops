@@ -5384,6 +5384,7 @@ export class EmailService {
         recipients: input.recipients!,
         fromAddress: input.fromAddress!,
         capPerDay: input.capPerDay!,
+        allowUnusedRules: true,
       });
       const computedHash = agentSendKitTemplateSha256(definition);
       if (input.templateSha256 !== computedHash) {
@@ -5821,6 +5822,7 @@ export class EmailService {
       recipients,
       fromAddress: row.fromAddress ?? '',
       capPerDay: row.capPerDay ?? 0,
+      allowUnusedRules: true,
     });
   }
 
