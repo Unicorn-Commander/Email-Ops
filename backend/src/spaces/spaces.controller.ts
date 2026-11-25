@@ -46,6 +46,7 @@ import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decora
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { SpacesService } from './spaces.service';
 import { CreateSpaceInput, SpaceVisibilityWire, UpdateSpaceInput } from './spaces.types';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 /** Map the lowercase wire visibility to the Prisma enum. */
 function toEnum(v: SpaceVisibilityWire): SpaceVisibility {
@@ -200,6 +201,7 @@ export class SpacesController {
     return { deleted: true };
   }
 
+  @HumanSessionOnly()
   @Put(':id/mailboxes')
   @ApiOperation({ summary: "Replace the space's mailbox membership set." })
   @ApiResponse({ status: 200, description: 'The updated space.' })
@@ -223,6 +225,7 @@ export class SpacesController {
     return updated;
   }
 
+  @HumanSessionOnly()
   @Put(':id/agents')
   @ApiOperation({ summary: "Replace the space's agent membership set." })
   @ApiResponse({ status: 200, description: 'The updated space.' })

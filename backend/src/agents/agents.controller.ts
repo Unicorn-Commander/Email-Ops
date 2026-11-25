@@ -54,6 +54,7 @@ import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.s
 import { ProvisionDecision } from '../provisioning/provisioning-policy';
 import { AgentsService } from './agents.service';
 import { BindMailboxInput, CreateAgentInput, UpdateAgentInput } from './agents.types';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 /** Body for POST (create). Snake_case keys (the wire vocabulary). */
 class CreateAgentDto {
@@ -342,6 +343,7 @@ export class AgentsController {
     return updated;
   }
 
+  @HumanSessionOnly()
   @Post(':id/mailboxes')
   @ApiOperation({
     summary:
@@ -373,6 +375,7 @@ export class AgentsController {
     return updated;
   }
 
+  @HumanSessionOnly()
   @Delete(':id/mailboxes/:mailboxId')
   @ApiOperation({ summary: "Revoke an agent's access to a mailbox." })
   @ApiResponse({ status: 200, description: 'The updated agent.' })

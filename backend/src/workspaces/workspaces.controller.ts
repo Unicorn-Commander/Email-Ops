@@ -57,6 +57,7 @@ import {
   roleFromWire,
   statusFromWire,
 } from './workspaces.types';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 const ROLE_VALUES: WorkspaceRoleWire[] = ['viewer', 'member', 'manager', 'admin', 'owner'];
 const STATUS_VALUES: MembershipStatusWire[] = ['active', 'suspended', 'revoked'];
@@ -128,6 +129,7 @@ export class WorkspacesController {
     private readonly membership: MembershipService,
   ) {}
 
+  @HumanSessionOnly()
   @Post()
   @ApiOperation({ summary: 'Create a new organization (the caller becomes its owner).' })
   @ApiResponse({ status: 201, description: 'The created organization.' })
@@ -142,6 +144,7 @@ export class WorkspacesController {
     return { workspaces: await listMyWorkspaces(this.membership, user) };
   }
 
+  @HumanSessionOnly()
   @Patch(':workspaceId')
   @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({ summary: 'Rename an organization.' })
@@ -164,6 +167,7 @@ export class WorkspacesController {
     return this.workspaces.getWorkspaceSettings(workspaceId, user);
   }
 
+  @HumanSessionOnly()
   @Patch(':workspaceId/settings')
   @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({ summary: 'Update workspace settings.' })
@@ -193,6 +197,7 @@ export class WorkspacesController {
     return { members, count: members.length };
   }
 
+  @HumanSessionOnly()
   @Patch(':workspaceId/members/:userKey')
   @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({ summary: 'Change a member’s role or status.' })
@@ -235,6 +240,7 @@ export class WorkspacesController {
     return plan;
   }
 
+  @HumanSessionOnly()
   @Delete(':workspaceId/members/:userKey')
   @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({ summary: 'Remove a member (or leave the organization).' })

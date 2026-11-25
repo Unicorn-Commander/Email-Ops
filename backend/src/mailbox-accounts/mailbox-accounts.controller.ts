@@ -58,6 +58,7 @@ import { MailboxAccountsService } from './mailbox-accounts.service';
 import { CreateMailboxInput, UpdateMailboxInput } from './mailbox-accounts.types';
 import { checkMailboxHostingEntitlement } from '../connected-accounts/entitlement';
 import { resolveEffectiveEntitlements } from '../connected-accounts/entitlement-resolver';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 class CreateMailboxDto {
   @IsString() @MaxLength(320) email_address!: string;
@@ -356,6 +357,7 @@ export class MailboxAccountsController {
     res.send(profile.xml);
   }
 
+  @HumanSessionOnly()
   @Post(':id/app-password\\:reset')
   @Throttle({ short: { ttl: 60000, limit: 3 }, long: { ttl: 3600000, limit: 12 } })
   @ApiOperation({ summary: 'Reset and reveal the owner-scoped mail app-password once.' })
@@ -532,6 +534,7 @@ export class MailboxAccountsController {
     return updated;
   }
 
+  @HumanSessionOnly()
   @Delete(':id')
   @ApiOperation({ summary: 'Delete an unreferenced mailbox registry row (OWNER-only).' })
   @ApiResponse({ status: 403, description: 'Only a workspace owner may delete a mailbox.' })
