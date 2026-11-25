@@ -3,12 +3,18 @@ import { AuthGuard } from '@nestjs/passport';
 import { Reflector } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
+import { ForbiddenException } from '@nestjs/common';
 import { User } from '@prisma/client';
 import { PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
 import { checkPat, PatRecord } from '../pat-scope';
+import { enforcePatRestScope } from '../pat-rest-scopes';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
 import { MembershipService } from '../../common/workspace/membership.service';
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
+import {
+  HUMAN_SESSION_ONLY_KEY,
+  PAT_HUMAN_SESSION_REQUIRED,
+} from '../../common/decorators/human-session-only.decorator';
 import { tenancyEnabled } from '../../common/workspace/feature-flags';
 import {
   hasBearerToken,
@@ -78,12 +84,42 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     }
 
     // Authentication freshness is global, including non-MCP protected routes.
-    // Scope authorization remains at the MCP dispatch choke point.
+    // Scope authorization for MCP stays at the MCP dispatch choke point;
+    // REST routes are scoped below (pat-rest-scopes.ts).
     const validity = checkPat(record, '*', new Date().toISOString());
     if (!validity.ok && validity.reason !== 'missing-scope') {
       const response = context.switchToHttp().getResponse<Response>();
       setMcpUnauthorizedHeader(request, response, this.configService, true);
       throw new UnauthorizedException(`Personal access token ${validity.reason}`);
+    }
+
+    // Routes that change who has access never accept a PAT, whatever its scopes.
+    const humanOnly = this.reflector.getAllAndOverride<boolean>(HUMAN_SESSION_ONLY_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (humanOnly === true) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: PAT_HUMAN_SESSION_REQUIRED,
+        message:
+          'This action requires a signed-in user session; personal access tokens are refused.',
+      });
+    }
+
+    // REST (non-MCP) routes: the PAT must hold the scope(s) this route costs.
+    // Unmapped routes are refused. MCP keeps its own per-tool dispatch check.
+    if (!isMcpRequest(request)) {
+      enforcePatRestScope(
+        record,
+        request.method,
+        // The matched route PATTERN (canonical case, `:param` placeholders), not the
+        // raw URL: Express routes case-insensitively, so '/Compose' must not
+        // dodge the '/compose' rule. No matched route = no rule = refused.
+        (request as any).route?.path ?? '',
+        this.configService?.get<string>('API_PREFIX') ?? 'api/v1',
+      );
     }
 
     const augmented = record.user as PatAuthenticatedUser;

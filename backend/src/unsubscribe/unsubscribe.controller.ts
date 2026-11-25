@@ -12,6 +12,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import {
@@ -177,6 +178,7 @@ export class SuppressionController {
     );
   }
 
+  @HumanSessionOnly()
   @Delete(':id')
   @ApiOperation({ summary: 'Remove a suppression; signed-in human only.' })
   @ApiResponse({ status: 200, description: '{ ok: true }' })

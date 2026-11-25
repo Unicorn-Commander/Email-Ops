@@ -46,6 +46,7 @@ import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decora
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { SpacesService } from './spaces.service';
 import { CreateSpaceInput, SpaceVisibilityWire, UpdateSpaceInput } from './spaces.types';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 /** Map the lowercase wire visibility to the Prisma enum. */
 function toEnum(v: SpaceVisibilityWire): SpaceVisibility {
@@ -132,6 +133,7 @@ export class SpacesController {
     return { items, count: items.length };
   }
 
+  @HumanSessionOnly()
   @Post()
   @ApiOperation({ summary: 'Create a space (personal by default; team = shared).' })
   @ApiResponse({ status: 201, description: 'The created space.' })
@@ -149,6 +151,7 @@ export class SpacesController {
     return this.spaces.createSpace(workspaceId, ucUidOf(user as WithWorkspaceClaim), input);
   }
 
+  @HumanSessionOnly()
   @Patch(':id')
   @ApiOperation({ summary: 'Rename / recolor / reorder / re-scope a space.' })
   @ApiResponse({ status: 200, description: 'The updated space.' })
@@ -179,6 +182,7 @@ export class SpacesController {
     return updated;
   }
 
+  @HumanSessionOnly()
   @Delete(':id')
   @ApiOperation({ summary: 'Delete a space (owner-only for personal).' })
   @ApiResponse({ status: 200, description: 'Deleted.' })
@@ -200,6 +204,7 @@ export class SpacesController {
     return { deleted: true };
   }
 
+  @HumanSessionOnly()
   @Put(':id/mailboxes')
   @ApiOperation({ summary: "Replace the space's mailbox membership set." })
   @ApiResponse({ status: 200, description: 'The updated space.' })
@@ -223,6 +228,7 @@ export class SpacesController {
     return updated;
   }
 
+  @HumanSessionOnly()
   @Put(':id/agents')
   @ApiOperation({ summary: "Replace the space's agent membership set." })
   @ApiResponse({ status: 200, description: 'The updated space.' })

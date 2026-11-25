@@ -34,6 +34,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { CalendarService } from './calendar.service';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 class CalendarMailboxQuery {
   @IsOptional() @IsString() mailbox_id?: string;
@@ -148,6 +149,7 @@ export class CalendarController {
     return this.calendar.getAccount(workspaceId, personUid(user, request), request);
   }
 
+  @HumanSessionOnly()
   @Put('account/default-calendar')
   async setDefaultCalendar(
     @ResolvedWorkspace() workspaceId: string,
@@ -180,6 +182,7 @@ export class CalendarController {
     );
   }
 
+  @HumanSessionOnly()
   @Post('enrollment-sessions')
   async createEnrollmentSession(
     @ResolvedWorkspace() workspaceId: string,
@@ -197,6 +200,7 @@ export class CalendarController {
     );
   }
 
+  @HumanSessionOnly()
   @Post('enrollment-sessions/:sessionId/approve')
   async approveEnrollmentSession(
     @ResolvedWorkspace() workspaceId: string,
@@ -216,6 +220,7 @@ export class CalendarController {
     );
   }
 
+  @HumanSessionOnly()
   @Delete('enrollment-sessions/:sessionId')
   async revokeEnrollmentSession(
     @ResolvedWorkspace() workspaceId: string,
@@ -245,6 +250,7 @@ export class CalendarController {
     return this.calendar.calendarFeed(workspaceId, personUid(user, request), request, page);
   }
 
+  @HumanSessionOnly()
   @Post('feed-links')
   async issueFeedLink(
     @ResolvedWorkspace() workspaceId: string,
@@ -262,6 +268,7 @@ export class CalendarController {
     );
   }
 
+  @HumanSessionOnly()
   @Post('feed-links/:feedId/rotate')
   async rotateFeedLink(
     @ResolvedWorkspace() workspaceId: string,
@@ -281,6 +288,7 @@ export class CalendarController {
     );
   }
 
+  @HumanSessionOnly()
   @Delete('feed-links/:feedId')
   async revokeFeedLink(
     @ResolvedWorkspace() workspaceId: string,

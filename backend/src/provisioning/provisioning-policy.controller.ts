@@ -21,6 +21,7 @@ import { roleAtLeast } from '../common/workspace/role-rank';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ProvisioningPolicyService } from './provisioning-policy.service';
 import { UpdatePolicyInput } from './provisioning.types';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 class UpdatePolicyDto {
   @IsOptional() @IsEnum(ProvisioningMode) human_mailbox_create_mode?: ProvisioningMode;
@@ -54,6 +55,7 @@ export class ProvisioningPolicyController {
     return this.policy.getView(workspaceId, ucUidOf(user as WithWorkspaceClaim));
   }
 
+  @HumanSessionOnly()
   @Put()
   @ApiOperation({ summary: 'Update the workspace provisioning policy (ADMIN+ only).' })
   @ApiResponse({ status: 200, description: 'The updated policy.' })

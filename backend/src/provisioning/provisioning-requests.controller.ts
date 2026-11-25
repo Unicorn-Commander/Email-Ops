@@ -20,6 +20,7 @@ import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decora
 import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ProvisioningRequestsService } from './provisioning-requests.service';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 class RejectDto {
   @IsOptional() @IsString() @MaxLength(500) note?: string;
@@ -48,6 +49,7 @@ export class ProvisioningRequestsController {
     return { items, count: items.length };
   }
 
+  @HumanSessionOnly()
   @Post(':id/approve')
   @ApiOperation({ summary: 'Approve a request — replay it through the canonical apply path.' })
   @ApiResponse({ status: 201, description: 'The applied (or failed) request.' })
@@ -61,6 +63,7 @@ export class ProvisioningRequestsController {
     return this.requests.approve(workspaceId, ucUidOf(user as WithWorkspaceClaim), role, id);
   }
 
+  @HumanSessionOnly()
   @Post(':id/reject')
   @ApiOperation({ summary: 'Reject a request (no apply).' })
   @ApiResponse({ status: 201, description: 'The rejected request.' })
