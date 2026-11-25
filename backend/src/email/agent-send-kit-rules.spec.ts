@@ -171,11 +171,13 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     expect(t).toBeLessThan(400);
   });
 
-  it('a template past the atom budget evaluates no-match', () => {
+  it('a stored template past the atom budget throws from compile and evaluates no-match', () => {
     const rules: Record<string, string> = {};
     for (let i = 0; i < 64; i++) rules[`p${i}`] = '[a-z]{0,200}'.repeat(4) + 'x'.repeat(100);
     const tpl = Array.from({ length: 64 }, (_, i) => `{p${i}}`).join('');
     const d = { ...def('x', {}), bodyTemplate: tpl, placeholderRules: rules };
+    // Asserting the throw itself: raising AGENT_SEND_KIT_MAX_ATOMS makes this fail.
+    expect(() => compileAgentSendKitBody(d)).toThrow(/more than 400/);
     expect(agentSendKitBodyMatches(d, 'a')).toBe(false);
   });
 
@@ -238,19 +240,21 @@ describe('EO-ABUSE-1-F1b total atom budget', () => {
     return [r, Date.now() - t];
   };
 
-  it('64 x {x} with a{0,200} plus 192 literal a is refused, fast', () => {
+  it('64 x {x} with a{0,200} plus 192 literal a is accepted but stays fast', () => {
     const d = def('{x}'.repeat(64) + 'a'.repeat(192), { x: 'a{0,200}' });
+    expect(() => compileAgentSendKitBody(d)).not.toThrow(); // 64 atoms, one distinct source
     const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS)));
     expect(r).toBe(false);
     expect(t).toBeLessThan(50);
   });
 
-  it('64 distinct 200-char literal rules (12,800 fixed atoms) are refused, fast, bounded memory', () => {
+  it('64 distinct 200-char literal rules (12,800 fixed atoms) throw from compile, fast, bounded memory', () => {
     const rules: Record<string, string> = {};
     for (let i = 0; i < 64; i++)
       rules[`p${i}`] = String.fromCharCode(97 + (i % 26)).repeat(199) + String(i % 10);
     const tpl = Array.from({ length: 64 }, (_, i) => `{p${i}}`).join('');
     const d = def(tpl, rules);
+    expect(() => compileAgentSendKitBody(d)).toThrow(/more than 400/);
     const before = process.memoryUsage().heapUsed;
     const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS)));
     expect(r).toBe(false);
