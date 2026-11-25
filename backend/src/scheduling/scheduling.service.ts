@@ -561,7 +561,8 @@ export class SchedulingService {
     const lockBusy = new Set<string>();
     for (const row of rows) {
       if (lockBusy.has(row.workspaceId)) {
-        await this.nudgeScheduledSend(row, now);
+        // Skip path: we hold no claim, so never touch a row another worker has CLAIMED.
+        await this.nudgeScheduledSend(row, now, [ScheduledSendState.PENDING]);
         continue;
       }
       if (capped.has(row.workspaceId)) {
@@ -856,12 +857,16 @@ export class SchedulingService {
     return Number.isFinite(n) && n > 0 ? n : 30000;
   }
 
-  private async nudgeScheduledSend(row: Pick<ScheduledSend, 'id'>, now: Date): Promise<void> {
+  private async nudgeScheduledSend(
+    row: Pick<ScheduledSend, 'id'>,
+    now: Date,
+    states: ScheduledSendState[] = [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED],
+  ): Promise<void> {
     await this.prisma.systemClient.scheduledSend
       .updateMany({
         where: {
           id: row.id,
-          state: { in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED] },
+          state: { in: states },
         },
         data: {
           state: ScheduledSendState.PENDING,

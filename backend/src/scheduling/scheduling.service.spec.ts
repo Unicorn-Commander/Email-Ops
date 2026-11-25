@@ -1417,11 +1417,15 @@ describe('SchedulingService', () => {
       for (const c of writes) {
         if (c.data.sendAt) expect(c.data.sendAt.getTime()).toBe(now.getTime() + 30000);
       }
+      // R6-4: the skip path holds no claim, so it matches PENDING only; our own release may match both.
+      const skip = writes.find((c) => c.where.id === 'sch-2' && c.data.sendAt);
+      expect(skip.where.state.in).toEqual([ScheduledSendState.PENDING]);
+      expect(release.where.state.in).toContain(ScheduledSendState.CLAIMED);
       expect(writes.some((c) => 'payload' in c.data)).toBe(false);
       expect(writes.some((c) => c.data.state === ScheduledSendState.FAILED)).toBe(false);
     });
 
-    it('F3F4: a lock-wait timeout on a deferred agent send leaves the row untouched', async () => {
+    it('F3F4: a lock-wait timeout on a deferred agent send nudges one tick without a deferral bump (R6-5)', async () => {
       const row = {
         id: 'item-busy',
         workspaceId: WS,
@@ -1441,11 +1445,22 @@ describe('SchedulingService', () => {
         agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
         emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       };
-      const { service, email } = make({ systemClient });
+      const tx = {
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+      };
+      const { service, email } = make({ systemClient, tx });
       email.approveAgentInboxItem = jest.fn().mockRejectedValue(lockTimeoutError());
       quiet(service);
       expect(await service.fireDueAgentInboxSends(now)).toBe(0);
-      expect(systemClient.emailMessage.updateMany).not.toHaveBeenCalled();
+      // The write goes through withWorkspace (tx), not the system client.
+      const next = new Date(now.getTime() + 30000);
+      expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ id: 'message-busy' }), data: { sendAt: next } }),
+      );
+      const update = tx.agentInboxItem.update.mock.calls[0][0];
+      expect(update.data.payload.sends_at).toBe(next.toISOString());
+      expect('send_cap_deferrals' in update.data.payload).toBe(false);
     });
 
     it('N2: a send larger than the whole cap is FAILED visibly, never deferred', async () => {
