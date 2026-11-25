@@ -122,6 +122,24 @@ describe('SchedulingService', () => {
     }));
   });
 
+  it('logs, and does not swallow, a failed park write (F6)', async () => {
+    const now = new Date('2026-11-12T12:00:00Z');
+    const row = { id: 'item-park', workspaceId: WS, reviewedByUcUid: UC,
+      payload: { sends_at: now.toISOString() }, message: { id: 'message-park',
+        mailboxAccountId: mailbox.id, sendAt: now, status: EmailMessageStatus.PENDING_APPROVAL,
+        fromAddress: null, kitId: null, sendAttempts: 0 } };
+    const systemClient = {
+      agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+      emailMessage: { updateMany: jest.fn().mockRejectedValue(new Error('db down')) } };
+    const { service, email } = make({ systemClient });
+    email.approveAgentInboxItem = jest.fn().mockRejectedValue(new Error(NO_MAILBOX_TO_SEND_FROM));
+    const logger = (service as unknown as { logger: { warn: () => void; error: () => void } }).logger;
+    jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+    await service.fireDueAgentInboxSends(now);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('parking deferred agent send failed row=item-park'));
+  });
+
   function snoozed(overrides: Record<string, unknown> = {}) {
     return {
       id: 'snz-1',
@@ -1184,6 +1202,67 @@ describe('SchedulingService', () => {
         .filter((c) => c.data.state === ScheduledSendState.PENDING)
         .map((c) => c.where.id);
       expect(deferred).toEqual(['sch-capped-1', 'sch-capped-2']);
+    });
+
+    const lockTimeoutError = () =>
+      new HttpException(
+        { statusCode: 503, code: 'workspace_send_cap_lock_timeout', message: 'busy' },
+        503,
+      );
+    const quiet = (service: unknown) =>
+      jest
+        .spyOn((service as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+    it('F3F4: a lock-wait timeout releases the claim with no deferral or backoff bump', async () => {
+      const row = scheduled();
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row, scheduled({ id: 'sch-2' })]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn().mockRejectedValue(lockTimeoutError());
+      quiet(service);
+      expect(await service.fireDueScheduledSends(now)).toBe(0);
+      // One wait per workspace per tick: the second row is skipped, not re-tried.
+      expect(email.composeEmail).toHaveBeenCalledTimes(1);
+      const writes = systemClient.scheduledSend.updateMany.mock.calls.map((c) => c[0]);
+      const release = writes.find(
+        (c) => c.where.state === ScheduledSendState.CLAIMED && !c.where.claimedAt,
+      );
+      expect(release.data).toEqual({ state: ScheduledSendState.PENDING, claimedAt: null });
+      expect(writes.some((c) => 'sendAt' in c.data || 'payload' in c.data)).toBe(false);
+      expect(writes.some((c) => c.data.state === ScheduledSendState.FAILED)).toBe(false);
+    });
+
+    it('F3F4: a lock-wait timeout on a deferred agent send leaves the row untouched', async () => {
+      const row = {
+        id: 'item-busy',
+        workspaceId: WS,
+        reviewedByUcUid: UC,
+        payload: { sends_at: now.toISOString() },
+        message: {
+          id: 'message-busy',
+          mailboxAccountId: 'mb-1',
+          sendAt: now,
+          status: EmailMessageStatus.PENDING_APPROVAL,
+          fromAddress: null,
+          kitId: null,
+          sendAttempts: 0,
+        },
+      };
+      const systemClient = {
+        agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.approveAgentInboxItem = jest.fn().mockRejectedValue(lockTimeoutError());
+      quiet(service);
+      expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+      expect(systemClient.emailMessage.updateMany).not.toHaveBeenCalled();
     });
 
     it('N2: a send larger than the whole cap is FAILED visibly, never deferred', async () => {

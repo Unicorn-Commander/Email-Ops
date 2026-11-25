@@ -16,6 +16,7 @@ import { businessDayWindow } from '../common/business-time';
 import { ComposeInput } from '../email/email.types';
 import {
   SEND_EXCEEDS_CAP_CODE,
+  isSendCapLockTimeoutError,
   isSendExceedsCapError,
   isWorkspaceSendCapError,
   sendCapDeferralMs,
@@ -556,7 +557,10 @@ export class SchedulingService {
     let sent = 0;
     // EO-ABUSE-1-F6: workspaces already held by the send cap this tick.
     const capped = new Set<string>();
+    // Workspaces whose send-cap lock timed out this tick: skip them, no deferral.
+    const lockBusy = new Set<string>();
     for (const row of rows) {
+      if (lockBusy.has(row.workspaceId)) continue;
       if (capped.has(row.workspaceId)) {
         await this.deferScheduledSendForCap(row, now).catch(() => undefined);
         continue;
@@ -610,6 +614,21 @@ export class SchedulingService {
         }
         await this.markScheduledSend(row, ScheduledSendState.FAILED);
       } catch (err) {
+        if (isSendCapLockTimeoutError(err)) {
+          // Lock wait timed out: nothing was sent or counted. Release the claim and
+          // leave sendAt alone, so the next tick retries with no backoff bump.
+          lockBusy.add(row.workspaceId);
+          this.logger.warn(`scheduled send lock wait timed out row=${row.id}; retry next tick`);
+          await this.prisma.systemClient.scheduledSend
+            .updateMany({
+              where: { id: row.id, state: ScheduledSendState.CLAIMED },
+              data: { state: ScheduledSendState.PENDING, claimedAt: null },
+            })
+            .catch((e) =>
+              this.logger.error(`scheduled send claim release failed row=${row.id}: ${e}`),
+            );
+          continue;
+        }
         if (isWorkspaceSendCapError(err)) {
           // Held by the workspace send cap: nothing was sent, so keep the row
           // and retry in a later window instead of dropping the user's send.
@@ -675,6 +694,8 @@ export class SchedulingService {
     let sent = 0;
     // EO-ABUSE-1-F5: workspaces already held by the send cap this tick.
     const capped = new Set<string>();
+    // Workspaces whose send-cap lock timed out this tick: skip them, no deferral.
+    const lockBusy = new Set<string>();
     for (const row of rows) {
       const payload = row.payload;
       const payloadObject =
@@ -752,6 +773,7 @@ export class SchedulingService {
         });
         if (defer) continue;
       }
+      if (lockBusy.has(row.workspaceId)) continue;
       if (capped.has(row.workspaceId)) {
         await this.deferAgentSendForCap(row, payloadObject, now).catch(() => undefined);
         continue;
@@ -778,6 +800,14 @@ export class SchedulingService {
           );
         }
       } catch (err) {
+        if (isSendCapLockTimeoutError(err)) {
+          // Nothing was sent or counted: no deferral, the next tick retries.
+          lockBusy.add(row.workspaceId);
+          this.logger.warn(
+            `deferred agent send lock wait timed out row=${row.id}; retry next tick`,
+          );
+          continue;
+        }
         if (isWorkspaceSendCapError(err)) {
           // Nothing was sent or claimed: push the draft to a later window (with
           // backoff) so it leaves the due set and cannot starve other tenants.
@@ -807,7 +837,11 @@ export class SchedulingService {
                 sendFailureReason: permanentReason,
               },
             })
-            .catch(() => undefined);
+            .catch((e) =>
+              this.logger.error(
+                `parking deferred agent send failed row=${row.id} reason=${permanentReason}: ${e}`,
+              ),
+            );
         }
       }
       if (sent >= take) break;

@@ -4,6 +4,9 @@ import { EmailService } from './email.service';
 import {
   SEND_EXCEEDS_CAP_CODE,
   WORKSPACE_SEND_CAP_CODE,
+  assertWorkspaceSendCap,
+  isSendCapLockTimeoutError,
+  isWorkspaceSendCapError,
   workspaceDailySendCap,
 } from './workspace-send-cap';
 
@@ -299,5 +302,60 @@ describe('EO-ABUSE-1b workspace daily send cap', () => {
     const { service, sendCalls } = stagedApprove(8, '10');
     await service.approveAgentInboxItem(WS_A, UC_UID, 'item-x', {});
     expect(sendCalls).toHaveLength(1);
+  });
+});
+
+describe('EO-ABUSE-1-F5: assertWorkspaceSendCap lock path (cap set)', () => {
+  const prior = process.env.EO_WORKSPACE_DAILY_SEND_CAP;
+  afterEach(() => {
+    if (prior === undefined) delete process.env.EO_WORKSPACE_DAILY_SEND_CAP;
+    else process.env.EO_WORKSPACE_DAILY_SEND_CAP = prior;
+  });
+  const fakeTx = (lockError?: Error) => {
+    const order: string[] = [];
+    const tx = {
+      $executeRawUnsafe: jest.fn(async (sql: string) => void order.push(sql)),
+      $executeRaw: jest.fn(async () => {
+        order.push('advisory-lock');
+        if (lockError) throw lockError;
+      }),
+      emailMessage: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    return { tx, order };
+  };
+
+  it('bounds the wait, takes the lock, then clears the timeout before counting', async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5';
+    const { tx, order } = fakeTx();
+    await assertWorkspaceSendCap(tx as never, 'ws', 1);
+    expect(order).toEqual([
+      "SET LOCAL lock_timeout = '5000ms'",
+      'advisory-lock',
+      'SET LOCAL lock_timeout = 0',
+    ]);
+    expect(tx.emailMessage.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('a lock-wait timeout throws its own 503 code, not the cap code, and counts nothing', async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5';
+    const { tx } = fakeTx(new Error('canceling statement due to lock timeout'));
+    const err = await assertWorkspaceSendCap(tx as never, 'ws', 1).catch((e) => e);
+    expect(isSendCapLockTimeoutError(err)).toBe(true);
+    expect(isWorkspaceSendCapError(err)).toBe(false);
+    expect(err.getStatus()).toBe(503);
+    expect(tx.emailMessage.findMany).not.toHaveBeenCalled();
+  });
+
+  it('any other lock error propagates unchanged', async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5';
+    const { tx } = fakeTx(new Error('connection reset'));
+    await expect(assertWorkspaceSendCap(tx as never, 'ws', 1)).rejects.toThrow('connection reset');
+  });
+
+  it('takes no lock when the cap is 0 (disabled)', async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '0';
+    const { tx, order } = fakeTx();
+    await assertWorkspaceSendCap(tx as never, 'ws', 1);
+    expect(order).toEqual([]);
   });
 });

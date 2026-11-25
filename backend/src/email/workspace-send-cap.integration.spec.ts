@@ -11,7 +11,9 @@ import {
   LOCK_TIMEOUT_MS,
   SEND_EXCEEDS_CAP_CODE,
   WORKSPACE_SEND_CAP_CODE,
+  SEND_CAP_LOCK_TIMEOUT_CODE,
   assertWorkspaceSendCap,
+  isSendCapLockTimeoutError,
   isWorkspaceSendCapError,
 } from './workspace-send-cap';
 
@@ -128,7 +130,7 @@ describe('workspace send cap (real Postgres)', () => {
     expect(await prisma.emailMessage.count({ where: { workspaceId: wsA } })).toBe(5);
   });
 
-  it('R3-3: a stuck lock holder makes the check fail fast as a retryable 429', async () => {
+  it('R3-3: a stuck lock holder makes the check fail fast with its own lock-timeout code', async () => {
     const lockKey = `eo-send-cap:${wsA}`;
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
@@ -150,7 +152,12 @@ describe('workspace send cap (real Postgres)', () => {
           throw new Error('expected a lock-timeout 429');
         },
         (err) => {
-          expect(isWorkspaceSendCapError(err)).toBe(true);
+          // F3F4: its own code, so a scheduler retries without a deferral bump.
+          expect(isSendCapLockTimeoutError(err)).toBe(true);
+          expect(isWorkspaceSendCapError(err)).toBe(false);
+          expect((err as { getResponse(): { code: string } }).getResponse().code).toBe(
+            SEND_CAP_LOCK_TIMEOUT_CODE,
+          );
         },
       );
       expect(Date.now() - started).toBeLessThan(LOCK_TIMEOUT_MS + 3000);
@@ -161,6 +168,14 @@ describe('workspace send cap (real Postgres)', () => {
     // After release the same workspace checks normally.
     await expect(check(wsA, 1)).resolves.toBeUndefined();
   }, 20000);
+
+  it('F3F4: lock_timeout is reset to 0 once the lock is held', async () => {
+    const shown = await prisma.withWorkspace(wsA, null, async (tx) => {
+      await assertWorkspaceSendCap(tx, wsA, 1);
+      return tx.$queryRaw<{ lock_timeout: string }[]>`SHOW lock_timeout`;
+    });
+    expect(shown[0].lock_timeout).toBe('0');
+  });
 
   it('F4: a saturated workspace does not block another workspace', async () => {
     for (let i = 0; i < 5; i++) await seed(wsA, { status: 'QUEUED' });

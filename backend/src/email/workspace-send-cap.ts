@@ -5,6 +5,12 @@ import { EmailMessageStatus, type Prisma } from '@prisma/client';
 export const WORKSPACE_SEND_CAP_CODE = 'workspace_daily_send_cap_exceeded';
 /** EO-ABUSE-1-N2: a single send with more recipients than the whole cap can never succeed. */
 export const SEND_EXCEEDS_CAP_CODE = 'send_exceeds_daily_cap';
+/**
+ * EO-ABUSE-1-F3F4: waiting for the per-workspace lock timed out. Distinct from the
+ * cap itself: nothing was counted against the workspace, so a scheduler retries on
+ * its next tick with no deferral or backoff bump.
+ */
+export const SEND_CAP_LOCK_TIMEOUT_CODE = 'workspace_send_cap_lock_timeout';
 const DEFAULT_WORKSPACE_DAILY_SEND_CAP = 500;
 /** Longest wait for the per-workspace send-cap lock. */
 export const LOCK_TIMEOUT_MS = 5000;
@@ -61,17 +67,26 @@ export async function assertWorkspaceSendCap(
   // transaction-scoped, so it is released at commit, after the caller's insert
   // (compose) or QUEUED claim (agent-inbox approve) is visible to the next reader.
   // EO-ABUSE-1-R3-3: bounded wait, so a stuck holder cannot pin pool connections.
-  // A timeout is retryable like the cap itself: nothing was sent, the tx rolls back.
+  // A timeout is retryable with its own code: nothing was sent, the tx rolls back.
   try {
     await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT_MS}ms'`);
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-send-cap:${workspaceId}`}, 0))`;
   } catch (err) {
     if (!/lock timeout|55P03/i.test(String((err as Error)?.message ?? err))) throw err;
     logger.warn(`workspace ${workspaceId} send cap lock wait timed out`);
-    throw capExceededError(
-      'This workspace is sending at its limit right now; try again shortly. Nothing was sent.',
+    throw new HttpException(
+      {
+        statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+        code: SEND_CAP_LOCK_TIMEOUT_CODE,
+        message:
+          'This workspace is busy sending right now; try again in a moment. Nothing was sent.',
+      },
+      HttpStatus.SERVICE_UNAVAILABLE,
     );
   }
+  // The wait bound applies to the lock only; later statements in the caller's
+  // transaction keep Postgres's default (no timeout).
+  await tx.$executeRawUnsafe('SET LOCAL lock_timeout = 0');
   const rows = await tx.emailMessage.findMany({
     where: {
       workspaceId,
@@ -131,6 +146,17 @@ export function isWorkspaceSendCapError(err: unknown): boolean {
     typeof body === 'object' &&
     body !== null &&
     (body as { code?: string }).code === WORKSPACE_SEND_CAP_CODE
+  );
+}
+
+/** True for the 503 assertWorkspaceSendCap throws when the lock wait timed out. */
+export function isSendCapLockTimeoutError(err: unknown): boolean {
+  if (!(err instanceof HttpException)) return false;
+  const body = err.getResponse();
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    (body as { code?: string }).code === SEND_CAP_LOCK_TIMEOUT_CODE
   );
 }
 
