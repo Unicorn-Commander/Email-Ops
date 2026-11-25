@@ -8,8 +8,14 @@ import { AgentsController } from '../../agents/agents.controller';
 import { SpacesController } from '../../spaces/spaces.controller';
 import { PAT_HUMAN_SESSION_REQUIRED } from '../../common/decorators/human-session-only.decorator';
 
-function ctx(handler: Function, cls: Function, authorization: string) {
-  const req: any = { path: '/api/v1/workspaces', headers: { authorization } };
+function ctx(
+  handler: Function,
+  cls: Function,
+  authorization: string,
+  method = 'GET',
+  path = '/api/v1/workspaces/ws1/members',
+) {
+  const req: any = { method, path, headers: { authorization } };
   const res: any = { setHeader: jest.fn() };
   const context: any = {
     getHandler: () => handler,

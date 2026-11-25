@@ -7,6 +7,7 @@ import { ForbiddenException } from '@nestjs/common';
 import { User } from '@prisma/client';
 import { PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
 import { checkPat, PatRecord } from '../pat-scope';
+import { enforcePatRestScope } from '../pat-rest-scopes';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
 import { MembershipService } from '../../common/workspace/membership.service';
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
@@ -83,7 +84,8 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     }
 
     // Authentication freshness is global, including non-MCP protected routes.
-    // Scope authorization remains at the MCP dispatch choke point.
+    // Scope authorization for MCP stays at the MCP dispatch choke point;
+    // REST routes are scoped below (pat-rest-scopes.ts).
     const validity = checkPat(record, '*', new Date().toISOString());
     if (!validity.ok && validity.reason !== 'missing-scope') {
       const response = context.switchToHttp().getResponse<Response>();
@@ -104,6 +106,17 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
         message:
           'This action requires a signed-in user session; personal access tokens are refused.',
       });
+    }
+
+    // REST (non-MCP) routes: the PAT must hold the scope(s) this route costs.
+    // Unmapped routes are refused. MCP keeps its own per-tool dispatch check.
+    if (!isMcpRequest(request)) {
+      enforcePatRestScope(
+        record,
+        request.method,
+        request.path ?? request.originalUrl,
+        this.configService?.get<string>('API_PREFIX') ?? 'api/v1',
+      );
     }
 
     const augmented = record.user as PatAuthenticatedUser;
