@@ -50,6 +50,12 @@ import { TrustedCorrespondentsService } from '../trusted-correspondents/trusted-
 import { SuppressionService } from '../unsubscribe/suppression.service';
 import { enforceMcpToolScope, McpToolName, PatTaggedIdentity } from './mcp-scopes';
 
+// EO-ABUSE-1-R6-1: edge size limits on a new rule map (32 keys, 64-char sources).
+const placeholderRulesSchema = z
+  .record(z.string(), z.string().max(64))
+  .refine((rules) => Object.keys(rules).length <= 32, {
+    message: 'placeholder_rules may hold at most 32 rules.',
+  });
 const EMAIL_MODE = z.enum(['send', 'draft']);
 const COMPOSE_ATTACHMENT = z
   .object({
@@ -1014,7 +1020,7 @@ export class McpService {
           mailbox_id: z.string().min(1).max(200),
           body_template: z.string().min(1).max(100000),
           subject: z.string().min(1).max(500),
-          placeholder_rules: z.record(z.string(), z.string()).optional(),
+          placeholder_rules: placeholderRulesSchema.optional(),
           optional_lines: z.array(z.number().int().nonnegative()).max(100).optional(),
           cap_per_day: z.number().int().min(1).max(100000),
           expires_at: z.string().datetime(),
@@ -1076,7 +1082,7 @@ export class McpService {
           kit_id: z.string().min(1).max(200),
           title: z.string().min(1).max(200),
           body_template: z.string().max(100000),
-          placeholder_rules: z.record(z.string(), z.string()).optional(),
+          placeholder_rules: placeholderRulesSchema.optional(),
           optional_lines: z.array(z.number().int().nonnegative()).max(100).optional(),
           subjects: z.array(z.string().min(1).max(500)).min(1).max(100),
           recipients: z.array(z.string().min(1).max(320)).min(1).max(1000),
@@ -1130,7 +1136,7 @@ export class McpService {
           kit_id: z.string().min(1).max(200),
           template_sha256: z.string().length(64),
           body_template: z.string().max(100000).optional(),
-          placeholder_rules: z.record(z.string(), z.string()).optional(),
+          placeholder_rules: placeholderRulesSchema.optional(),
           optional_lines: z.array(z.number().int().nonnegative()).max(100).optional(),
           subjects: z.array(z.string().min(1).max(500)).min(1).max(100).optional(),
           recipients: z.array(z.string().min(1).max(320)).min(1).max(1000).optional(),

@@ -5376,7 +5376,7 @@ export class EmailService {
       if (!Number.isFinite(input.expiresAt!.getTime()) || input.expiresAt! <= new Date()) {
         throw new BadRequestException('expires_at must be in the future.');
       }
-      definition = this.buildSendKitDefinition({
+      const legacyInput = {
         bodyTemplate: input.bodyTemplate!,
         placeholderRules: input.placeholderRules,
         optionalLines: input.optionalLines,
@@ -5384,8 +5384,23 @@ export class EmailService {
         recipients: input.recipients!,
         fromAddress: input.fromAddress!,
         capPerDay: input.capPerDay!,
-        allowUnusedRules: true,
-      });
+      };
+      try {
+        // Strict by default (EO-ABUSE-1-R6-1): new input is size- and unused-rule limited.
+        definition = this.buildSendKitDefinition(legacyInput);
+      } catch (strictError) {
+        // Lenient only when a stored row exists and the supplied rules equal the stored ones.
+        const stored = await this.prisma.withWorkspace(workspaceId, approvedBy, (tx) =>
+          tx.agentSendKit.findFirst({
+            where: { kitId: input.kitId, workspaceId },
+            select: { placeholderRules: true },
+          }),
+        );
+        if (!stored || !placeholderRulesEqual(input.placeholderRules, stored.placeholderRules)) {
+          throw strictError;
+        }
+        definition = this.buildSendKitDefinition({ ...legacyInput, allowUnusedRules: true });
+      }
       const computedHash = agentSendKitTemplateSha256(definition);
       if (input.templateSha256 !== computedHash) {
         throw new BadRequestException({
@@ -7598,4 +7613,16 @@ export class EmailService {
 
   /** Surfaced for a future REST seam / tests that want a Prisma type alias. */
   static readonly _txType: Prisma.TransactionClient | undefined = undefined;
+}
+
+/** Cheap equality of a supplied rule map and a stored JSON rule map (count first). */
+function placeholderRulesEqual(supplied: unknown, stored: unknown): boolean {
+  if (!supplied || !stored || typeof supplied !== 'object' || typeof stored !== 'object') {
+    return false;
+  }
+  const a = supplied as Record<string, unknown>;
+  const b = stored as Record<string, unknown>;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k]);
 }
