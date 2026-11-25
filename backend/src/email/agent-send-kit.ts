@@ -338,6 +338,7 @@ export function buildAgentSendKitDefinition(
   };
   // EO-ABUSE-1-F2: the same compile (budgets, width) the evaluator runs, so a kit
   // that could never match, or is too costly to match, cannot be built or approved.
+  compileAgentSendKitBody(definition);
   return definition;
 }
 
