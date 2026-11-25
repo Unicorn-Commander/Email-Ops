@@ -247,4 +247,30 @@ describe('EO-ABUSE-2 F9 repeated literal+class group (thousands-separated number
     expect(agentSendKitBodyMatches(def, body)).toBe(false);
     expect(Date.now() - t).toBeLessThan(200);
   });
+
+  it('F4 M11: twelve 32-alternative uses build; thirteen are refused (a group costs one atom per alternative)', () => {
+    const alts = Array.from({ length: 32 }, (_, i) => `m${String(i).padStart(2, '0')}`);
+    const rule = `(${alts.join('|')})`;
+    const build = (uses: number) =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: Array.from({ length: uses }, () => '{x}').join(' '),
+        placeholderRules: { x: rule },
+      });
+    expect(() => build(12)).not.toThrow();
+    expect(() => build(13)).toThrow(/more than 400 placeholder rule atoms/);
+  });
+
+  it('F4 M10: a valid 1313-char alternation rule is refused (rule cap is 1024, not 4096)', () => {
+    const rule = `(${Array.from({ length: 32 }, (_, i) => `${String(i).padStart(2, '0')}${'x'.repeat(38)}`).join('|')})`;
+    expect(rule.length).toBe(1313);
+    expect(isSafePlaceholderRule(rule)).toBe(false);
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: 'Hi {x}',
+        placeholderRules: { x: rule },
+      }),
+    ).toThrow(/1024/);
+  });
 });
