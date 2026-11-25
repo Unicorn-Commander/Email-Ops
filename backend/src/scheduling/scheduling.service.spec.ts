@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, HttpException } from '@nestjs/common';
 import {
   AgentInboxState,
   EmailMessageStatus,
@@ -999,5 +999,183 @@ describe('SchedulingService', () => {
     expect(email.approveAgentInboxItem).toHaveBeenCalledTimes(2);
     expect(warn).toHaveBeenCalledWith('deferred agent send failed row=due-fail: engine down');
     warn.mockRestore();
+  });
+
+  describe('EO-ABUSE-1-F5/F6: the workspace send cap defers, never drops or spins', () => {
+    const capError = () =>
+      new HttpException(
+        { statusCode: 429, code: 'workspace_daily_send_cap_exceeded', message: 'cap' },
+        429,
+      );
+    const now = new Date('2026-11-25T12:00:00.000Z');
+
+    it('F6: a user-scheduled send held by the cap goes back to PENDING with a later sendAt', async () => {
+      const row = scheduled();
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn().mockRejectedValue(capError());
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      expect(await service.fireDueScheduledSends(now)).toBe(0);
+
+      const calls = systemClient.scheduledSend.updateMany.mock.calls.map((c) => c[0]);
+      expect(calls.some((c) => c.data.state === ScheduledSendState.FAILED)).toBe(false);
+      const defer = calls.find((c) => c.data.state === ScheduledSendState.PENDING);
+      expect(defer.where).toEqual({ id: row.id, state: ScheduledSendState.CLAIMED });
+      expect(defer.data.sendAt.getTime()).toBe(now.getTime() + 30 * 60 * 1000);
+      expect(defer.data.claimedAt).toBeNull();
+      expect(defer.data.payload.sendCapDeferrals).toBe(1);
+    });
+
+    it('F6: backoff doubles with each deferral and caps at 6 h', async () => {
+      const row = scheduled({ payload: { ...scheduled().payload, sendCapDeferrals: 2 } });
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn().mockRejectedValue(capError());
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+      await service.fireDueScheduledSends(now);
+      const defer = systemClient.scheduledSend.updateMany.mock.calls
+        .map((c) => c[0])
+        .find((c) => c.data.state === ScheduledSendState.PENDING);
+      expect(defer.data.sendAt.getTime()).toBe(now.getTime() + 2 * 60 * 60 * 1000);
+    });
+
+    it('F6: other workspaces still send and a capped workspace is not re-tried this tick', async () => {
+      const capped1 = scheduled({ id: 'sch-capped-1', workspaceId: 'ws-capped' });
+      const capped2 = scheduled({ id: 'sch-capped-2', workspaceId: 'ws-capped' });
+      const other = scheduled({ id: 'sch-other', workspaceId: 'ws-other' });
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([capped1, capped2, other]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn(async (workspaceId: string) => {
+        if (workspaceId === 'ws-capped') throw capError();
+        return { status: 'sent' };
+      });
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      expect(await service.fireDueScheduledSends(now)).toBe(1);
+      expect(email.composeEmail).toHaveBeenCalledTimes(2); // capped-1 once, other once
+      const deferred = systemClient.scheduledSend.updateMany.mock.calls
+        .map((c) => c[0])
+        .filter((c) => c.data.state === ScheduledSendState.PENDING)
+        .map((c) => c.where.id);
+      expect(deferred).toEqual(['sch-capped-1', 'sch-capped-2']);
+    });
+
+    it('F5: a deferred agent send held by the cap keeps its row, moves sendAt, and leaves the due set', async () => {
+      const row = {
+        id: 'due-capped',
+        workspaceId: WS,
+        state: AgentInboxState.PENDING,
+        reviewedByUcUid: UC,
+        payload: { sends_at: now.toISOString(), agent_principal: true },
+        message: {
+          id: 'msg-capped',
+          mailboxAccountId: 'mb-1',
+          status: EmailMessageStatus.PENDING_APPROVAL,
+          sendAt: now,
+          fromAddress: null,
+          kitId: null,
+          sendAttempts: 0,
+        },
+      };
+      const tx = {
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+      };
+      const { service, email } = make({
+        tx,
+        systemClient: { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) } },
+      });
+      email.approveAgentInboxItem = jest.fn().mockRejectedValue(capError());
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+
+      const next = new Date(now.getTime() + 30 * 60 * 1000);
+      expect(tx.emailMessage.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: 'msg-capped',
+          status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+        },
+        data: { sendAt: next },
+      });
+      expect(tx.agentInboxItem.update).toHaveBeenCalledWith({
+        where: { id: 'due-capped' },
+        data: {
+          payload: expect.objectContaining({
+            sends_at: next.toISOString(),
+            send_cap_deferrals: 1,
+          }),
+        },
+      });
+    });
+
+    it('F5: a capped workspace is deferred without further attempts and does not block another', async () => {
+      const mk = (id: string, workspaceId: string) => ({
+        id,
+        workspaceId,
+        state: AgentInboxState.PENDING,
+        reviewedByUcUid: UC,
+        payload: { sends_at: now.toISOString(), agent_principal: true },
+        message: {
+          id: `m-${id}`,
+          mailboxAccountId: 'mb-1',
+          status: EmailMessageStatus.PENDING_APPROVAL,
+          sendAt: now,
+          fromAddress: null,
+          kitId: null,
+          sendAttempts: 0,
+        },
+      });
+      const rows = [mk('c1', 'ws-capped'), mk('c2', 'ws-capped'), mk('o1', 'ws-other')];
+      const tx = {
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+      };
+      const { service, email } = make({
+        tx,
+        systemClient: { agentInboxItem: { findMany: jest.fn().mockResolvedValue(rows) } },
+      });
+      email.approveAgentInboxItem = jest.fn(async (workspaceId: string) => {
+        if (workspaceId === 'ws-capped') throw capError();
+        return { inbox: { state: 'approved' }, message: { status: 'sent' } };
+      });
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void; log: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void; log: () => void } }).logger, 'log')
+        .mockImplementation(() => undefined);
+
+      expect(await service.fireDueAgentInboxSends(now)).toBe(1);
+      expect(email.approveAgentInboxItem).toHaveBeenCalledTimes(2); // c1, o1
+      expect(tx.agentInboxItem.update.mock.calls.map((c) => c[0].where.id)).toEqual(['c1', 'c2']);
+    });
   });
 });
