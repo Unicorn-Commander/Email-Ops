@@ -326,7 +326,7 @@ export function buildAgentSendKitDefinition(
     }
     return normalizeAddress(address);
   });
-  return {
+  const definition: AgentSendKitDefinition = {
     bodyTemplate: input.bodyTemplate,
     placeholderRules,
     optionalLines,
@@ -336,6 +336,9 @@ export function buildAgentSendKitDefinition(
     fromAddress: input.fromAddress.trim(),
     capPerDay: input.capPerDay,
   };
+  // EO-ABUSE-1-F2: the same compile (budgets, width) the evaluator runs, so a kit
+  // that could never match, or is too costly to match, cannot be built or approved.
+  return definition;
 }
 
 /** The fixed-property-order JSON bound to a human's approval. */
@@ -375,6 +378,12 @@ export const AGENT_SEND_KIT_MAX_ATOMS = 400;
 /** Most placeholder uses in one template; each costs one O(body) pass per atom. */
 export const AGENT_SEND_KIT_MAX_PLACEHOLDER_USES = 64;
 
+function atomTest(tests: Map<string, RegExp>, src: string): RegExp {
+  let re = tests.get(src);
+  if (!re) tests.set(src, (re = new RegExp(`^(?:${src})$`, 'u')));
+  return re;
+}
+
 function litItem(text: string): KitItem[] {
   return text.length === 0
     ? []
@@ -393,7 +402,11 @@ function pushItems(out: KitItem[], more: KitItem[]): void {
   }
 }
 
-function templateItems(value: string, rules: Record<string, string>): KitItem[] {
+function templateItems(
+  value: string,
+  rules: Record<string, string>,
+  tests: Map<string, RegExp>,
+): KitItem[] {
   let cursor = 0;
   const items: KitItem[] = [];
   let match: RegExpExecArray | null;
@@ -409,7 +422,7 @@ function templateItems(value: string, rules: Record<string, string>): KitItem[] 
       items.push({
         kind: 'atom',
         src: atom.src,
-        test: new RegExp(`^(?:${atom.src})$`, 'u'),
+        test: atomTest(tests, atom.src),
         lo: atom.lo,
         hi: atom.hi,
       });
@@ -420,13 +433,68 @@ function templateItems(value: string, rules: Record<string, string>): KitItem[] 
   return items;
 }
 
-function countAtoms(items: KitItem[]): number {
-  let n = 0;
+/** Most distinct variable-width atom sources in one kit (EO-ABUSE-1-B1). */
+export const AGENT_SEND_KIT_MAX_VARIABLE_SOURCES = 16;
+/** Most distinct atom sources of any width in one kit. */
+export const AGENT_SEND_KIT_MAX_DISTINCT_SOURCES = 64;
+
+interface KitShape {
+  atoms: number;
+  minWidth: number;
+  variable: Set<string>;
+  distinct: Set<string>;
+}
+
+function walkShape(items: KitItem[], shape: KitShape): void {
   for (const item of items) {
-    if (item.kind === 'atom') n += 1;
-    else if (item.kind === 'opt') n += countAtoms(item.items);
+    if (item.kind === 'lit') {
+      shape.minWidth += item.cps.length;
+    } else if (item.kind === 'atom') {
+      shape.atoms += 1;
+      shape.minWidth += item.lo;
+      shape.distinct.add(item.src);
+      if (item.lo !== item.hi) shape.variable.add(item.src);
+    } else {
+      walkShape(item.items, shape); // atoms count; optional width does not
+      shape.minWidth -= optionalMinWidth(item.items);
+    }
   }
-  return n;
+}
+
+function optionalMinWidth(items: KitItem[]): number {
+  let w = 0;
+  for (const item of items) {
+    if (item.kind === 'lit') w += item.cps.length;
+    else if (item.kind === 'atom') w += item.lo;
+    else w += 0;
+  }
+  return w;
+}
+
+/** Build-time budgets and the can-never-match check; shared by build and compile (F1b, B1, F2). */
+function assertKitShape(items: KitItem[]): void {
+  const shape: KitShape = { atoms: 0, minWidth: 0, variable: new Set(), distinct: new Set() };
+  walkShape(items, shape);
+  if (shape.atoms > AGENT_SEND_KIT_MAX_ATOMS) {
+    throw new Error(
+      `body_template expands to more than ${AGENT_SEND_KIT_MAX_ATOMS} placeholder rule atoms.`,
+    );
+  }
+  if (shape.variable.size > AGENT_SEND_KIT_MAX_VARIABLE_SOURCES) {
+    throw new Error(
+      `placeholder rules use more than ${AGENT_SEND_KIT_MAX_VARIABLE_SOURCES} distinct variable-width atoms.`,
+    );
+  }
+  if (shape.distinct.size > AGENT_SEND_KIT_MAX_DISTINCT_SOURCES) {
+    throw new Error(
+      `placeholder rules use more than ${AGENT_SEND_KIT_MAX_DISTINCT_SOURCES} distinct atoms.`,
+    );
+  }
+  if (shape.minWidth > AGENT_SEND_KIT_MAX_BODY_CHARS) {
+    throw new Error(
+      `body_template needs at least ${AGENT_SEND_KIT_MAX_BODY_CHARS + 1} characters, so no body can match it.`,
+    );
+  }
 }
 
 /** Start positions where `lit` occurs in `cps` (KMP, O(n + len)). */
@@ -454,7 +522,7 @@ function literalOccurrences(cps: Int32Array, lit: number[]): Uint8Array {
 export type AgentSendKitBodyMatcher = (body: string) => boolean;
 
 const MATCHER_CACHE_MAX = 100;
-const matcherCache = new Map<string, AgentSendKitBodyMatcher>();
+const matcherCache = new Map<string, AgentSendKitBodyMatcher | Error>();
 
 /** Test hook: current number of cached matchers. */
 export function matcherCacheSize(): number {
@@ -477,13 +545,20 @@ export function compileAgentSendKitBody(
   if (hit) {
     matcherCache.delete(key);
     matcherCache.set(key, hit);
+    if (hit instanceof Error) throw hit;
     return hit;
   }
-  const built = buildAgentSendKitMatcher(definition);
+  let built: AgentSendKitBodyMatcher | Error;
+  try {
+    built = buildAgentSendKitMatcher(definition);
+  } catch (err) {
+    built = err as Error; // a refused kit is cached too, so repeats cost one lookup
+  }
   matcherCache.set(key, built);
   if (matcherCache.size > MATCHER_CACHE_MAX) {
     matcherCache.delete(matcherCache.keys().next().value as string);
   }
+  if (built instanceof Error) throw built;
   return built;
 }
 
@@ -503,39 +578,54 @@ function buildAgentSendKitMatcher(definition: AgentSendKitDefinition): AgentSend
     throw new Error(`optional_lines may hold at most ${AGENT_SEND_KIT_MAX_OPTIONAL_LINES} lines.`);
   }
   const optional = new Set(definition.optionalLines);
+  const tests = new Map<string, RegExp>();
   const items: KitItem[] = [];
   for (let line = 0; line < lines.length; ) {
     if (optional.has(line)) {
       const inner: KitItem[] = [];
-      pushItems(inner, templateItems(lines[line], definition.placeholderRules));
+      pushItems(inner, templateItems(lines[line], definition.placeholderRules, tests));
       pushItems(inner, litItem('\n\n'));
       items.push({ kind: 'opt', items: inner });
       line += 2;
       continue;
     }
-    pushItems(items, templateItems(lines[line], definition.placeholderRules));
+    pushItems(items, templateItems(lines[line], definition.placeholderRules, tests));
     if (line < lines.length - 1) pushItems(items, litItem('\n'));
     line += 1;
   }
-  if (countAtoms(items) > AGENT_SEND_KIT_MAX_ATOMS) {
-    throw new Error(
-      `body_template expands to more than ${AGENT_SEND_KIT_MAX_ATOMS} placeholder rule atoms.`,
-    );
-  }
+  assertKitShape(items);
   return (body) => {
     if (body.length > AGENT_SEND_KIT_MAX_BODY_CHARS) return false;
     const cps = Int32Array.from(Array.from(body, (c) => c.codePointAt(0) as number));
     const n = cps.length;
-    // Per-atom verdicts, sized to the distinct code points actually seen.
-    const tables = new Map<string, Map<number, boolean>>();
-    const tester = (item: Extract<KitItem, { kind: 'atom' }>): ((cp: number) => boolean) => {
-      let t = tables.get(item.src);
-      if (!t) tables.set(item.src, (t = new Map()));
-      const table = t;
-      return (cp) => {
-        let v = table.get(cp);
-        if (v === undefined) table.set(cp, (v = item.test.test(String.fromCodePoint(cp))));
-        return v;
+    // EO-ABUSE-1-B1: map each body code point to a dense index once; each
+    // distinct atom source then owns one Uint8Array(distinct code points) of
+    // verdicts (0 unknown, 1 no, 2 yes), so memory is sources x distinct, not
+    // sources x n, and each (source, code point) is tested at most once.
+    const dense = new Int32Array(n);
+    const reps: number[] = [];
+    const seen = new Map<number, number>();
+    for (let i = 0; i < n; i++) {
+      let d = seen.get(cps[i]);
+      if (d === undefined) {
+        d = reps.length;
+        seen.set(cps[i], d);
+        reps.push(cps[i]);
+      }
+      dense[i] = d;
+    }
+    const texts: string[] = [];
+    const repText = (d: number): string => (texts[d] ??= String.fromCodePoint(reps[d]));
+    const tables = new Map<string, Uint8Array>();
+    const tester = (item: Extract<KitItem, { kind: 'atom' }>): ((pos: number) => boolean) => {
+      let table = tables.get(item.src);
+      if (!table) tables.set(item.src, (table = new Uint8Array(reps.length)));
+      const verdicts = table;
+      return (pos) => {
+        const d = dense[pos];
+        let v = verdicts[d];
+        if (v === 0) verdicts[d] = v = item.test.test(repText(d)) ? 2 : 1;
+        return v === 2;
       };
     };
     // Bitmap of positions reachable after the items consumed so far.
@@ -565,7 +655,7 @@ function buildAgentSendKitMatcher(definition: AgentSendKitDefinition): AgentSend
           for (let i = 0; i <= n; i++) next[i] = set[i] | taken[i];
         } else if (item.lo === 1 && item.hi === 1) {
           const ok = tester(item);
-          for (let s = 0; s < n; s++) if (set[s] === 1 && ok(cps[s])) next[s + 1] = 1;
+          for (let s = 0; s < n; s++) if (set[s] === 1 && ok(s)) next[s + 1] = 1;
         } else {
           // p is reachable when some start s in [p-hi, p-lo] is in the set and
           // every char in s..p-1 matches: prefix counts of starts within the
@@ -579,7 +669,7 @@ function buildAgentSendKitMatcher(definition: AgentSendKitDefinition): AgentSend
             const from = p - hi > clean ? p - hi : clean;
             const to = p - lo;
             if (to >= from && pre[to + 1] - pre[from] > 0) next[p] = 1;
-            if (p < n && !ok(cps[p])) clean = p + 1;
+            if (p < n && !ok(p)) clean = p + 1;
           }
         }
         set = next;

@@ -13,7 +13,7 @@ import { validate } from 'class-validator';
 import { StandingRequestDto } from '../approvals/standing-approvals.controller';
 
 const base = {
-  bodyTemplate: 'Hi {x}',
+  bodyTemplate: 'Hi {first_name} {token}',
   subjects: ['s'],
   recipients: ['a@example.com'],
   fromAddress: 'o@example.org',
@@ -35,9 +35,13 @@ describe('EO-ABUSE-1a placeholder rule safety', () => {
     '^a',
   ])('rejects %s at approve', (rule) => {
     expect(isSafePlaceholderRule(rule)).toBe(false);
-    expect(() => buildAgentSendKitDefinition({ ...base, placeholderRules: { x: rule } })).toThrow(
-      /placeholder_rules\.x/,
-    );
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: 'Hi {x}',
+        placeholderRules: { x: rule },
+      }),
+    ).toThrow(/placeholder_rules\.x/);
   });
 
   it('accepts every default rule and typical safe rules', () => {
@@ -60,7 +64,11 @@ describe('EO-ABUSE-1a placeholder rule safety', () => {
   });
 
   it('a stored unsafe rule evaluates false fast', () => {
-    const def = { ...buildAgentSendKitDefinition(base), placeholderRules: { x: '(a+)+$' } };
+    const def = {
+      ...buildAgentSendKitDefinition(base),
+      bodyTemplate: 'Hi {x}',
+      placeholderRules: { x: '(a+)+$' },
+    };
     const body = 'Hi ' + 'a'.repeat(10000) + '!';
     const t = Date.now();
     expect(agentSendKitBodyMatches(def, body)).toBe(false);
@@ -70,9 +78,8 @@ describe('EO-ABUSE-1a placeholder rule safety', () => {
   it('a body over the cap is no-match', () => {
     const def = buildAgentSendKitDefinition(base);
     expect(agentSendKitBodyMatches(def, 'Hi ' + 'a'.repeat(100001))).toBe(false);
-    expect(agentSendKitBodyMatches({ ...def, placeholderRules: { x: '\\w{1,5}' } }, 'Hi abc')).toBe(
-      true,
-    );
+    const x = { ...def, bodyTemplate: 'Hi {x}', placeholderRules: { x: '\\w{1,5}' } };
+    expect(agentSendKitBodyMatches(x, 'Hi abc')).toBe(true);
   });
 });
 
@@ -271,6 +278,7 @@ describe('EO-ABUSE-1-R3-2 template literal cap', () => {
       buildAgentSendKitDefinition({
         ...base,
         bodyTemplate: 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS) + '{x}',
+        placeholderRules: { x: 'a{0,3}' },
       }),
     ).not.toThrow();
   });
@@ -350,5 +358,49 @@ describe('EO-ABUSE-1-B2 small rule input', () => {
       expect(agentSendKitBodyMatches(d, `Hi a ${i}`)).toBe(true);
     }
     expect(matcherCacheSize()).toBeLessThanOrEqual(100);
+  });
+});
+
+describe('EO-ABUSE-1-B1 distinct atom sources and dense verdicts', () => {
+  const build = (bodyTemplate: string, rules: Record<string, string>) =>
+    buildAgentSendKitDefinition({ ...base, bodyTemplate, placeholderRules: rules });
+  const names = (k: number) => Array.from({ length: k }, (_, i) => `r${i}`);
+
+  it('refuses a kit with more than 16 distinct variable-width atom sources', () => {
+    const ns = names(17);
+    const rules = Object.fromEntries(
+      ns.map((n, i) => [n, `[a-${String.fromCharCode(98 + i)}]{0,5}`]),
+    );
+    const d = {
+      ...build('x', {}),
+      bodyTemplate: ns.map((n) => `{${n}}`).join(''),
+      placeholderRules: rules,
+    };
+    expect(() => compileAgentSendKitBody(d)).toThrow(/more than 16 distinct variable-width/);
+  });
+
+  it('16 distinct sources against 20,000 distinct code points: fast, small heap', () => {
+    const ns = names(16);
+    // Each source is a different wide class, so each needs its own verdict table.
+    const rules = Object.fromEntries(
+      ns.map((n, i) => [n, `[\u4e00-${String.fromCodePoint(0x9000 + i)}]{0,200}`]),
+    );
+    const d = build(ns.map((n) => `{${n}}`).join(''), rules);
+    const body = Array.from({ length: AGENT_SEND_KIT_MAX_BODY_CHARS }, (_, i) =>
+      String.fromCodePoint(0x4e00 + i),
+    ).join('');
+    agentSendKitBodyMatches(d, 'warm'); // compile outside the timed region
+    (global as { gc?: () => void }).gc?.();
+    const before = process.memoryUsage().heapUsed;
+    const t = Date.now();
+    expect(agentSendKitBodyMatches(d, body)).toBe(false);
+    expect(Date.now() - t).toBeLessThan(50);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(20 * 1024 * 1024);
+  });
+
+  it('still matches correctly with the dense verdict tables', () => {
+    const d = build('{a}-{b}', { a: '[a-c]{1,3}', b: '\\d{2}' });
+    expect(agentSendKitBodyMatches(d, 'abc-42')).toBe(true);
+    expect(agentSendKitBodyMatches(d, 'abcd-42')).toBe(false);
   });
 });
