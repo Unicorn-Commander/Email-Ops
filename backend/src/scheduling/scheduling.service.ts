@@ -870,7 +870,7 @@ export class SchedulingService {
   ): Promise<ScheduledSend> {
     await assertUnderWorkspaceCap(
       tx,
-      'agent',
+      'scheduled_send',
       input.workspaceId,
       DEFAULT_MAX_PENDING_SCHEDULED_SENDS,
       () =>

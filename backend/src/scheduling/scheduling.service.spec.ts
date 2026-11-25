@@ -389,7 +389,23 @@ describe('SchedulingService', () => {
   });
 
   describe('EO-COST-2e: the workspace PENDING scheduled-send cap', () => {
-    it('refuses a schedule past the cap (409) without writing', async () => {
+    it('refuses a schedule past the cap (409) with the scheduled-send message, not the agent message', async () => {
+      const { service, tx } = make();
+      tx.scheduledSend.count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS);
+      await expect(
+        service.scheduleSend(user, {
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          sendAt: new Date('2030-07-18T10:00:00.000Z'),
+          payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+        }),
+      ).rejects.toThrow(
+        `This workspace has reached its limit of ${DEFAULT_MAX_PENDING_SCHEDULED_SENDS} pending scheduled sends`,
+      );
+      expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+    });
+
+    it('uses its own advisory lock key (scheduled_send-cap), not the agent key', async () => {
       const { service, tx } = make();
       tx.scheduledSend.count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS);
       await expect(
@@ -400,7 +416,11 @@ describe('SchedulingService', () => {
           payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
         }),
       ).rejects.toBeInstanceOf(ConflictException);
-      expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+      // The advisory lock key must be 'scheduled_send-cap:<ws>', distinct from 'agent-cap:<ws>'.
+      const callArgs = (tx.$executeRaw as jest.Mock).mock.calls[0];
+      const lockKey = callArgs[callArgs.length - 1];
+      expect(lockKey).toContain('scheduled_send-cap:');
+      expect(lockKey).not.toContain('agent-cap:');
     });
 
     it('refuses only the workspace-wide PENDING count (SENT rows do not count)', async () => {
