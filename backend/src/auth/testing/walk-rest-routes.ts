@@ -39,7 +39,7 @@ const clean = (s: string) => s.replace(/^\/+|\/+$/g, '');
 export function walkRestRoutes(srcDir: string): RestRoute[] {
   const routes: RestRoute[] = [];
   for (const file of controllerFiles(srcDir)) {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
     const mod = require(file);
     for (const cls of Object.values(mod) as any[]) {
       if (typeof cls !== 'function') continue;
