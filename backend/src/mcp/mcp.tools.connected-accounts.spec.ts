@@ -102,25 +102,29 @@ describe('ConnectedAccountsTools', () => {
   });
 
   it('blocks inbox stats without email-ops in enforce mode', async () => {
-    await expect(
-      tools().getInboxStats(user, { provider: 'gmail' }),
-    ).rejects.toThrow(ForbiddenException);
+    await expect(tools().getInboxStats(user, { provider: 'gmail' })).rejects.toThrow(
+      ForbiddenException,
+    );
     expect(connectedAccounts.getInboxStats).not.toHaveBeenCalled();
   });
 
   it('allows inbox stats in open mode without the SKU', async () => {
     process.env.UC_ENTITLEMENT_MODE = 'open';
-    await expect(
-      tools().getInboxStats(user, { provider: 'gmail' }),
-    ).resolves.toEqual({ available: true, provider: 'gmail', stats: {} });
+    await expect(tools().getInboxStats(user, { provider: 'gmail' })).resolves.toEqual({
+      available: true,
+      provider: 'gmail',
+      stats: {},
+    });
     expect(connectedAccounts.getInboxStats).toHaveBeenCalledWith(user, 'gmail');
   });
 
   it('allows inbox analysis in open mode without the SKU', async () => {
     process.env.UC_ENTITLEMENT_MODE = 'open';
-    await expect(
-      tools().analyzeInbox(user, { provider: 'microsoft' }),
-    ).resolves.toEqual({ available: true, provider: 'microsoft', analysis: {} });
+    await expect(tools().analyzeInbox(user, { provider: 'microsoft' })).resolves.toEqual({
+      available: true,
+      provider: 'microsoft',
+      analysis: {},
+    });
     expect(connectedAccounts.analyzeInbox).toHaveBeenCalledWith(user, 'microsoft');
   });
 

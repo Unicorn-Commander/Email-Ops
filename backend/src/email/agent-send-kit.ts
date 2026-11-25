@@ -108,7 +108,8 @@ const MAX_RULE_QUANTIFIERS = 4;
  * EO-ABUSE-1a: a placeholder rule is spliced into one regex that runs on the
  * event loop, so only a linear-safe subset is accepted: literals, `.`, classes,
  * \d \w \s (and negations), \p{..}, and a bounded {m,n} / {n} / ? quantifier
- * (n <= 200) on a single atom. No groups, alternation, anchors, lookarounds,
+ * (n <= 200) on a single atom, plus (EO-ABUSE-2a) one group of 2..32 plain
+ * literal alternatives. No other groups, alternation, anchors, lookarounds,
  * backreferences, unbounded * or +, and no quantifier on a quantifier.
  */
 export interface RuleAtom {
@@ -116,11 +117,53 @@ export interface RuleAtom {
   src: string;
   lo: number;
   hi: number;
+  /** EO-ABUSE-2a: set for a literal-alternation group; `src` is then the group source. */
+  alts?: string[];
+  /**
+   * EO-ABUSE-2 F9: `(L[class]{n})*` or `(L[class]{n}){0,k}`: one literal char L
+   * (not in the class) then a class of exactly n chars, repeated 0..k (k <= 8).
+   */
+  rep?: { lit: string; cls: string; n: number; k: number };
 }
+
+export const AGENT_SEND_KIT_MAX_REP_GROUPS = 8;
+export const AGENT_SEND_KIT_MAX_REP_COUNT = 16;
+const REP_GROUP_RE =
+  /^\(([A-Za-z0-9 ,.'&/-])(\[(?:\^?(?:[A-Za-z0-9 ,.'&/]-[A-Za-z0-9 ,.'&/]|[A-Za-z0-9 ,.'&/]|\\[dws])+)\]|\\[dws])\{(\d{1,2})\}\)(?:\*|\{0,(\d)\})/;
+
+/** Parse the F9 repeated-group form at rule[i]; null when it is not that form. */
+function parseRepGroup(rule: string, i: number): { atom: RuleAtom; end: number } | null {
+  const m = REP_GROUP_RE.exec(rule.slice(i, i + 80));
+  if (!m) return null;
+  const n = Number(m[3]);
+  const k = m[4] === undefined ? AGENT_SEND_KIT_MAX_REP_GROUPS : Number(m[4]);
+  if (n < 1 || n > AGENT_SEND_KIT_MAX_REP_COUNT || k < 1 || k > AGENT_SEND_KIT_MAX_REP_GROUPS) {
+    return null;
+  }
+  let inClass: boolean;
+  try {
+    inClass = new RegExp(`^(?:${m[2]})$`, 'u').test(m[1]);
+  } catch {
+    return null;
+  }
+  // The literal must not be a class member, so iterations cannot overlap.
+  if (inClass) return null;
+  return {
+    atom: { src: m[0], lo: 0, hi: 1, rep: { lit: m[1], cls: m[2], n, k } },
+    end: i + m[0].length,
+  };
+}
+
+/** EO-ABUSE-2a: the one group form accepted: 2..32 plain literals, each <= 64 chars. */
+export const AGENT_SEND_KIT_MAX_ALTERNATIVES = 32;
+export const AGENT_SEND_KIT_MAX_ALTERNATIVE_CHARS = 64;
+/** Longest rule that holds an alternation group. */
+export const AGENT_SEND_KIT_MAX_ALT_RULE_CHARS = 1024;
+const ALTERNATIVE_RE = /^[A-Za-z0-9 ,.'&/-]+$/;
 
 /** Parse a rule into single-atom items, or null when it is outside the safe subset. */
 export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
-  if (rule.length === 0 || rule.length > MAX_RULE_SOURCE_CHARS) return null;
+  if (rule.length === 0 || rule.length > AGENT_SEND_KIT_MAX_ALT_RULE_CHARS) return null;
   const escapeAt = (i: number): number => {
     // returns index after a single escape starting at rule[i] === '\\', or -1
     const c = rule[i + 1];
@@ -135,9 +178,35 @@ export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
   const atoms: RuleAtom[] = [];
   let i = 0;
   let quantifiers = 0;
+  let groups = 0;
   while (i < rule.length) {
     const start = i;
     const c = rule[i];
+    if (c === '(') {
+      const repGroup = parseRepGroup(rule, i);
+      if (repGroup) {
+        if (++groups > 1) return null;
+        atoms.push(repGroup.atom);
+        i = repGroup.end;
+        if (i < rule.length && '?*+{'.includes(rule[i])) return null;
+        continue;
+      }
+      // One top-level group of plain literals; a nested group, metacharacter or
+      // quantifier anywhere in it fails ALTERNATIVE_RE or the checks below.
+      const close = rule.indexOf(')', i);
+      if (close < 0 || ++groups > 1) return null;
+      const alts = rule.slice(i + 1, close).split('|');
+      if (alts.length < 2 || alts.length > AGENT_SEND_KIT_MAX_ALTERNATIVES) return null;
+      for (const alt of alts) {
+        if (alt.length > AGENT_SEND_KIT_MAX_ALTERNATIVE_CHARS || !ALTERNATIVE_RE.test(alt)) {
+          return null;
+        }
+      }
+      i = close + 1;
+      if (i < rule.length && '?*+{'.includes(rule[i])) return null;
+      atoms.push({ src: rule.slice(start, i), lo: 1, hi: 1, alts });
+      continue;
+    }
     if (c === '\\') {
       i = escapeAt(i);
       if (i < 0) return null;
@@ -184,6 +253,9 @@ export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
     }
     atoms.push({ src, lo, hi });
   }
+  // EO-ABUSE-2 F1: the long allowance belongs to the parsed shape (a group), not
+  // to a `(` substring, which `\(` or `[(]` would also contain.
+  if (rule.length > MAX_RULE_SOURCE_CHARS && !atoms.some((a) => a.alts)) return null;
   return atoms;
 }
 
@@ -191,7 +263,12 @@ export function isSafePlaceholderRule(rule: string): boolean {
   return parsePlaceholderRule(rule) !== null;
 }
 
-/** Size-only check of a raw rule map; cheap enough to run before any parsing (DTO and build). */
+/** True when the rule parses and holds the one literal-alternation group (the only long form). */
+export function holdsAlternationGroup(rule: string): boolean {
+  return parsePlaceholderRule(rule)?.some((a) => a.alts) === true;
+}
+
+/** Size check of a raw rule map; cheap enough to run before any parsing (DTO and build). */
 export function assertPlaceholderRulesSize(raw: unknown): void {
   if (raw === undefined) return;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -205,9 +282,14 @@ export function assertPlaceholderRulesSize(raw: unknown): void {
     if (count > AGENT_SEND_KIT_MAX_RULES) {
       throw new Error(`placeholder_rules may hold at most ${AGENT_SEND_KIT_MAX_RULES} rules.`);
     }
-    if (typeof rule !== 'string' || rule.length > AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS) {
+    if (typeof rule !== 'string' || rule.length > AGENT_SEND_KIT_MAX_ALT_RULE_CHARS) {
       throw new Error(
-        `placeholder_rules.${key.slice(0, 40)} must be a string of at most ${AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS} characters.`,
+        `placeholder_rules.${key.slice(0, 40)} must be a string of at most ${AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS} characters (${AGENT_SEND_KIT_MAX_ALT_RULE_CHARS} for a rule with one literal-alternation group).`,
+      );
+    }
+    if (rule.length > AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS && !holdsAlternationGroup(rule)) {
+      throw new Error(
+        `placeholder_rules.${key.slice(0, 40)} must be a string of at most ${AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS} characters unless it holds one literal-alternation group (then at most ${AGENT_SEND_KIT_MAX_ALT_RULE_CHARS}).`,
       );
     }
     bytes += Buffer.byteLength(key) + Buffer.byteLength(rule);
@@ -258,7 +340,7 @@ function sortedRules(
     }
     if (!isSafePlaceholderRule(rule)) {
       throw new Error(
-        `placeholder_rules.${name} must be literals, character classes, \\d \\w \\s and bounded {m,n} (n <= 200) quantifiers only.`,
+        `placeholder_rules.${name} must be literals, character classes, \\d \\w \\s, bounded {m,n} (n <= 200) quantifiers, or one group of 2-32 plain literals separated by | ((a|b)) only.`,
       );
     }
     try {
@@ -381,6 +463,8 @@ export function agentSendKitTemplateSha256(definition: AgentSendKitDefinition): 
 type KitItem =
   | { kind: 'lit'; cps: number[] }
   | { kind: 'atom'; src: string; test: RegExp; lo: number; hi: number }
+  | { kind: 'alt'; alts: number[][] }
+  | { kind: 'rep'; lit: number; cls: Extract<KitItem, { kind: 'atom' }>; n: number; k: number }
   | { kind: 'opt'; items: KitItem[] };
 
 /** Most optional lines in one kit; each costs one O(body) merge. */
@@ -438,6 +522,29 @@ function templateItems(
     // Fail closed: a stored kit approved before EO-ABUSE-1a may hold an unsafe rule.
     if (!atoms) throw new Error('Unsafe placeholder rule.');
     for (const atom of atoms) {
+      if (atom.rep) {
+        items.push({
+          kind: 'rep',
+          lit: atom.rep.lit.codePointAt(0) as number,
+          cls: {
+            kind: 'atom',
+            src: atom.rep.cls,
+            test: atomTest(tests, atom.rep.cls),
+            lo: 1,
+            hi: 1,
+          },
+          n: atom.rep.n,
+          k: atom.rep.k,
+        });
+        continue;
+      }
+      if (atom.alts) {
+        items.push({
+          kind: 'alt',
+          alts: atom.alts.map((a) => Array.from(a, (ch) => ch.codePointAt(0) as number)),
+        });
+        continue;
+      }
       items.push({
         kind: 'atom',
         src: atom.src,
@@ -473,6 +580,15 @@ function walkShape(items: KitItem[], shape: KitShape): void {
   for (const item of items) {
     if (item.kind === 'lit') {
       shape.minWidth += litUnits(item.cps);
+    } else if (item.kind === 'alt') {
+      // each alternative costs one O(body) scan, so it counts as one atom
+      shape.atoms += item.alts.length;
+      shape.minWidth += Math.min(...item.alts.map(litUnits));
+    } else if (item.kind === 'rep') {
+      // each iteration is one literal pass plus n class passes
+      shape.atoms += item.k * (item.n + 1);
+      shape.distinct.add(item.cls.src);
+      shape.variable.add(`rep:${item.cls.src}`);
     } else if (item.kind === 'atom') {
       shape.atoms += 1;
       shape.minWidth += item.lo;
@@ -489,8 +605,8 @@ function optionalMinWidth(items: KitItem[]): number {
   let w = 0;
   for (const item of items) {
     if (item.kind === 'lit') w += litUnits(item.cps);
+    else if (item.kind === 'alt') w += Math.min(...item.alts.map(litUnits));
     else if (item.kind === 'atom') w += item.lo;
-    else w += 0;
   }
   return w;
 }
@@ -674,6 +790,33 @@ function buildAgentSendKitMatcher(definition: AgentSendKitDefinition): AgentSend
               if (k === len) next[s + len] = 1;
             }
           }
+        } else if (item.kind === 'alt') {
+          // exact set membership: one linear KMP scan per alternative
+          for (const lit of item.alts) {
+            const len = lit.length;
+            if (len > n) continue;
+            const hit = literalOccurrences(cps, lit);
+            for (let s = 0; s + len <= n; s++) if (set[s] === 1 && hit[s] === 1) next[s + len] = 1;
+          }
+        } else if (item.kind === 'rep') {
+          // 0..k iterations of (literal, then n class chars); the literal is not
+          // in the class, so the position set stays exact and the cost is
+          // k x (n + 1) linear passes, with no backtracking.
+          const ok = tester(item.cls);
+          const acc = Uint8Array.from(set);
+          let cur = set;
+          for (let r = 0; r < item.k; r++) {
+            let step = new Uint8Array(n + 1);
+            for (let s = 0; s < n; s++) if (cur[s] === 1 && cps[s] === item.lit) step[s + 1] = 1;
+            for (let j = 0; j < item.n; j++) {
+              const after = new Uint8Array(n + 1);
+              for (let s = 0; s < n; s++) if (step[s] === 1 && ok(s)) after[s + 1] = 1;
+              step = after;
+            }
+            for (let i = 0; i <= n; i++) acc[i] |= step[i];
+            cur = step;
+          }
+          for (let i = 0; i <= n; i++) next[i] = acc[i];
         } else if (item.kind === 'opt') {
           const taken = run(item.items, set);
           for (let i = 0; i <= n; i++) next[i] = set[i] | taken[i];

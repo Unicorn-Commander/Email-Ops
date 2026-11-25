@@ -162,7 +162,7 @@ separate and unchanged.
 Not counted: mail-rule forwards (destination limited to a workspace-owned
 target) and native unsubscribe mailto requests (bounded by the approved batch).
 
-## Kit placeholder rules (EO-ABUSE-1a)
+## Kit placeholder rules (EO-ABUSE-1a, EO-ABUSE-2)
 
 A `placeholder_rules` entry is limited to literals, `.`, character classes,
 `\d \w \s` (and negations), `\p{..}`, and a `?` or bounded `{m,n}` (n <= 200)
@@ -171,6 +171,32 @@ lookarounds, or `*`/`+`. A template may use at most 64 placeholders. The body is
 matched by a linear-time matcher (no backtracking), but linear is not free: cost is
 bounded only by the budgets below, so those budgets are the limits, not the matcher.
 An agent body longer than 20,000 UTF-16 units is a no-match before any matching.
+
+EO-ABUSE-2 adds exactly one more form: a single top-level group of a bounded
+literal alternation, `(lit1|lit2|...)`, alone or between literal prefix/suffix as
+above. Grammar: 2 to 32 alternatives; each alternative 1 to 64 characters of ASCII
+letters, digits, space and `, . - ' & /` only (a `.` is a literal dot here, not a
+wildcard); no nested group, no second group, no quantifier on the group, no other
+metacharacter, no empty alternative; the whole rule at most 1024 characters. The
+long allowance is granted on the parsed shape (a rule that parses with one alternation
+group), not on a `(` in the text: any other rule stays at 200 stored / 64 new, so
+`\(` or `[(]` buys nothing. It matches by exact literal membership
+(one linear scan per alternative, never a backtracking regex), and each alternative
+counts as one atom against the 400-atom budget. Example:
+`(California|Connecticut|New York|Oregon)`. Everything else stays refused. New input
+is still capped at 2 KB of rules in total. MCP `placeholder_rules` input (propose
+tools and the manifest) follows the same limits: a source up to 1024 characters is
+accepted at the edge and the exact 64 / 1024 rule is then applied.
+
+EO-ABUSE-2 F9 adds one more form, for thousands-separated numbers: a group whose body
+is ONE literal character (letters, digits, space, `, . - ' & /`) followed by ONE
+character class (`[..]`, `\d`, `\w`, `\s`) with an exact count `{n}` (1..16), repeated by
+`*` (meaning `{0,8}`) or `{0,k}` (k 1..8): `[0-9]{1,3}(,[0-9]{3})*` matches `1`,
+`999`, `1,000`, `22,364` and refuses `1,00`, `1,0000`, `,123`. The literal must not be a
+member of the class (`(,[0-9,]{3})*` is refused), so iterations cannot overlap; no
+nested group, no `+`, no quantifier on anything inside. It is matched by k x (n + 1)
+linear passes in the position-set matcher and counted that way against the atom
+budget. A rule holds at most one group of either form.
 
 Rule input is small by construction (round 5): at most 32 rules, each source at most
 64 characters, 2 KB in total; a rule the template does not reference is refused; at
