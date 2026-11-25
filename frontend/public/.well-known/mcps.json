@@ -1889,7 +1889,8 @@
           },
           "since_days": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "maximum": 90
           },
           "dry_run": {
             "type": "boolean"

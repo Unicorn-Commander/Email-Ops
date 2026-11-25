@@ -1517,6 +1517,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
           since_days: {
             type: 'integer',
             minimum: 1,
+            maximum: 90,
           },
           dry_run: {
             type: 'boolean',
