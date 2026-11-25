@@ -1101,7 +1101,10 @@ describe('SchedulingService', () => {
       const calls = systemClient.scheduledSend.updateMany.mock.calls.map((c) => c[0]);
       expect(calls.some((c) => c.data.state === ScheduledSendState.FAILED)).toBe(false);
       const defer = calls.find((c) => c.data.state === ScheduledSendState.PENDING);
-      expect(defer.where).toEqual({ id: row.id, state: ScheduledSendState.CLAIMED });
+      expect(defer.where).toEqual({
+        id: row.id,
+        state: { in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED] },
+      });
       expect(defer.data.sendAt.getTime()).toBe(now.getTime() + 30 * 60 * 1000);
       expect(defer.data.claimedAt).toBeNull();
       expect(defer.data.payload.sendCapDeferrals).toBe(1);
@@ -1155,6 +1158,57 @@ describe('SchedulingService', () => {
         .filter((c) => c.data.state === ScheduledSendState.PENDING)
         .map((c) => c.where.id);
       expect(deferred).toEqual(['sch-capped-1', 'sch-capped-2']);
+    });
+
+    it('N1: a capped workspace leaves the due window so another tenant is not held', async () => {
+      // Stateful fake: PENDING rows are due while sendAt <= now; take limits the window.
+      const rowsDb = [
+        scheduled({ id: 'c1', workspaceId: 'ws-capped', sendAt: new Date(now.getTime() - 4000) }),
+        scheduled({ id: 'c2', workspaceId: 'ws-capped', sendAt: new Date(now.getTime() - 3000) }),
+        scheduled({ id: 'c3', workspaceId: 'ws-capped', sendAt: new Date(now.getTime() - 2000) }),
+        scheduled({ id: 'o1', workspaceId: 'ws-other', sendAt: new Date(now.getTime() - 1000) }),
+      ].map((r) => ({ ...r, state: ScheduledSendState.PENDING, claimedAt: null as Date | null }));
+      const matches = (r: Record<string, any>, where: Record<string, any>): boolean =>
+        Object.entries(where).every(([k, v]) => {
+          if (k === 'state' && v && typeof v === 'object') return v.in.includes(r.state);
+          return r[k] === v;
+        });
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn(async ({ take }: { take: number }) =>
+            rowsDb
+              .filter((r) => r.state === ScheduledSendState.PENDING && r.sendAt <= now)
+              .sort((a, b) => a.sendAt.getTime() - b.sendAt.getTime())
+              .slice(0, take),
+          ),
+          updateMany: jest.fn(async ({ where, data }: { where: any; data: any }) => {
+            const hit = rowsDb.filter((r) => matches(r, where));
+            hit.forEach((r) => Object.assign(r, data));
+            return { count: hit.length };
+          }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn(async (workspaceId: string) => {
+        if (workspaceId === 'ws-capped') throw capError();
+        return { status: 'sent' };
+      });
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      // Window of 3 is filled by the capped workspace; the other tenant waits one tick.
+      await service.fireDueScheduledSends(now, 3);
+      expect(
+        rowsDb.filter((r) => r.workspaceId === 'ws-capped').every((r) => r.sendAt > now),
+      ).toBe(true);
+      // Next tick the capped rows are out of the due set: the other tenant sends.
+      expect(await service.fireDueScheduledSends(now, 3)).toBe(1);
+      expect((email.composeEmail as jest.Mock).mock.calls.map((c) => c[0])).toEqual([
+        'ws-capped',
+        'ws-other',
+      ]);
     });
 
     it('F5: a deferred agent send held by the cap keeps its row, moves sendAt, and leaves the due set', async () => {

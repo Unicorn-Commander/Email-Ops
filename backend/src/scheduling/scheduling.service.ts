@@ -553,7 +553,7 @@ export class SchedulingService {
     const capped = new Set<string>();
     for (const row of rows) {
       if (capped.has(row.workspaceId)) {
-        await this.deferScheduledSendForCap(row, now);
+        await this.deferScheduledSendForCap(row, now).catch(() => undefined);
         continue;
       }
       try {
@@ -813,7 +813,12 @@ export class SchedulingService {
         : {};
     const n = typeof base.sendCapDeferrals === 'number' ? base.sendCapDeferrals : 0;
     await this.prisma.systemClient.scheduledSend.updateMany({
-      where: { id: row.id, state: ScheduledSendState.CLAIMED },
+      // EO-ABUSE-1-N1: also PENDING, so a row never claimed this tick (its
+      // workspace was already capped) still leaves the due window.
+      where: {
+        id: row.id,
+        state: { in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED] },
+      },
       data: {
         state: ScheduledSendState.PENDING,
         claimedAt: null,
