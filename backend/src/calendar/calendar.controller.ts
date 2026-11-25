@@ -149,6 +149,7 @@ export class CalendarController {
     return this.calendar.getAccount(workspaceId, personUid(user, request), request);
   }
 
+  @HumanSessionOnly()
   @Put('account/default-calendar')
   async setDefaultCalendar(
     @ResolvedWorkspace() workspaceId: string,
@@ -181,6 +182,7 @@ export class CalendarController {
     );
   }
 
+  @HumanSessionOnly()
   @Post('enrollment-sessions')
   async createEnrollmentSession(
     @ResolvedWorkspace() workspaceId: string,
@@ -218,6 +220,7 @@ export class CalendarController {
     );
   }
 
+  @HumanSessionOnly()
   @Delete('enrollment-sessions/:sessionId')
   async revokeEnrollmentSession(
     @ResolvedWorkspace() workspaceId: string,
@@ -285,6 +288,7 @@ export class CalendarController {
     );
   }
 
+  @HumanSessionOnly()
   @Delete('feed-links/:feedId')
   async revokeFeedLink(
     @ResolvedWorkspace() workspaceId: string,

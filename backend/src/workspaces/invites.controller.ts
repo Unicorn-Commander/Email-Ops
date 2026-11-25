@@ -19,6 +19,7 @@ import { InvitationSessionGuard } from '../auth/guards/invitation-session.guard'
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { WorkspacesService } from './workspaces.service';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 /** Body for accepting an invitation. */
 class AcceptInviteDto {
@@ -42,6 +43,7 @@ export class InvitesController {
     return { invites, count: invites.length };
   }
 
+  @HumanSessionOnly()
   @Post('accept')
   @ApiOperation({ summary: 'Accept an invitation by its token (join the organization).' })
   @ApiResponse({ status: 201, description: 'The joined organization.' })

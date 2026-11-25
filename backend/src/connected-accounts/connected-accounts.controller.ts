@@ -33,6 +33,7 @@ import {
 } from './connected-accounts.types';
 import { checkCleanerEntitlement } from './entitlement';
 import { resolveEffectiveEntitlements } from './entitlement-resolver';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 class CleanupPlanBodyDto {
   @IsOptional()
@@ -124,6 +125,7 @@ export class ConnectedAccountsController {
     return this.connectedAccounts.getProviderLinkUrl(user, provider);
   }
 
+  @HumanSessionOnly()
   @Post(':provider/disconnect')
   @ApiOperation({
     summary:

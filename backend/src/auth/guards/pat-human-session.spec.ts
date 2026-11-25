@@ -85,3 +85,37 @@ describe('human-session-only routes refuse PATs', () => {
     superSpy.mockRestore();
   });
 });
+
+// EO-PATSCOPE-1 F4: remaining access-changing handlers, found by route not by name.
+describe('F4 access-changing handlers are @HumanSessionOnly', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { walkRestRoutes } = require('../testing/walk-rest-routes');
+  const routes: Array<{ method: string; path: string; humanOnly: boolean }> = walkRestRoutes(
+    require('path').join(__dirname, '..', '..'),
+  );
+  const W = 'workspaces/:workspaceId';
+  const expected = [
+    'POST ' + W + '/agents',
+    'PATCH ' + W + '/agents/:id',
+    'POST ' + W + '/agents/:id/pause',
+    'POST ' + W + '/agents/:id/resume',
+    'POST ' + W + '/spaces',
+    'PATCH ' + W + '/spaces/:id',
+    'DELETE ' + W + '/spaces/:id',
+    'PUT ' + W + '/calendar/account/default-calendar',
+    'POST ' + W + '/calendar/enrollment-sessions',
+    'DELETE ' + W + '/calendar/enrollment-sessions/:sessionId',
+    'DELETE ' + W + '/calendar/feed-links/:feedId',
+    'POST ' + W + '/external-imap/connect',
+    'POST ' + W + '/external-imap/:mailboxId/disconnect',
+    'PUT ' + W + '/agent-controls',
+    'POST connected-accounts/:provider/disconnect',
+    'POST invites/accept',
+  ];
+  it.each(expected)('%s', (k) => {
+    const [method, path] = k.split(' ');
+    const r = routes.find((x) => x.method === method && x.path === path);
+    expect(r).toBeDefined();
+    expect(r!.humanOnly).toBe(true);
+  });
+});

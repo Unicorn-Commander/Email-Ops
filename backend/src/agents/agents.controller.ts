@@ -198,6 +198,7 @@ export class AgentsController {
     return { items, count: items.length };
   }
 
+  @HumanSessionOnly()
   @Post()
   @ApiOperation({ summary: 'Register a new agent (key + display name + autonomy + tier).' })
   @ApiResponse({ status: 201, description: 'The created agent.' })
@@ -247,6 +248,7 @@ export class AgentsController {
     return agent;
   }
 
+  @HumanSessionOnly()
   @Patch(':id')
   @ApiOperation({ summary: 'Update an agent (mailbox, autonomy, tier, paused, active, ...).' })
   @ApiResponse({ status: 200, description: 'The updated agent.' })
@@ -299,6 +301,7 @@ export class AgentsController {
     return updated;
   }
 
+  @HumanSessionOnly()
   @Post(':id/pause')
   @ApiOperation({ summary: 'Pause one agent (workspace owner/admin only).' })
   @ApiResponse({ status: 200, description: 'The paused agent.' })
@@ -321,6 +324,7 @@ export class AgentsController {
     return updated;
   }
 
+  @HumanSessionOnly()
   @Post(':id/resume')
   @ApiOperation({ summary: 'Resume one agent (workspace owner/admin only).' })
   @ApiResponse({ status: 200, description: 'The resumed agent.' })

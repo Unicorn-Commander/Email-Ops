@@ -19,6 +19,7 @@ import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membersh
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ExternalImapAccounts } from './external-imap.accounts';
 import { externalImapEnabled, ImapConnection, requireExternalImap } from './imap-connection';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 export class SmtpConnectDto {
   @IsString() @IsNotEmpty() @MaxLength(253) host!: string;
@@ -67,6 +68,7 @@ export class ExternalImapController {
     return this.accounts.test(workspaceId, body);
   }
 
+  @HumanSessionOnly()
   @Post('connect')
   @Throttle({ short: { ttl: 60000, limit: 5 }, long: { ttl: 3600000, limit: 30 } })
   connect(
@@ -78,6 +80,7 @@ export class ExternalImapController {
     return this.accounts.connect(workspaceId, user, body);
   }
 
+  @HumanSessionOnly()
   @Post(':mailboxId/disconnect')
   @Throttle({ short: { ttl: 60000, limit: 5 }, long: { ttl: 3600000, limit: 30 } })
   disconnect(
