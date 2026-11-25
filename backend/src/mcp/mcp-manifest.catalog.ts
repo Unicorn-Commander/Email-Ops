@@ -1224,7 +1224,13 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
           kit_id: { type: 'string', minLength: 1, maxLength: 200 },
           title: { type: 'string', minLength: 1, maxLength: 200 },
           body_template: { type: 'string', maxLength: 100000 },
-          placeholder_rules: { type: 'object', additionalProperties: { type: 'string' } },
+          placeholder_rules: {
+            type: 'object',
+            description:
+              'Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.',
+            maxProperties: 32,
+            additionalProperties: { type: 'string', maxLength: 64 },
+          },
           optional_lines: { type: 'array', items: { type: 'integer', minimum: 0 }, maxItems: 100 },
           subjects: {
             type: 'array',
@@ -1309,7 +1315,13 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
           kit_id: { type: 'string', minLength: 1, maxLength: 200 },
           template_sha256: { type: 'string', minLength: 64, maxLength: 64 },
           body_template: { type: 'string', maxLength: 100000 },
-          placeholder_rules: { type: 'object', additionalProperties: { type: 'string' } },
+          placeholder_rules: {
+            type: 'object',
+            description:
+              'Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.',
+            maxProperties: 32,
+            additionalProperties: { type: 'string', maxLength: 64 },
+          },
           optional_lines: { type: 'array', items: { type: 'integer', minimum: 0 }, maxItems: 100 },
           subjects: {
             type: 'array',
@@ -2396,9 +2408,10 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
           },
           placeholder_rules: {
             type: 'object',
-            additionalProperties: {
-              type: 'string',
-            },
+            description:
+              'Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.',
+            maxProperties: 32,
+            additionalProperties: { type: 'string', maxLength: 64 },
           },
           optional_lines: {
             type: 'array',

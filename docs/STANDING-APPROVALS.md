@@ -21,7 +21,11 @@ name, a 16-character lowercase hex token, required non-empty text, or a custom
 expression. `{first_name}` and `{token}` start from the same built-in sources
 the send-kit guard uses when `placeholder_rules` is omitted. Saving requires a
 source for every `{name}` token, and each source must compile as a Unicode
-regular expression. The UI's free-mail option stores its displayed
+regular expression of the safe subset (literals, classes, `\d \w \s`, bounded
+`{m,n}` with n <= 200; no groups, alternation or unbounded `*`/`+`). A new request
+holds at most 32 rules, each source at most 64 characters and 2 KB in total, and each
+rule must be used by the body template or the subject (an unused one is a 400). These
+limits bind new requests only; stored approvals are not refused by them. The UI's free-mail option stores its displayed
 domain list in the request. It is not a dynamically changing provider taxonomy;
 additional domains can be entered explicitly. Empty allow lists allow any domain
 except those blocked. Domain matching is exact, not a suffix or wildcard match.

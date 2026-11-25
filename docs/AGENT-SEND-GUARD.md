@@ -168,13 +168,19 @@ A `placeholder_rules` entry is limited to literals, `.`, character classes,
 `\d \w \s` (and negations), `\p{..}`, and a `?` or bounded `{m,n}` (n <= 200)
 quantifier on one atom: no groups, alternation, anchors, backreferences,
 lookarounds, or `*`/`+`. A template may use at most 64 placeholders. The body is
-matched by a linear-time matcher, so no combination of accepted rules backtracks.
+matched by a linear-time matcher (no backtracking), but linear is not free: cost is
+bounded only by the budgets below, so those budgets are the limits, not the matcher.
+An agent body longer than 20,000 UTF-16 units is a no-match before any matching.
 
 Rule input is small by construction (round 5): at most 32 rules, each source at most
 64 characters, 2 KB in total; a rule the template does not reference is refused; at
 most 16 distinct variable-width atoms and 64 distinct atoms in one kit; at most 400
 expanded atoms; a template whose minimum width exceeds the 20,000-char body cap is
-refused. All of this runs at build/approve time (the kit is compiled when built) and
+refused. Widths and the body cap both count UTF-16 units. The size limits (rule count,
+source length, bytes, unused rules) apply to NEW input only: a stored kit or standing
+approval is never refused by them (it re-validates with `allowUnusedRules`), while the
+evaluation budgets (atoms, distinct sources, body cap) still apply to it. A placeholder
+used only in a subject counts as used. All of this runs at build/approve time (the kit is compiled when built) and
 again at evaluation, where a stored kit that fails fails closed. The standing-request
 DTO checks rule-map size before anything compiles.
 

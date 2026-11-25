@@ -1456,8 +1456,11 @@
           },
           "placeholder_rules": {
             "type": "object",
+            "description": "Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.",
+            "maxProperties": 32,
             "additionalProperties": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 64
             }
           },
           "optional_lines": {
@@ -1606,8 +1609,11 @@
           },
           "placeholder_rules": {
             "type": "object",
+            "description": "Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.",
+            "maxProperties": 32,
             "additionalProperties": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 64
             }
           },
           "optional_lines": {
@@ -2836,8 +2842,11 @@
           },
           "placeholder_rules": {
             "type": "object",
+            "description": "Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.",
+            "maxProperties": 32,
             "additionalProperties": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 64
             }
           },
           "optional_lines": {
