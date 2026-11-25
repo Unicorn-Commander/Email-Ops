@@ -283,5 +283,22 @@ describe('SuppressionService', () => {
       });
       expect(tx.suppressedRecipient.upsert).not.toHaveBeenCalled();
     });
+
+    it('EO-COST-2a: refuses a sinceDays over 90 at the service level', async () => {
+      await expect(
+        service.sweepHardBounces(workspaceId, { sinceDays: 91 }),
+      ).rejects.toThrow('sinceDays must be at most 90.');
+    });
+
+    it('EO-COST-2a: accepts a sinceDays at exactly 90 at the service level', async () => {
+      stalwart.getThreadDetail.mockResolvedValue([]);
+      await expect(service.sweepHardBounces(workspaceId, { sinceDays: 90 })).resolves.toEqual({
+        scanned: 0,
+        hard_bounces: 0,
+        added: 0,
+        already_present: 0,
+        skipped_soft: 0,
+      });
+    });
   });
 });

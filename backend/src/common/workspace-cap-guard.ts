@@ -12,9 +12,15 @@ import { WorkspaceTxClient } from '../prisma/prisma.service';
  * end of the transaction, so it covers only the create, never the engine call
  * that follows it.
  */
+const CAP_MESSAGES: Record<string, (cap: number) => string> = {
+  agent: (cap) => `This workspace has reached its agent limit (${cap}).`,
+  mailbox: (cap) => `This workspace has reached its mailbox limit (${cap}).`,
+  scheduled_send: (cap) => `This workspace has reached its limit of ${cap} pending scheduled sends`,
+};
+
 export async function assertUnderWorkspaceCap(
   tx: WorkspaceTxClient,
-  kind: 'agent' | 'mailbox',
+  kind: 'agent' | 'mailbox' | 'scheduled_send',
   workspaceId: string,
   cap: number | null | undefined,
   count: () => Promise<number>,
@@ -23,6 +29,8 @@ export async function assertUnderWorkspaceCap(
   const key = `${kind}-cap:${workspaceId}`;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
   if ((await count()) >= cap) {
-    throw new ConflictException(`This workspace has reached its ${kind} limit (${cap}).`);
+    const message =
+      CAP_MESSAGES[kind]?.(cap) ?? `This workspace has reached its ${kind} limit (${cap}).`;
+    throw new ConflictException(message);
   }
 }

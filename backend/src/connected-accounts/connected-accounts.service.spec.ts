@@ -571,6 +571,29 @@ describe('ConnectedAccountsService', () => {
     expect(tx.agentInboxItem.create).toHaveBeenCalled();
   });
 
+  describe('EO-COST-2d: the unsubscribe senderGroup cap at the service level', () => {
+    it('refuses a senderGroup over 50', async () => {
+      const senders = Array.from({ length: 51 }, (_, i) => `sender${i}@example.com`);
+      await expect(service().unsubscribe(user, 'gmail', senders)).rejects.toThrow(
+        'senderGroup must include at most 50 senders.',
+      );
+      expect(engine.unsubscribeSenders).not.toHaveBeenCalled();
+    });
+
+    it('accepts a senderGroup at exactly 50', async () => {
+      (engine.listMessages as jest.Mock).mockResolvedValue({
+        messages: [
+          { id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100, is_starred: false },
+        ],
+        next_token: null,
+      });
+      const senders = Array.from({ length: 50 }, (_, i) => `sender${i}@example.com`);
+      const unsub = await service().unsubscribe(user, 'gmail', senders);
+      expect(unsub.status).toBe('pending');
+      expect(unsub.staged).toBe(true);
+    });
+  });
+
   it('stages delete and organize for approval without executing provider writes', async () => {
     (engine.listMessages as jest.Mock).mockResolvedValue({
       messages: [
