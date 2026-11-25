@@ -191,13 +191,7 @@ export class InboundWatcherService {
       const now = new Date();
       const inserted = await tx.inboundProcessedMessage.createMany({
         data: [
-          {
-            workspaceId: mb.workspaceId,
-            mailboxId: mb.id,
-            messageKey: key,
-            claimedAt: now,
-            attempts: 1,
-          },
+          { workspaceId: mb.workspaceId, mailboxId: mb.id, messageKey: key, claimedAt: now, attempts: 1 },
         ],
         skipDuplicates: true,
       });
@@ -382,9 +376,7 @@ export class InboundWatcherService {
         // The work ran but is not recorded as done: hold the cursor. After the
         // claim TTL a later sweep retakes it (rules are not re-applied and the
         // draft is idempotent).
-        this.logger.warn(
-          `inbound finish failed for ${ref}: ${(err as Error).message}; cursor held`,
-        );
+        this.logger.warn(`inbound finish failed for ${ref}: ${(err as Error).message}; cursor held`);
         return 'stop';
       }
       return 'processed';

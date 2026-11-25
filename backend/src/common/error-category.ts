@@ -74,12 +74,7 @@ function categoryOfCode(code: string | null): TransportErrorCategory | null {
   if (REFUSED_CODES.has(code)) return 'refused';
   if (TLS_CODES.has(code)) return 'tls';
   if (TIMEOUT_CODES.has(code)) return 'timeout';
-  if (
-    code === 'ENETUNREACH' ||
-    code === 'ENETDOWN' ||
-    code === 'EHOSTUNREACH' ||
-    code === 'EHOSTDOWN'
-  )
+  if (code === 'ENETUNREACH' || code === 'ENETDOWN' || code === 'EHOSTUNREACH' || code === 'EHOSTDOWN')
     return 'network';
   return null;
 }

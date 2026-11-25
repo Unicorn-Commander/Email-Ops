@@ -191,9 +191,7 @@ export class StaleApprovalSweepService {
         try {
           await this.releaseReminder(r, now);
         } catch (err) {
-          this.logger.warn(
-            `stale-approval release failed for item ${r.id}: ${(err as Error).message}`,
-          );
+          this.logger.warn(`stale-approval release failed for item ${r.id}: ${(err as Error).message}`);
         }
       }
       return 0;
@@ -211,11 +209,8 @@ export class StaleApprovalSweepService {
    */
   async claimReminder(r: SweepRow, now: Date): Promise<boolean> {
     const seen = rawLastReminded(r.payload);
-    const count = await this.prisma.withWorkspace(
-      r.workspaceId,
-      'notify-sweep',
-      (tx) =>
-        tx.$executeRaw`
+    const count = await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
+      tx.$executeRaw`
         UPDATE "agent_inbox_items"
         SET "payload" = jsonb_set(
           CASE WHEN jsonb_typeof("payload") = 'object' THEN "payload" ELSE '{}'::jsonb END,
@@ -238,11 +233,8 @@ export class StaleApprovalSweepService {
    */
   async releaseReminder(r: SweepRow, now: Date): Promise<void> {
     const seen = rawLastReminded(r.payload);
-    await this.prisma.withWorkspace(
-      r.workspaceId,
-      'notify-sweep',
-      (tx) =>
-        tx.$executeRaw`
+    await this.prisma.withWorkspace(r.workspaceId, 'notify-sweep', (tx) =>
+      tx.$executeRaw`
         UPDATE "agent_inbox_items"
         SET "payload" = CASE
           WHEN ${seen}::text IS NULL THEN "payload" #- '{notify,lastRemindedAt}'

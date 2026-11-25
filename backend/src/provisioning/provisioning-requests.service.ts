@@ -110,8 +110,8 @@ export class ProvisioningRequestsService {
         err instanceof HttpException
           ? err.message
           : err instanceof Prisma.PrismaClientKnownRequestError
-            ? 'provisioning failed (database error)'
-            : 'provisioning failed';
+          ? 'provisioning failed (database error)'
+          : 'provisioning failed';
     }
 
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {

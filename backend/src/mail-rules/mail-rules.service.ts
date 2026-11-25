@@ -723,7 +723,7 @@ export class MailRulesService {
   private assertMatchShape(node: MatchNode): void {
     if (node.all && node.any) {
       throw new BadRequestException(
-        'match node must use either "all" or "any", not both: put the other list in a nested group',
+          'match node must use either "all" or "any", not both: put the other list in a nested group',
       );
     }
     const children = node.all ?? node.any ?? [];
@@ -739,7 +739,7 @@ export class MailRulesService {
     for (const group of groups) {
       if (group.all && group.any) {
         throw new BadRequestException(
-          'match node must use either "all" or "any", not both: put the other list in a nested group',
+        'match node must use either "all" or "any", not both: put the other list in a nested group',
         );
       }
       const inner = group.all ?? group.any ?? [];

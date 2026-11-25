@@ -386,9 +386,7 @@ export class MailDomainService {
       } catch (dnsError) {
         // The stored (and API-visible) value is the fixed text; the log keeps
         // the resolver's own message for operators.
-        this.logger.warn(
-          `mail-domain TXT lookup failed for ${recordName}: ${this.rawError(dnsError)}`,
-        );
+        this.logger.warn(`mail-domain TXT lookup failed for ${recordName}: ${this.rawError(dnsError)}`);
         error = this.safeError(dnsError);
       }
     }
