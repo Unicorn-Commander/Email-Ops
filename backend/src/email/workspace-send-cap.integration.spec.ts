@@ -177,6 +177,15 @@ describe('workspace send cap (real Postgres)', () => {
     expect(shown[0].lock_timeout).toBe('0');
   });
 
+  it('NEW5: lock_timeout is restored to the caller value, not forced to 0', async () => {
+    const shown = await prisma.withWorkspace(wsA, null, async (tx) => {
+      await tx.$executeRawUnsafe("SET LOCAL lock_timeout = '7s'");
+      await assertWorkspaceSendCap(tx, wsA, 1);
+      return tx.$queryRaw<{ lock_timeout: string }[]>`SHOW lock_timeout`;
+    });
+    expect(shown[0].lock_timeout).toBe('7s');
+  });
+
   it('F4: a saturated workspace does not block another workspace', async () => {
     for (let i = 0; i < 5; i++) await seed(wsA, { status: 'QUEUED' });
     await expect(check(wsA, 1)).rejects.toMatchObject({ status: 429 });

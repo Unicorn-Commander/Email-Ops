@@ -68,7 +68,12 @@ export async function assertWorkspaceSendCap(
   // (compose) or QUEUED claim (agent-inbox approve) is visible to the next reader.
   // EO-ABUSE-1-R3-3: bounded wait, so a stuck holder cannot pin pool connections.
   // A timeout is retryable with its own code: nothing was sent, the tx rolls back.
+  let previousTimeout = '0';
   try {
+    const cur = await tx.$queryRaw<
+      Array<{ v: string }>
+    >`SELECT current_setting('lock_timeout') AS v`;
+    if (typeof cur?.[0]?.v === 'string') previousTimeout = cur[0].v;
     await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT_MS}ms'`);
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-send-cap:${workspaceId}`}, 0))`;
   } catch (err) {
@@ -84,9 +89,9 @@ export async function assertWorkspaceSendCap(
       HttpStatus.SERVICE_UNAVAILABLE,
     );
   }
-  // The wait bound applies to the lock only; later statements in the caller's
-  // transaction keep Postgres's default (no timeout).
-  await tx.$executeRawUnsafe('SET LOCAL lock_timeout = 0');
+  // EO-ABUSE-1-NEW5: the wait bound applies to the lock only; put back whatever
+  // the caller's transaction had (not a hard 0).
+  await tx.$executeRaw`SELECT set_config('lock_timeout', ${previousTimeout}, true)`;
   const rows = await tx.emailMessage.findMany({
     where: {
       workspaceId,

@@ -65,6 +65,7 @@ function makeFakeDb(mailboxes: FakeMailbox[]) {
     });
 
   const tx: any = {
+    $queryRaw: jest.fn().mockResolvedValue([{ v: '0' }]),
     $executeRaw: jest.fn().mockResolvedValue(1),
     $executeRawUnsafe: jest.fn().mockResolvedValue(1),
     // resolveMailboxScope: no membership => ungoverned legacy scope (all mailboxes).
@@ -311,11 +312,16 @@ describe('EO-ABUSE-1-F5: assertWorkspaceSendCap lock path (cap set)', () => {
     if (prior === undefined) delete process.env.EO_WORKSPACE_DAILY_SEND_CAP;
     else process.env.EO_WORKSPACE_DAILY_SEND_CAP = prior;
   });
-  const fakeTx = (lockError?: Error) => {
+  const fakeTx = (lockError?: Error, prevTimeout = '0') => {
     const order: string[] = [];
     const tx = {
       $executeRawUnsafe: jest.fn(async (sql: string) => void order.push(sql)),
-      $executeRaw: jest.fn(async () => {
+      $queryRaw: jest.fn(async () => [{ v: prevTimeout }]),
+      $executeRaw: jest.fn(async (strings: TemplateStringsArray, ...vals: unknown[]) => {
+        if (/set_config/.test(strings.join(''))) {
+          order.push(`restore:${String(vals[0])}`);
+          return;
+        }
         order.push('advisory-lock');
         if (lockError) throw lockError;
       }),
@@ -324,16 +330,19 @@ describe('EO-ABUSE-1-F5: assertWorkspaceSendCap lock path (cap set)', () => {
     return { tx, order };
   };
 
-  it('bounds the wait, takes the lock, then clears the timeout before counting', async () => {
+  it('bounds the wait, takes the lock, then restores the timeout before counting', async () => {
     process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5';
     const { tx, order } = fakeTx();
     await assertWorkspaceSendCap(tx as never, 'ws', 1);
-    expect(order).toEqual([
-      "SET LOCAL lock_timeout = '5000ms'",
-      'advisory-lock',
-      'SET LOCAL lock_timeout = 0',
-    ]);
+    expect(order).toEqual(["SET LOCAL lock_timeout = '5000ms'", 'advisory-lock', 'restore:0']);
     expect(tx.emailMessage.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("NEW5: restores the caller's previous lock_timeout, not a hard 0", async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5';
+    const { tx, order } = fakeTx(undefined, '7s');
+    await assertWorkspaceSendCap(tx as never, 'ws', 1);
+    expect(order[order.length - 1]).toBe('restore:7s');
   });
 
   it('a lock-wait timeout throws its own 503 code, not the cap code, and counts nothing', async () => {
