@@ -1162,7 +1162,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "maxItems": 50
           }
         },
         "required": [

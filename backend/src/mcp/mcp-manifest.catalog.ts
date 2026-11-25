@@ -979,6 +979,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
             items: {
               type: 'string',
             },
+            maxItems: 50,
           },
         },
         required: ['provider', 'sender_group'],

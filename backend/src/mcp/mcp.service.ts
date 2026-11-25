@@ -850,7 +850,7 @@ export class McpService {
         inputSchema: {
           workspace_id: z.string().optional(),
           provider: z.enum(['gmail', 'microsoft']),
-          sender_group: z.array(z.string()),
+          sender_group: z.array(z.string()).max(50),
         },
       },
       async (args: any) => wrap(await connectedTools.unsubscribeSender(user, args)),
