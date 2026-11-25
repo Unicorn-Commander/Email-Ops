@@ -162,7 +162,7 @@ separate and unchanged.
 Not counted: mail-rule forwards (destination limited to a workspace-owned
 target) and native unsubscribe mailto requests (bounded by the approved batch).
 
-## Kit placeholder rules (EO-ABUSE-1a)
+## Kit placeholder rules (EO-ABUSE-1a, EO-ABUSE-2)
 
 A `placeholder_rules` entry is limited to literals, `.`, character classes,
 `\d \w \s` (and negations), `\p{..}`, and a `?` or bounded `{m,n}` (n <= 200)
@@ -171,6 +171,18 @@ lookarounds, or `*`/`+`. A template may use at most 64 placeholders. The body is
 matched by a linear-time matcher (no backtracking), but linear is not free: cost is
 bounded only by the budgets below, so those budgets are the limits, not the matcher.
 An agent body longer than 20,000 UTF-16 units is a no-match before any matching.
+
+EO-ABUSE-2 adds exactly one more form: a single top-level group of a bounded
+literal alternation, `(lit1|lit2|...)`, alone or between literal prefix/suffix as
+above. Grammar: 2 to 32 alternatives; each alternative 1 to 64 characters of ASCII
+letters, digits, space and `, . - ' & /` only (a `.` is a literal dot here, not a
+wildcard); no nested group, no second group, no quantifier on the group, no other
+metacharacter, no empty alternative; the whole rule at most 1024 characters (a rule
+with no group stays at 200 stored / 64 new). It matches by exact literal membership
+(one linear scan per alternative, never a backtracking regex), and each alternative
+counts as one atom against the 400-atom budget. Example:
+`(California|Connecticut|New York|Oregon)`. Everything else stays refused. New input
+is still capped at 2 KB of rules in total.
 
 Rule input is small by construction (round 5): at most 32 rules, each source at most
 64 characters, 2 KB in total; a rule the template does not reference is refused; at
