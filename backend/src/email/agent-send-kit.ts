@@ -90,7 +90,7 @@ export function normalizeCrLf(value: string): string {
 /**
  * Longest agent body evaluated against a kit (EO-ABUSE-1-F1). A longer body is
  * a no-match (fail closed) before any matching work, so cost is bounded by
- * MAX_VARIABLE_ATOMS x this cap.
+ * MAX_ATOMS x this cap.
  */
 export const AGENT_SEND_KIT_MAX_BODY_CHARS = 20000;
 const MAX_RULE_SOURCE_CHARS = 200;
@@ -256,6 +256,12 @@ export function buildAgentSendKitDefinition(
     throw new Error(`optional_lines may hold at most ${AGENT_SEND_KIT_MAX_OPTIONAL_LINES} lines.`);
   }
   validateOptionalLines(input.bodyTemplate, optionalLines);
+  // EO-ABUSE-1-R3-2: literal text alone longer than the body cap can never match.
+  if (input.bodyTemplate.replace(PLACEHOLDER_RE, '').length > AGENT_SEND_KIT_MAX_BODY_CHARS) {
+    throw new Error(
+      `body_template literal text may be at most ${AGENT_SEND_KIT_MAX_BODY_CHARS} characters.`,
+    );
+  }
   if (
     (input.bodyTemplate.match(PLACEHOLDER_RE) ?? []).length > AGENT_SEND_KIT_MAX_PLACEHOLDER_USES
   ) {
@@ -309,8 +315,11 @@ type KitItem =
 
 /** Most optional lines in one kit; each costs one O(body) merge. */
 export const AGENT_SEND_KIT_MAX_OPTIONAL_LINES = 32;
-/** Most variable-width ({m,n} / ?) atoms in one expanded template; each costs one O(body) pass. */
-export const AGENT_SEND_KIT_MAX_VARIABLE_ATOMS = 128;
+/**
+ * Most atoms (fixed or variable width) in one expanded template; each costs one
+ * O(body) pass, so this bounds time and transient memory per match (F1b).
+ */
+export const AGENT_SEND_KIT_MAX_ATOMS = 400;
 
 /** Most placeholder uses in one template; each costs one O(body) pass per atom. */
 export const AGENT_SEND_KIT_MAX_PLACEHOLDER_USES = 64;
@@ -360,11 +369,11 @@ function templateItems(value: string, rules: Record<string, string>): KitItem[] 
   return items;
 }
 
-function countVariable(items: KitItem[]): number {
+function countAtoms(items: KitItem[]): number {
   let n = 0;
   for (const item of items) {
-    if (item.kind === 'atom' && !(item.lo === 1 && item.hi === 1)) n += 1;
-    else if (item.kind === 'opt') n += countVariable(item.items);
+    if (item.kind === 'atom') n += 1;
+    else if (item.kind === 'opt') n += countAtoms(item.items);
   }
   return n;
 }
@@ -393,9 +402,33 @@ function literalOccurrences(cps: Int32Array, lit: number[]): Uint8Array {
 
 export type AgentSendKitBodyMatcher = (body: string) => boolean;
 
+const MATCHER_CACHE_MAX = 64;
+const matcherCache = new Map<string, AgentSendKitBodyMatcher>();
+
+/** Compile once per distinct definition (bounded LRU); throws like the uncached compile. */
 export function compileAgentSendKitBody(
   definition: AgentSendKitDefinition,
 ): AgentSendKitBodyMatcher {
+  const key = JSON.stringify([
+    definition.bodyTemplate,
+    definition.placeholderRules,
+    definition.optionalLines,
+  ]);
+  const hit = matcherCache.get(key);
+  if (hit) {
+    matcherCache.delete(key);
+    matcherCache.set(key, hit);
+    return hit;
+  }
+  const built = buildAgentSendKitMatcher(definition);
+  matcherCache.set(key, built);
+  if (matcherCache.size > MATCHER_CACHE_MAX) {
+    matcherCache.delete(matcherCache.keys().next().value as string);
+  }
+  return built;
+}
+
+function buildAgentSendKitMatcher(definition: AgentSendKitDefinition): AgentSendKitBodyMatcher {
   const normalized = normalizeCrLf(definition.bodyTemplate);
   const lines = normalized.split('\n');
   validateOptionalLines(normalized, definition.optionalLines);
@@ -425,24 +458,25 @@ export function compileAgentSendKitBody(
     if (line < lines.length - 1) pushItems(items, litItem('\n'));
     line += 1;
   }
-  if (countVariable(items) > AGENT_SEND_KIT_MAX_VARIABLE_ATOMS) {
-    throw new Error('body_template expands to too many variable-width placeholder atoms.');
+  if (countAtoms(items) > AGENT_SEND_KIT_MAX_ATOMS) {
+    throw new Error(
+      `body_template expands to more than ${AGENT_SEND_KIT_MAX_ATOMS} placeholder rule atoms.`,
+    );
   }
   return (body) => {
     if (body.length > AGENT_SEND_KIT_MAX_BODY_CHARS) return false;
     const cps = Int32Array.from(Array.from(body, (c) => c.codePointAt(0) as number));
     const n = cps.length;
-    // Per-atom verdict table for BMP code points: 0 unknown, 1 yes, 2 no.
-    const tables = new Map<string, Uint8Array>();
+    // Per-atom verdicts, sized to the distinct code points actually seen.
+    const tables = new Map<string, Map<number, boolean>>();
     const tester = (item: Extract<KitItem, { kind: 'atom' }>): ((cp: number) => boolean) => {
       let t = tables.get(item.src);
-      if (!t) tables.set(item.src, (t = new Uint8Array(0x10000)));
+      if (!t) tables.set(item.src, (t = new Map()));
       const table = t;
       return (cp) => {
-        if (cp >= 0x10000) return item.test.test(String.fromCodePoint(cp));
-        let v = table[cp];
-        if (v === 0) table[cp] = v = item.test.test(String.fromCodePoint(cp)) ? 1 : 2;
-        return v === 1;
+        let v = table.get(cp);
+        if (v === undefined) table.set(cp, (v = item.test.test(String.fromCodePoint(cp))));
+        return v;
       };
     };
     // Bitmap of positions reachable after the items consumed so far.

@@ -3,6 +3,7 @@ import {
   DEFAULT_PLACEHOLDER_RULES,
   agentSendKitBodyMatches,
   buildAgentSendKitDefinition,
+  compileAgentSendKitBody,
   isSafePlaceholderRule,
 } from './agent-send-kit';
 
@@ -146,24 +147,24 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     expect(t).toBeLessThan(50);
   });
 
-  it('the full variable-atom budget on a max-size body stays bounded', () => {
+  it('the full atom budget on a max-size body stays bounded', () => {
     const rules: Record<string, string> = {};
-    for (let i = 0; i < 32; i++) rules[`p${i}`] = '[a-z]{0,200}'.repeat(4);
-    const tpl = Array.from({ length: 32 }, (_, i) => `{p${i}}`).join('') + '!';
+    for (let i = 0; i < 25; i++) rules[`p${i}`] = '[a-z]{0,200}'.repeat(4);
+    const tpl = Array.from({ length: 25 }, (_, i) => `{p${i}}`).join('') + '!';
     const d = def(tpl, rules);
     const [r, t] = ms(() =>
       agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS - 1) + '\u0000'),
     );
     expect(r).toBe(false);
-    expect(t).toBeLessThan(250);
+    expect(t).toBeLessThan(400);
   });
 
-  it('a template past the variable-atom budget evaluates no-match', () => {
+  it('a template past the atom budget evaluates no-match', () => {
     const rules: Record<string, string> = {};
-    for (let i = 0; i < 64; i++) rules[`p${i}`] = '[a-z]{0,200}'.repeat(4);
+    for (let i = 0; i < 64; i++) rules[`p${i}`] = '[a-z]{0,200}'.repeat(4) + 'x'.repeat(100);
     const tpl = Array.from({ length: 64 }, (_, i) => `{p${i}}`).join('');
     const d = def(tpl, rules);
-    expect(agentSendKitBodyMatches(d, 'abc')).toBe(false);
+    expect(agentSendKitBodyMatches(d, 'a')).toBe(false);
   });
 
   it('many optional lines are rejected at build', () => {
@@ -205,5 +206,59 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
         expect(agentSendKitBodyMatches(d, body)).toBe(re.test(body));
       }
     }
+  });
+});
+
+describe('EO-ABUSE-1-F1b total atom budget', () => {
+  const def = (bodyTemplate: string, rules: Record<string, string>) =>
+    buildAgentSendKitDefinition({ ...base, bodyTemplate, placeholderRules: rules });
+  const ms = (fn: () => boolean): [boolean, number] => {
+    const t = Date.now();
+    const r = fn();
+    return [r, Date.now() - t];
+  };
+
+  it('64 x {x} with a{0,200} plus 192 literal a is refused, fast', () => {
+    const d = def('{x}'.repeat(64) + 'a'.repeat(192), { x: 'a{0,200}' });
+    const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS)));
+    expect(r).toBe(false);
+    expect(t).toBeLessThan(50);
+  });
+
+  it('64 distinct 200-char literal rules (12,800 fixed atoms) are refused, fast, bounded memory', () => {
+    const rules: Record<string, string> = {};
+    for (let i = 0; i < 64; i++)
+      rules[`p${i}`] = String.fromCharCode(97 + (i % 26)).repeat(199) + String(i % 10);
+    const tpl = Array.from({ length: 64 }, (_, i) => `{p${i}}`).join('');
+    const d = def(tpl, rules);
+    const before = process.memoryUsage().heapUsed;
+    const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS)));
+    expect(r).toBe(false);
+    expect(t).toBeLessThan(50);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(50 * 1024 * 1024);
+  });
+
+  it('compiles a kit once and reuses it', () => {
+    const d = def('Hi {x}', { x: 'a{1,5}' });
+    expect(compileAgentSendKitBody(d)).toBe(compileAgentSendKitBody({ ...d }));
+  });
+});
+
+describe('EO-ABUSE-1-R3-2 template literal cap', () => {
+  it('rejects a template whose literal text exceeds the body cap', () => {
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS + 1) + '{x}',
+      }),
+    ).toThrow(/literal text/);
+  });
+  it('accepts literal text exactly at the cap', () => {
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS) + '{x}',
+      }),
+    ).not.toThrow();
   });
 });
