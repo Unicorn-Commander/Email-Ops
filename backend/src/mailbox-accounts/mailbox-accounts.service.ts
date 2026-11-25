@@ -87,6 +87,14 @@ export class MailboxAccountsService {
     input: CreateMailboxInput,
     opts?: { isSelfOwnMailbox?: boolean },
   ): Promise<CreateMailboxOutcome> {
+    input = { ...input, emailAddress: input.emailAddress.trim().toLowerCase() };
+    await this.assertCreateOwnerKey(
+      workspaceId,
+      ucUid,
+      callerRole,
+      input.ownerKind,
+      input.ownerKey ?? null,
+    );
     const decision = await this.policy.authorize(workspaceId, ucUid, callerRole, action, {
       isSelfOwnMailbox: opts?.isSelfOwnMailbox,
     });
@@ -105,6 +113,68 @@ export class MailboxAccountsService {
       maxMailboxesPerWorkspace: policy.maxMailboxesPerWorkspace,
     });
     return { status: 'created', mailbox };
+  }
+
+  /**
+   * EO-CONN-2b: a create may name an owner_key only when it is the caller or an
+   * ACTIVE member of this workspace, and only an OWNER/ADMIN may name someone else.
+   * Keys may be a keycloakId or a local User.id; both spellings are matched.
+   * For an AGENT mailbox the key is an Agent.key of this workspace (naming it stays
+   * OWNER/ADMIN). A null callerRole skips the naming rule: the approval replay runs
+   * as the approver, so only the target is re-checked at approval time.
+   */
+  async assertCreateOwnerKey(
+    workspaceId: string,
+    ucUid: string | null,
+    callerRole: WorkspaceRole | null,
+    ownerKind: MailboxOwnerKind | null | undefined,
+    ownerKey: string | null,
+  ): Promise<void> {
+    if (!ownerKey) return;
+    this.assertCleanText('owner_key', ownerKey);
+    await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      if (ownerKind === MailboxOwnerKind.AGENT) {
+        if (callerRole && !roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
+          throw new ForbiddenException(
+            'Only a workspace admin or owner may name another owner_key.',
+          );
+        }
+        const agent = await tx.agent.findFirst({
+          where: { workspaceId, key: ownerKey },
+          select: { id: true },
+        });
+        if (!agent) throw new BadRequestException('owner_key must be an agent of this workspace.');
+        return;
+      }
+      const keysOf = async (key: string | null): Promise<Set<string>> => {
+        const keys = new Set<string>(key ? [key] : []);
+        if (!key) return keys;
+        const u = await tx.user.findFirst({
+          where: { OR: [{ keycloakId: key }, { id: key }] },
+          select: { id: true, keycloakId: true },
+        });
+        if (u?.id) keys.add(u.id);
+        if (u?.keycloakId) keys.add(u.keycloakId);
+        return keys;
+      };
+      const target = await keysOf(ownerKey);
+      if (callerRole) {
+        const callerKeys = await keysOf(ucUid);
+        const isCaller = [...target].some((k) => callerKeys.has(k));
+        if (!isCaller && !roleAtLeast(callerRole, WorkspaceRole.ADMIN)) {
+          throw new ForbiddenException(
+            'Only a workspace admin or owner may name another owner_key.',
+          );
+        }
+      }
+      const member = await tx.membership.findFirst({
+        where: { workspaceId, userKey: { in: [...target] }, status: MembershipStatus.ACTIVE },
+        select: { userKey: true },
+      });
+      if (!member) {
+        throw new BadRequestException('owner_key must be an active member of this workspace.');
+      }
+    });
   }
 
   /**
@@ -266,6 +336,8 @@ export class MailboxAccountsService {
     input: CreateMailboxInput,
     opts?: { maxMailboxesPerWorkspace?: number | null },
   ): Promise<MailboxView> {
+    // EO-CONN-2b: the unique index is case-sensitive, so fold the address first.
+    input = { ...input, emailAddress: input.emailAddress.trim().toLowerCase() };
     const domain = this.canonicalDomainOf(input.emailAddress);
     const created = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       await assertUnderWorkspaceCap(
@@ -286,6 +358,17 @@ export class MailboxAccountsService {
         throw new ForbiddenException(
           `Mail domain "${domain}" is not bound and verified for this workspace; ` +
             'bind it and complete DNS verification before creating mailboxes on it.',
+        );
+      }
+      // EO-CONN-2b: main stored addresses as typed, so a mixed-case twin may already
+      // exist; the unique index is case-sensitive, so check case-insensitively.
+      const twin = await tx.mailboxAccount.findFirst({
+        where: { workspaceId, emailAddress: { equals: input.emailAddress, mode: 'insensitive' } },
+        select: { id: true },
+      });
+      if (twin) {
+        throw new ConflictException(
+          `A mailbox "${input.emailAddress}" already exists in this workspace.`,
         );
       }
       const ownerKind = input.ownerKind ?? MailboxOwnerKind.SHARED;
@@ -444,6 +527,52 @@ export class MailboxAccountsService {
     ucUid: string | null,
     input: { provider: 'gmail' | 'microsoft'; emailAddress: string; displayName?: string | null },
   ): Promise<MailboxView> {
+    try {
+      return await this.connectExternalMailboxTx(workspaceId, ucUid, input);
+    } catch (err) {
+      // EO-CONN-2d: the loser of a concurrent first connect hits the unique index.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        // A double submit by the SAME user is not another owner's claim.
+        const user = ucUid
+          ? await this.prisma.user.findFirst({
+              where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
+              select: { id: true, keycloakId: true },
+            })
+          : null;
+        const ownKeys = [ucUid, user?.id, user?.keycloakId].filter((k): k is string => !!k);
+        const winner = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+          tx.mailboxAccount.findFirst({
+            where: {
+              workspaceId,
+              emailAddress: { equals: input.emailAddress, mode: 'insensitive' },
+              ownerKind: MailboxOwnerKind.HUMAN,
+              ownerKey: { in: ownKeys },
+            },
+            select: { id: true },
+          }),
+        );
+        await this.recordConnectRefused(
+          workspaceId,
+          ucUid,
+          input.provider,
+          input.emailAddress,
+          winner ? 'same_owner_race' : 'address_owned_by_another_mailbox',
+        );
+        throw new ConflictException(
+          winner
+            ? 'That account is already connected.'
+            : 'That address is already registered to another owner.',
+        );
+      }
+      throw err;
+    }
+  }
+
+  private async connectExternalMailboxTx(
+    workspaceId: string,
+    ucUid: string | null,
+    input: { provider: 'gmail' | 'microsoft'; emailAddress: string; displayName?: string | null },
+  ): Promise<MailboxView> {
     // Stamp the CANONICAL owner key (the uchub sub / keycloakId). ucUid can arrive
     // as the keycloakId OR the local User.id depending on the auth path; resolve the
     // owning user by EITHER and persist the stable keycloakId, so the provider/broker
@@ -452,7 +581,7 @@ export class MailboxAccountsService {
       ? await this.prisma.user.findFirst({ where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] } })
       : null;
     const ownerKey = owner?.keycloakId ?? owner?.id ?? ucUid;
-    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+    const result = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const existingDefault = await tx.mailboxAccount.findFirst({
         where: { workspaceId, isDefault: true },
         select: { id: true },
@@ -464,28 +593,44 @@ export class MailboxAccountsService {
           data: { isDefault: false },
         });
       }
-      const mb = await tx.mailboxAccount.upsert({
-        where: { workspaceId_emailAddress: { workspaceId, emailAddress: input.emailAddress } },
-        create: {
-          workspaceId,
-          emailAddress: input.emailAddress,
-          displayName: input.displayName ?? null,
-          provider: input.provider,
-          ownerKind: MailboxOwnerKind.HUMAN,
-          ownerKey,
-          kind: input.provider,
-          postmarkLane: false,
-          isDefault: makeDefault,
-        },
-        update: {
-          provider: input.provider,
-          ownerKind: MailboxOwnerKind.HUMAN,
-          ownerKey,
-          kind: input.provider,
-          active: true,
-          ...(makeDefault ? { isDefault: true } : {}),
-        },
+      // EO-CONN-1b: never take over an existing row. Only the row's own HUMAN owner
+      // may re-connect it (idempotent); SHARED / AGENT / another member's row is a 409.
+      const existing = await tx.mailboxAccount.findFirst({
+        where: { workspaceId, emailAddress: { equals: input.emailAddress, mode: 'insensitive' } },
       });
+      if (existing) {
+        const ownKeys = new Set(
+          [ucUid, owner?.id, owner?.keycloakId].filter((k): k is string => !!k),
+        );
+        const isOwn =
+          existing.ownerKind === MailboxOwnerKind.HUMAN &&
+          !!existing.ownerKey &&
+          ownKeys.has(existing.ownerKey);
+        if (!isOwn) return 'conflict' as const;
+      }
+      const mb = existing
+        ? await tx.mailboxAccount.update({
+            where: { id: existing.id },
+            data: {
+              provider: input.provider,
+              kind: input.provider,
+              active: true,
+              ...(makeDefault ? { isDefault: true } : {}),
+            },
+          })
+        : await tx.mailboxAccount.create({
+            data: {
+              workspaceId,
+              emailAddress: input.emailAddress,
+              displayName: input.displayName ?? null,
+              provider: input.provider,
+              ownerKind: MailboxOwnerKind.HUMAN,
+              ownerKey,
+              kind: input.provider,
+              postmarkLane: false,
+              isDefault: makeDefault,
+            },
+          });
       await this.recordAction(
         tx,
         workspaceId,
@@ -495,6 +640,41 @@ export class MailboxAccountsService {
       );
       return this.toViewOne(tx, mb);
     });
+    if (result === 'conflict') {
+      await this.recordConnectRefused(
+        workspaceId,
+        ucUid,
+        input.provider,
+        input.emailAddress,
+        'address_owned_by_another_mailbox',
+      );
+      throw new ConflictException('That address is already registered to another owner.');
+    }
+    return result;
+  }
+
+  /**
+   * EO-CONN-1c: audit a refused connect attempt (actor + target address + reason;
+   * never a token). Own transaction so it survives the refusal. Uses the existing
+   * MAILBOX_UPDATED kind (no enum migration on a live release) with a
+   * `connect_refused` detail prefix.
+   */
+  async recordConnectRefused(
+    workspaceId: string,
+    ucUid: string | null,
+    provider: string,
+    address: string | null,
+    reason: string,
+  ): Promise<void> {
+    await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      this.recordAction(
+        tx,
+        workspaceId,
+        AgentActionKind.MAILBOX_UPDATED,
+        ucUid,
+        `connect_refused:${reason}:${provider}:${address ?? '(none)'}`,
+      ),
+    );
   }
 
   /** Patch a mailbox. Null → 404; explicit null clears a nullable field. */
@@ -524,12 +704,19 @@ export class MailboxAccountsService {
       // otherwise allowed to edit the mailbox through a policy path. Keep the
       // check here as well as in the REST controller so approval replay and any
       // future caller cannot turn owner_key into a member-level write.
-      if (patch.ownerKey !== undefined) {
-        // EO171-R5-1: on an approval replay the REQUESTER must also still be
-        // an admin, so a request filed before a demotion does not apply.
+      // EO-CONN-2a: a kind change counts as an ownership change.
+      if (
+        patch.ownerKey !== undefined ||
+        (patch.ownerKind !== undefined && patch.ownerKind !== existing.ownerKind)
+      ) {
+        // EO-CONN-2 R2-4: the actor fails closed without an ACTIVE admin
+        // membership. EO171-R5-1: on an approval replay the REQUESTER must
+        // also still be an admin, so a request filed before a demotion does
+        // not apply.
+        await this.assertMayChangeOwnership(tx, workspaceId, ucUid);
         const requester = opts.requestedByUcUid?.trim() || null;
-        for (const actorKey of new Set([ucUid, requester])) {
-          if (actorKey) await this.assertMayChangeOwnership(tx, workspaceId, actorKey);
+        if (requester && requester !== ucUid) {
+          await this.assertMayChangeOwnership(tx, workspaceId, requester);
         }
       }
 
@@ -685,12 +872,15 @@ export class MailboxAccountsService {
     return mailboxes.map((m) => this.toView(m, countById.get(m.id) ?? 0));
   }
 
-  /** An ACTIVE OWNER/ADMIN, or no membership at all (legacy single-tenant seam). */
+  /** An ACTIVE OWNER/ADMIN; no membership (or no actor) fails closed (EO-CONN-2 R2-4). */
   private async assertMayChangeOwnership(
     tx: WorkspaceTxClient,
     workspaceId: string,
-    ucUid: string,
+    ucUid: string | null,
   ): Promise<void> {
+    if (!ucUid) {
+      throw new ForbiddenException('Only a workspace admin or owner may change mailbox ownership.');
+    }
     const keys = new Set<string>([ucUid]);
     const actor = await tx.user.findFirst({
       where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
@@ -712,9 +902,9 @@ export class MailboxAccountsService {
       if (membership) break;
     }
     if (
-      membership &&
-      (membership.status !== MembershipStatus.ACTIVE ||
-        !roleAtLeast(membership.role, WorkspaceRole.ADMIN))
+      !membership ||
+      membership.status !== MembershipStatus.ACTIVE ||
+      !roleAtLeast(membership.role, WorkspaceRole.ADMIN)
     ) {
       throw new ForbiddenException('Only a workspace admin or owner may change mailbox ownership.');
     }
@@ -919,8 +1109,23 @@ export class MailboxAccountsService {
 
   /** Guard: a mailbox address must be valid-ish (cheap; the engine validates for real). */
   assertValidAddress(emailAddress: string): void {
+    this.assertCleanText('email_address', emailAddress);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailAddress)) {
       throw new BadRequestException('email_address must be a valid email address.');
+    }
+  }
+
+  /**
+   * EO-CONN-2: reject control characters and lone surrogates (Postgres refuses NUL
+   * and invalid UTF-8 in text, which used to surface as a 500) before any DB write
+   * or audit. The one validator every owner/address input shares.
+   */
+  assertCleanText(field: string, value: string | null | undefined): void {
+    const bad =
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+    if (value && bad.test(value)) {
+      throw new BadRequestException(`${field} contains invalid characters.`);
     }
   }
 }

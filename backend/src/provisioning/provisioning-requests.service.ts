@@ -213,7 +213,17 @@ export class ProvisioningRequestsService {
     const payload = (req.payload ?? {}) as Record<string, unknown>;
     if (req.kind === 'HUMAN_MAILBOX' || req.kind === 'AGENT_MAILBOX') {
       if (req.action === 'create') {
-        const mb = await this.mailboxes.createMailbox(workspaceId, ucUid, payload as never);
+        // EO-CONN-2b: re-check the owner at approval time (member suspended since
+        // filing, or a request filed before the owner_key check existed).
+        const input = payload as never as Parameters<typeof this.mailboxes.createMailbox>[2];
+        await this.mailboxes.assertCreateOwnerKey(
+          workspaceId,
+          ucUid,
+          null,
+          input.ownerKind,
+          input.ownerKey ?? null,
+        );
+        const mb = await this.mailboxes.createMailbox(workspaceId, ucUid, input);
         return mb.id;
       }
       if (req.action === 'update') {

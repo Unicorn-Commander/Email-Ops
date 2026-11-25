@@ -451,15 +451,40 @@ export class MailboxAccountsController {
     // connected mailbox. The OAuth token stays in the Keycloak broker.
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if (!ucUid) throw new BadRequestException('No identity on the request.');
-    // Resolve the AUTHORITATIVE provider address (so a Gmail/M365 that differs
-    // from the login identity registers correctly); fall back to the client hint.
-    const resolved = await this.mailProvider.resolveOwnAddress(body.provider, ucUid);
-    const emailAddress = resolved ?? body.email_address;
-    if (!emailAddress) {
-      throw new BadRequestException(
-        'Could not determine the account address: re-link the account, then try again.',
+    // EO-CONN-2c: control characters / lone surrogates are a 400 before any audit
+    // write (Postgres rejects them and that used to surface as a 500).
+    this.mailboxes.assertCleanText('email_address', body.email_address);
+    this.mailboxes.assertCleanText('display_name', body.display_name);
+    // EO-CONN-1a: the address comes ONLY from the caller's own linked provider
+    // account. A client-supplied email_address is accepted only when it equals that
+    // linked address; with no linked account there is no fallback to the hint.
+    const linked = (await this.mailProvider.resolveOwnAddress(body.provider, ucUid))
+      ?.trim()
+      .toLowerCase();
+    const claimed = body.email_address?.trim().toLowerCase() || null;
+    if (!linked) {
+      await this.mailboxes.recordConnectRefused(
+        workspaceId,
+        ucUid,
+        body.provider,
+        claimed,
+        'no_linked_account',
+      );
+      throw new ForbiddenException(
+        'No linked account for this provider: link the account, then try again.',
       );
     }
+    if (claimed && claimed !== linked) {
+      await this.mailboxes.recordConnectRefused(
+        workspaceId,
+        ucUid,
+        body.provider,
+        claimed,
+        'address_not_own_linked_account',
+      );
+      throw new ForbiddenException('That address is not your linked account.');
+    }
+    const emailAddress = linked;
     this.mailboxes.assertValidAddress(emailAddress);
     return this.mailboxes.connectExternalMailbox(workspaceId, ucUid, {
       provider: body.provider,
@@ -484,7 +509,12 @@ export class MailboxAccountsController {
     // allows only active/owner_key there (EO171-R4-2).
     const existing = await this.mailboxes.getManagedMailbox(workspaceId, ucUid, id);
     if (!existing) throw new NotFoundException('Mailbox not found in this workspace.');
-    if (body.owner_key !== undefined && !roleAtLeast(role, WorkspaceRole.ADMIN)) {
+    // EO-CONN-2a: a kind change is an ownership change too (HUMAN -> SHARED would
+    // drop the HUMAN-owner fence), so it takes the same admin gate as owner_key.
+    const changesOwner =
+      body.owner_key !== undefined ||
+      (body.owner_kind !== undefined && body.owner_kind !== existing.owner_kind);
+    if (changesOwner && !roleAtLeast(role, WorkspaceRole.ADMIN)) {
       throw new ForbiddenException('Only a workspace admin or owner may change mailbox ownership.');
     }
     const action =

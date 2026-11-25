@@ -119,7 +119,7 @@ describe('MailboxAccountsService.createMailbox domain ownership (AUD-EO-2)', () 
     ]);
 
     await expect(create(service, WS_A, 'Desk@Org-A.Example')).resolves.toMatchObject({
-      email_address: 'Desk@Org-A.Example',
+      email_address: 'desk@org-a.example',
     });
     expect(rows).toHaveLength(1);
   });
