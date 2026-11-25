@@ -144,3 +144,28 @@ Ensure the normal scheduling worker is enabled (the default is a 30-second sweep
 `SCHEDULING_WORKER_DISABLED=true` disables it). The frontend already has the
 agent-inbox review surface; this API adds `sends_at` and attachment metadata for
 the UI badge/Skip treatment.
+
+## Workspace daily send cap (EO-ABUSE-1b)
+
+Every send that leaves through `compose mode=send` (REST and MCP) or agent-inbox
+approval is counted against one per-workspace rolling 24 h recipient cap,
+`EO_WORKSPACE_DAILY_SEND_CAP` (default `500` when unset, `0` = no cap). Recipients
+are counted (to + cc + bcc, de-duplicated within a message), not messages. The
+count and the insert/claim run in one transaction behind a per-workspace advisory
+lock, so concurrent sends cannot overshoot. Over the cap the call fails with HTTP
+429 and code `workspace_daily_send_cap_exceeded`; nothing is sent and no row is
+written. A due scheduled send or deferred agent draft held by the cap keeps its
+row and is retried later (30 min, doubling to 6 h). The 500 default has not been
+measured against production per-workspace volume. The kit `cap_per_day` guard is
+separate and unchanged.
+
+Not counted: mail-rule forwards (destination limited to a workspace-owned
+target) and native unsubscribe mailto requests (bounded by the approved batch).
+
+## Kit placeholder rules (EO-ABUSE-1a)
+
+A `placeholder_rules` entry is limited to literals, `.`, character classes,
+`\d \w \s` (and negations), `\p{..}`, and a `?` or bounded `{m,n}` (n <= 200)
+quantifier on one atom: no groups, alternation, anchors, backreferences,
+lookarounds, or `*`/`+`. A template may use at most 64 placeholders. The body is
+matched by a linear-time matcher, so no combination of accepted rules backtracks.
