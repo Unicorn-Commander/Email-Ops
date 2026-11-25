@@ -1,8 +1,13 @@
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { User } from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
 import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
-import { ConnectedAccountsController } from './connected-accounts.controller';
+import {
+  CleanupUnsubscribeBodyDto,
+  ConnectedAccountsController,
+} from './connected-accounts.controller';
 import { ConnectedAccountsService } from './connected-accounts.service';
 
 describe('ConnectedAccountsController', () => {
@@ -161,5 +166,31 @@ describe('ConnectedAccountsController', () => {
 
     expect(membership.resolveAndAuthorize).not.toHaveBeenCalled();
     expect(connectedAccounts.getInboxStats).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * EO-COST-2d: the cleanup unsubscribe sender group is capped at 50. The DTO is
+ * exercised through the same plainToInstance + validate path the global
+ * ValidationPipe runs: over the cap must yield a validation error (→ 400).
+ */
+describe('CleanupUnsubscribeBodyDto (EO-COST-2d sender group cap)', () => {
+  function dto(sendCount: number) {
+    const senderGroup = Array.from({ length: sendCount }, (_, i) => `sender-${i}@example.com`);
+    return plainToInstance(CleanupUnsubscribeBodyDto, { senderGroup });
+  }
+
+  it.each([
+    [1, true],
+    [50, true],
+    [51, false],
+    [200, false],
+  ])('senderGroup of %s senders → valid: %s', async (sendCount, expectedValid) => {
+    const errors = await validate(dto(sendCount) as object);
+    if (expectedValid) {
+      expect(errors).toHaveLength(0);
+    } else {
+      expect(errors.some((e) => e.property === 'senderGroup')).toBe(true);
+    }
   });
 });

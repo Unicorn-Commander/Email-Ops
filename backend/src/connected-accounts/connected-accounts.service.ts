@@ -609,6 +609,9 @@ export class ConnectedAccountsService {
     if (!senders.length) {
       throw new BadRequestException('senderGroup must include at least one sender.');
     }
+    if (senders.length > 50) {
+      throw new BadRequestException('senderGroup must include at most 50 senders.');
+    }
 
     // Prefer a plan scoped to the senders so the audit batch has a truthful preview.
     const fromQuery = senders.map((s) => `from:${s}`).join(' OR ');

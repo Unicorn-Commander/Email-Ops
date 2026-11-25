@@ -67,6 +67,8 @@ type HardBounceScan = {
 
 const HARD_BOUNCE_PAGE_SIZE = 100;
 const DEFAULT_HARD_BOUNCE_SINCE_DAYS = 7;
+/** EO-COST-2a: the sweep window is capped so REST and MCP callers share one bound. */
+export const MAX_HARD_BOUNCE_SINCE_DAYS = 90;
 
 /**
  * The shared suppression and RFC 8058 token seam.
@@ -158,6 +160,9 @@ export class SuppressionService {
     const sinceDays = options.sinceDays ?? DEFAULT_HARD_BOUNCE_SINCE_DAYS;
     if (!Number.isInteger(sinceDays) || sinceDays <= 0) {
       throw new BadRequestException('sinceDays must be a positive integer.');
+    }
+    if (sinceDays > MAX_HARD_BOUNCE_SINCE_DAYS) {
+      throw new BadRequestException(`sinceDays must be at most ${MAX_HARD_BOUNCE_SINCE_DAYS}.`);
     }
 
     const mailboxId = options.mailboxId?.trim() || null;

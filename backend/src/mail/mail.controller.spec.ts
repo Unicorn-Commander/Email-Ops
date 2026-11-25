@@ -190,6 +190,26 @@ describe('MailController (webmail wave)', () => {
       expect(setThreadReadAcrossMailboxes).toHaveBeenCalledWith(WS, 'kc-aaron', 't1', false);
       expect(out).toEqual({ succeeded: ['t1'], failed: ['t2'] });
     });
+
+    it('EO-COST-2c: at most 5 provider calls run at once (bounded pool, not 200-way Promise.all)', async () => {
+      let inFlight = 0;
+      let peak = 0;
+      const applyThreadDisposition = jest.fn().mockImplementation(async (_ws, _uid, threadId) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 2));
+        inFlight -= 1;
+        return { thread_id: threadId, disposition: MessageDisposition.ARCHIVE, moved: true };
+      });
+      const ids = Array.from({ length: 25 }, (_, i) => `t${i}`);
+      const out = await make({ applyThreadDisposition }).bulk(WS, user(), {
+        thread_ids: ids,
+        action: 'archive',
+      });
+      expect(applyThreadDisposition).toHaveBeenCalledTimes(25);
+      expect(peak).toBeLessThanOrEqual(5);
+      expect(out).toEqual({ succeeded: ids, failed: [] });
+    });
   });
 
   describe('GET .../blobs/:blobId', () => {

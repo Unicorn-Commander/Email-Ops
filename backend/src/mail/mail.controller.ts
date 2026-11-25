@@ -66,6 +66,7 @@ import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decora
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { credentialIdentityOf } from '../auth/credential-identity';
 
+import { mapWithConcurrency } from '../common/async/concurrency';
 import { EmailService } from '../email/email.service';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
 import { composeAttachmentPolicy, validateComposeAttachments } from '../email/compose-attachments';
@@ -88,6 +89,9 @@ function parseOffset(raw?: string): number {
 
 /** Light address shape check for the comma-split to/cc/bcc entries. */
 const ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** EO-COST-2c: bound the bulk thread-action fan-out (one REAL provider call per thread). */
+const BULK_THREADS_CONCURRENCY = 5;
 
 const BULK_ACTIONS: BulkThreadAction[] = ['archive', 'trash', 'spam', 'inbox', 'read', 'unread'];
 const BULK_DISPOSITION: Partial<Record<BulkThreadAction, MessageDisposition>> = {
@@ -294,9 +298,14 @@ export class MailController {
     const succeeded: string[] = [];
     const failed: string[] = [];
     const target = BULK_DISPOSITION[body.action];
-    // Per-thread isolation: one failing thread never fails the batch.
-    const settled = await Promise.allSettled(
-      body.thread_ids.map(async (threadId) => {
+    // Per-thread isolation: one failing thread never fails the batch. Each
+    // thread is a REAL provider call (JMAP move / $seen), so a 200-item batch
+    // is fanned out at most BULK_THREADS_CONCURRENCY at a time (same bound the
+    // MCP bulk_disposition tool uses) instead of 200-way Promise.all.
+    const settled = await mapWithConcurrency(
+      body.thread_ids,
+      BULK_THREADS_CONCURRENCY,
+      async (threadId) => {
         if (target) {
           // archive/trash/spam/inbox — the EXACT same disposition logic as the
           // single-thread PUT .../disposition route: reconcile the real James
@@ -321,7 +330,7 @@ export class MailController {
           threadId,
           body.action === 'read',
         );
-      }),
+      },
     );
     settled.forEach((r, i) => {
       const id = body.thread_ids[i];
