@@ -87,8 +87,12 @@ export function normalizeCrLf(value: string): string {
   return value.replace(/\r\n/g, '\n');
 }
 
-/** Longest agent body evaluated against a kit; matches the 100000-char template cap. */
-export const AGENT_SEND_KIT_MAX_BODY_CHARS = 100000;
+/**
+ * Longest agent body evaluated against a kit (EO-ABUSE-1-F1). A longer body is
+ * a no-match (fail closed) before any matching work, so cost is bounded by
+ * MAX_VARIABLE_ATOMS x this cap.
+ */
+export const AGENT_SEND_KIT_MAX_BODY_CHARS = 20000;
 const MAX_RULE_SOURCE_CHARS = 200;
 const MAX_RULE_REPEAT = 200;
 const MAX_RULE_QUANTIFIERS = 4;
@@ -248,6 +252,9 @@ export function buildAgentSendKitDefinition(
   }
   const optionalLines = input.optionalLines ? [...input.optionalLines] : [];
   const placeholderRules = sortedRules(input.placeholderRules);
+  if (optionalLines.length > AGENT_SEND_KIT_MAX_OPTIONAL_LINES) {
+    throw new Error(`optional_lines may hold at most ${AGENT_SEND_KIT_MAX_OPTIONAL_LINES} lines.`);
+  }
   validateOptionalLines(input.bodyTemplate, optionalLines);
   if (
     (input.bodyTemplate.match(PLACEHOLDER_RE) ?? []).length > AGENT_SEND_KIT_MAX_PLACEHOLDER_USES
@@ -296,15 +303,34 @@ export function agentSendKitTemplateSha256(definition: AgentSendKitDefinition): 
  * whole template is a flat sequence of literal / bounded-atom / optional items.
  */
 type KitItem =
-  | { kind: 'lit'; chars: string[] }
-  | { kind: 'atom'; test: RegExp; lo: number; hi: number }
+  | { kind: 'lit'; cps: number[] }
+  | { kind: 'atom'; src: string; test: RegExp; lo: number; hi: number }
   | { kind: 'opt'; items: KitItem[] };
+
+/** Most optional lines in one kit; each costs one O(body) merge. */
+export const AGENT_SEND_KIT_MAX_OPTIONAL_LINES = 32;
+/** Most variable-width ({m,n} / ?) atoms in one expanded template; each costs one O(body) pass. */
+export const AGENT_SEND_KIT_MAX_VARIABLE_ATOMS = 128;
 
 /** Most placeholder uses in one template; each costs one O(body) pass per atom. */
 export const AGENT_SEND_KIT_MAX_PLACEHOLDER_USES = 64;
 
 function litItem(text: string): KitItem[] {
-  return text.length === 0 ? [] : [{ kind: 'lit', chars: Array.from(text) }];
+  return text.length === 0
+    ? []
+    : [{ kind: 'lit', cps: Array.from(text, (c) => c.codePointAt(0) as number) }];
+}
+
+/** Merge adjacent literals so the item count is bounded by the atom count, not the line count. */
+function pushItems(out: KitItem[], more: KitItem[]): void {
+  for (const item of more) {
+    const last = out[out.length - 1];
+    if (item.kind === 'lit' && last && last.kind === 'lit') {
+      last.cps = last.cps.concat(item.cps);
+    } else {
+      out.push(item);
+    }
+  }
 }
 
 function templateItems(value: string, rules: Record<string, string>): KitItem[] {
@@ -313,7 +339,7 @@ function templateItems(value: string, rules: Record<string, string>): KitItem[] 
   let match: RegExpExecArray | null;
   const re = new RegExp(PLACEHOLDER_RE.source, 'g');
   while ((match = re.exec(value)) !== null) {
-    items.push(...litItem(value.slice(cursor, match.index)));
+    pushItems(items, litItem(value.slice(cursor, match.index)));
     const rule = rules[match[1]];
     if (rule === undefined) throw new Error(`No rule exists for placeholder ${match[1]}.`);
     const atoms = parsePlaceholderRule(rule);
@@ -322,6 +348,7 @@ function templateItems(value: string, rules: Record<string, string>): KitItem[] 
     for (const atom of atoms) {
       items.push({
         kind: 'atom',
+        src: atom.src,
         test: new RegExp(`^(?:${atom.src})$`, 'u'),
         lo: atom.lo,
         hi: atom.hi,
@@ -329,8 +356,39 @@ function templateItems(value: string, rules: Record<string, string>): KitItem[] 
     }
     cursor = match.index + match[0].length;
   }
-  items.push(...litItem(value.slice(cursor)));
+  pushItems(items, litItem(value.slice(cursor)));
   return items;
+}
+
+function countVariable(items: KitItem[]): number {
+  let n = 0;
+  for (const item of items) {
+    if (item.kind === 'atom' && !(item.lo === 1 && item.hi === 1)) n += 1;
+    else if (item.kind === 'opt') n += countVariable(item.items);
+  }
+  return n;
+}
+
+/** Start positions where `lit` occurs in `cps` (KMP, O(n + len)). */
+function literalOccurrences(cps: Int32Array, lit: number[]): Uint8Array {
+  const n = cps.length;
+  const m = lit.length;
+  const hit = new Uint8Array(n + 1);
+  const fail = new Int32Array(m);
+  for (let i = 1, k = 0; i < m; i++) {
+    while (k > 0 && lit[i] !== lit[k]) k = fail[k - 1];
+    if (lit[i] === lit[k]) k++;
+    fail[i] = k;
+  }
+  for (let i = 0, k = 0; i < n; i++) {
+    while (k > 0 && cps[i] !== lit[k]) k = fail[k - 1];
+    if (cps[i] === lit[k]) k++;
+    if (k === m) {
+      hit[i - m + 1] = 1;
+      k = fail[k - 1];
+    }
+  }
+  return hit;
 }
 
 export type AgentSendKitBodyMatcher = (body: string) => boolean;
@@ -349,78 +407,95 @@ export function compileAgentSendKitBody(
       `body_template may use at most ${AGENT_SEND_KIT_MAX_PLACEHOLDER_USES} placeholders.`,
     );
   }
+  if (definition.optionalLines.length > AGENT_SEND_KIT_MAX_OPTIONAL_LINES) {
+    throw new Error(`optional_lines may hold at most ${AGENT_SEND_KIT_MAX_OPTIONAL_LINES} lines.`);
+  }
   const optional = new Set(definition.optionalLines);
   const items: KitItem[] = [];
   for (let line = 0; line < lines.length; ) {
     if (optional.has(line)) {
-      items.push({
-        kind: 'opt',
-        items: [...templateItems(lines[line], definition.placeholderRules), ...litItem('\n\n')],
-      });
+      const inner: KitItem[] = [];
+      pushItems(inner, templateItems(lines[line], definition.placeholderRules));
+      pushItems(inner, litItem('\n\n'));
+      items.push({ kind: 'opt', items: inner });
       line += 2;
       continue;
     }
-    items.push(...templateItems(lines[line], definition.placeholderRules));
-    if (line < lines.length - 1) items.push(...litItem('\n'));
+    pushItems(items, templateItems(lines[line], definition.placeholderRules));
+    if (line < lines.length - 1) pushItems(items, litItem('\n'));
     line += 1;
   }
+  if (countVariable(items) > AGENT_SEND_KIT_MAX_VARIABLE_ATOMS) {
+    throw new Error('body_template expands to too many variable-width placeholder atoms.');
+  }
   return (body) => {
-    const chars = Array.from(body);
-    const cache = new Map<RegExp, Map<string, boolean>>();
-    const ok = (test: RegExp, ch: string): boolean => {
-      let m = cache.get(test);
-      if (!m) cache.set(test, (m = new Map()));
-      let r = m.get(ch);
-      if (r === undefined) m.set(ch, (r = test.test(ch)));
-      return r;
+    if (body.length > AGENT_SEND_KIT_MAX_BODY_CHARS) return false;
+    const cps = Int32Array.from(Array.from(body, (c) => c.codePointAt(0) as number));
+    const n = cps.length;
+    // Per-atom verdict table for BMP code points: 0 unknown, 1 yes, 2 no.
+    const tables = new Map<string, Uint8Array>();
+    const tester = (item: Extract<KitItem, { kind: 'atom' }>): ((cp: number) => boolean) => {
+      let t = tables.get(item.src);
+      if (!t) tables.set(item.src, (t = new Uint8Array(0x10000)));
+      const table = t;
+      return (cp) => {
+        if (cp >= 0x10000) return item.test.test(String.fromCodePoint(cp));
+        let v = table[cp];
+        if (v === 0) table[cp] = v = item.test.test(String.fromCodePoint(cp)) ? 1 : 2;
+        return v === 1;
+      };
     };
-    const n = chars.length;
-    // Sorted unique positions reachable after the items consumed so far.
-    const run = (list: KitItem[], start: number[]): number[] => {
+    // Bitmap of positions reachable after the items consumed so far.
+    const run = (list: KitItem[], start: Uint8Array): Uint8Array => {
       let set = start;
       for (const item of list) {
-        if (set.length === 0) return set;
+        let count = 0;
+        for (let i = 0; i <= n; i++) count += set[i];
+        if (count === 0) return set;
+        const next = new Uint8Array(n + 1);
         if (item.kind === 'lit') {
-          const len = item.chars.length;
-          set = set
-            .filter((s) => {
-              if (s + len > n) return false;
-              for (let k = 0; k < len; k++) if (chars[s + k] !== item.chars[k]) return false;
-              return true;
-            })
-            .map((s) => s + len);
+          const len = item.cps.length;
+          const lit = item.cps;
+          if (count * len > n + len) {
+            const hit = literalOccurrences(cps, lit);
+            for (let s = 0; s + len <= n; s++) if (set[s] === 1 && hit[s] === 1) next[s + len] = 1;
+          } else {
+            for (let s = 0; s + len <= n; s++) {
+              if (set[s] !== 1) continue;
+              let k = 0;
+              while (k < len && cps[s + k] === lit[k]) k++;
+              if (k === len) next[s + len] = 1;
+            }
+          }
         } else if (item.kind === 'opt') {
           const taken = run(item.items, set);
-          const merged = new Set<number>(set);
-          for (const p of taken) merged.add(p);
-          set = [...merged].sort((x, y) => x - y);
+          for (let i = 0; i <= n; i++) next[i] = set[i] | taken[i];
+        } else if (item.lo === 1 && item.hi === 1) {
+          const ok = tester(item);
+          for (let s = 0; s < n; s++) if (set[s] === 1 && ok(cps[s])) next[s + 1] = 1;
         } else {
-          // runLen[i]: how many consecutive atom matches start at i (capped at hi).
-          const from = set[0];
-          const runLen = new Int32Array(n + 2);
-          for (let i = n - 1; i >= from; i--) {
-            runLen[i] = ok(item.test, chars[i]) ? Math.min(runLen[i + 1] + 1, item.hi) : 0;
+          // p is reachable when some start s in [p-hi, p-lo] is in the set and
+          // every char in s..p-1 matches: prefix counts of starts within the
+          // current clean (all-matching) stretch, one forward pass.
+          const ok = tester(item);
+          const pre = new Int32Array(n + 2); // pre[i] = starts in [0, i)
+          for (let i = 0; i <= n; i++) pre[i + 1] = pre[i] + set[i];
+          let clean = 0; // chars clean..p-1 all match
+          const { lo, hi } = item;
+          for (let p = 0; p <= n; p++) {
+            const from = p - hi > clean ? p - hi : clean;
+            const to = p - lo;
+            if (to >= from && pre[to + 1] - pre[from] > 0) next[p] = 1;
+            if (p < n && !ok(cps[p])) clean = p + 1;
           }
-          const diff = new Int32Array(n + 3);
-          for (const s of set) {
-            const maxEnd = s + runLen[s];
-            if (s + item.lo > maxEnd) continue;
-            diff[s + item.lo] += 1;
-            diff[maxEnd + 1] -= 1;
-          }
-          const next: number[] = [];
-          let acc = 0;
-          for (let p = from; p <= n; p++) {
-            acc += diff[p];
-            if (acc > 0) next.push(p);
-          }
-          set = next;
         }
+        set = next;
       }
       return set;
     };
-    const end = run(items, [0]);
-    return end.length > 0 && end[end.length - 1] === n;
+    const first = new Uint8Array(n + 1);
+    first[0] = 1;
+    return run(items, first)[n] === 1;
   };
 }
 

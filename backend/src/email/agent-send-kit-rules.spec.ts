@@ -1,4 +1,5 @@
 import {
+  AGENT_SEND_KIT_MAX_BODY_CHARS,
   DEFAULT_PLACEHOLDER_RULES,
   agentSendKitBodyMatches,
   buildAgentSendKitDefinition,
@@ -107,5 +108,102 @@ describe('EO-ABUSE-1-F1 combined pattern is linear', () => {
 
   it('rejects a template with too many placeholder uses', () => {
     expect(() => def('{a}'.repeat(65), { a: 'x' })).toThrow(/at most 64/);
+  });
+});
+
+describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
+  const def = (bodyTemplate: string, rules: Record<string, string>) =>
+    buildAgentSendKitDefinition({ ...base, bodyTemplate, placeholderRules: rules });
+  const ms = (fn: () => boolean): [boolean, number] => {
+    const t = Date.now();
+    const r = fn();
+    return [r, Date.now() - t];
+  };
+
+  it('a 100k adversarial body is refused before any matching, under 50 ms', () => {
+    const d = def('{a}{b}{c}{d}!', {
+      a: '\\w{1,200}',
+      b: '\\w{1,200}',
+      c: '[a-z]{0,200}',
+      d: '.{1,200}',
+    });
+    const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(100000) + '\u0000'));
+    expect(r).toBe(false);
+    expect(t).toBeLessThan(50);
+  });
+
+  it('adjacent placeholders on a max-size non-matching body stay under 50 ms', () => {
+    const d = def('{a}{b}{c}{d}!', {
+      a: '\\w{1,200}',
+      b: '\\w{1,200}',
+      c: '[a-z]{0,200}',
+      d: '.{1,200}',
+    });
+    const [r, t] = ms(() =>
+      agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS - 1) + '\u0000'),
+    );
+    expect(r).toBe(false);
+    expect(t).toBeLessThan(50);
+  });
+
+  it('the full variable-atom budget on a max-size body stays bounded', () => {
+    const rules: Record<string, string> = {};
+    for (let i = 0; i < 32; i++) rules[`p${i}`] = '[a-z]{0,200}'.repeat(4);
+    const tpl = Array.from({ length: 32 }, (_, i) => `{p${i}}`).join('') + '!';
+    const d = def(tpl, rules);
+    const [r, t] = ms(() =>
+      agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS - 1) + '\u0000'),
+    );
+    expect(r).toBe(false);
+    expect(t).toBeLessThan(250);
+  });
+
+  it('a template past the variable-atom budget evaluates no-match', () => {
+    const rules: Record<string, string> = {};
+    for (let i = 0; i < 64; i++) rules[`p${i}`] = '[a-z]{0,200}'.repeat(4);
+    const tpl = Array.from({ length: 64 }, (_, i) => `{p${i}}`).join('');
+    const d = def(tpl, rules);
+    expect(agentSendKitBodyMatches(d, 'abc')).toBe(false);
+  });
+
+  it('many optional lines are rejected at build', () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `l${i}`).join('\n\n');
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: lines,
+        optionalLines: Array.from({ length: 33 }, (_, i) => i * 2),
+      }),
+    ).toThrow(/at most/);
+  });
+
+  it('long literal template against a repetitive body is fast', () => {
+    const d = def('{x}' + 'a'.repeat(15000) + 'b', { x: 'a{0,200}' });
+    const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(19000) + 'b'));
+    expect(r).toBe(false);
+    expect(t).toBeLessThan(50);
+  });
+
+  it('agrees with an equivalent RegExp on random small cases', () => {
+    const pool = ['\\d{1,3}', '[a-c]{0,3}', 'x?', '\\w{2}', '[^\\s]{1,4}', 'a{0,2}b?'];
+    let seed = 7;
+    const rnd = (k: number) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % k;
+    };
+    for (let t = 0; t < 1500; t++) {
+      const rules = { a: pool[rnd(6)], b: pool[rnd(6)] };
+      const tpl = ['Hi ', '{a}', '{b}', '-', '{a}'].filter(() => rnd(4) > 0).join('') || '{a}';
+      const d = def(tpl, rules);
+      const re = new RegExp(
+        '^' + tpl.replace(/\{(\w+)\}/g, (_m, k: string) => `(?:${rules[k as 'a' | 'b']})`) + '$',
+        'u',
+      );
+      for (let j = 0; j < 6; j++) {
+        let body = '';
+        for (let i = rnd(9); i > 0; i--) body += 'ab1x -c'[rnd(7)];
+        expect(agentSendKitBodyMatches(d, body)).toBe(re.test(body));
+      }
+    }
   });
 });
