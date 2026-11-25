@@ -814,7 +814,11 @@ export class EmailOpsTools {
     user: User,
     args: { workspace_id?: string; thread_ids: string[]; disposition: string },
   ): Promise<{ succeeded: string[]; failed: string[] }> {
-    if (!Array.isArray(args.thread_ids) || args.thread_ids.length < 1 || args.thread_ids.length > BULK_DISPOSITION_MAX_THREADS) {
+    if (
+      !Array.isArray(args.thread_ids) ||
+      args.thread_ids.length < 1 ||
+      args.thread_ids.length > BULK_DISPOSITION_MAX_THREADS
+    ) {
       throw new BadRequestException('thread_ids must contain between 1 and 200 items.');
     }
     const workspaceId = await this.resolve(user, args.workspace_id);

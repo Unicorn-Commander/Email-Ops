@@ -9,7 +9,15 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsBoolean, IsIn, IsObject, IsOptional, IsString } from 'class-validator';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsObject,
+  IsOptional,
+  IsString,
+} from 'class-validator';
 import { User } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -73,8 +81,10 @@ class CleanupOrganizeBodyDto {
   messageIds?: string[];
 }
 
-class CleanupUnsubscribeBodyDto {
+export class CleanupUnsubscribeBodyDto {
+  /** EO-COST-2d: a sender group over 50 = 400 (the engine unsubscribe call scales with it). */
   @IsArray()
+  @ArrayMaxSize(50)
   senderGroup!: string[];
 }
 
