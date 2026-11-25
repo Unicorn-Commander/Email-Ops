@@ -242,6 +242,7 @@ describe('standing cap reservations and existing kit fallback', () => {
     const kit = {
       ...buildAgentSendKitDefinition({
         ...definition,
+        allowUnusedRules: true,
         fromAddress: 'team@example.org',
         recipients: ['pilot@example.com'],
         capPerDay: 2,

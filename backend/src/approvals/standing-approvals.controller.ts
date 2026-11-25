@@ -12,21 +12,46 @@ import {
   Max,
   MaxLength,
   Min,
+  Validate,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
 } from 'class-validator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { MembershipService } from '../common/workspace/membership.service';
 import { ExplicitCredentialGuard } from '../auth/guards/explicit-credential.guard';
+import { assertPlaceholderRulesSize } from '../email/agent-send-kit';
 import { assertHumanApproval, isAgentPrincipal } from './human-approval';
 import { StandingApprovalsService, StandingRequest } from './standing-approvals.service';
+
+/** EO-ABUSE-1-B2: size-check the rule map at the DTO, so a huge one never reaches compile. */
+@ValidatorConstraint({ name: 'placeholderRulesSize', async: false })
+export class PlaceholderRulesSizeConstraint implements ValidatorConstraintInterface {
+  private message = 'placeholder_rules is too large.';
+  validate(value: unknown): boolean {
+    try {
+      assertPlaceholderRulesSize(value);
+      return true;
+    } catch (err) {
+      this.message = (err as Error).message;
+      return false;
+    }
+  }
+  defaultMessage(): string {
+    return this.message;
+  }
+}
 
 export class StandingRequestDto implements StandingRequest {
   @IsString() @MaxLength(200) campaign_key!: string;
   @IsString() @MaxLength(200) mailbox_id!: string;
   @IsString() @MaxLength(100000) body_template!: string;
   @IsString() @MaxLength(500) subject!: string;
-  @IsOptional() @IsObject() placeholder_rules?: Record<string, string>;
+  @IsOptional() @IsObject() @Validate(PlaceholderRulesSizeConstraint) placeholder_rules?: Record<
+    string,
+    string
+  >;
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(100)

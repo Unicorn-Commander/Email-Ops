@@ -4,8 +4,13 @@ import {
   agentSendKitBodyMatches,
   buildAgentSendKitDefinition,
   compileAgentSendKitBody,
+  assertPlaceholderRulesSize,
   isSafePlaceholderRule,
+  matcherCacheSize,
 } from './agent-send-kit';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { StandingRequestDto } from '../approvals/standing-approvals.controller';
 
 const base = {
   bodyTemplate: 'Hi {x}',
@@ -163,7 +168,7 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     const rules: Record<string, string> = {};
     for (let i = 0; i < 64; i++) rules[`p${i}`] = '[a-z]{0,200}'.repeat(4) + 'x'.repeat(100);
     const tpl = Array.from({ length: 64 }, (_, i) => `{p${i}}`).join('');
-    const d = def(tpl, rules);
+    const d = { ...def('x', {}), bodyTemplate: tpl, placeholderRules: rules };
     expect(agentSendKitBodyMatches(d, 'a')).toBe(false);
   });
 
@@ -193,8 +198,12 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
       return seed % k;
     };
     for (let t = 0; t < 1500; t++) {
-      const rules = { a: pool[rnd(6)], b: pool[rnd(6)] };
+      const all = { a: pool[rnd(6)], b: pool[rnd(6)] };
       const tpl = ['Hi ', '{a}', '{b}', '-', '{a}'].filter(() => rnd(4) > 0).join('') || '{a}';
+      // B2: a rule the template does not reference is refused at build.
+      const rules = Object.fromEntries(
+        Object.entries(all).filter(([k]) => tpl.includes(`{${k}}`)),
+      ) as Record<string, string>;
       const d = def(tpl, rules);
       const re = new RegExp(
         '^' + tpl.replace(/\{(\w+)\}/g, (_m, k: string) => `(?:${rules[k as 'a' | 'b']})`) + '$',
@@ -210,8 +219,12 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
 });
 
 describe('EO-ABUSE-1-F1b total atom budget', () => {
-  const def = (bodyTemplate: string, rules: Record<string, string>) =>
-    buildAgentSendKitDefinition({ ...base, bodyTemplate, placeholderRules: rules });
+  // Bypasses build-time limits: models a stored kit approved before they existed.
+  const def = (bodyTemplate: string, rules: Record<string, string>) => ({
+    ...buildAgentSendKitDefinition({ ...base, bodyTemplate: 'x', placeholderRules: undefined }),
+    bodyTemplate,
+    placeholderRules: rules,
+  });
   const ms = (fn: () => boolean): [boolean, number] => {
     const t = Date.now();
     const r = fn();
@@ -260,5 +273,82 @@ describe('EO-ABUSE-1-R3-2 template literal cap', () => {
         bodyTemplate: 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS) + '{x}',
       }),
     ).not.toThrow();
+  });
+});
+
+describe('EO-ABUSE-1-B2 small rule input', () => {
+  const tpl = (names: string[]) => names.map((n) => `{${n}}`).join(' ');
+  const rulesOf = (names: string[], rule = 'a') => Object.fromEntries(names.map((n) => [n, rule]));
+
+  it('rejects a rule key the template does not reference', () => {
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: 'Hi {x}',
+        placeholderRules: { x: 'a', unused: 'b' },
+      }),
+    ).toThrow(/unused is not used/);
+  });
+
+  it('caps rule count at 32, source length at 64 and total bytes at 2 KB', () => {
+    const many = Array.from({ length: 33 }, (_, i) => `r${i}`);
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: tpl(many),
+        placeholderRules: rulesOf(many),
+      }),
+    ).toThrow(/at most 32 rules/);
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: '{x}',
+        placeholderRules: { x: 'a'.repeat(65) },
+      }),
+    ).toThrow(/at most 64 characters/);
+    const names = Array.from({ length: 32 }, (_, i) => `rule_${String(i).padStart(2, '0')}`);
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: tpl(names),
+        placeholderRules: rulesOf(names, 'a'.repeat(64)),
+      }),
+    ).toThrow(/at most 2048 bytes/);
+  });
+
+  it('the 17,000-unused-rule request fails the size check fast, before compile', () => {
+    const huge: Record<string, string> = {};
+    for (let i = 0; i < 17000; i++) huge[`unused_rule_${i}_${'x'.repeat(500)}`] = 'a{0,200}';
+    const t = Date.now();
+    expect(() => assertPlaceholderRulesSize(huge)).toThrow(/at most (32 rules|2048 bytes)/);
+    expect(Date.now() - t).toBeLessThan(50);
+  });
+
+  it('the standing-request DTO answers 400 for it without compiling', async () => {
+    const huge: Record<string, string> = {};
+    for (let i = 0; i < 17000; i++) huge[`unused_rule_${i}_${'x'.repeat(500)}`] = 'a{0,200}';
+    const dto = plainToInstance(StandingRequestDto, {
+      campaign_key: 'c',
+      mailbox_id: 'm',
+      body_template: 'Hi {x}',
+      subject: 's',
+      placeholder_rules: huge,
+      cap_per_day: 1,
+      expires_at: '2030-01-01T00:00:00Z',
+    });
+    const errors = await validate(dto);
+    expect(errors.some((e) => e.property === 'placeholder_rules')).toBe(true);
+  });
+
+  it('keys the matcher cache on a hash and bounds it at 100 entries', () => {
+    for (let i = 0; i < 130; i++) {
+      const d = buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: `Hi {x} ${i}`,
+        placeholderRules: { x: 'a' },
+      });
+      expect(agentSendKitBodyMatches(d, `Hi a ${i}`)).toBe(true);
+    }
+    expect(matcherCacheSize()).toBeLessThanOrEqual(100);
   });
 });

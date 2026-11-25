@@ -50,6 +50,7 @@ export function recipientRules(raw: unknown): RecipientRules {
 }
 
 export function standingTemplate(input: {
+  allowUnusedRules?: boolean;
   bodyTemplate: string;
   subjects: string[];
   placeholderRules?: Record<string, string>;
@@ -153,6 +154,8 @@ export function standingRefusalReason(
       subjects: row.subjects,
       placeholderRules: row.placeholderRules as Record<string, string>,
       optionalLines: row.optionalLines as number[],
+      // A stored default-rule row keeps the unused default `token` rule.
+      allowUnusedRules: true,
     });
     if (standingTemplateSha256(definition) !== row.templateSha256) return 'template_mismatch';
     const rules = recipientRules(row.recipientRules);

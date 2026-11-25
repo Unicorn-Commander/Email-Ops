@@ -32,6 +32,8 @@ export interface AgentSendKitDefinitionInput {
   recipients: string[];
   fromAddress: string;
   capPerDay: number;
+  /** Re-validating a stored definition: tolerate rules older requests stored unused. */
+  allowUnusedRules?: boolean;
 }
 
 export interface AgentSendKitDefinition {
@@ -93,6 +95,11 @@ export function normalizeCrLf(value: string): string {
  * MAX_ATOMS x this cap.
  */
 export const AGENT_SEND_KIT_MAX_BODY_CHARS = 20000;
+/** EO-ABUSE-1-B2: the rule map is small input, bounded before anything compiles it. */
+export const AGENT_SEND_KIT_MAX_RULES = 32;
+export const AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS = 64;
+export const AGENT_SEND_KIT_MAX_RULE_BYTES = 2048;
+// Evaluation still accepts older stored rules up to 200; new input is capped at 64 (B2).
 const MAX_RULE_SOURCE_CHARS = 200;
 const MAX_RULE_REPEAT = 200;
 const MAX_RULE_QUANTIFIERS = 4;
@@ -184,10 +191,50 @@ export function isSafePlaceholderRule(rule: string): boolean {
   return parsePlaceholderRule(rule) !== null;
 }
 
-function sortedRules(raw: Record<string, string> | undefined): Record<string, string> {
-  const source = raw === undefined ? DEFAULT_PLACEHOLDER_RULES : raw;
-  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+/** Size-only check of a raw rule map; cheap enough to run before any parsing (DTO and build). */
+export function assertPlaceholderRulesSize(raw: unknown): void {
+  if (raw === undefined) return;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('placeholder_rules must be an object of name to regular-expression source.');
+  }
+  let count = 0;
+  let bytes = 0;
+  for (const key in raw as Record<string, unknown>) {
+    const rule = (raw as Record<string, unknown>)[key];
+    count += 1;
+    if (count > AGENT_SEND_KIT_MAX_RULES) {
+      throw new Error(`placeholder_rules may hold at most ${AGENT_SEND_KIT_MAX_RULES} rules.`);
+    }
+    if (typeof rule !== 'string' || rule.length > AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS) {
+      throw new Error(
+        `placeholder_rules.${key.slice(0, 40)} must be a string of at most ${AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS} characters.`,
+      );
+    }
+    bytes += Buffer.byteLength(key) + Buffer.byteLength(rule);
+    if (bytes > AGENT_SEND_KIT_MAX_RULE_BYTES) {
+      throw new Error(
+        `placeholder_rules may total at most ${AGENT_SEND_KIT_MAX_RULE_BYTES} bytes.`,
+      );
+    }
+  }
+}
+
+function sortedRules(
+  raw: Record<string, string> | undefined,
+  bodyTemplate: string,
+  allowUnused: boolean,
+): Record<string, string> {
+  assertPlaceholderRulesSize(raw);
+  const source = raw === undefined ? DEFAULT_PLACEHOLDER_RULES : raw;
+  if (raw !== undefined && !allowUnused) {
+    // EO-ABUSE-1-B2: a rule the template never references is dead weight an
+    // attacker can pad; refuse it instead of storing and re-compiling it.
+    const used = new Set((bodyTemplate.match(PLACEHOLDER_RE) ?? []).map((m) => m.slice(1, -1)));
+    for (const name of Object.keys(raw)) {
+      if (!used.has(name)) {
+        throw new Error(`placeholder_rules.${name.slice(0, 40)} is not used by body_template.`);
+      }
+    }
   }
   const entries = Object.entries(source).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const result: Record<string, string> = {};
@@ -251,7 +298,11 @@ export function buildAgentSendKitDefinition(
     throw new Error('cap_per_day must be a non-negative integer.');
   }
   const optionalLines = input.optionalLines ? [...input.optionalLines] : [];
-  const placeholderRules = sortedRules(input.placeholderRules);
+  const placeholderRules = sortedRules(
+    input.placeholderRules,
+    input.bodyTemplate,
+    input.allowUnusedRules === true,
+  );
   if (optionalLines.length > AGENT_SEND_KIT_MAX_OPTIONAL_LINES) {
     throw new Error(`optional_lines may hold at most ${AGENT_SEND_KIT_MAX_OPTIONAL_LINES} lines.`);
   }
@@ -402,18 +453,26 @@ function literalOccurrences(cps: Int32Array, lit: number[]): Uint8Array {
 
 export type AgentSendKitBodyMatcher = (body: string) => boolean;
 
-const MATCHER_CACHE_MAX = 64;
+const MATCHER_CACHE_MAX = 100;
 const matcherCache = new Map<string, AgentSendKitBodyMatcher>();
+
+/** Test hook: current number of cached matchers. */
+export function matcherCacheSize(): number {
+  return matcherCache.size;
+}
 
 /** Compile once per distinct definition (bounded LRU); throws like the uncached compile. */
 export function compileAgentSendKitBody(
   definition: AgentSendKitDefinition,
 ): AgentSendKitBodyMatcher {
-  const key = JSON.stringify([
-    definition.bodyTemplate,
-    definition.placeholderRules,
-    definition.optionalLines,
-  ]);
+  // Hash the key so a large rule map is not retained as a cache key (B2).
+  const key = sha256Hex(
+    JSON.stringify([
+      definition.bodyTemplate,
+      definition.placeholderRules,
+      definition.optionalLines,
+    ]),
+  );
   const hit = matcherCache.get(key);
   if (hit) {
     matcherCache.delete(key);
