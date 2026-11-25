@@ -15,7 +15,7 @@ function ctx(
   method = 'GET',
   path = '/api/v1/workspaces/ws1/members',
 ) {
-  const req: any = { method, path, headers: { authorization } };
+  const req: any = { method, path, route: { path }, headers: { authorization } };
   const res: any = { setHeader: jest.fn() };
   const context: any = {
     getHandler: () => handler,

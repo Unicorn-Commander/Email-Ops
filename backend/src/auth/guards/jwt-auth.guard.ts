@@ -114,7 +114,10 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       enforcePatRestScope(
         record,
         request.method,
-        request.path ?? request.originalUrl,
+        // The matched route PATTERN (canonical case, `:param` placeholders), not the
+        // raw URL: Express routes case-insensitively, so '/Compose' must not
+        // dodge the '/compose' rule. No matched route = no rule = refused.
+        (request as any).route?.path ?? '',
         this.configService?.get<string>('API_PREFIX') ?? 'api/v1',
       );
     }

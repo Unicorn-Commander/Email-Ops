@@ -12,7 +12,7 @@ import { MailController } from '../mail/mail.controller';
 const WS = '/api/v1/workspaces/ws1';
 
 function run(method: string, path: string, scopes: string[], bearer = 'eo_pat_ABCDEFGHJKMN') {
-  const req: any = { method, path, headers: { authorization: `Bearer ${bearer}` } };
+  const req: any = { method, path, route: { path }, headers: { authorization: `Bearer ${bearer}` } };
   const context: any = {
     getHandler: () => ({}),
     getClass: () => ({}),
