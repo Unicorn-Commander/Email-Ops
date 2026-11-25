@@ -108,7 +108,8 @@ const MAX_RULE_QUANTIFIERS = 4;
  * EO-ABUSE-1a: a placeholder rule is spliced into one regex that runs on the
  * event loop, so only a linear-safe subset is accepted: literals, `.`, classes,
  * \d \w \s (and negations), \p{..}, and a bounded {m,n} / {n} / ? quantifier
- * (n <= 200) on a single atom. No groups, alternation, anchors, lookarounds,
+ * (n <= 200) on a single atom, plus (EO-ABUSE-2a) one group of 2..32 plain
+ * literal alternatives. No other groups, alternation, anchors, lookarounds,
  * backreferences, unbounded * or +, and no quantifier on a quantifier.
  */
 export interface RuleAtom {
@@ -116,11 +117,21 @@ export interface RuleAtom {
   src: string;
   lo: number;
   hi: number;
+  /** EO-ABUSE-2a: set for a literal-alternation group; `src` is then the group source. */
+  alts?: string[];
 }
+
+/** EO-ABUSE-2a: the one group form accepted: 2..32 plain literals, each <= 64 chars. */
+export const AGENT_SEND_KIT_MAX_ALTERNATIVES = 32;
+export const AGENT_SEND_KIT_MAX_ALTERNATIVE_CHARS = 64;
+/** Longest rule that holds an alternation group. */
+export const AGENT_SEND_KIT_MAX_ALT_RULE_CHARS = 1024;
+const ALTERNATIVE_RE = /^[A-Za-z0-9 ,.'&/-]+$/;
 
 /** Parse a rule into single-atom items, or null when it is outside the safe subset. */
 export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
-  if (rule.length === 0 || rule.length > MAX_RULE_SOURCE_CHARS) return null;
+  if (rule.length === 0 || rule.length > AGENT_SEND_KIT_MAX_ALT_RULE_CHARS) return null;
+  if (rule.length > MAX_RULE_SOURCE_CHARS && !rule.includes('(')) return null;
   const escapeAt = (i: number): number => {
     // returns index after a single escape starting at rule[i] === '\\', or -1
     const c = rule[i + 1];
@@ -135,9 +146,27 @@ export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
   const atoms: RuleAtom[] = [];
   let i = 0;
   let quantifiers = 0;
+  let groups = 0;
   while (i < rule.length) {
     const start = i;
     const c = rule[i];
+    if (c === '(') {
+      // One top-level group of plain literals; a nested group, metacharacter or
+      // quantifier anywhere in it fails ALTERNATIVE_RE or the checks below.
+      const close = rule.indexOf(')', i);
+      if (close < 0 || ++groups > 1) return null;
+      const alts = rule.slice(i + 1, close).split('|');
+      if (alts.length < 2 || alts.length > AGENT_SEND_KIT_MAX_ALTERNATIVES) return null;
+      for (const alt of alts) {
+        if (alt.length > AGENT_SEND_KIT_MAX_ALTERNATIVE_CHARS || !ALTERNATIVE_RE.test(alt)) {
+          return null;
+        }
+      }
+      i = close + 1;
+      if (i < rule.length && '?*+{'.includes(rule[i])) return null;
+      atoms.push({ src: rule.slice(start, i), lo: 1, hi: 1, alts });
+      continue;
+    }
     if (c === '\\') {
       i = escapeAt(i);
       if (i < 0) return null;
@@ -205,7 +234,13 @@ export function assertPlaceholderRulesSize(raw: unknown): void {
     if (count > AGENT_SEND_KIT_MAX_RULES) {
       throw new Error(`placeholder_rules may hold at most ${AGENT_SEND_KIT_MAX_RULES} rules.`);
     }
-    if (typeof rule !== 'string' || rule.length > AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS) {
+    if (
+      typeof rule !== 'string' ||
+      rule.length >
+        (rule.includes('(')
+          ? AGENT_SEND_KIT_MAX_ALT_RULE_CHARS
+          : AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS)
+    ) {
       throw new Error(
         `placeholder_rules.${key.slice(0, 40)} must be a string of at most ${AGENT_SEND_KIT_MAX_RULE_SOURCE_CHARS} characters.`,
       );
@@ -381,6 +416,7 @@ export function agentSendKitTemplateSha256(definition: AgentSendKitDefinition): 
 type KitItem =
   | { kind: 'lit'; cps: number[] }
   | { kind: 'atom'; src: string; test: RegExp; lo: number; hi: number }
+  | { kind: 'alt'; alts: number[][] }
   | { kind: 'opt'; items: KitItem[] };
 
 /** Most optional lines in one kit; each costs one O(body) merge. */
@@ -438,6 +474,13 @@ function templateItems(
     // Fail closed: a stored kit approved before EO-ABUSE-1a may hold an unsafe rule.
     if (!atoms) throw new Error('Unsafe placeholder rule.');
     for (const atom of atoms) {
+      if (atom.alts) {
+        items.push({
+          kind: 'alt',
+          alts: atom.alts.map((a) => Array.from(a, (ch) => ch.codePointAt(0) as number)),
+        });
+        continue;
+      }
       items.push({
         kind: 'atom',
         src: atom.src,
@@ -473,6 +516,10 @@ function walkShape(items: KitItem[], shape: KitShape): void {
   for (const item of items) {
     if (item.kind === 'lit') {
       shape.minWidth += litUnits(item.cps);
+    } else if (item.kind === 'alt') {
+      // each alternative costs one O(body) scan, so it counts as one atom
+      shape.atoms += item.alts.length;
+      shape.minWidth += Math.min(...item.alts.map(litUnits));
     } else if (item.kind === 'atom') {
       shape.atoms += 1;
       shape.minWidth += item.lo;
@@ -489,8 +536,8 @@ function optionalMinWidth(items: KitItem[]): number {
   let w = 0;
   for (const item of items) {
     if (item.kind === 'lit') w += litUnits(item.cps);
+    else if (item.kind === 'alt') w += Math.min(...item.alts.map(litUnits));
     else if (item.kind === 'atom') w += item.lo;
-    else w += 0;
   }
   return w;
 }
@@ -673,6 +720,14 @@ function buildAgentSendKitMatcher(definition: AgentSendKitDefinition): AgentSend
               while (k < len && cps[s + k] === lit[k]) k++;
               if (k === len) next[s + len] = 1;
             }
+          }
+        } else if (item.kind === 'alt') {
+          // exact set membership: one linear KMP scan per alternative
+          for (const lit of item.alts) {
+            const len = lit.length;
+            if (len > n) continue;
+            const hit = literalOccurrences(cps, lit);
+            for (let s = 0; s + len <= n; s++) if (set[s] === 1 && hit[s] === 1) next[s + len] = 1;
           }
         } else if (item.kind === 'opt') {
           const taken = run(item.items, set);
