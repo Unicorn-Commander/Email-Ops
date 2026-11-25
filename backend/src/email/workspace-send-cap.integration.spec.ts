@@ -8,6 +8,7 @@ import { EmailDirection, EmailMessageStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import {
+  LOCK_TIMEOUT_MS,
   SEND_EXCEEDS_CAP_CODE,
   WORKSPACE_SEND_CAP_CODE,
   assertWorkspaceSendCap,
@@ -92,7 +93,12 @@ describe('workspace send cap (real Postgres)', () => {
   it('N3: a row stuck in flight past the window stops counting', async () => {
     const old = new Date(Date.now() - 3 * 24 * 3600 * 1000);
     await seed(wsA, { direction: 'SENT', status: 'QUEUED', createdAt: old, updatedAt: old });
-    await seed(wsA, { direction: 'DRAFT', status: 'UNKNOWN_OUTCOME', createdAt: old, updatedAt: old });
+    await seed(wsA, {
+      direction: 'DRAFT',
+      status: 'UNKNOWN_OUTCOME',
+      createdAt: old,
+      updatedAt: old,
+    });
     await seed(wsA, { direction: 'SENT', status: 'QUEUED' }); // fresh in-flight counts
     await expect(check(wsA, 4)).resolves.toBeUndefined(); // 1 used + 4 = 5
     await expect(check(wsA, 5)).rejects.toMatchObject({ status: 429 });
@@ -121,6 +127,40 @@ describe('workspace send cap (real Postgres)', () => {
     expect(results.filter(Boolean)).toHaveLength(5);
     expect(await prisma.emailMessage.count({ where: { workspaceId: wsA } })).toBe(5);
   });
+
+  it('R3-3: a stuck lock holder makes the check fail fast as a retryable 429', async () => {
+    const lockKey = `eo-send-cap:${wsA}`;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const lockedP = new Promise<void>((r) => (locked = r));
+    const holder = prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+        locked();
+        await held;
+      },
+      { timeout: 30000 },
+    );
+    await lockedP;
+    const started = Date.now();
+    try {
+      await check(wsA, 1).then(
+        () => {
+          throw new Error('expected a lock-timeout 429');
+        },
+        (err) => {
+          expect(isWorkspaceSendCapError(err)).toBe(true);
+        },
+      );
+      expect(Date.now() - started).toBeLessThan(LOCK_TIMEOUT_MS + 3000);
+    } finally {
+      release();
+      await holder;
+    }
+    // After release the same workspace checks normally.
+    await expect(check(wsA, 1)).resolves.toBeUndefined();
+  }, 20000);
 
   it('F4: a saturated workspace does not block another workspace', async () => {
     for (let i = 0; i < 5; i++) await seed(wsA, { status: 'QUEUED' });

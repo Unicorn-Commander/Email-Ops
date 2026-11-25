@@ -63,6 +63,7 @@ function makeFakeDb(mailboxes: FakeMailbox[]) {
 
   const tx: any = {
     $executeRaw: jest.fn().mockResolvedValue(1),
+    $executeRawUnsafe: jest.fn().mockResolvedValue(1),
     // resolveMailboxScope: no membership => ungoverned legacy scope (all mailboxes).
     user: { findFirst: jest.fn().mockResolvedValue(null) },
     membership: { findUnique: jest.fn().mockResolvedValue(null) },

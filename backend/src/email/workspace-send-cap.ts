@@ -6,6 +6,8 @@ export const WORKSPACE_SEND_CAP_CODE = 'workspace_daily_send_cap_exceeded';
 /** EO-ABUSE-1-N2: a single send with more recipients than the whole cap can never succeed. */
 export const SEND_EXCEEDS_CAP_CODE = 'send_exceeds_daily_cap';
 const DEFAULT_WORKSPACE_DAILY_SEND_CAP = 500;
+/** Longest wait for the per-workspace send-cap lock. */
+export const LOCK_TIMEOUT_MS = 5000;
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 const logger = new Logger('WorkspaceSendCap');
 
@@ -58,7 +60,18 @@ export async function assertWorkspaceSendCap(
   // EO-ABUSE-1-F4: serialize the read-count-insert per workspace. The lock is
   // transaction-scoped, so it is released at commit, after the caller's insert
   // (compose) or QUEUED claim (agent-inbox approve) is visible to the next reader.
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-send-cap:${workspaceId}`}, 0))`;
+  // EO-ABUSE-1-R3-3: bounded wait, so a stuck holder cannot pin pool connections.
+  // A timeout is retryable like the cap itself: nothing was sent, the tx rolls back.
+  try {
+    await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT_MS}ms'`);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-send-cap:${workspaceId}`}, 0))`;
+  } catch (err) {
+    if (!/lock timeout|55P03/i.test(String((err as Error)?.message ?? err))) throw err;
+    logger.warn(`workspace ${workspaceId} send cap lock wait timed out`);
+    throw capExceededError(
+      'This workspace is sending at its limit right now; try again shortly. Nothing was sent.',
+    );
+  }
   const rows = await tx.emailMessage.findMany({
     where: {
       workspaceId,
@@ -97,15 +110,17 @@ export async function assertWorkspaceSendCap(
     logger.warn(
       `workspace ${workspaceId} send cap: ${used} recipients in 24h + ${incoming} incoming > ${cap}`,
     );
-    throw new HttpException(
-      {
-        statusCode: HttpStatus.TOO_MANY_REQUESTS,
-        code: WORKSPACE_SEND_CAP_CODE,
-        message: `This workspace has reached its daily send limit (${cap} recipients per rolling 24 hours). Nothing was sent.`,
-      },
-      HttpStatus.TOO_MANY_REQUESTS,
+    throw capExceededError(
+      `This workspace has reached its daily send limit (${cap} recipients per rolling 24 hours). Nothing was sent.`,
     );
   }
+}
+
+function capExceededError(message: string): HttpException {
+  return new HttpException(
+    { statusCode: HttpStatus.TOO_MANY_REQUESTS, code: WORKSPACE_SEND_CAP_CODE, message },
+    HttpStatus.TOO_MANY_REQUESTS,
+  );
 }
 
 /** True for the 429 assertWorkspaceSendCap throws. */
