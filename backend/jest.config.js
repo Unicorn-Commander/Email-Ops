@@ -68,6 +68,7 @@ const base = {
   },
   transformIgnorePatterns: [],
   testEnvironment: 'node',
+  setupFiles: ['<rootDir>/../jest.setup-env.js'],
 };
 
 // Integration project: match exactly the enumerated specs (testMatch globs).
