@@ -540,15 +540,17 @@ describe('EO-ABUSE-1 round 6', () => {
     ).not.toThrow();
   });
 
-  it('NEW-7: {__proto__} is not a placeholder rule lookup', () => {
+  it('NEW-7/R6-3: {__proto__} never resolves by prototype and is refused as a rule name', () => {
     const d = stored('Hi {__proto__}', {});
     expect(() => compileAgentSendKitBody(d)).toThrow(/No rule exists/);
-    expect(
-      buildAgentSendKitDefinition({
-        ...base,
-        bodyTemplate: 'Hi {__proto__}',
-        placeholderRules: JSON.parse('{"__proto__":"[a-z]{1,5}"}'),
-      }),
-    ).toBeDefined();
+    for (const name of ['__proto__', 'constructor', 'prototype']) {
+      expect(() =>
+        buildAgentSendKitDefinition({
+          ...base,
+          bodyTemplate: `Hi {${name}}`,
+          placeholderRules: JSON.parse(`{"${name}":"[a-z]{1,5}"}`),
+        }),
+      ).toThrow(/reserved name/);
+    }
   });
 });

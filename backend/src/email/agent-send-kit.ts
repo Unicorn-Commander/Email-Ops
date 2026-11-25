@@ -219,6 +219,8 @@ export function assertPlaceholderRulesSize(raw: unknown): void {
   }
 }
 
+const RESERVED_RULE_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+
 function sortedRules(
   raw: Record<string, string> | undefined,
   bodyTemplate: string,
@@ -249,6 +251,10 @@ function sortedRules(
   for (const [name, rule] of entries) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || typeof rule !== 'string') {
       throw new Error('placeholder_rules contains an invalid entry.');
+    }
+    // EO-ABUSE-1-R6-3: names that collide with Object.prototype are refused on new input.
+    if (!allowUnused && RESERVED_RULE_NAMES.has(name)) {
+      throw new Error(`placeholder_rules.${name} is a reserved name.`);
     }
     if (!isSafePlaceholderRule(rule)) {
       throw new Error(
