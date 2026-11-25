@@ -119,6 +119,39 @@ export interface RuleAtom {
   hi: number;
   /** EO-ABUSE-2a: set for a literal-alternation group; `src` is then the group source. */
   alts?: string[];
+  /**
+   * EO-ABUSE-2 F9: `(L[class]{n})*` or `(L[class]{n}){0,k}`: one literal char L
+   * (not in the class) then a class of exactly n chars, repeated 0..k (k <= 8).
+   */
+  rep?: { lit: string; cls: string; n: number; k: number };
+}
+
+export const AGENT_SEND_KIT_MAX_REP_GROUPS = 8;
+export const AGENT_SEND_KIT_MAX_REP_COUNT = 16;
+const REP_GROUP_RE =
+  /^\(([A-Za-z0-9 ,.'&/-])(\[(?:\^?(?:[A-Za-z0-9 ,.'&/]-[A-Za-z0-9 ,.'&/]|[A-Za-z0-9 ,.'&/]|\\[dws])+)\]|\\[dws])\{(\d{1,2})\}\)(?:\*|\{0,(\d)\})/;
+
+/** Parse the F9 repeated-group form at rule[i]; null when it is not that form. */
+function parseRepGroup(rule: string, i: number): { atom: RuleAtom; end: number } | null {
+  const m = REP_GROUP_RE.exec(rule.slice(i, i + 80));
+  if (!m) return null;
+  const n = Number(m[3]);
+  const k = m[4] === undefined ? AGENT_SEND_KIT_MAX_REP_GROUPS : Number(m[4]);
+  if (n < 1 || n > AGENT_SEND_KIT_MAX_REP_COUNT || k < 1 || k > AGENT_SEND_KIT_MAX_REP_GROUPS) {
+    return null;
+  }
+  let inClass: boolean;
+  try {
+    inClass = new RegExp(`^(?:${m[2]})$`, 'u').test(m[1]);
+  } catch {
+    return null;
+  }
+  // The literal must not be a class member, so iterations cannot overlap.
+  if (inClass) return null;
+  return {
+    atom: { src: m[0], lo: 0, hi: 1, rep: { lit: m[1], cls: m[2], n, k } },
+    end: i + m[0].length,
+  };
 }
 
 /** EO-ABUSE-2a: the one group form accepted: 2..32 plain literals, each <= 64 chars. */
@@ -150,6 +183,14 @@ export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
     const start = i;
     const c = rule[i];
     if (c === '(') {
+      const repGroup = parseRepGroup(rule, i);
+      if (repGroup) {
+        if (++groups > 1) return null;
+        atoms.push(repGroup.atom);
+        i = repGroup.end;
+        if (i < rule.length && '?*+{'.includes(rule[i])) return null;
+        continue;
+      }
       // One top-level group of plain literals; a nested group, metacharacter or
       // quantifier anywhere in it fails ALTERNATIVE_RE or the checks below.
       const close = rule.indexOf(')', i);
@@ -423,6 +464,7 @@ type KitItem =
   | { kind: 'lit'; cps: number[] }
   | { kind: 'atom'; src: string; test: RegExp; lo: number; hi: number }
   | { kind: 'alt'; alts: number[][] }
+  | { kind: 'rep'; lit: number; cls: Extract<KitItem, { kind: 'atom' }>; n: number; k: number }
   | { kind: 'opt'; items: KitItem[] };
 
 /** Most optional lines in one kit; each costs one O(body) merge. */
@@ -480,6 +522,22 @@ function templateItems(
     // Fail closed: a stored kit approved before EO-ABUSE-1a may hold an unsafe rule.
     if (!atoms) throw new Error('Unsafe placeholder rule.');
     for (const atom of atoms) {
+      if (atom.rep) {
+        items.push({
+          kind: 'rep',
+          lit: atom.rep.lit.codePointAt(0) as number,
+          cls: {
+            kind: 'atom',
+            src: atom.rep.cls,
+            test: atomTest(tests, atom.rep.cls),
+            lo: 1,
+            hi: 1,
+          },
+          n: atom.rep.n,
+          k: atom.rep.k,
+        });
+        continue;
+      }
       if (atom.alts) {
         items.push({
           kind: 'alt',
@@ -526,6 +584,11 @@ function walkShape(items: KitItem[], shape: KitShape): void {
       // each alternative costs one O(body) scan, so it counts as one atom
       shape.atoms += item.alts.length;
       shape.minWidth += Math.min(...item.alts.map(litUnits));
+    } else if (item.kind === 'rep') {
+      // each iteration is one literal pass plus n class passes
+      shape.atoms += item.k * (item.n + 1);
+      shape.distinct.add(item.cls.src);
+      shape.variable.add(`rep:${item.cls.src}`);
     } else if (item.kind === 'atom') {
       shape.atoms += 1;
       shape.minWidth += item.lo;
@@ -735,6 +798,25 @@ function buildAgentSendKitMatcher(definition: AgentSendKitDefinition): AgentSend
             const hit = literalOccurrences(cps, lit);
             for (let s = 0; s + len <= n; s++) if (set[s] === 1 && hit[s] === 1) next[s + len] = 1;
           }
+        } else if (item.kind === 'rep') {
+          // 0..k iterations of (literal, then n class chars); the literal is not
+          // in the class, so the position set stays exact and the cost is
+          // k x (n + 1) linear passes, with no backtracking.
+          const ok = tester(item.cls);
+          const acc = Uint8Array.from(set);
+          let cur = set;
+          for (let r = 0; r < item.k; r++) {
+            let step = new Uint8Array(n + 1);
+            for (let s = 0; s < n; s++) if (cur[s] === 1 && cps[s] === item.lit) step[s + 1] = 1;
+            for (let j = 0; j < item.n; j++) {
+              const after = new Uint8Array(n + 1);
+              for (let s = 0; s < n; s++) if (step[s] === 1 && ok(s)) after[s + 1] = 1;
+              step = after;
+            }
+            for (let i = 0; i <= n; i++) acc[i] |= step[i];
+            cur = step;
+          }
+          for (let i = 0; i <= n; i++) next[i] = acc[i];
         } else if (item.kind === 'opt') {
           const taken = run(item.items, set);
           for (let i = 0; i <= n; i++) next[i] = set[i] | taken[i];

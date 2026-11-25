@@ -185,3 +185,66 @@ describe('EO-ABUSE-2 F1/F3 long-rule allowance follows the parsed shape', () => 
     expect(() => build('a+')).toThrow(/group of 2-32 plain literals/);
   });
 });
+
+describe('EO-ABUSE-2 F9 repeated literal+class group (thousands-separated number)', () => {
+  const RULE = '[0-9]{1,3}(,[0-9]{3})*';
+  const tpl = 'N={x}.';
+
+  it.each(['1', '999', '1,000', '22,364', '4,167', '45,058', '1,234,567'])('matches %s', (v) => {
+    expect(isSafePlaceholderRule(RULE)).toBe(true);
+    expect(matches(RULE, `N=${v}.`, tpl)).toBe(true);
+  });
+
+  it.each(['1,00', '1000,000', ',123', '1,0000', '', '1,', '1,23,456', '1.000'])(
+    'refuses %s',
+    (v) => {
+      expect(matches(RULE, `N=${v}.`, tpl)).toBe(false);
+    },
+  );
+
+  it('caps the repeat: * is {0,8}, {0,3} stops at three groups', () => {
+    const v8 = '1' + ',000'.repeat(8);
+    expect(matches(RULE, `N=${v8}.`, tpl)).toBe(true);
+    expect(matches(RULE, `N=${v8},000.`, tpl)).toBe(false);
+    expect(matches('[0-9]{1,3}(,[0-9]{3}){0,3}', 'N=1,000,000,000.', tpl)).toBe(true);
+    expect(matches('[0-9]{1,3}(,[0-9]{3}){0,3}', 'N=1,000,000,000,000.', tpl)).toBe(false);
+  });
+
+  it.each([
+    '(a{1})*',
+    '(,[0-9]{3}+)*',
+    '(,[0-9,]{3})*', // literal inside the class
+    '([0-9]{3})*', // no literal
+    '(,[0-9]{3})+',
+    '(,[0-9]{3}){0,9}', // k > 8
+    '(,[0-9]{3}){1,3}',
+    '(,[0-9]{3}){0,3}*',
+    '((,[0-9]{3})*)*',
+    '(,(a|b))*',
+    '(,[0-9]*)*',
+    '(,[0-9]{3}|x)*',
+    '(,[0-9]{17})*',
+    '(,\\d{3})*a(,\\d{3})*', // two groups
+    '(,[^a]{3})*', // literal is a member of the negated class
+    '(a\\w{3})*',
+  ])('stays refused: %s', (rule) => {
+    expect(isSafePlaceholderRule(rule)).toBe(false);
+  });
+
+  it('allows \\d and \\s classes and a literal outside them', () => {
+    expect(isSafePlaceholderRule('(,\\d{3})*')).toBe(true);
+    expect(isSafePlaceholderRule('(-\\d{2}){0,4}')).toBe(true);
+  });
+
+  it('is linear on a max-size adversarial body', () => {
+    const def = buildAgentSendKitDefinition({
+      ...base,
+      bodyTemplate: '{x}',
+      placeholderRules: { x: RULE },
+    });
+    const body = '1' + ',000'.repeat(4000) + ',00';
+    const t = Date.now();
+    expect(agentSendKitBodyMatches(def, body)).toBe(false);
+    expect(Date.now() - t).toBeLessThan(200);
+  });
+});
