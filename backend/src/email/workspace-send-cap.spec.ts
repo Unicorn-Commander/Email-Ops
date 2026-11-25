@@ -1,7 +1,11 @@
 import { HttpException } from '@nestjs/common';
 import { EmailMessageStatus, EmailMode, AgentInboxKind, AgentInboxState } from '@prisma/client';
 import { EmailService } from './email.service';
-import { WORKSPACE_SEND_CAP_CODE, workspaceDailySendCap } from './workspace-send-cap';
+import {
+  SEND_EXCEEDS_CAP_CODE,
+  WORKSPACE_SEND_CAP_CODE,
+  workspaceDailySendCap,
+} from './workspace-send-cap';
 
 /**
  * AUD-EO-9: with NO mailbox, a send is refused with an actionable reason
@@ -208,6 +212,19 @@ describe('EO-ABUSE-1b workspace daily send cap', () => {
     expect(err).toBeInstanceOf(HttpException);
     expect(err.getStatus()).toBe(429);
     expect(err.getResponse().code).toBe(WORKSPACE_SEND_CAP_CODE);
+    expect(emailMessages).toHaveLength(0);
+    expect(sendCalls).toHaveLength(0);
+  });
+
+  it('N2: compose bigger than the whole cap is a 400 with a clear code, no row, no send', async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '1';
+    const { service, tx, emailMessages, sendCalls } = setup([
+      mailbox(WS_A, 'mb-a', 'desk@example.test'),
+    ]);
+    tx.emailMessage.findMany = jest.fn().mockResolvedValue([]);
+    const err: any = await service.composeEmail(WS_A, UC_UID, send).catch((e: unknown) => e);
+    expect(err.getStatus()).toBe(400);
+    expect(err.getResponse().code).toBe(SEND_EXCEEDS_CAP_CODE);
     expect(emailMessages).toHaveLength(0);
     expect(sendCalls).toHaveLength(0);
   });

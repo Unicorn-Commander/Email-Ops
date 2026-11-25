@@ -1,4 +1,9 @@
-import { ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+} from '@nestjs/common';
 import {
   AgentInboxState,
   EmailMessageStatus,
@@ -1158,6 +1163,28 @@ describe('SchedulingService', () => {
         .filter((c) => c.data.state === ScheduledSendState.PENDING)
         .map((c) => c.where.id);
       expect(deferred).toEqual(['sch-capped-1', 'sch-capped-2']);
+    });
+
+    it('N2: a send larger than the whole cap is FAILED visibly, never deferred', async () => {
+      const row = scheduled();
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn().mockRejectedValue(
+        new BadRequestException({ code: 'send_exceeds_daily_cap', message: 'too many recipients' }),
+      );
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+      await service.fireDueScheduledSends(now);
+      const calls = systemClient.scheduledSend.updateMany.mock.calls.map((c) => c[0]);
+      expect(calls.some((c) => c.data.state === ScheduledSendState.FAILED)).toBe(true);
+      expect(calls.some((c) => c.data.state === ScheduledSendState.PENDING)).toBe(false);
     });
 
     it('N1: a capped workspace leaves the due window so another tenant is not held', async () => {

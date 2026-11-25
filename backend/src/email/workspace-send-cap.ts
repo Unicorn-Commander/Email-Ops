@@ -1,8 +1,10 @@
-import { HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Logger } from '@nestjs/common';
 import { EmailMessageStatus, type Prisma } from '@prisma/client';
 
 /** EO-ABUSE-1b: error code on the 429 a workspace gets over its rolling 24 h send cap. */
 export const WORKSPACE_SEND_CAP_CODE = 'workspace_daily_send_cap_exceeded';
+/** EO-ABUSE-1-N2: a single send with more recipients than the whole cap can never succeed. */
+export const SEND_EXCEEDS_CAP_CODE = 'send_exceeds_daily_cap';
 const DEFAULT_WORKSPACE_DAILY_SEND_CAP = 500;
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 const logger = new Logger('WorkspaceSendCap');
@@ -44,6 +46,14 @@ export async function assertWorkspaceSendCap(
 ): Promise<void> {
   const cap = workspaceDailySendCap();
   if (cap === 0) return;
+  if (incoming > cap) {
+    // Never deferrable (isWorkspaceSendCapError is false): fail visibly to the sender.
+    throw new BadRequestException({
+      statusCode: HttpStatus.BAD_REQUEST,
+      code: SEND_EXCEEDS_CAP_CODE,
+      message: `This message has ${incoming} recipients, more than the workspace daily send limit of ${cap}. Nothing was sent; split it into smaller sends or ask an admin to raise the limit.`,
+    });
+  }
   const since = new Date(now.getTime() - WINDOW_MS);
   // EO-ABUSE-1-F4: serialize the read-count-insert per workspace. The lock is
   // transaction-scoped, so it is released at commit, after the caller's insert
@@ -68,9 +78,12 @@ export async function assertWorkspaceSendCap(
       OR: [
         { sentAt: { gte: since } },
         { sentAt: null, createdAt: { gte: since } },
-        // In flight, however long ago it was staged (an approved old agent draft).
+        // EO-ABUSE-1-N3: in flight (an approved old agent draft keeps its old
+        // createdAt) only while its status was touched inside the window; a row
+        // stuck QUEUED/UNKNOWN_OUTCOME longer than that stops counting.
         {
           sentAt: null,
+          updatedAt: { gte: since },
           status: { in: [EmailMessageStatus.QUEUED, EmailMessageStatus.UNKNOWN_OUTCOME] },
         },
       ],

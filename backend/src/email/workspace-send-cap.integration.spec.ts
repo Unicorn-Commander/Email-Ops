@@ -7,7 +7,12 @@ import { randomUUID } from 'crypto';
 import { EmailDirection, EmailMessageStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
-import { WORKSPACE_SEND_CAP_CODE, assertWorkspaceSendCap } from './workspace-send-cap';
+import {
+  SEND_EXCEEDS_CAP_CODE,
+  WORKSPACE_SEND_CAP_CODE,
+  assertWorkspaceSendCap,
+  isWorkspaceSendCapError,
+} from './workspace-send-cap';
 
 describe('workspace send cap (real Postgres)', () => {
   let prisma: PrismaService;
@@ -45,6 +50,7 @@ describe('workspace send cap (real Postgres)', () => {
       status: EmailMessageStatus;
       sentAt: Date | null;
       createdAt: Date;
+      updatedAt: Date;
     }> = {},
   ) =>
     prisma.emailMessage.create({
@@ -58,7 +64,7 @@ describe('workspace send cap (real Postgres)', () => {
 
   it('F3: approved agent-inbox sends (direction DRAFT, QUEUED/SENT) count toward the cap', async () => {
     await seed(wsA, { direction: 'DRAFT', status: 'QUEUED' });
-    // Approved long after it was staged: still in flight, still counted.
+    // Approved long after it was staged (old createdAt, fresh updatedAt): still in flight, counted.
     await seed(wsA, {
       direction: 'DRAFT',
       status: 'QUEUED',
@@ -81,6 +87,23 @@ describe('workspace send cap (real Postgres)', () => {
       response: { code: WORKSPACE_SEND_CAP_CODE },
       status: 429,
     });
+  });
+
+  it('N3: a row stuck in flight past the window stops counting', async () => {
+    const old = new Date(Date.now() - 3 * 24 * 3600 * 1000);
+    await seed(wsA, { direction: 'SENT', status: 'QUEUED', createdAt: old, updatedAt: old });
+    await seed(wsA, { direction: 'DRAFT', status: 'UNKNOWN_OUTCOME', createdAt: old, updatedAt: old });
+    await seed(wsA, { direction: 'SENT', status: 'QUEUED' }); // fresh in-flight counts
+    await expect(check(wsA, 4)).resolves.toBeUndefined(); // 1 used + 4 = 5
+    await expect(check(wsA, 5)).rejects.toMatchObject({ status: 429 });
+  });
+
+  it('N2: a single send larger than the whole cap fails visibly, not as a deferrable 429', async () => {
+    const err: any = await check(wsA, 6).catch((e: unknown) => e);
+    expect(err.getStatus()).toBe(400);
+    expect(err.getResponse().code).toBe(SEND_EXCEEDS_CAP_CODE);
+    expect(isWorkspaceSendCapError(err)).toBe(false);
+    await expect(check(wsA, 5)).resolves.toBeUndefined();
   });
 
   it('F4: concurrent checked inserts never exceed the cap (per-workspace lock)', async () => {
