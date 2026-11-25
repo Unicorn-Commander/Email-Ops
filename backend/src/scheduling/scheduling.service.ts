@@ -17,6 +17,7 @@ import { ComposeInput } from '../email/email.types';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
+import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { ucUidOf } from '../common/workspace/workspace.util';
 import { mayActThroughMailbox } from '../common/mailbox/mailbox-fence';
@@ -33,6 +34,14 @@ import {
 const SCHEDULER_SOURCE = 'email-ops-client';
 /** Not in the trusted compose set, so an agent replay cannot skip the send gate. */
 const SCHEDULER_AGENT_SOURCE = 'scheduled-agent';
+
+/**
+ * EO-COST-2e: the workspace's default PENDING scheduled-send cap. The guard is
+ * the SAME one the agent/mailbox creates use (race-free: advisory lock in the
+ * same transaction as the insert); the dial is a code DEFAULT, not a policy
+ * column, so this stays a hard backstop.
+ */
+export const DEFAULT_MAX_PENDING_SCHEDULED_SENDS = 50;
 
 @Injectable()
 export class SchedulingService {
@@ -357,17 +366,12 @@ export class SchedulingService {
     if ((payload.attachments?.length ?? 0) > 5 || attachmentBytes > 10 * 1024 * 1024)
       return { scheduled: false, item: null };
 
-    const row = await this.prisma.withWorkspace(input.workspaceId, ucUid, (tx) =>
-      tx.scheduledSend.create({
-        data: {
-          workspaceId: input.workspaceId,
-          mailboxId: input.mailboxId,
-          payload: payload as unknown as Prisma.InputJsonValue,
-          sendAt: input.sendAt,
-          createdBy: ucUid || null,
-        },
-      }),
-    );
+    const row = await this.prisma.withWorkspace(input.workspaceId, ucUid, (tx) => {
+      // EO-COST-2e: a workspace that stacks PENDING scheduled sends past the cap
+      // is refused (409, before the insert) — the worker fires them in order, so
+      // an unbounded pile is both a queue-DoS and a cost sink.
+      return this.createPendingScheduledSend(tx, input, payload, ucUid);
+    });
     return { scheduled: true, item: this.scheduledView(row) };
   }
 
@@ -856,6 +860,33 @@ export class SchedulingService {
     });
     if (!mailbox || this.mailProvider.handles(mailbox)) return null;
     return mailbox;
+  }
+
+  private async createPendingScheduledSend(
+    tx: WorkspaceTxClient,
+    input: { workspaceId: string; mailboxId: string; sendAt: Date },
+    payload: ScheduledSendPayload,
+    ucUid: string | null,
+  ): Promise<ScheduledSend> {
+    await assertUnderWorkspaceCap(
+      tx,
+      'agent',
+      input.workspaceId,
+      DEFAULT_MAX_PENDING_SCHEDULED_SENDS,
+      () =>
+        tx.scheduledSend.count({
+          where: { workspaceId: input.workspaceId, state: ScheduledSendState.PENDING },
+        }),
+    );
+    return tx.scheduledSend.create({
+      data: {
+        workspaceId: input.workspaceId,
+        mailboxId: input.mailboxId,
+        payload: payload as unknown as Prisma.InputJsonValue,
+        sendAt: input.sendAt,
+        createdBy: ucUid || null,
+      },
+    });
   }
 
   private async mayActThroughMailbox(

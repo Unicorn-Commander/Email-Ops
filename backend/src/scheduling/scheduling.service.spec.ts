@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
 import {
   AgentInboxState,
   EmailMessageStatus,
@@ -10,7 +10,7 @@ import { EmailService, NO_MAILBOX_TO_SEND_FROM } from '../email/email.service';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { SchedulingService } from './scheduling.service';
+import { DEFAULT_MAX_PENDING_SCHEDULED_SENDS, SchedulingService } from './scheduling.service';
 import { SchedulingWorker } from './scheduling.worker';
 
 describe('SchedulingService', () => {
@@ -135,20 +135,26 @@ describe('SchedulingService', () => {
     composeStatus?: string;
     threadDetail?: { subject: string | null }[];
   } = {}) {
-    const tx = opts.tx ?? {
-      mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) },
-      user: { findFirst: jest.fn().mockResolvedValue(null) },
-      snoozedThread: {
-        create: jest.fn().mockResolvedValue(snoozed()),
-        findFirst: jest.fn().mockResolvedValue(snoozed()),
-        findMany: jest.fn().mockResolvedValue([snoozed()]),
-        update: jest.fn().mockResolvedValue(snoozed({ state: SnoozedThreadState.CANCELLED })),
-      },
-      scheduledSend: {
-        create: jest.fn().mockResolvedValue(scheduled()),
-        findMany: jest.fn().mockResolvedValue([scheduled()]),
-        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-      },
+    // The workspace-cap guard (EO-COST-2e) takes its advisory lock via
+    // tx.$executeRaw, so the shared tx mock always carries it.
+    const tx = {
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      ...(opts.tx ?? {
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) },
+        user: { findFirst: jest.fn().mockResolvedValue(null) },
+        snoozedThread: {
+          create: jest.fn().mockResolvedValue(snoozed()),
+          findFirst: jest.fn().mockResolvedValue(snoozed()),
+          findMany: jest.fn().mockResolvedValue([snoozed()]),
+          update: jest.fn().mockResolvedValue(snoozed({ state: SnoozedThreadState.CANCELLED })),
+        },
+        scheduledSend: {
+          create: jest.fn().mockResolvedValue(scheduled()),
+          count: jest.fn().mockResolvedValue(0),
+          findMany: jest.fn().mockResolvedValue([scheduled()]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+      }),
     };
     const systemClient = opts.systemClient ?? {
       snoozedThread: {
@@ -380,6 +386,52 @@ describe('SchedulingService', () => {
     });
     expect(out).toEqual({ scheduled: false, item: null });
     expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+  });
+
+  describe('EO-COST-2e: the workspace PENDING scheduled-send cap', () => {
+    it('refuses a schedule past the cap (409) without writing', async () => {
+      const { service, tx } = make();
+      tx.scheduledSend.count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS);
+      await expect(
+        service.scheduleSend(user, {
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          sendAt: new Date('2030-07-18T10:00:00.000Z'),
+          payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+    });
+
+    it('refuses only the workspace-wide PENDING count (SENT rows do not count)', async () => {
+      const { service, tx } = make();
+      const count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS);
+      tx.scheduledSend.count = count;
+      await expect(
+        service.scheduleSend(user, {
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          sendAt: new Date('2030-07-18T10:00:00.000Z'),
+          payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(count).toHaveBeenCalledWith({
+        where: { workspaceId: WS, state: ScheduledSendState.PENDING },
+      });
+    });
+
+    it('still schedules one under the cap', async () => {
+      const { service, tx } = make();
+      tx.scheduledSend.count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS - 1);
+      const out = await service.scheduleSend(user, {
+        workspaceId: WS,
+        mailboxId: 'mb-1',
+        sendAt: new Date('2030-07-18T10:00:00.000Z'),
+        payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+      });
+      expect(out.scheduled).toBe(true);
+      expect(tx.scheduledSend.create).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('fires a scheduled send with claim-then-send idempotency', async () => {
