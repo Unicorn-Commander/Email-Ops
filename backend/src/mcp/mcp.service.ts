@@ -48,13 +48,23 @@ import { AgentViewService } from '../agent-view/agent-view.service';
 import { MailRulesService } from '../mail-rules/mail-rules.service';
 import { TrustedCorrespondentsService } from '../trusted-correspondents/trusted-correspondents.service';
 import { SuppressionService } from '../unsubscribe/suppression.service';
+import {
+  AGENT_SEND_KIT_MAX_ALT_RULE_CHARS,
+  assertPlaceholderRulesSize,
+} from '../email/agent-send-kit';
 import { enforceMcpToolScope, McpToolName, PatTaggedIdentity } from './mcp-scopes';
 
-// EO-ABUSE-1-R6-1: edge size limits on a new rule map (32 keys, 64-char sources).
-const placeholderRulesSchema = z
-  .record(z.string(), z.string().max(64))
-  .refine((rules) => Object.keys(rules).length <= 32, {
-    message: 'placeholder_rules may hold at most 32 rules.',
+// EO-ABUSE-1-R6-1 / EO-ABUSE-2 F2: edge size limits on a new rule map. A source is
+// capped at 1024 here and assertPlaceholderRulesSize applies the exact rule (64
+// chars, or 1024 for a rule holding one literal-alternation group).
+export const placeholderRulesSchema = z
+  .record(z.string(), z.string().max(AGENT_SEND_KIT_MAX_ALT_RULE_CHARS))
+  .superRefine((rules, ctx) => {
+    try {
+      assertPlaceholderRulesSize(rules);
+    } catch (err) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: (err as Error).message });
+    }
   });
 const EMAIL_MODE = z.enum(['send', 'draft']);
 const COMPOSE_ATTACHMENT = z

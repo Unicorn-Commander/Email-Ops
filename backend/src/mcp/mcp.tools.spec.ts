@@ -657,7 +657,9 @@ describe('EmailOpsTools', () => {
 
     it('EO-COST-2b: accepts a batch of exactly 200 thread_ids', async () => {
       const email: Partial<EmailService> = {
-        applyThreadDisposition: jest.fn().mockImplementation(async (_w, _u, id) => view(id, { moved: true })),
+        applyThreadDisposition: jest
+          .fn()
+          .mockImplementation(async (_w, _u, id) => view(id, { moved: true })),
       };
       const t = toolsWith(email);
       const ids = Array.from({ length: BULK_DISPOSITION_MAX_THREADS }, (_, i) => `t${i}`);
@@ -703,21 +705,29 @@ describe('EmailOpsTools', () => {
         t.sweepHardBounces({} as any, { workspace_id: 'ws-1', since_days: 91 }),
       ).rejects.toThrow('sinceDays must be at most 90.');
       expect(suppressions.sweepHardBounces).toHaveBeenCalledWith('ws-1', {
-        mailboxId: undefined, sinceDays: 91, dryRun: undefined,
+        mailboxId: undefined,
+        sinceDays: 91,
+        dryRun: undefined,
       });
     });
 
     it('forwards a since_days at exactly 90 to the service, which accepts it', async () => {
       const suppressions = {
         sweepHardBounces: jest.fn().mockResolvedValue({
-          scanned: 0, hard_bounces: 0, added: 0, already_present: 0, skipped_soft: 0,
+          scanned: 0,
+          hard_bounces: 0,
+          added: 0,
+          already_present: 0,
+          skipped_soft: 0,
         }),
       };
       const t = toolsWith(suppressions);
       const res = await t.sweepHardBounces({} as any, { workspace_id: 'ws-1', since_days: 90 });
       expect(res.scanned).toBe(0);
       expect(suppressions.sweepHardBounces).toHaveBeenCalledWith('ws-1', {
-        mailboxId: undefined, sinceDays: 90, dryRun: undefined,
+        mailboxId: undefined,
+        sinceDays: 90,
+        dryRun: undefined,
       });
     });
   });

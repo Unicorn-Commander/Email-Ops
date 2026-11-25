@@ -51,7 +51,13 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
     const manifestTools = (manifest.tools as { name: string }[]).map((t) => t.name).sort();
     expect(manifestTools).toEqual(registeredToolNames());
     expect(manifestTools).toEqual(
-      expect.arrayContaining(['ui_navigate', 'ui_open_thread', 'ui_compose', 'ui_switch_space', 'ui_notify']),
+      expect.arrayContaining([
+        'ui_navigate',
+        'ui_open_thread',
+        'ui_compose',
+        'ui_switch_space',
+        'ui_notify',
+      ]),
     );
   });
 
@@ -77,11 +83,13 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
 
   it('advertises the mailbox, folder, domain, and compose contracts shipped on 2026-11-06', () => {
     const byName = new Map(
-      (manifest.tools as {
-        name: string;
-        description: string;
-        input_schema: { properties: Record<string, unknown> };
-      }[]).map((t) => [t.name, t]),
+      (
+        manifest.tools as {
+          name: string;
+          description: string;
+          input_schema: { properties: Record<string, unknown> };
+        }[]
+      ).map((t) => [t.name, t]),
     );
     for (const name of ['list_threads', 'search_mail']) {
       const tool = byName.get(name);
@@ -108,7 +116,9 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
   });
 
   it('advertises bounded inbox message lookups and source filtering', () => {
-    const tool = manifest.tools.find((entry: { name: string }) => entry.name === 'list_agent_inbox');
+    const tool = manifest.tools.find(
+      (entry: { name: string }) => entry.name === 'list_agent_inbox',
+    );
     expect(tool.input_schema.properties.message_ids).toEqual({
       type: 'array',
       items: { type: 'string' },
@@ -131,11 +141,13 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
 
   it('advertises mailbox selectors and standing-approval requests from the live tools', () => {
     const byName = new Map(
-      (manifest.tools as {
-        name: string;
-        description: string;
-        input_schema: { properties: Record<string, unknown>; required?: string[] };
-      }[]).map((t) => [t.name, t]),
+      (
+        manifest.tools as {
+          name: string;
+          description: string;
+          input_schema: { properties: Record<string, unknown>; required?: string[] };
+        }[]
+      ).map((t) => [t.name, t]),
     );
     const accounts = byName.get('list_mail_accounts');
     expect(accounts?.description).toContain('id, address, display_name, provider, role');
@@ -185,7 +197,9 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
       read_only: true,
     });
     expect(byName.get('withdraw_agent_inbox_draft')?.description).toContain('WITHDRAWN');
-    expect(byName.get('list_agent_inbox')?.input_schema.properties.state.enum).toContain('withdrawn');
+    expect(byName.get('list_agent_inbox')?.input_schema.properties.state.enum).toContain(
+      'withdrawn',
+    );
   });
 
   it('gives every tool the per-tool fields the gateway validator requires', () => {
@@ -194,7 +208,9 @@ describe('Brigade federation manifest (.well-known/mcps.json)', () => {
       expect(typeof t.description).toBe('string');
       expect((t.description as string).length).toBeGreaterThan(0);
       // input_schema must be an object (the gateway requires a dict).
-      expect(t.input_schema && typeof t.input_schema === 'object' && !Array.isArray(t.input_schema)).toBe(true);
+      expect(
+        t.input_schema && typeof t.input_schema === 'object' && !Array.isArray(t.input_schema),
+      ).toBe(true);
       expect(Array.isArray(t.scopes_required)).toBe(true);
       expect(TIERS.has(t.tier_required as string)).toBe(true);
       expect(typeof t.read_only).toBe('boolean');

@@ -1227,9 +1227,9 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
           placeholder_rules: {
             type: 'object',
             description:
-              'Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.',
+              'Placeholder name to rule source. At most 32 rules and 2048 bytes in total; every name must be used in body_template or a subject. A source is at most 64 chars of literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200), or (up to 1024 chars) the same with ONE group of 2-32 plain literals, e.g. (Austin, TX|Boston, MA) - letters, digits, space and , . - & / (and an apostrophe) only, no nesting, no quantifier on or inside the group.',
             maxProperties: 32,
-            additionalProperties: { type: 'string', maxLength: 64 },
+            additionalProperties: { type: 'string', maxLength: 1024 },
           },
           optional_lines: { type: 'array', items: { type: 'integer', minimum: 0 }, maxItems: 100 },
           subjects: {
@@ -1318,9 +1318,9 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
           placeholder_rules: {
             type: 'object',
             description:
-              'Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.',
+              'Placeholder name to rule source. At most 32 rules and 2048 bytes in total; every name must be used in body_template or a subject. A source is at most 64 chars of literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200), or (up to 1024 chars) the same with ONE group of 2-32 plain literals, e.g. (Austin, TX|Boston, MA) - letters, digits, space and , . - & / (and an apostrophe) only, no nesting, no quantifier on or inside the group.',
             maxProperties: 32,
-            additionalProperties: { type: 'string', maxLength: 64 },
+            additionalProperties: { type: 'string', maxLength: 1024 },
           },
           optional_lines: { type: 'array', items: { type: 'integer', minimum: 0 }, maxItems: 100 },
           subjects: {
@@ -2409,9 +2409,9 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
           placeholder_rules: {
             type: 'object',
             description:
-              'Placeholder name to rule source. At most 32 rules, each source at most 64 chars; every name must be used in body_template or a subject; literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200) only.',
+              'Placeholder name to rule source. At most 32 rules and 2048 bytes in total; every name must be used in body_template or a subject. A source is at most 64 chars of literals, classes, \\d \\w \\s and bounded {m,n} (n <= 200), or (up to 1024 chars) the same with ONE group of 2-32 plain literals, e.g. (Austin, TX|Boston, MA) - letters, digits, space and , . - & / (and an apostrophe) only, no nesting, no quantifier on or inside the group.',
             maxProperties: 32,
-            additionalProperties: { type: 'string', maxLength: 64 },
+            additionalProperties: { type: 'string', maxLength: 1024 },
           },
           optional_lines: {
             type: 'array',

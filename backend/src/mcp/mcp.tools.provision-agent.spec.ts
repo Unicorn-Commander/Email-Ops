@@ -151,12 +151,7 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
     agentCount?: number;
     existingMailbox?: boolean;
   }): Harness {
-    const {
-      role,
-      policy = {},
-      agentCount = 0,
-      existingMailbox = false,
-    } = opts;
+    const { role, policy = {}, agentCount = 0, existingMailbox = false } = opts;
     const policyRow = { ...BASE_POLICY, ...policy };
     let createdKey = 'k';
 
@@ -189,7 +184,10 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
         update: jest.fn().mockResolvedValue({}),
         create: jest.fn().mockResolvedValue({}),
       },
-      agentInboxItem: { groupBy: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
+      agentInboxItem: {
+        groupBy: jest.fn().mockResolvedValue([]),
+        count: jest.fn().mockResolvedValue(0),
+      },
       agentActionEvent: { create: jest.fn().mockResolvedValue({}) },
       // fileRequest writes a PENDING provisioning request + an audit event.
       mailboxProvisioningRequest: {
@@ -204,7 +202,9 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
       provisioningPolicy: { findUnique: jest.fn().mockResolvedValue(policyRow) },
     };
     const prisma = {
-      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) => fn(tx)),
+      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) =>
+        fn(tx),
+      ),
     };
     const agents = new AgentsService(prisma as unknown as PrismaService);
     const mailboxes = new MailboxAccountsService(
@@ -255,7 +255,10 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
         display_name: 'Customer-Ops',
         mailbox_account_id: 'mb-1',
       });
-      expect(out).toMatchObject({ status: 'pending_approval', request: { state: 'PENDING', kind: 'AGENT' } });
+      expect(out).toMatchObject({
+        status: 'pending_approval',
+        request: { state: 'PENDING', kind: 'AGENT' },
+      });
       expect(tx.agent.create).not.toHaveBeenCalled();
     });
 
@@ -281,7 +284,7 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
       expect(tx.agent.create).toHaveBeenCalledTimes(1);
     });
 
-    it('MANAGER without a mailbox -> created (today\'s agent.create result is unchanged)', async () => {
+    it("MANAGER without a mailbox -> created (today's agent.create result is unchanged)", async () => {
       const { tools, tx } = harness({ role: WorkspaceRole.MANAGER });
       const out = await tools.provisionAgent(caller(), {
         key: 'plain-agent',
@@ -292,19 +295,29 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
     });
 
     it('MANAGER when agent.create is approval-gated -> pending_approval, no agent row', async () => {
-      const { tools, tx } = harness({ role: WorkspaceRole.MANAGER, policy: { agentCreateMode: 'APPROVAL' } });
+      const { tools, tx } = harness({
+        role: WorkspaceRole.MANAGER,
+        policy: { agentCreateMode: 'APPROVAL' },
+      });
       const out = await tools.provisionAgent(caller(), {
         key: 'plain-agent',
         display_name: 'Plain Agent',
       });
-      expect(out).toMatchObject({ status: 'pending_approval', request: { state: 'PENDING', kind: 'AGENT' } });
+      expect(out).toMatchObject({
+        status: 'pending_approval',
+        request: { state: 'PENDING', kind: 'AGENT' },
+      });
       expect(tx.agent.create).not.toHaveBeenCalled();
     });
   });
 
   describe('agent cap over MCP (EO-MCP-1)', () => {
     it('agent cap reached -> refused over MCP (409), no agent row', async () => {
-      const { tools, tx } = harness({ role: WorkspaceRole.OWNER, policy: { maxAgentsPerWorkspace: 1 }, agentCount: 1 });
+      const { tools, tx } = harness({
+        role: WorkspaceRole.OWNER,
+        policy: { maxAgentsPerWorkspace: 1 },
+        agentCount: 1,
+      });
       await expect(
         tools.provisionAgent(caller(), { key: 'over-cap', display_name: 'Over Cap' }),
       ).rejects.toThrow(/agent limit/);
@@ -312,8 +325,15 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
     });
 
     it('agent cap NOT reached -> created (control)', async () => {
-      const { tools, tx } = harness({ role: WorkspaceRole.OWNER, policy: { maxAgentsPerWorkspace: 5 }, agentCount: 1 });
-      const out = await tools.provisionAgent(caller(), { key: 'under-cap', display_name: 'Under Cap' });
+      const { tools, tx } = harness({
+        role: WorkspaceRole.OWNER,
+        policy: { maxAgentsPerWorkspace: 5 },
+        agentCount: 1,
+      });
+      const out = await tools.provisionAgent(caller(), {
+        key: 'under-cap',
+        display_name: 'Under Cap',
+      });
       expect(out).toMatchObject({ status: 'created' });
       expect(tx.agent.create).toHaveBeenCalledTimes(1);
     });
@@ -345,11 +365,15 @@ describe('MCP provision_agent applies the REST mailbox gate and caps (EO-MCP)', 
         agentMailbox: { count: jest.fn().mockResolvedValue(0) },
         agentActionEvent: { create: jest.fn().mockResolvedValue({}) },
         provisioningPolicy: {
-          findUnique: jest.fn().mockResolvedValue({ ...BASE_POLICY, maxMailboxesPerWorkspace: mailboxCap }),
+          findUnique: jest
+            .fn()
+            .mockResolvedValue({ ...BASE_POLICY, maxMailboxesPerWorkspace: mailboxCap }),
         },
       };
       const prisma = {
-        withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) => fn(tx)),
+        withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) =>
+          fn(tx),
+        ),
       };
       const mailboxes = new MailboxAccountsService(
         prisma as unknown as PrismaService,
