@@ -169,3 +169,15 @@ A `placeholder_rules` entry is limited to literals, `.`, character classes,
 quantifier on one atom: no groups, alternation, anchors, backreferences,
 lookarounds, or `*`/`+`. A template may use at most 64 placeholders. The body is
 matched by a linear-time matcher, so no combination of accepted rules backtracks.
+
+Rule input is small by construction (round 5): at most 32 rules, each source at most
+64 characters, 2 KB in total; a rule the template does not reference is refused; at
+most 16 distinct variable-width atoms and 64 distinct atoms in one kit; at most 400
+expanded atoms; a template whose minimum width exceeds the 20,000-char body cap is
+refused. All of this runs at build/approve time (the kit is compiled when built) and
+again at evaluation, where a stored kit that fails fails closed. The standing-request
+DTO checks rule-map size before anything compiles.
+
+If the per-workspace send-cap lock cannot be taken within 5 s the call fails with 503
+`workspace_send_cap_lock_timeout`; nothing is counted. The scheduler retries that row
+next tick with no backoff bump.
