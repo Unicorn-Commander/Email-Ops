@@ -120,6 +120,13 @@ export const MCP_ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024;
  */
 export const BULK_DISPOSITION_CONCURRENCY = 5;
 
+/**
+ * EO-COST-2b: bulk_disposition input cap. The manifest maxItems is advisory
+ * (clients can ignore it), so the tool enforces it too — same 1..200 bound
+ * bulkApproveAgentInboxItems uses.
+ */
+export const BULK_DISPOSITION_MAX_THREADS = 200;
+
 /** One answer for "not yours, or not there": no probing across credentials. */
 const NOT_OWN_DRAFT = 'agent-inbox draft not found for this credential and reference';
 
@@ -807,6 +814,9 @@ export class EmailOpsTools {
     user: User,
     args: { workspace_id?: string; thread_ids: string[]; disposition: string },
   ): Promise<{ succeeded: string[]; failed: string[] }> {
+    if (!Array.isArray(args.thread_ids) || args.thread_ids.length < 1 || args.thread_ids.length > BULK_DISPOSITION_MAX_THREADS) {
+      throw new BadRequestException('thread_ids must contain between 1 and 200 items.');
+    }
     const workspaceId = await this.resolve(user, args.workspace_id);
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     const target = args.disposition as MessageDisposition;
