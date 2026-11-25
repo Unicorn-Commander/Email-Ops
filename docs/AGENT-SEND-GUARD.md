@@ -144,3 +144,46 @@ Ensure the normal scheduling worker is enabled (the default is a 30-second sweep
 `SCHEDULING_WORKER_DISABLED=true` disables it). The frontend already has the
 agent-inbox review surface; this API adds `sends_at` and attachment metadata for
 the UI badge/Skip treatment.
+
+## Workspace daily send cap (EO-ABUSE-1b)
+
+Every send that leaves through `compose mode=send` (REST and MCP) or agent-inbox
+approval is counted against one per-workspace rolling 24 h recipient cap,
+`EO_WORKSPACE_DAILY_SEND_CAP` (default `500` when unset, `0` = no cap). Recipients
+are counted (to + cc + bcc, de-duplicated within a message), not messages. The
+count and the insert/claim run in one transaction behind a per-workspace advisory
+lock, so concurrent sends cannot overshoot. Over the cap the call fails with HTTP
+429 and code `workspace_daily_send_cap_exceeded`; nothing is sent and no row is
+written. A due scheduled send or deferred agent draft held by the cap keeps its
+row and is retried later (30 min, doubling to 6 h). The 500 default has not been
+measured against production per-workspace volume. The kit `cap_per_day` guard is
+separate and unchanged.
+
+Not counted: mail-rule forwards (destination limited to a workspace-owned
+target) and native unsubscribe mailto requests (bounded by the approved batch).
+
+## Kit placeholder rules (EO-ABUSE-1a)
+
+A `placeholder_rules` entry is limited to literals, `.`, character classes,
+`\d \w \s` (and negations), `\p{..}`, and a `?` or bounded `{m,n}` (n <= 200)
+quantifier on one atom: no groups, alternation, anchors, backreferences,
+lookarounds, or `*`/`+`. A template may use at most 64 placeholders. The body is
+matched by a linear-time matcher (no backtracking), but linear is not free: cost is
+bounded only by the budgets below, so those budgets are the limits, not the matcher.
+An agent body longer than 20,000 UTF-16 units is a no-match before any matching.
+
+Rule input is small by construction (round 5): at most 32 rules, each source at most
+64 characters, 2 KB in total; a rule the template does not reference is refused; at
+most 16 distinct variable-width atoms and 64 distinct atoms in one kit; at most 400
+expanded atoms; a template whose minimum width exceeds the 20,000-char body cap is
+refused. Widths and the body cap both count UTF-16 units. The size limits (rule count,
+source length, bytes, unused rules) apply to NEW input only: a stored kit or standing
+approval is never refused by them (it re-validates with `allowUnusedRules`), while the
+evaluation budgets (atoms, distinct sources, body cap) still apply to it. A placeholder
+used only in a subject counts as used. All of this runs at build/approve time (the kit is compiled when built) and
+again at evaluation, where a stored kit that fails fails closed. The standing-request
+DTO checks rule-map size before anything compiles.
+
+If the per-workspace send-cap lock cannot be taken within 5 s the call fails with 503
+`workspace_send_cap_lock_timeout`; nothing is counted. The scheduler retries that row
+next tick with no backoff bump.

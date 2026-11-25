@@ -36,6 +36,7 @@
  *     and never leaves.
  */
 
+import { assertWorkspaceSendCap, countRecipients } from './workspace-send-cap';
 import { randomUUID } from 'crypto';
 import {
   BadRequestException,
@@ -2555,6 +2556,18 @@ export class EmailService {
           throw new BadRequestException(NO_MAILBOX_TO_SEND_FROM);
         }
 
+        // EO-ABUSE-1b: per-workspace rolling 24 h recipient cap (429, no row).
+        await assertWorkspaceSendCap(
+          tx,
+          workspaceId,
+          countRecipients({
+            toAddress: input.toAddress,
+            toAddresses: input.toAddresses,
+            ccAddresses: input.cc,
+            bccAddresses: input.bcc,
+          }),
+        );
+
         // mode=send — record the SoR row QUEUED now; the external hand-off is
         // phase 2 (outside this tx). The row is durable the instant we commit.
         const outboundMessageId = `<${randomUUID()}@${fromAddress.split('@')[1] ?? 'example.com'}>`;
@@ -4801,6 +4814,15 @@ export class EmailService {
           ? (item.message.body ?? '')
           : (approvedBody ?? item.message.body ?? '');
 
+        // EO-ABUSE-1b: same workspace cap as compose; refused before the claim so
+        // the item stays PENDING and nothing is sent.
+        await assertWorkspaceSendCap(
+          tx,
+          workspaceId,
+          countRecipients(item.message),
+          item.message.id,
+        );
+
         // Claim before leaving the transaction: only the winner may call the
         // external send lane. Scheduled rows are already APPROVED, so their
         // message status is the conditional claim instead of the inbox state.
@@ -5354,7 +5376,7 @@ export class EmailService {
       if (!Number.isFinite(input.expiresAt!.getTime()) || input.expiresAt! <= new Date()) {
         throw new BadRequestException('expires_at must be in the future.');
       }
-      definition = this.buildSendKitDefinition({
+      const legacyInput = {
         bodyTemplate: input.bodyTemplate!,
         placeholderRules: input.placeholderRules,
         optionalLines: input.optionalLines,
@@ -5362,7 +5384,23 @@ export class EmailService {
         recipients: input.recipients!,
         fromAddress: input.fromAddress!,
         capPerDay: input.capPerDay!,
-      });
+      };
+      try {
+        // Strict by default (EO-ABUSE-1-R6-1): new input is size- and unused-rule limited.
+        definition = this.buildSendKitDefinition(legacyInput);
+      } catch (strictError) {
+        // Lenient only when a stored row exists and the supplied rules equal the stored ones.
+        const stored = await this.prisma.withWorkspace(workspaceId, approvedBy, (tx) =>
+          tx.agentSendKit.findFirst({
+            where: { kitId: input.kitId, workspaceId },
+            select: { placeholderRules: true },
+          }),
+        );
+        if (!stored || !placeholderRulesEqual(input.placeholderRules, stored.placeholderRules)) {
+          throw strictError;
+        }
+        definition = this.buildSendKitDefinition({ ...legacyInput, allowUnusedRules: true });
+      }
       const computedHash = agentSendKitTemplateSha256(definition);
       if (input.templateSha256 !== computedHash) {
         throw new BadRequestException({
@@ -5799,6 +5837,7 @@ export class EmailService {
       recipients,
       fromAddress: row.fromAddress ?? '',
       capPerDay: row.capPerDay ?? 0,
+      allowUnusedRules: true,
     });
   }
 
@@ -7574,4 +7613,16 @@ export class EmailService {
 
   /** Surfaced for a future REST seam / tests that want a Prisma type alias. */
   static readonly _txType: Prisma.TransactionClient | undefined = undefined;
+}
+
+/** Cheap equality of a supplied rule map and a stored JSON rule map (count first). */
+function placeholderRulesEqual(supplied: unknown, stored: unknown): boolean {
+  if (!supplied || !stored || typeof supplied !== 'object' || typeof stored !== 'object') {
+    return false;
+  }
+  const a = supplied as Record<string, unknown>;
+  const b = stored as Record<string, unknown>;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k]);
 }

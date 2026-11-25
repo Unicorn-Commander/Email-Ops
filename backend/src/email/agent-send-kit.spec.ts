@@ -426,6 +426,70 @@ describe('approve_send_kit and agent-inbox projections', () => {
     });
   });
 
+  describe('R6-1 legacy approve limits', () => {
+    const legacy = (rules: Record<string, string> | undefined, extra: Record<string, unknown> = {}) => ({
+      kitId: 'kit-1',
+      bodyTemplate: 'Hi {a}',
+      placeholderRules: rules,
+      optionalLines: [],
+      subjects: ['Hello'],
+      recipients: ['alice@example.com'],
+      fromAddress: 'outreach@example.org',
+      capPerDay: 2,
+      expiresAt: new Date('2026-10-01T00:00:00.000Z'),
+      ...extra,
+    });
+
+    it('refuses a legacy create with 33 rules or a 65-char rule before any write', async () => {
+      const create = jest.fn();
+      const tx = { agentSendKit: { findFirst: jest.fn().mockResolvedValue(null), create, update: jest.fn() } };
+      const service = serviceWithTx(tx);
+      const many: Record<string, string> = { a: '[a-z]{1,5}' };
+      for (let i = 0; i < 32; i++) many[`unused${i}`] = 'x';
+      await expect(
+        service.approveSendKit('workspace-1', 'human-1', { ...legacy(many), templateSha256: '0'.repeat(64) }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await expect(
+        service.approveSendKit('workspace-1', 'human-1', {
+          ...legacy({ a: 'a'.repeat(65) }),
+          templateSha256: '0'.repeat(64),
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(create).not.toHaveBeenCalled();
+    });
+
+    it('still approves an unchanged stored kit whose rules exceed the new limits', async () => {
+      const rules: Record<string, string> = { a: '[a-z]{1,5}' };
+      for (let i = 0; i < 40; i++) rules[`unused${i}`] = 'x';
+      const input = legacy(rules);
+      const def = buildAgentSendKitDefinition({ ...input, allowUnusedRules: true } as any);
+      const sha = agentSendKitTemplateSha256(def);
+      const stored = storedKit({
+        state: AgentSendKitState.PROPOSED,
+        templateSha256: sha,
+        bodyTemplate: def.bodyTemplate,
+        placeholderRules: rules,
+        subjects: def.subjects,
+        recipients: def.recipients,
+        recipientHashes: def.recipientHashes,
+        optionalLines: def.optionalLines,
+      });
+      const update = jest.fn().mockResolvedValue({ ...stored, state: AgentSendKitState.APPROVED });
+      const tx = { agentSendKit: { findFirst: jest.fn().mockResolvedValue(stored), create: jest.fn(), update } };
+      const service = serviceWithTx(tx);
+      await expect(
+        service.approveSendKit('workspace-1', 'human-1', { ...input, templateSha256: sha } as any),
+      ).resolves.toMatchObject({ state: 'APPROVED' });
+      // A different map is not lenient: the same 40 rules with one changed is refused.
+      await expect(
+        service.approveSendKit('workspace-1', 'human-1', {
+          ...legacy({ ...rules, unused0: 'y' }),
+          templateSha256: sha,
+        } as any),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+  });
+
   it('includes body_sha256, reply thread_id, and kit_id in list and single-item views', async () => {
     const body = 'Ana,\n\nYour secure link: 0123456789abcdef';
     const bodySha256 = createHash('sha256').update(body, 'utf8').digest('hex');
