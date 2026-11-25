@@ -45,10 +45,16 @@ export async function assertWorkspaceSendCap(
   const cap = workspaceDailySendCap();
   if (cap === 0) return;
   const since = new Date(now.getTime() - WINDOW_MS);
+  // EO-ABUSE-1-F4: serialize the read-count-insert per workspace. The lock is
+  // transaction-scoped, so it is released at commit, after the caller's insert
+  // (compose) or QUEUED claim (agent-inbox approve) is visible to the next reader.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-send-cap:${workspaceId}`}, 0))`;
   const rows = await tx.emailMessage.findMany({
     where: {
       workspaceId,
-      direction: 'SENT',
+      // EO-ABUSE-1-F3: a staged agent draft keeps direction DRAFT after approval,
+      // so the status filter (not the direction) separates sent from unsent.
+      direction: { in: ['SENT', 'DRAFT'] },
       status: {
         in: [
           EmailMessageStatus.QUEUED,
@@ -59,7 +65,15 @@ export async function assertWorkspaceSendCap(
         ],
       },
       ...(excludeMessageId ? { id: { not: excludeMessageId } } : {}),
-      OR: [{ sentAt: { gte: since } }, { sentAt: null, createdAt: { gte: since } }],
+      OR: [
+        { sentAt: { gte: since } },
+        { sentAt: null, createdAt: { gte: since } },
+        // In flight, however long ago it was staged (an approved old agent draft).
+        {
+          sentAt: null,
+          status: { in: [EmailMessageStatus.QUEUED, EmailMessageStatus.UNKNOWN_OUTCOME] },
+        },
+      ],
     },
     select: { toAddress: true, toAddresses: true, ccAddresses: true, bccAddresses: true },
     // Every counted row has >= 1 recipient, so cap rows already prove "over".
@@ -79,4 +93,20 @@ export async function assertWorkspaceSendCap(
       HttpStatus.TOO_MANY_REQUESTS,
     );
   }
+}
+
+/** True for the 429 assertWorkspaceSendCap throws. */
+export function isWorkspaceSendCapError(err: unknown): boolean {
+  if (!(err instanceof HttpException)) return false;
+  const body = err.getResponse();
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    (body as { code?: string }).code === WORKSPACE_SEND_CAP_CODE
+  );
+}
+
+/** Backoff for a send held by the cap: 30 min doubling per deferral, at most 6 h. */
+export function sendCapDeferralMs(deferrals: number): number {
+  return Math.min(30 * 60 * 1000 * 2 ** Math.max(0, Math.min(deferrals, 4)), 6 * 60 * 60 * 1000);
 }
