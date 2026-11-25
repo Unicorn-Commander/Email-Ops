@@ -100,8 +100,16 @@ const MAX_RULE_QUANTIFIERS = 4;
  * (n <= 200) on a single atom. No groups, alternation, anchors, lookarounds,
  * backreferences, unbounded * or +, and no quantifier on a quantifier.
  */
-export function isSafePlaceholderRule(rule: string): boolean {
-  if (rule.length === 0 || rule.length > MAX_RULE_SOURCE_CHARS) return false;
+export interface RuleAtom {
+  /** Source of one literal, `.`, class or escape; tested against one code point. */
+  src: string;
+  lo: number;
+  hi: number;
+}
+
+/** Parse a rule into single-atom items, or null when it is outside the safe subset. */
+export function parsePlaceholderRule(rule: string): RuleAtom[] | null {
+  if (rule.length === 0 || rule.length > MAX_RULE_SOURCE_CHARS) return null;
   const escapeAt = (i: number): number => {
     // returns index after a single escape starting at rule[i] === '\\', or -1
     const c = rule[i + 1];
@@ -113,52 +121,63 @@ export function isSafePlaceholderRule(rule: string): boolean {
     }
     return -1;
   };
+  const atoms: RuleAtom[] = [];
   let i = 0;
   let quantifiers = 0;
   while (i < rule.length) {
+    const start = i;
     const c = rule[i];
     if (c === '\\') {
       i = escapeAt(i);
-      if (i < 0) return false;
+      if (i < 0) return null;
     } else if (c === '[') {
       i += 1;
       if (rule[i] === '^') i += 1;
       let items = 0;
       while (i < rule.length && rule[i] !== ']') {
-        if (rule[i] === '[') return false;
+        if (rule[i] === '[') return null;
         if (rule[i] === '\\') {
           i = escapeAt(i);
-          if (i < 0) return false;
+          if (i < 0) return null;
         } else {
           i += 1;
         }
         items += 1;
       }
-      if (rule[i] !== ']' || items === 0) return false;
+      if (rule[i] !== ']' || items === 0) return null;
       i += 1;
     } else if ('^$*+?(){}|]'.includes(c)) {
-      return false;
+      return null;
     } else {
       i += c.codePointAt(0)! > 0xffff ? 2 : 1;
     }
+    const src = rule.slice(start, i);
+    let lo = 1;
+    let hi = 1;
     const q = rule[i];
     if (q === '?') {
+      lo = 0;
       i += 1;
     } else if (q === '{') {
       const m = /^\{(\d{1,3})(?:,(\d{1,3}))?\}/.exec(rule.slice(i));
-      if (!m) return false;
-      const lo = Number(m[1]);
-      const hi = m[2] === undefined ? lo : Number(m[2]);
-      if (hi > MAX_RULE_REPEAT || lo > hi || hi === 0) return false;
+      if (!m) return null;
+      lo = Number(m[1]);
+      hi = m[2] === undefined ? lo : Number(m[2]);
+      if (hi > MAX_RULE_REPEAT || lo > hi || hi === 0) return null;
       i += m[0].length;
-    } else {
-      continue;
     }
-    quantifiers += 1;
-    if (quantifiers > MAX_RULE_QUANTIFIERS) return false;
-    if (i < rule.length && '?*+{'.includes(rule[i])) return false;
+    if (q === '?' || q === '{') {
+      quantifiers += 1;
+      if (quantifiers > MAX_RULE_QUANTIFIERS) return null;
+      if (i < rule.length && '?*+{'.includes(rule[i])) return null;
+    }
+    atoms.push({ src, lo, hi });
   }
-  return true;
+  return atoms;
+}
+
+export function isSafePlaceholderRule(rule: string): boolean {
+  return parsePlaceholderRule(rule) !== null;
 }
 
 function sortedRules(raw: Record<string, string> | undefined): Record<string, string> {
@@ -230,6 +249,13 @@ export function buildAgentSendKitDefinition(
   const optionalLines = input.optionalLines ? [...input.optionalLines] : [];
   const placeholderRules = sortedRules(input.placeholderRules);
   validateOptionalLines(input.bodyTemplate, optionalLines);
+  if (
+    (input.bodyTemplate.match(PLACEHOLDER_RE) ?? []).length > AGENT_SEND_KIT_MAX_PLACEHOLDER_USES
+  ) {
+    throw new Error(
+      `body_template may use at most ${AGENT_SEND_KIT_MAX_PLACEHOLDER_USES} placeholders.`,
+    );
+  }
   const recipients = input.recipients.map((address) => {
     if (typeof address !== 'string' || !normalizeAddress(address)) {
       throw new Error('recipients must contain non-empty addresses.');
@@ -263,48 +289,139 @@ export function agentSendKitTemplateSha256(definition: AgentSendKitDefinition): 
   );
 }
 
-function escapeRegexLiteral(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/**
+ * EO-ABUSE-1-F1: the body is matched by a linear-time position-set matcher, not
+ * a spliced RegExp, so no combination of accepted rules can backtrack. Every
+ * rule is a sequence of single-atom items (see parsePlaceholderRule), so the
+ * whole template is a flat sequence of literal / bounded-atom / optional items.
+ */
+type KitItem =
+  | { kind: 'lit'; chars: string[] }
+  | { kind: 'atom'; test: RegExp; lo: number; hi: number }
+  | { kind: 'opt'; items: KitItem[] };
+
+/** Most placeholder uses in one template; each costs one O(body) pass per atom. */
+export const AGENT_SEND_KIT_MAX_PLACEHOLDER_USES = 64;
+
+function litItem(text: string): KitItem[] {
+  return text.length === 0 ? [] : [{ kind: 'lit', chars: Array.from(text) }];
 }
 
-function templateFragment(value: string, rules: Record<string, string>): string {
+function templateItems(value: string, rules: Record<string, string>): KitItem[] {
   let cursor = 0;
-  let result = '';
+  const items: KitItem[] = [];
   let match: RegExpExecArray | null;
-  PLACEHOLDER_RE.lastIndex = 0;
-  while ((match = PLACEHOLDER_RE.exec(value)) !== null) {
-    result += escapeRegexLiteral(value.slice(cursor, match.index));
+  const re = new RegExp(PLACEHOLDER_RE.source, 'g');
+  while ((match = re.exec(value)) !== null) {
+    items.push(...litItem(value.slice(cursor, match.index)));
     const rule = rules[match[1]];
     if (rule === undefined) throw new Error(`No rule exists for placeholder ${match[1]}.`);
-    result += `(?:${rule})`;
+    const atoms = parsePlaceholderRule(rule);
+    // Fail closed: a stored kit approved before EO-ABUSE-1a may hold an unsafe rule.
+    if (!atoms) throw new Error('Unsafe placeholder rule.');
+    for (const atom of atoms) {
+      items.push({
+        kind: 'atom',
+        test: new RegExp(`^(?:${atom.src})$`, 'u'),
+        lo: atom.lo,
+        hi: atom.hi,
+      });
+    }
     cursor = match.index + match[0].length;
   }
-  return result + escapeRegexLiteral(value.slice(cursor));
+  items.push(...litItem(value.slice(cursor)));
+  return items;
 }
 
-export function agentSendKitBodyRegex(definition: AgentSendKitDefinition): RegExp {
+export type AgentSendKitBodyMatcher = (body: string) => boolean;
+
+export function compileAgentSendKitBody(
+  definition: AgentSendKitDefinition,
+): AgentSendKitBodyMatcher {
   const normalized = normalizeCrLf(definition.bodyTemplate);
   const lines = normalized.split('\n');
   validateOptionalLines(normalized, definition.optionalLines);
   for (const rule of Object.values(definition.placeholderRules)) {
-    // Fail closed: a stored kit approved before EO-ABUSE-1a may hold an unsafe rule.
     if (!isSafePlaceholderRule(rule)) throw new Error('Unsafe placeholder rule.');
   }
+  if ((normalized.match(PLACEHOLDER_RE) ?? []).length > AGENT_SEND_KIT_MAX_PLACEHOLDER_USES) {
+    throw new Error(
+      `body_template may use at most ${AGENT_SEND_KIT_MAX_PLACEHOLDER_USES} placeholders.`,
+    );
+  }
   const optional = new Set(definition.optionalLines);
-  const parts: string[] = [];
+  const items: KitItem[] = [];
   for (let line = 0; line < lines.length; ) {
     if (optional.has(line)) {
-      parts.push(`(?:${templateFragment(lines[line], definition.placeholderRules)}\\n\\n)?`);
+      items.push({
+        kind: 'opt',
+        items: [...templateItems(lines[line], definition.placeholderRules), ...litItem('\n\n')],
+      });
       line += 2;
       continue;
     }
-    parts.push(templateFragment(lines[line], definition.placeholderRules));
-    if (line < lines.length - 1) parts.push('\\n');
+    items.push(...templateItems(lines[line], definition.placeholderRules));
+    if (line < lines.length - 1) items.push(...litItem('\n'));
     line += 1;
   }
-  // JS '$' also matches immediately before a final newline. The negative
-  // lookahead makes the anchor truly absolute, including for an extra newline.
-  return new RegExp(`^(?:${parts.join('')})$(?![\\s\\S])`, 'u');
+  return (body) => {
+    const chars = Array.from(body);
+    const cache = new Map<RegExp, Map<string, boolean>>();
+    const ok = (test: RegExp, ch: string): boolean => {
+      let m = cache.get(test);
+      if (!m) cache.set(test, (m = new Map()));
+      let r = m.get(ch);
+      if (r === undefined) m.set(ch, (r = test.test(ch)));
+      return r;
+    };
+    const n = chars.length;
+    // Sorted unique positions reachable after the items consumed so far.
+    const run = (list: KitItem[], start: number[]): number[] => {
+      let set = start;
+      for (const item of list) {
+        if (set.length === 0) return set;
+        if (item.kind === 'lit') {
+          const len = item.chars.length;
+          set = set
+            .filter((s) => {
+              if (s + len > n) return false;
+              for (let k = 0; k < len; k++) if (chars[s + k] !== item.chars[k]) return false;
+              return true;
+            })
+            .map((s) => s + len);
+        } else if (item.kind === 'opt') {
+          const taken = run(item.items, set);
+          const merged = new Set<number>(set);
+          for (const p of taken) merged.add(p);
+          set = [...merged].sort((x, y) => x - y);
+        } else {
+          // runLen[i]: how many consecutive atom matches start at i (capped at hi).
+          const from = set[0];
+          const runLen = new Int32Array(n + 2);
+          for (let i = n - 1; i >= from; i--) {
+            runLen[i] = ok(item.test, chars[i]) ? Math.min(runLen[i + 1] + 1, item.hi) : 0;
+          }
+          const diff = new Int32Array(n + 3);
+          for (const s of set) {
+            const maxEnd = s + runLen[s];
+            if (s + item.lo > maxEnd) continue;
+            diff[s + item.lo] += 1;
+            diff[maxEnd + 1] -= 1;
+          }
+          const next: number[] = [];
+          let acc = 0;
+          for (let p = from; p <= n; p++) {
+            acc += diff[p];
+            if (acc > 0) next.push(p);
+          }
+          set = next;
+        }
+      }
+      return set;
+    };
+    const end = run(items, [0]);
+    return end.length > 0 && end[end.length - 1] === n;
+  };
 }
 
 export function agentSendKitBodyMatches(
@@ -313,7 +430,7 @@ export function agentSendKitBodyMatches(
 ): boolean {
   if (body === null || body.length > AGENT_SEND_KIT_MAX_BODY_CHARS) return false;
   try {
-    return agentSendKitBodyRegex(definition).test(normalizeCrLf(body));
+    return compileAgentSendKitBody(definition)(normalizeCrLf(body));
   } catch {
     return false;
   }

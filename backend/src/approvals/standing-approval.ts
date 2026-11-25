@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import {
   AgentSendKitDefinition,
   AgentSendKitMessage,
-  agentSendKitBodyRegex,
+  compileAgentSendKitBody,
   agentSendKitRefusalReason,
   buildAgentSendKitDefinition,
   recipientHash,
@@ -70,7 +70,7 @@ export function standingTemplate(input: {
     ) {
       throw new Error('A standing template needs one subject and a nonempty body.');
     }
-    agentSendKitBodyRegex(definition);
+    compileAgentSendKitBody(definition);
     return definition;
   } catch (error) {
     throw new BadRequestException((error as Error).message);
