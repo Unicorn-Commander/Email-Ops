@@ -58,7 +58,10 @@ import { MailboxAccountsService } from './mailbox-accounts.service';
 import { CreateMailboxInput, UpdateMailboxInput } from './mailbox-accounts.types';
 import { checkMailboxHostingEntitlement } from '../connected-accounts/entitlement';
 import { resolveEffectiveEntitlements } from '../connected-accounts/entitlement-resolver';
-import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
+import {
+  HumanSessionOnly,
+  refuseTokenOwnershipChange,
+} from '../common/decorators/human-session-only.decorator';
 
 class CreateMailboxDto {
   @IsString() @MaxLength(320) email_address!: string;
@@ -387,6 +390,7 @@ export class MailboxAccountsController {
     @WorkspaceRoleParam() role: WorkspaceRole,
     @Body() body: CreateMailboxDto,
   ) {
+    refuseTokenOwnershipChange(user, body.owner_kind !== undefined || body.owner_key !== undefined);
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     this.mailboxes.assertValidAddress(body.email_address);
     const ownerKind = body.owner_kind ?? MailboxOwnerKind.SHARED;
@@ -497,6 +501,7 @@ export class MailboxAccountsController {
     @Param('id') id: string,
     @Body() body: UpdateMailboxDto,
   ) {
+    refuseTokenOwnershipChange(user, body.owner_kind !== undefined || body.owner_key !== undefined);
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     const existing = await this.mailboxes.getMailbox(workspaceId, ucUid, id);
     if (!existing) throw new NotFoundException('Mailbox not found in this workspace.');
