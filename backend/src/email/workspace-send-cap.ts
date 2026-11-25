@@ -123,3 +123,14 @@ export function isWorkspaceSendCapError(err: unknown): boolean {
 export function sendCapDeferralMs(deferrals: number): number {
   return Math.min(30 * 60 * 1000 * 2 ** Math.max(0, Math.min(deferrals, 4)), 6 * 60 * 60 * 1000);
 }
+
+/** True for the permanent 400 assertWorkspaceSendCap throws when one send exceeds the whole cap. */
+export function isSendExceedsCapError(err: unknown): boolean {
+  if (!(err instanceof BadRequestException)) return false;
+  const body = err.getResponse();
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    (body as { code?: string }).code === SEND_EXCEEDS_CAP_CODE
+  );
+}

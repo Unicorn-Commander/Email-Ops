@@ -12,6 +12,7 @@ import {
 } from '@prisma/client';
 import { RECIPIENT_SUPPRESSED } from '../unsubscribe/suppression.service';
 import { EmailService, NO_MAILBOX_TO_SEND_FROM } from '../email/email.service';
+import { SEND_EXCEEDS_CAP_CODE } from '../email/workspace-send-cap';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
@@ -98,6 +99,26 @@ describe('SchedulingService', () => {
       where: expect.objectContaining({ id: 'message-nomb' }),
       data: { status: EmailMessageStatus.FAILED, sendAttempts: 3,
         sendFailureReason: NO_MAILBOX_TO_SEND_FROM },
+    }));
+  });
+
+  it('parks a deferred send larger than the daily cap FAILED so it stops spinning (R3-1)', async () => {
+    const now = new Date('2026-11-12T12:00:00Z');
+    const row = { id: 'item-big', workspaceId: WS, reviewedByUcUid: UC,
+      payload: { sends_at: now.toISOString() }, message: { id: 'message-big',
+        mailboxAccountId: mailbox.id, sendAt: now, status: EmailMessageStatus.PENDING_APPROVAL,
+        fromAddress: null, kitId: null, sendAttempts: 0 } };
+    const systemClient = {
+      agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+      emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) } };
+    const { service, email } = make({ systemClient });
+    email.approveAgentInboxItem = jest.fn().mockRejectedValue(new BadRequestException({
+      statusCode: 400, code: SEND_EXCEEDS_CAP_CODE, message: 'too many recipients' }));
+    expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+    expect(systemClient.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: 'message-big' }),
+      data: { status: EmailMessageStatus.FAILED, sendAttempts: 3,
+        sendFailureReason: SEND_EXCEEDS_CAP_CODE },
     }));
   });
 

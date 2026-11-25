@@ -14,7 +14,12 @@ import { EmailService, NO_MAILBOX_TO_SEND_FROM } from '../email/email.service';
 import { ExternalImapProvider } from '../external-imap/external-imap.provider';
 import { businessDayWindow } from '../common/business-time';
 import { ComposeInput } from '../email/email.types';
-import { isWorkspaceSendCapError, sendCapDeferralMs } from '../email/workspace-send-cap';
+import {
+  SEND_EXCEEDS_CAP_CODE,
+  isSendExceedsCapError,
+  isWorkspaceSendCapError,
+  sendCapDeferralMs,
+} from '../email/workspace-send-cap';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
@@ -782,17 +787,24 @@ export class SchedulingService {
           continue;
         }
         this.logger.warn(`deferred agent send failed row=${row.id}: ${(err as Error).message}`);
-        if (row.message?.id && (err as Error).message === NO_MAILBOX_TO_SEND_FROM) {
-          // Permanent: a mailbox-less draft never becomes sendable by retrying.
-          // Park it as FAILED with the stable reason and exhausted attempts so
-          // the due-set query stops returning it every tick.
+        const permanentReason =
+          (err as Error).message === NO_MAILBOX_TO_SEND_FROM
+            ? NO_MAILBOX_TO_SEND_FROM
+            : isSendExceedsCapError(err)
+              ? SEND_EXCEEDS_CAP_CODE
+              : null;
+        if (row.message?.id && permanentReason) {
+          // Permanent: a mailbox-less draft, or one larger than the whole daily
+          // cap, never becomes sendable by retrying. Park it as FAILED with a
+          // stable reason and exhausted attempts so the due-set query stops
+          // returning it every tick.
           await this.prisma.systemClient.emailMessage
             .updateMany({
               where: { id: row.message.id, status: { not: EmailMessageStatus.SENT } },
               data: {
                 status: EmailMessageStatus.FAILED,
                 sendAttempts: 3,
-                sendFailureReason: NO_MAILBOX_TO_SEND_FROM,
+                sendFailureReason: permanentReason,
               },
             })
             .catch(() => undefined);
