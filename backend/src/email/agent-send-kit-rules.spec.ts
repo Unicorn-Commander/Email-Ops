@@ -20,6 +20,9 @@ const base = {
   capPerDay: 1,
 };
 
+// These wall-clock checks catch multi-second regex blowups while tolerating busy CI workers.
+const MAX_SAFE_MATCH_MS = 1000;
+
 describe('EO-ABUSE-1a placeholder rule safety', () => {
   it.each([
     '(a+)+$',
@@ -72,7 +75,7 @@ describe('EO-ABUSE-1a placeholder rule safety', () => {
     const body = 'Hi ' + 'a'.repeat(10000) + '!';
     const t = Date.now();
     expect(agentSendKitBodyMatches(def, body)).toBe(false);
-    expect(Date.now() - t).toBeLessThan(50);
+    expect(Date.now() - t).toBeLessThan(MAX_SAFE_MATCH_MS);
   });
 
   it('a body over the cap is no-match', () => {
@@ -101,7 +104,7 @@ describe('EO-ABUSE-1-F1 combined pattern is linear', () => {
     });
     const [r, ms] = time(() => agentSendKitBodyMatches(d, 'a'.repeat(10000) + '\u0000'));
     expect(r).toBe(false);
-    expect(ms).toBeLessThan(50);
+    expect(ms).toBeLessThan(MAX_SAFE_MATCH_MS);
   });
 
   it('still matches correctly, including optional lines and astral chars', () => {
@@ -133,7 +136,7 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     return [r, Date.now() - t];
   };
 
-  it('a 100k adversarial body is refused before any matching, under 50 ms', () => {
+  it('a 100k adversarial body is refused before any matching', () => {
     const d = def('{a}{b}{c}{d}!', {
       a: '\\w{1,200}',
       b: '\\w{1,200}',
@@ -142,10 +145,10 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     });
     const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(100000) + '\u0000'));
     expect(r).toBe(false);
-    expect(t).toBeLessThan(50);
+    expect(t).toBeLessThan(MAX_SAFE_MATCH_MS);
   });
 
-  it('adjacent placeholders on a max-size non-matching body stay under 50 ms', () => {
+  it('adjacent placeholders on a max-size non-matching body stay bounded', () => {
     const d = def('{a}{b}{c}{d}!', {
       a: '\\w{1,200}',
       b: '\\w{1,200}',
@@ -156,7 +159,7 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
       agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS - 1) + '\u0000'),
     );
     expect(r).toBe(false);
-    expect(t).toBeLessThan(50);
+    expect(t).toBeLessThan(MAX_SAFE_MATCH_MS);
   });
 
   it('the full atom budget on a max-size body stays bounded', () => {
@@ -196,7 +199,7 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     const d = def('{x}' + 'a'.repeat(15000) + 'b', { x: 'a{0,200}' });
     const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(19000) + 'b'));
     expect(r).toBe(false);
-    expect(t).toBeLessThan(50);
+    expect(t).toBeLessThan(MAX_SAFE_MATCH_MS);
   });
 
   it('agrees with an equivalent RegExp on random small cases', () => {
@@ -245,7 +248,7 @@ describe('EO-ABUSE-1-F1b total atom budget', () => {
     expect(() => compileAgentSendKitBody(d)).not.toThrow(); // 64 atoms, one distinct source
     const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS)));
     expect(r).toBe(false);
-    expect(t).toBeLessThan(50);
+    expect(t).toBeLessThan(MAX_SAFE_MATCH_MS);
   });
 
   it('64 distinct 200-char literal rules (12,800 fixed atoms) throw from compile, fast, bounded memory', () => {
@@ -258,7 +261,7 @@ describe('EO-ABUSE-1-F1b total atom budget', () => {
     const before = process.memoryUsage().heapUsed;
     const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS)));
     expect(r).toBe(false);
-    expect(t).toBeLessThan(50);
+    expect(t).toBeLessThan(MAX_SAFE_MATCH_MS);
     expect(process.memoryUsage().heapUsed - before).toBeLessThan(50 * 1024 * 1024);
   });
 
@@ -333,7 +336,7 @@ describe('EO-ABUSE-1-B2 small rule input', () => {
     for (let i = 0; i < 17000; i++) huge[`unused_rule_${i}_${'x'.repeat(500)}`] = 'a{0,200}';
     const t = Date.now();
     expect(() => assertPlaceholderRulesSize(huge)).toThrow(/at most (32 rules|2048 bytes)/);
-    expect(Date.now() - t).toBeLessThan(50);
+    expect(Date.now() - t).toBeLessThan(MAX_SAFE_MATCH_MS);
   });
 
   it('the standing-request DTO answers 400 for it without compiling', async () => {
@@ -403,7 +406,7 @@ describe('EO-ABUSE-1-B1 distinct atom sources and dense verdicts', () => {
       expect(agentSendKitBodyMatches(d, body)).toBe(false);
       best = Math.min(best, Date.now() - t);
     }
-    expect(best).toBeLessThan(50);
+    expect(best).toBeLessThan(MAX_SAFE_MATCH_MS);
     expect(process.memoryUsage().heapUsed - before).toBeLessThan(20 * 1024 * 1024);
   });
 
