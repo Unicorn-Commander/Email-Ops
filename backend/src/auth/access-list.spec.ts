@@ -7,6 +7,7 @@ import { WorkspaceRole } from '@prisma/client';
  * NOT authorized.
  */
 describe('resolveUserAccess', () => {
+  const originalNodeEnv = process.env.NODE_ENV;
   beforeEach(() => {
     __resetAccessListCacheForTests();
     process.env.EMAIL_OPS_ACCESS_LIST =
@@ -14,6 +15,8 @@ describe('resolveUserAccess', () => {
   });
   afterEach(() => {
     delete process.env.EMAIL_OPS_ACCESS_LIST;
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalNodeEnv;
     __resetAccessListCacheForTests();
   });
 
@@ -41,9 +44,18 @@ describe('resolveUserAccess', () => {
 
   it('falls back to the legacy map when the env is unset', () => {
     delete process.env.EMAIL_OPS_ACCESS_LIST;
+    process.env.NODE_ENV = 'development';
     __resetAccessListCacheForTests();
     const r = resolveUserAccess('aaron@magicunicorn.tech');
     expect(r.allowed).toBe(true);
     expect(r.role).toBe(WorkspaceRole.OWNER);
+  });
+
+  it('denies JIT when the access list is unset in production', () => {
+    delete process.env.EMAIL_OPS_ACCESS_LIST;
+    process.env.NODE_ENV = 'production';
+    __resetAccessListCacheForTests();
+    expect(resolveUserAccess('aaron@magicunicorn.tech').allowed).toBe(false);
+    expect(resolveUserAccess('shafenkhan@users.noreply.github.com').allowed).toBe(false);
   });
 });
