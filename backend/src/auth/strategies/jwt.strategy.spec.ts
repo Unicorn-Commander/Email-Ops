@@ -1,4 +1,9 @@
 import { JwtStrategy } from './jwt.strategy';
+import { AuthService, __resetUserinfoCacheForTests } from '../auth.service';
+import { PrismaService } from '../../prisma/prisma.service';
+import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
+import { clearOrgEntitlementCacheForTests } from '../org-entitlements.client';
+import { __resetAccessListCacheForTests } from '../access-list';
 
 /**
  * The audience-binding fence (SUITE-IDENTITY §1/§9.4): Email-Ops only accepts a
@@ -148,6 +153,217 @@ describe('JwtStrategy.validate ucUid resolution', () => {
     expect((noEmail as any).__clientId).toBeNull();
     const bare = await strategy.validate({ sub: 'kc-2', azp: 'email-ops-web' });
     expect((bare as any).__clientId).toBeNull();
+  });
+});
+
+describe('JwtStrategy.validate forwards the bearer for a no-email human realm session', () => {
+  const REALM_ISSUER = 'https://auth.example.test/realms/uchub';
+  const BEARER = 'fixture-bearer-token';
+  const KC_SUB = 'kc-strategy-1';
+  const TEST_EMAIL = 'connector-test@example.com';
+
+  let originalFetch: typeof global.fetch;
+  let fetchMock: jest.Mock;
+  let service: AuthService;
+  let createdUser: any;
+  let prisma: {
+    user: {
+      findUnique: jest.Mock;
+      findFirst: jest.Mock;
+      create: jest.Mock;
+      update: jest.Mock;
+    };
+    invitation: { findFirst: jest.Mock };
+  };
+
+  function makeStrategyForService() {
+    const strategy = Object.create(JwtStrategy.prototype) as any;
+    strategy.authService = service;
+    strategy.brigadeTrustedIssuers = new Set<string>();
+    strategy.brigadeExpectedAudience = 'email-ops';
+    strategy.realmIssuer = REALM_ISSUER;
+    strategy.keycloakEnforceAudience = false;
+    strategy.keycloakExpectedAudiences = new Set(['email-ops']);
+    strategy.logger = { warn: jest.fn(), log: jest.fn() };
+    return strategy as JwtStrategy;
+  }
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+    fetchMock = jest.fn().mockImplementation(async (url: string) => {
+      throw new Error(`unexpected fetch call in test: ${url}`);
+    });
+    global.fetch = fetchMock as any;
+    createdUser = null;
+
+    prisma = {
+      user: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(async ({ data }: any) => {
+          createdUser = {
+            id: 'new-user-id',
+            email: data.email,
+            username: data.username || data.email,
+            firstName: data.firstName || '',
+            lastName: data.lastName || '',
+            keycloakId: data.keycloakId,
+            isActive: true,
+          };
+          return createdUser;
+        }),
+        update: jest.fn().mockImplementation(async ({ where, data }: any) => ({
+          ...createdUser,
+          ...data,
+        })),
+      },
+      invitation: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+    };
+
+    service = new AuthService({} as any, prisma as unknown as PrismaService);
+
+    __resetUserinfoCacheForTests();
+    clearOrgEntitlementCacheForTests();
+    __resetAccessListCacheForTests();
+    process.env.EMAIL_OPS_ACCESS_LIST = `${TEST_EMAIL}:OWNER`;
+    delete process.env.EMAIL_OPS_ENTITLEMENTS_ENABLED;
+    delete process.env.UC_ENTITLEMENTS_URL;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    __resetUserinfoCacheForTests();
+    clearOrgEntitlementCacheForTests();
+    __resetAccessListCacheForTests();
+    delete process.env.EMAIL_OPS_ACCESS_LIST;
+    jest.restoreAllMocks();
+  });
+
+  it('forwards the bearer for a no-email human realm session so the userinfo fetch runs', async () => {
+    // The strategy must forward the bearer for a human realm session token
+    // WITHOUT an email claim — that is the connector first touch. The service
+    // then fetches the userinfo endpoint and JITs the user with the fetched
+    // email. Without the forward, the service would see no bearer and the
+    // token would be denied (the F1 blocker).
+    process.env.EMAIL_OPS_ACCESS_LIST = `fetched@example.com:OWNER`;
+    __resetAccessListCacheForTests();
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ sub: KC_SUB, email: 'fetched@example.com', email_verified: true }),
+    });
+
+    const strategy = makeStrategyForService();
+    const user = await strategy.validate(
+      { headers: { authorization: `Bearer ${BEARER}` } } as any,
+      {
+        iss: REALM_ISSUER,
+        sub: KC_SUB,
+        email_verified: true,
+        // no email claim — the connector first touch
+        exp: Math.floor(Date.now() / 1000) + 300,
+      },
+    );
+
+    expect((user as any).id).toBe('new-user-id');
+    expect((user as any).email).toBe('fetched@example.com');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${REALM_ISSUER}/protocol/openid-connect/userinfo`,
+      expect.objectContaining({
+        method: 'GET',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: `Bearer ${BEARER}` }),
+      }),
+    );
+  });
+
+  it('forwards the bearer for an email-claim human realm session (existing behavior)', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ sub: KC_SUB, email: TEST_EMAIL, email_verified: true }),
+    });
+
+    const strategy = makeStrategyForService();
+    const user = await strategy.validate(
+      { headers: { authorization: `Bearer ${BEARER}` } } as any,
+      {
+        iss: REALM_ISSUER,
+        sub: KC_SUB,
+        email: TEST_EMAIL,
+        email_verified: true,
+        exp: Math.floor(Date.now() / 1000) + 300,
+      },
+    );
+
+    expect((user as any).id).toBe('new-user-id');
+    expect((user as any).email).toBe(TEST_EMAIL);
+    // The email claim is present, so the userinfo fetch is skipped.
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does NOT forward the bearer for an act/client_id token', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ sub: KC_SUB, email: TEST_EMAIL, email_verified: true }),
+    });
+
+    const strategy = makeStrategyForService();
+    await expect(
+      strategy.validate(
+        { headers: { authorization: `Bearer ${BEARER}` } } as any,
+        {
+          iss: REALM_ISSUER,
+          sub: KC_SUB,
+          act: { client_id: 'some-app' },
+          exp: Math.floor(Date.now() / 1000) + 300,
+        },
+      ),
+    ).rejects.toMatchObject({ status: 401 });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does NOT forward the bearer for a PAT-prefixed token', async () => {
+    const strategy = makeStrategyForService();
+    await expect(
+      strategy.validate(
+        { headers: { authorization: 'Bearer eo_pat_should_not_forward' } } as any,
+        {
+          iss: REALM_ISSUER,
+          sub: KC_SUB,
+          email_verified: true,
+          exp: Math.floor(Date.now() / 1000) + 300,
+        },
+      ),
+    ).rejects.toMatchObject({ status: 401 });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('a verified no-email token whose userinfo fails gets 403 (not a 401 sign-in loop)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+    fetchMock.mockRejectedValue(new Error('network error'));
+
+    const strategy = makeStrategyForService();
+    await expect(
+      strategy.validate(
+        { headers: { authorization: `Bearer ${BEARER}` } } as any,
+        {
+          iss: REALM_ISSUER,
+          sub: KC_SUB,
+          email_verified: true,
+          exp: Math.floor(Date.now() / 1000) + 300,
+        },
+      ),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
