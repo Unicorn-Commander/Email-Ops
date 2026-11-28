@@ -27,9 +27,10 @@ export interface RevocationPlan {
   /** Remembered approval sessions of this person in this workspace (bound). */
   approval_sessions: number;
   /**
-   * Personal access tokens (not bound to one workspace). Revoked only when no
-   * other active membership remains, or when this app does not enforce
-   * membership; otherwise the membership check refuses them here at request time.
+   * Personal access tokens. A token bound to THIS workspace is always revoked.
+   * Every other token of the person (a legacy token bound to none, or one bound
+   * elsewhere) is revoked only when no other active membership remains, or
+   * when this app does not enforce membership.
    */
   personal_access_tokens: number;
 }
@@ -82,11 +83,11 @@ const NOTHING: RevocationPlan = {
  * - every PENDING invitation of this workspace addressed to the person is
  *   revoked in the same transaction, the email compared lowercase (EOREM-4);
  * - credentials bound to this workspace (calendar device keys the person
- *   created here, approval sessions the person remembered here) are revoked
- *   with the membership;
- * - credentials not bound to one workspace (personal access tokens) are revoked
- *   only with the person's last active membership, or always when tenancy is
- *   off (this app then does not enforce membership at request time);
+ *   created here, approval sessions the person remembered here, personal
+ *   access tokens minted for this workspace) are revoked with the membership;
+ * - the person's other personal access tokens are revoked only with their
+ *   last active membership, or always when tenancy is off (this app then does
+ *   not enforce membership at request time);
  * - the per-user Keycloak refresh token is cleared on every removal, ending
  *   calendar/broker access from every workspace until the next sign-in;
  * - revocation is a `revokedAt` stamp, so a credential never comes back when
@@ -136,9 +137,9 @@ export class MemberRemovalService {
         this.revokesUnbound(tx, workspaceId, subject),
         tx.user.count({ where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } } }),
       ]);
-      const pats = revokesPats
-        ? await tx.personalAccessToken.count({ where: this.patWhere(userIds) })
-        : 0;
+      const pats = await tx.personalAccessToken.count({
+        where: this.patWhere(workspaceId, userIds, revokesPats),
+      });
       return {
         member,
         calendar_device_keys: keys,
@@ -224,13 +225,14 @@ export class MemberRemovalService {
         data: { revokedAt },
       });
 
+      // EOREM-6: a token minted for THIS workspace always goes with the
+      // membership (it must not start working again if the person is added
+      // back); the person's other tokens follow the last-membership rule.
       const revokesPats = await this.revokesUnbound(tx, workspaceId, subject);
-      const pats = revokesPats
-        ? await tx.personalAccessToken.updateMany({
-            where: this.patWhere(userIds),
-            data: { revokedAt },
-          })
-        : { count: 0 };
+      const pats = await tx.personalAccessToken.updateMany({
+        where: this.patWhere(workspaceId, userIds, revokesPats),
+        data: { revokedAt },
+      });
 
       const users = await tx.user.findMany({
         where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } },
@@ -389,7 +391,12 @@ export class MemberRemovalService {
     return { workspaceId, userId: { in: userIds }, revokedAt: null };
   }
 
-  private patWhere(userIds: string[]): Prisma.PersonalAccessTokenWhereInput {
-    return { userId: { in: userIds }, revokedAt: null };
+  /** `every`: all the person's live tokens; otherwise only those bound here. */
+  private patWhere(
+    workspaceId: string,
+    userIds: string[],
+    every: boolean,
+  ): Prisma.PersonalAccessTokenWhereInput {
+    return { userId: { in: userIds }, revokedAt: null, ...(every ? {} : { workspaceId }) };
   }
 }

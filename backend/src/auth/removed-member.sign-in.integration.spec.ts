@@ -443,4 +443,98 @@ describe('a removed member cannot sign back in (EOREM-2, EOREM-6)', () => {
   });
 
   // ── EOREM-6: the token and the session after the removal ──────────────────
+
+  it('the removed member’s token and session reach nothing of that workspace, REST and MCP', async () => {
+    const here = await h.workspace();
+    const elsewhere = await h.workspace();
+    const owner = await h.user('owner');
+    const ada = await h.user('ada');
+    const key = ada.keycloakId!;
+    await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+    await h.member(here, key, WorkspaceRole.MEMBER, MembershipStatus.ACTIVE, { isDefault: true });
+    await h.member(elsewhere, key);
+    const mint = (workspaceId: string) =>
+      pats.createPat(ada.id, `cli-${workspaceId.slice(0, 4)}`, {
+        scopes: ['mail:read'],
+        expiresAt: new Date(Date.now() + 86_400_000),
+        workspaceId,
+      });
+    const tokenHere = (await mint(here)).token;
+    const tokenElsewhere = (await mint(elsewhere)).token;
+    const adaSession = await session(ada);
+    const tools = new EmailOpsTools(
+      membership,
+      {} as never,
+      new AgentsService(prisma),
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    // The user object the guard builds for a token bound to `workspaceId`.
+    const tokenUser = (workspaceId: string) =>
+      ({ ...ada, __patAuth: { id: 'pat', scopes: ['*'], workspaceId } }) as unknown as User;
+    const listed = async (token: string) =>
+      ((await (await get('/workspaces', token)).json()) as any).workspaces.map(
+        (w: { workspace_id: string }) => w.workspace_id,
+      );
+
+    // Before: everything works.
+    expect((await get(`/workspaces/${here}/members`, adaSession)).status).toBe(200);
+    expect((await get(`/workspaces/${here}/members`, tokenHere)).status).toBe(200);
+    expect((await get(`/workspaces/${elsewhere}/members`, tokenElsewhere)).status).toBe(200);
+    await expect(tools.listAgents(ada, { workspace_id: here })).resolves.toMatchObject({
+      count: 0,
+    });
+    await expect(tools.listAgents(tokenUser(here), {})).resolves.toMatchObject({ count: 0 });
+
+    // The owner removes Ada on the app's own route.
+    const removed = await fetch(`${origin}/workspaces/${here}/members/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${await session(owner)}` },
+    });
+    expect(removed.status).toBe(200);
+    expect(await h.row(here, key)).toMatchObject({ status: 'REVOKED' });
+
+    // REST, the session: nothing of the removed workspace, the other one intact.
+    expect((await get(`/workspaces/${here}/members`, adaSession)).status).toBe(403);
+    expect((await get(`/workspaces/${here}/settings`, adaSession)).status).toBe(403);
+    expect((await get(`/workspaces/${elsewhere}/members`, adaSession)).status).toBe(200);
+    expect(await listed(adaSession)).toEqual([elsewhere]);
+    // REST, the token minted for the removed workspace: revoked, on every route.
+    expect((await get(`/workspaces/${here}/members`, tokenHere)).status).toBe(401);
+    expect((await get('/workspaces', tokenHere)).status).toBe(401);
+    // The token minted for the other workspace still works there, and only there.
+    expect((await get(`/workspaces/${elsewhere}/members`, tokenElsewhere)).status).toBe(200);
+    expect((await get(`/workspaces/${here}/members`, tokenElsewhere)).status).toBe(403);
+    expect(await listed(tokenElsewhere)).toEqual([elsewhere]);
+
+    // MCP tools: the session...
+    await expect(tools.listAgents(ada, { workspace_id: here })).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(tools.listAgents(ada, { workspace_id: elsewhere })).resolves.toMatchObject({
+      count: 0,
+    });
+    expect((await tools.listMyWorkspaces(ada)).workspaces.map((w) => w.workspace_id)).toEqual([
+      elsewhere,
+    ]);
+    // ...and a token bound to the removed workspace, even if it were still live.
+    await expect(tools.listAgents(tokenUser(here), {})).rejects.toBeInstanceOf(ForbiddenException);
+    expect((await tools.listMyWorkspaces(tokenUser(here))).workspaces).toEqual([]);
+
+    // Added back by a NEW invitation: the session works again, the old token does not.
+    const invite = await workspaces.invite(here, owner, { email: ada.email });
+    const accepted = await fetch(`${origin}/invites/accept`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adaSession}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: invite.token }),
+    });
+    expect(accepted.status).toBe(201);
+    expect((await get(`/workspaces/${here}/members`, adaSession)).status).toBe(200);
+    expect((await get(`/workspaces/${here}/members`, tokenHere)).status).toBe(401);
+  });
 });

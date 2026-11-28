@@ -374,6 +374,64 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       // Whatever the order, the removal is the last word.
       expect(await h.row(here, ada.keycloakId!)).toMatchObject({ status: 'REVOKED' });
     });
+
+    // EOREM-6: the token minted for the workspace goes with the membership.
+    it('revokes the token bound to this workspace; the others follow the last-membership rule', async () => {
+      const here = await h.workspace();
+      const elsewhere = await h.workspace();
+      const ada = await h.user('ada');
+      const key = ada.keycloakId!;
+      await h.member(here, key);
+      await h.member(elsewhere, key);
+      const pats = new PatService(prisma);
+      const mint = (workspaceId: string) =>
+        pats.createPat(ada.id, `cli-${workspaceId.slice(0, 4)}`, {
+          scopes: ['mail:read'],
+          expiresAt: new Date(Date.now() + 86_400_000),
+          workspaceId,
+        });
+      const tokenHere = await mint(here);
+      const tokenElsewhere = await mint(elsewhere);
+      const legacy = await mint(here);
+      await h.admin.personalAccessToken.update({
+        where: { id: legacy.id },
+        data: { workspaceId: null }, // minted before tokens were bound
+      });
+      const revoked = async (id: string) =>
+        (await h.admin.personalAccessToken.findUniqueOrThrow({ where: { id } })).revokedAt !== null;
+
+      await expect(removal.plan(here, key)).resolves.toMatchObject({
+        member: true,
+        personal_access_tokens: 1,
+      });
+      const first = await removal.remove(here, key);
+      expect(first.revoked.personal_access_tokens).toBe(1);
+      expect(await revoked(tokenHere.id)).toBe(true);
+      await expect(pats.resolvePat(tokenHere.token)).resolves.toBeNull();
+      // Still a member elsewhere: that token works, the unbound one is kept.
+      expect(await revoked(tokenElsewhere.id)).toBe(false);
+      await expect(pats.resolvePat(tokenElsewhere.token)).resolves.toMatchObject({ id: ada.id });
+      expect(await revoked(legacy.id)).toBe(false);
+      await expect(removal.plan(here, key)).resolves.toMatchObject({
+        member: false,
+        personal_access_tokens: 0,
+      });
+
+      // Added back by hand: the token of the removed membership stays dead.
+      await h.admin.membership.update({
+        where: { userKey_workspaceId: { userKey: key, workspaceId: here } },
+        data: { status: MembershipStatus.ACTIVE, revokedAt: null },
+      });
+      await expect(pats.resolvePat(tokenHere.token)).resolves.toBeNull();
+
+      // The last active membership takes every remaining token with it; the
+      // REVOKED row in the first workspace does not count as "a member elsewhere".
+      await removal.remove(here, key);
+      const last = await removal.remove(elsewhere, key);
+      expect(last.revoked.personal_access_tokens).toBe(2);
+      expect(await revoked(tokenElsewhere.id)).toBe(true);
+      expect(await revoked(legacy.id)).toBe(true);
+    });
   });
 
   // The application clock is a year behind the database's. A moment written by

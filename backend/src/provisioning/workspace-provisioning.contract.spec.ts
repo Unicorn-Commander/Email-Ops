@@ -355,7 +355,8 @@ describe('MemberRemovalService (the one removal function)', () => {
       revoked: {
         calendar_device_keys: 1,
         approval_sessions: 1,
-        personal_access_tokens: 0,
+        // EOREM-6: the token minted for THIS workspace goes with the membership.
+        personal_access_tokens: 1,
         refresh_token: 0,
         revocation_pending: 0,
       },
@@ -364,8 +365,7 @@ describe('MemberRemovalService (the one removal function)', () => {
     // After: the workspace-bound credentials are refused.
     expect(w.davis.authenticate('davis-app-a')).toBe(false);
     await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
-    // The tokens are kept while another active membership exists.
-    await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+    await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
     // EOREM-1: the membership row is KEPT, as REVOKED, with its moment.
     expect(w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'REVOKED', isDefault: false });
     expect(w.db.member('sub-ada', WS_A)!.revokedAt).toBeInstanceOf(Date);
@@ -432,8 +432,8 @@ describe('MemberRemovalService (the one removal function)', () => {
     expect(last.revoked).toEqual({
       calendar_device_keys: 1,
       approval_sessions: 1,
-      // Every live token of the person.
-      personal_access_tokens: 3,
+      // The token minted for workspace B and the unbound one.
+      personal_access_tokens: 2,
       refresh_token: 0,
       revocation_pending: 0,
     });
@@ -461,7 +461,7 @@ describe('MemberRemovalService (the one removal function)', () => {
     await w.removal.remove(WS_B, 'sub-ada'); // the row in B stays, REVOKED
     expect(c.unboundRevoked()).toBe(false);
     const result = await w.removal.remove(WS_A, 'sub-ada');
-    expect(result.revoked.personal_access_tokens).toBe(3);
+    expect(result.revoked.personal_access_tokens).toBe(2);
     expect(c.unboundRevoked()).toBe(true);
   });
 
@@ -553,7 +553,7 @@ describe('MemberRemovalService (the one removal function)', () => {
       member: true,
       calendar_device_keys: 1,
       approval_sessions: 1,
-      personal_access_tokens: 0,
+      personal_access_tokens: 1,
       refresh_token: 0,
     });
     await w.removal.remove(WS_A, 'sub-ada');
@@ -625,7 +625,7 @@ describe('MemberRemovalService (the one removal function)', () => {
         member: false,
         calendar_device_keys: 1,
         approval_sessions: 1,
-        personal_access_tokens: 0,
+        personal_access_tokens: 1,
         refresh_token: 0,
       });
       await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
@@ -633,15 +633,16 @@ describe('MemberRemovalService (the one removal function)', () => {
         revoked: {
           calendar_device_keys: 1,
           approval_sessions: 1,
-          personal_access_tokens: 0,
+          personal_access_tokens: 1,
           refresh_token: 0,
           revocation_pending: 0,
         },
       });
       expect(w.davis.authenticate('davis-app-a')).toBe(false);
       await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
-      // The tokens stay while another active membership exists.
-      await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+      // The token bound to this workspace is gone; the unbound one and the one
+      // bound to the other workspace stay.
+      await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
       expect(c.unboundRevoked()).toBe(false);
       await expect(w.pats.resolvePat(c.patB)).resolves.toMatchObject({ id: 'user-ada' });
       expect(w.davis.authenticate('davis-app-b')).toBe(true);
@@ -719,7 +720,7 @@ describe('MemberRemovalService (the one removal function)', () => {
     expect(w.davis.authenticate('davis-app-a')).toBe(false);
     await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
     expect(w.davis.authenticate('davis-app-b')).toBe(true);
-    await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+    await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
     await expect(w.pats.resolvePat(c.patB)).resolves.toMatchObject({ id: 'user-ada' });
     expect(c.unboundRevoked()).toBe(false);
     // A second DELETE answers "no such member" (the controller's 404).
@@ -1013,7 +1014,7 @@ describe('GET workspaces/:workspaceId/members/:userKey/removal (the confirm step
       member: true,
       calendar_device_keys: 1,
       approval_sessions: 1,
-      personal_access_tokens: 0,
+      personal_access_tokens: 1,
       refresh_token: 0,
     });
     expect(w.db.snapshot()).toBe(before); // read-only
