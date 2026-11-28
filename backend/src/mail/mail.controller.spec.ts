@@ -213,11 +213,25 @@ describe('MailController (webmail wave)', () => {
   });
 
   describe('GET .../blobs/:blobId', () => {
-    it.each(['bad\rname.txt', 'bad\nname.txt'])('400s on a control-character name before fetching the blob', async (name) => {
+    it.each([
+      ['CR', 'bad\rname.txt'],
+      ['LF', 'bad\nname.txt'],
+      ['NUL', 'bad\u0000name.txt'],
+      ['an unpaired surrogate', 'bad\ud800name.txt'],
+      ['a repeated ?name=', ['a.txt', 'b.txt']],
+      ['an object ?name[x]=', { x: 'a.txt' }],
+    ])('400s on a name with %s before fetching the blob', async (_label, name) => {
       const downloadAttachment = jest.fn();
-      await expect(make({ downloadAttachment }).downloadBlob(
-        WS, user(), 'mb-1', 'blob-1', fakeRes(), name,
-      )).rejects.toBeInstanceOf(BadRequestException);
+      await expect(
+        make({ downloadAttachment }).downloadBlob(
+          WS,
+          user(),
+          'mb-1',
+          'blob-1',
+          fakeRes(),
+          name as string,
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
       expect(downloadAttachment).not.toHaveBeenCalled();
     });
     function fakeRes() {
@@ -337,6 +351,23 @@ describe('MailController (webmail wave)', () => {
       const storedName = uploadAttachment.mock.calls[0][5];
       expect(storedName).toBe('report___q3_.txt');
       expect(storedName).not.toMatch(/[\r\n"]/);
+    });
+
+    it.each([
+      ['../../etc/q3.txt', 'q3.txt'],
+      ['C:\\Users\\me\\q3.txt', 'q3.txt'],
+      ['q3\u0000.txt', 'q3_.txt'],
+      ['  q3.txt  ', 'q3.txt'],
+      ['Bericht über.txt', 'Bericht über.txt'],
+    ])('stores %j as %j', async (originalname, expected) => {
+      const uploadAttachment = jest.fn().mockResolvedValue({ blob_id: 'b1' });
+      await make({ uploadAttachment }).uploadAttachment(WS, user(), 'mb-1', {
+        buffer: Buffer.from('x'),
+        originalname,
+        mimetype: 'text/plain',
+        size: 1,
+      });
+      expect(uploadAttachment.mock.calls[0][5]).toBe(expected);
     });
   });
 
