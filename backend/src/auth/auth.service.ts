@@ -950,15 +950,11 @@ export class AuthService implements OnModuleInit {
       // A VERIFIED human realm token whose definitive userinfo verdict carries
       // no verified email, for a sub with NO local user: 403
       // (NoWorkspaceAccessException) — never the 401 invalid_token that makes
-      // a web connector re-run sign-in in a loop. The email-claim paths are
-      // untouched: this only fires when the token itself carries no email.
-      if (
-        noVerifiedEmail &&
-        bearerPresent &&
-        isHumanSession &&
-        typeof payload.email !== 'string' &&
-        !subLooksLikeEmail
-      ) {
+      // a web connector re-run sign-in in a loop. `email` is undefined in
+      // exactly this case (a resolved email above means a verified one), so
+      // the guard cannot pre-empt the admission paths. The email-claim paths
+      // are untouched: this only fires when the token itself carries no email.
+      if (noVerifiedEmail && bearerPresent && email === undefined) {
         throw new NoWorkspaceAccessException();
       }
       // Entitlement verdicts are cached per bearer digest when the email is

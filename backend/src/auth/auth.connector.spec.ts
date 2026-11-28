@@ -615,12 +615,14 @@ describe('AuthService connector first touch', () => {
       return null;
     });
 
+    // A definitive no-verified-email verdict on an unlinked sub is a 403
+    // "no account" answer (never the 401 invalid_token sign-in loop).
     await expect(
       service.validateJwtPayload(
         { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
         BEARER,
       ),
-    ).rejects.toBeInstanceOf(UnauthorizedException);
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
 
     // The row must NOT have been linked (no keycloakId write on it) and no
     // user row must have been created.

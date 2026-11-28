@@ -1,4 +1,10 @@
-import { Injectable, UnauthorizedException, ForbiddenException, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  UnauthorizedException,
+  ForbiddenException,
+  ServiceUnavailableException,
+  Logger,
+} from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
@@ -445,6 +451,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       this.logger.warn(`JWT validation failed: ${(error as Error).message ?? 'unknown'}`);
       // Preserve an explicit audience rejection as-is; collapse the rest.
       if (error instanceof UnauthorizedException || error instanceof ForbiddenException) {
+        throw error;
+      }
+      // Preserve a retryable upstream failure (e.g. the userinfo endpoint
+      // blipped): collapsing it into a 401 would make a web connector re-run
+      // sign-in in a loop, and it is not an invalid-token condition.
+      if (error instanceof ServiceUnavailableException) {
         throw error;
       }
       throw new UnauthorizedException('Invalid token');

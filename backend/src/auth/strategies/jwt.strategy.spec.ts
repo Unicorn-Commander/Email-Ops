@@ -1,3 +1,4 @@
+import { UnauthorizedException, ServiceUnavailableException } from '@nestjs/common';
 import { JwtStrategy } from './jwt.strategy';
 import { AuthService, __resetUserinfoCacheForTests } from '../auth.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -345,6 +346,43 @@ describe('JwtStrategy.validate forwards the bearer for a no-email human realm se
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('lets a retryable 503 through the strategy instead of collapsing it to 401', async () => {
+    // The userinfo blip is answered with a 503 by the service. The strategy
+    // must not collapse it into a 401 "Invalid token" (a web connector
+    // sign-in loop): the 503 reaches the auth guard as-is, and the guard's
+    // handleRequest throws it for Nest to answer as 503 (no 401 challenge).
+    const strategy = makeStrategyForService();
+    (strategy as any).authService = {
+      validateJwtPayload: jest
+        .fn()
+        .mockRejectedValue(
+          new ServiceUnavailableException(
+            'Identity verification is temporarily unavailable. Retry shortly.',
+          ),
+        ),
+    };
+
+    let thrown: unknown;
+    await strategy
+      .validate(
+        { headers: { authorization: `Bearer ${BEARER}` } } as any,
+        {
+          iss: REALM_ISSUER,
+          sub: KC_SUB,
+          email_verified: true,
+          exp: Math.floor(Date.now() / 1000) + 300,
+        },
+      )
+      .catch((error: unknown) => {
+        thrown = error;
+      });
+
+    expect(thrown).toBeInstanceOf(ServiceUnavailableException);
+    expect(thrown).not.toBeInstanceOf(UnauthorizedException);
+    expect(thrown).not.toBeInstanceOf(NoWorkspaceAccessException);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('a verified no-email token whose userinfo blips gets a retryable 503 (not a cached 403)', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
@@ -353,10 +391,11 @@ describe('JwtStrategy.validate forwards the bearer for a no-email human realm se
     const strategy = makeStrategyForService();
     // A transient Keycloak failure during a first touch must be a retryable
     // 503 — not the 403 no-account answer (a sticky denial), and not the 401
-    // invalid_token (a web connector sign-in loop). The strategy lets the
+    // invalid_token (a web connector sign-in loop). The strategy must let the
     // 503 propagate to the caller as-is.
-    await expect(
-      strategy.validate(
+    let thrown: unknown;
+    await strategy
+      .validate(
         { headers: { authorization: `Bearer ${BEARER}` } } as any,
         {
           iss: REALM_ISSUER,
@@ -364,8 +403,15 @@ describe('JwtStrategy.validate forwards the bearer for a no-email human realm se
           email_verified: true,
           exp: Math.floor(Date.now() / 1000) + 300,
         },
-      ),
-    ).rejects.toMatchObject({ status: 503 });
+      )
+      .catch((error: unknown) => {
+        thrown = error;
+      });
+
+    expect(thrown).toBeDefined();
+    expect((thrown as { status?: number }).status).toBe(503);
+    expect(thrown).not.toBeInstanceOf(UnauthorizedException);
+    expect(thrown).not.toBeInstanceOf(NoWorkspaceAccessException);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
