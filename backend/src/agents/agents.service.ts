@@ -25,7 +25,8 @@ import {
 } from '@prisma/client';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
-import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import { agentVisibleWhere, resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import { grantToCreator } from '../common/mailbox/member-grants';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import {
@@ -94,8 +95,9 @@ export class AgentsService {
   async listAgents(workspaceId: string, ucUid: string | null): Promise<AgentView[]> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      // EO-VIS-1: a member lists only the agents granted to them.
       const agents = await tx.agent.findMany({
-        where: { workspaceId },
+        where: { workspaceId, ...agentVisibleWhere(scope) },
         orderBy: [{ active: 'desc' }, { displayName: 'asc' }],
       });
       return this.toViews(tx, workspaceId, agents, scope);
@@ -113,7 +115,9 @@ export class AgentsService {
   async getAgent(workspaceId: string, ucUid: string | null, id: string): Promise<AgentView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      const agent = await tx.agent.findFirst({ where: { id, workspaceId } });
+      const agent = await tx.agent.findFirst({
+        where: { id, workspaceId, ...agentVisibleWhere(scope) },
+      });
       return agent ? this.toViewOne(tx, workspaceId, agent, scope) : null;
     });
   }
@@ -134,7 +138,12 @@ export class AgentsService {
         tx.agent.count({ where: { workspaceId } }),
       );
       if (input.mailboxAccountId) {
-        await this.assertMailboxInWorkspace(tx, workspaceId, input.mailboxAccountId);
+        await this.assertMailboxInWorkspace(
+          tx,
+          workspaceId,
+          input.mailboxAccountId,
+          await resolveMailboxScope(tx, workspaceId, ucUid),
+        );
       }
 
       const data: Prisma.AgentUncheckedCreateInput = {
@@ -162,6 +171,9 @@ export class AgentsService {
         }
         throw err;
       }
+
+      // EO-VIS-1: the member who registers an agent may use it.
+      await grantToCreator(tx, workspaceId, ucUid, { agentId: created.id });
 
       // The primary mailbox (if any) goes through the canonical binding path so
       // the AgentMailbox row + the mailboxAccountId cache stay in sync.
@@ -195,11 +207,22 @@ export class AgentsService {
     patch: UpdateAgentInput,
   ): Promise<AgentView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const existing = await tx.agent.findFirst({ where: { id, workspaceId } });
+      const existing = await tx.agent.findFirst({
+        where: {
+          id,
+          workspaceId,
+          ...agentVisibleWhere(await resolveMailboxScope(tx, workspaceId, ucUid)),
+        },
+      });
       if (!existing) return null;
 
       if (patch.mailboxAccountId) {
-        await this.assertMailboxInWorkspace(tx, workspaceId, patch.mailboxAccountId);
+        await this.assertMailboxInWorkspace(
+          tx,
+          workspaceId,
+          patch.mailboxAccountId,
+          await resolveMailboxScope(tx, workspaceId, ucUid),
+        );
       }
 
       const data: Prisma.AgentUncheckedUpdateInput = {};
@@ -254,7 +277,13 @@ export class AgentsService {
     paused: boolean,
   ): Promise<AgentView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const existing = await tx.agent.findFirst({ where: { id, workspaceId } });
+      const existing = await tx.agent.findFirst({
+        where: {
+          id,
+          workspaceId,
+          ...agentVisibleWhere(await resolveMailboxScope(tx, workspaceId, ucUid)),
+        },
+      });
       if (!existing) return null;
 
       if (existing.paused !== paused) {
@@ -289,9 +318,12 @@ export class AgentsService {
     input: BindMailboxInput,
   ): Promise<AgentView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const agent = await tx.agent.findFirst({ where: { id: agentId, workspaceId } });
+      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      const agent = await tx.agent.findFirst({
+        where: { id: agentId, workspaceId, ...agentVisibleWhere(scope) },
+      });
       if (!agent) return null;
-      await this.assertMailboxInWorkspace(tx, workspaceId, input.mailboxAccountId);
+      await this.assertMailboxInWorkspace(tx, workspaceId, input.mailboxAccountId, scope);
 
       const requested = input.access ?? MailboxAccessLevel.SEND;
       if (input.isPrimary) {
@@ -340,7 +372,10 @@ export class AgentsService {
     mailboxAccountId: string,
   ): Promise<AgentView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const agent = await tx.agent.findFirst({ where: { id: agentId, workspaceId } });
+      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      const agent = await tx.agent.findFirst({
+        where: { id: agentId, workspaceId, ...agentVisibleWhere(scope) },
+      });
       if (!agent) return null;
       const binding = await tx.agentMailbox.findFirst({
         where: { workspaceId, agentId, mailboxAccountId },
@@ -643,12 +678,15 @@ export class AgentsService {
     tx: WorkspaceTxClient,
     workspaceId: string,
     mailboxAccountId: string,
+    scope?: MailboxProjectionScope,
   ): Promise<void> {
     const mb = await tx.mailboxAccount.findFirst({
       where: { id: mailboxAccountId, workspaceId },
       select: { id: true },
     });
-    if (!mb) {
+    // EO-VIS-1: an agent may be bound only to a mailbox the caller may use
+    // (never a coworker's HUMAN mailbox through a delegate agent).
+    if (!mb || (scope?.governed && !scope.ids.includes(mb.id))) {
       throw new BadRequestException(
         'mailbox_account_id does not reference a mailbox in this workspace.',
       );

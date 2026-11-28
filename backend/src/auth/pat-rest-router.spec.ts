@@ -1,3 +1,4 @@
+import { request as httpRequest } from 'http';
 import { Controller, Get, INestApplication, Post } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
@@ -38,7 +39,9 @@ describe('PAT REST scope through a real Nest/Express router (EO-PATSCOPE-1 F1)',
               id: 'p1',
               user: { id: 'u1', email: 'owner@example.com' },
               scopes,
-              expiresAt: null,
+              // A current token (EO-TOK-2/3): it expires and is bound to one workspace.
+              expiresAt: '2099-01-01T00:00:00.000Z',
+              workspaceId: 'ws1',
               revokedAt: null,
             }),
           },
@@ -83,4 +86,38 @@ describe('PAT REST scope through a real Nest/Express router (EO-PATSCOPE-1 F1)',
     scopes = ['mail:read'];
     expect(await call('GET', 'THREADS')).toBe(200);
   });
+  // EO171-M1 (b): Express keeps an encoded separator inside ONE `:workspaceId`
+  // segment, and the guard reads the matched route PATTERN, so the scope is the
+  // pattern's, never a re-split of the raw URL. A raw request (no fetch URL
+  // normalisation) sends the literal backslash as is.
+  const rawStatus = (method: string, path: string) =>
+    new Promise<number>((resolve, reject) => {
+      const u = new URL(base);
+      const r = httpRequest(
+        {
+          host: u.hostname,
+          port: u.port,
+          method,
+          path,
+          headers: { authorization: 'Bearer eo_pat_ABCDEFGHJKMN' },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      r.on('error', reject);
+      r.end();
+    });
+
+  it.each(['ws1%2Fmail', 'ws1%252Fmail', 'ws1\\mail'])(
+    'encoded separator %s in :workspaceId: compose still needs agent-inbox:approve',
+    async (seg) => {
+      const path = `/api/v1/workspaces/${seg}/mail/mb1/compose`;
+      scopes = ['mail:read', 'mail:write'];
+      expect(await rawStatus('POST', path)).toBe(403);
+      scopes = ['agent-inbox:approve'];
+      expect(await rawStatus('POST', path)).toBe(201);
+    },
+  );
 });

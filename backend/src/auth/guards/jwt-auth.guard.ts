@@ -1,13 +1,18 @@
-import { ExecutionContext, Injectable, Optional, UnauthorizedException } from '@nestjs/common';
+import {
+  ExecutionContext,
+  ForbiddenException,
+  Injectable,
+  Optional,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { Reflector } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
-import { ForbiddenException } from '@nestjs/common';
 import { User } from '@prisma/client';
 import { PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
 import { checkPat, PatRecord } from '../pat-scope';
-import { enforcePatRestScope } from '../pat-rest-scopes';
+import { assertPatNotLegacy, enforcePatRestScope } from '../pat-rest-scopes';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
 import { MembershipService } from '../../common/workspace/membership.service';
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
@@ -93,6 +98,16 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       throw new UnauthorizedException(`Personal access token ${validity.reason}`);
     }
 
+    // EO-TOK-3: a legacy token (no expiry, or no bound workspace) is refused
+    // 401 with the reason and the fix, on every route including MCP.
+    try {
+      assertPatNotLegacy(record);
+    } catch (err) {
+      const response = context.switchToHttp().getResponse<Response>();
+      setMcpUnauthorizedHeader(request, response, this.configService, true);
+      throw err;
+    }
+
     // Routes that change who has access never accept a PAT, whatever its scopes.
     const humanOnly = this.reflector.getAllAndOverride<boolean>(HUMAN_SESSION_ONLY_KEY, [
       context.getHandler(),
@@ -130,6 +145,7 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       scopes: record.scopes,
 
       ...(record.mailboxIds?.length ? { mailboxIds: record.mailboxIds } : {}),
+      ...(record.workspaceId ? { workspaceId: record.workspaceId } : {}),
       expiresAt: record.expiresAt,
       revokedAt: record.revokedAt,
     };

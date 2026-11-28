@@ -270,6 +270,7 @@ async function credentials(w: ReturnType<typeof world>) {
     await w.pats.createPat('user-ada', 'cli', {
       scopes: ['*'],
       expiresAt: new Date(Date.now() + 86_400_000),
+      workspaceId: WS_A,
     } as any)
   ).token;
   return { sessionA, sessionB, pat };

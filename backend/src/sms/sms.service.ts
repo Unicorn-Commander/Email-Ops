@@ -8,6 +8,7 @@ import {
 } from '@prisma/client';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { isAgentOrigin } from '../common/agent-origin';
+import { agentInboxVisibleWhere, resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { TwilioPort } from '../twilio/twilio.port';
 import { decideComposeMode } from '../email/autonomy';
 import {
@@ -230,8 +231,11 @@ export class SmsService {
     state?: AgentInboxState,
   ): Promise<SmsInboxView[]> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      // EO171-R2-2: an SMS draft follows the grant of the agent that staged it.
+      const visible = agentInboxVisibleWhere(await resolveMailboxScope(tx, workspaceId, ucUid));
       const items = await tx.agentInboxItem.findMany({
         where: {
+          AND: [visible],
           smsMessageId: { not: null },
           ...(state ? { state } : { state: AgentInboxState.PENDING }),
         },
@@ -252,7 +256,13 @@ export class SmsService {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       // Tenant fence: scope by workspaceId so a foreign id resolves null (→ 404).
       const item = await tx.agentInboxItem.findFirst({
-        where: { id: itemId, workspaceId, smsMessageId: { not: null } },
+        where: {
+          id: itemId,
+          workspaceId,
+          smsMessageId: { not: null },
+          // EO171-R2-2: a draft of an agent the caller was not granted is a 404.
+          AND: [agentInboxVisibleWhere(await resolveMailboxScope(tx, workspaceId, ucUid))],
+        },
         include: { smsMessage: true },
       });
       if (!item || !item.smsMessage) return null;
@@ -301,7 +311,13 @@ export class SmsService {
   ): Promise<SmsInboxView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const item = await tx.agentInboxItem.findFirst({
-        where: { id: itemId, workspaceId, smsMessageId: { not: null } },
+        where: {
+          id: itemId,
+          workspaceId,
+          smsMessageId: { not: null },
+          // EO171-R2-2: a draft of an agent the caller was not granted is a 404.
+          AND: [agentInboxVisibleWhere(await resolveMailboxScope(tx, workspaceId, ucUid))],
+        },
         include: { smsMessage: true },
       });
       if (!item || !item.smsMessage) return null;

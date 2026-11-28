@@ -154,11 +154,12 @@ describe('POST /mailboxes/connected: address claim (integration, email_ops_app)'
       expect((await rowOf(BOB_ADDR))?.updatedAt).toEqual(before?.updatedAt);
       // The read fence still hides the mailbox from the would-be claimant.
       const service = new MailboxAccountsService(app, {} as never, {} as never);
-      // OWNED-scope member: 404. Admin (unscoped) still hits the HUMAN-owner fence: 403.
-      if (uid === MEMBER) await expect(service.getMailbox(WS, uid, before!.id)).resolves.toBeNull();
+      // EO-VIS-1 (#171): a coworker's HUMAN mailbox is outside every role's
+      // scope, the admin's included, so both callers get 404.
+      await expect(service.getMailbox(WS, uid, before!.id)).resolves.toBeNull();
       await expect(
         app.withWorkspace(WS, uid, (tx) => assertMailboxVisible(tx, WS, uid, before!)),
-      ).rejects.toBeInstanceOf(uid === MEMBER ? NotFoundException : ForbiddenException);
+      ).rejects.toBeInstanceOf(NotFoundException);
       const events = await refusals();
       expect(events).toHaveLength(1);
       expect(events[0].actorUcUid).toBe(uid);

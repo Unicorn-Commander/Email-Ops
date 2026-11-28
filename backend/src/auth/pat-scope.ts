@@ -32,6 +32,8 @@ export interface PatRecord {
 
   /** Mailbox account ids allowed to the token; omitted/empty preserves legacy reach. */
   mailboxIds?: string[];
+  /** EO-TOK-2: the one workspace the token may act in (absent/null on unbound legacy rows). */
+  workspaceId?: string | null;
   /** ISO expiry; null = never expires. */
   expiresAt: string | null;
   /** ISO revocation stamp; null = active. */

@@ -155,7 +155,7 @@ describe('invitation-aware first login and atomic acceptance', () => {
     const user = await auth.validateKeycloakUser(randomUUID(), {email:f.invitedEmail,email_verified:true});
     for (const actor of [user, f.owner]) {
       const pat = await new PatService(prisma).createPat(actor.id, 'isolated-invite-negative', {
-        scopes:['mail:read'], expiresAt:new Date(Date.now()+60000),
+        scopes:['mail:read'], expiresAt:new Date(Date.now()+60000), workspaceId:f.ws.workspace_id,
       });
       for (const [method,path,body] of [
         ['GET','/invites/mine',null], ['POST','/invites/accept',{token:f.invite.token}],

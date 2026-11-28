@@ -53,6 +53,14 @@ describe('MailVacationService engine sync honesty (integration)', () => {
       });
     hosted = (await mailbox('desk@example.com', 'stalwart')).id;
     gmail = (await mailbox('ada@example.com', 'gmail')).id;
+    // EO-VIS-1: the owner uses these SHARED mailboxes by grant.
+    await prisma.mailboxGrant.createMany({
+      data: [hosted, gmail].map((mailboxAccountId) => ({
+        workspaceId,
+        memberKey: userKey,
+        mailboxAccountId,
+      })),
+    });
   });
 
   beforeEach(async () => {

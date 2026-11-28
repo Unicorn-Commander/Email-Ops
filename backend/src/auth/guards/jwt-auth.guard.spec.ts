@@ -21,6 +21,8 @@ function makeContext(opts: { authorization?: string; isPublic?: boolean }) {
   return { context, req, res, setHeader };
 }
 
+const FUTURE = new Date(Date.now() + 86_400_000).toISOString();
+
 describe('JwtAuthGuard', () => {
   function makeGuard(patService: Partial<PatService>) {
     const reflector = {
@@ -35,7 +37,8 @@ describe('JwtAuthGuard', () => {
       id: 'pat-row-1',
       user: { id: 'u1', email: 'a@b.com' },
       scopes: ['mail:read'],
-      expiresAt: null,
+      workspaceId: 'ws-1',
+      expiresAt: FUTURE,
       revokedAt: null,
     });
     const { guard } = makeGuard({ resolvePatRecord });
@@ -52,7 +55,8 @@ describe('JwtAuthGuard', () => {
     expect(req.user.__patAuth).toEqual({
       id: 'pat-row-1',
       scopes: ['mail:read'],
-      expiresAt: null,
+      workspaceId: 'ws-1',
+      expiresAt: FUTURE,
       revokedAt: null,
     });
     expect(JSON.stringify(req.user)).not.toContain('eo_pat_ABCDEFGHJKMN');
@@ -155,5 +159,32 @@ describe('JwtAuthGuard', () => {
 
     expect(result).toBe(true);
     expect(resolvePatRecord).not.toHaveBeenCalled();
+  });
+  // EO-TOK-3: legacy PATs were honored (only logged); they are a 401 now.
+  it.each([
+    ['never expires', { expiresAt: null, workspaceId: 'ws-1' }, 'never expires'],
+    ['no bound workspace', { expiresAt: FUTURE, workspaceId: null }, 'not bound to a workspace'],
+    [
+      'the 20260717 legacy shape (* scope, no expiry, unbound)',
+      { expiresAt: null, workspaceId: null, scopes: ['*'] },
+      'never expires',
+    ],
+  ])('refuses a legacy PAT (%s) with 401 and a clear message', async (_n, shape, text) => {
+    const resolvePatRecord = jest.fn().mockResolvedValue({
+      id: 'pat-legacy',
+      user: { id: 'u1', email: 'ada@example.com' },
+      scopes: ['mail:read'],
+      revokedAt: null,
+      ...shape,
+    });
+    const { guard } = makeGuard({ resolvePatRecord });
+    const { context, req, setHeader } = makeContext({ authorization: 'Bearer eo_pat_LEGACY00000' });
+    const err = await guard.canActivate(context).catch((e) => e);
+    expect(err).toBeInstanceOf(UnauthorizedException);
+    expect(err.getResponse()).toMatchObject({ reason: 'legacy-token' });
+    expect(err.getResponse().message).toContain(text);
+    expect(err.getResponse().message).toContain('Mint a new token');
+    expect(setHeader).toHaveBeenCalledWith('WWW-Authenticate', expect.any(String));
+    expect(req.user).toBeUndefined();
   });
 });

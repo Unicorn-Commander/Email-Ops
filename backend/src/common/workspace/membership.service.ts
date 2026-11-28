@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Membership, MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -24,13 +24,26 @@ export const CUSTOMER_OPS_FEDERATION_ACTOR = 'customer-ops';
  * the RLS GUC.
  */
 @Injectable()
-export class MembershipService {
+export class MembershipService implements OnModuleInit {
   private readonly logger = new Logger(MembershipService.name);
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
   ) {}
+
+  /**
+   * EO-TOK-4: say it loudly at boot when the membership gate is off. Production
+   * already refuses to boot (main.ts); this is for every other environment.
+   */
+  onModuleInit(): void {
+    if (this.enabled) return;
+    this.logger.warn(
+      'EMAIL_OPS_TENANCY_ENABLED is OFF: RLS is not the fence. Roles still come from the ' +
+        'membership (no membership means VIEWER). Only the bootstrap workspace is served without a membership; any other ' +
+        'workspace still requires one. Never run like this with real customer data.',
+    );
+  }
 
   private get enabled(): boolean {
     return tenancyEnabled((k) => this.config.get<string>(k));
@@ -98,9 +111,31 @@ export class MembershipService {
   async resolveAndAuthorize(user: User, requestedWorkspaceId?: string | null): Promise<string> {
     const fallback = this.bootstrapWorkspaceId;
 
+    // EO-TOK-2: a PAT acts in the ONE workspace recorded at mint. No requested
+    // workspace means that one; any other is a 403, whatever the owner's
+    // memberships. The membership check below still applies to the bound id.
+    const patWorkspace = (user as { __patAuth?: { workspaceId?: string } }).__patAuth?.workspaceId;
+    if (patWorkspace) {
+      const asked = requestedWorkspaceId?.trim();
+      if (asked && asked !== patWorkspace) {
+        this.logger.warn(`403 PAT workspace for user ${user.id}: token bound to another workspace`);
+        throw new ForbiddenException('This personal access token is bound to another workspace.');
+      }
+      requestedWorkspaceId = patWorkspace;
+    }
+
     if (!this.enabled) {
-      // Inert: behave exactly as before — claim/requested wins, else default.
-      return requestedWorkspaceId?.trim() || fallback;
+      // EO-TOK-4: fail closed. With tenancy off this used to return ANY
+      // requested workspace with no membership check. The single-tenant dev
+      // path keeps the bootstrap workspace; any other workspace needs an
+      // ACTIVE membership, exactly like tenancy on.
+      const asked = requestedWorkspaceId?.trim();
+      if (!asked || asked === fallback) return fallback;
+      if (await this.isActiveMember(user, asked)) return asked;
+      this.logger.warn(
+        `403 workspace access for user ${user.id} (tenancy off): not a member of ${asked}`,
+      );
+      throw new ForbiddenException('Not a member of the requested workspace.');
     }
 
     // Tenancy live: membership gates. Seed allow-listed users JIT.
@@ -132,23 +167,24 @@ export class MembershipService {
   /**
    * Like resolveAndAuthorize, but ALSO surfaces the caller's role in the resolved
    * workspace — the role the bare resolve discards, which the provisioning RBAC
-   * gates need. Flag OFF → role OWNER (the single-tenant operator keeps full
-   * power; nothing tightens until the flag flips). Flag ON → the membership's
-   * role (VIEWER if somehow unmapped — fail-closed).
+   * gates need: the ACTIVE membership's role, VIEWER when there is none
+   * (fail closed).
+   *
+   * EO171-R2-3: with the tenancy flag OFF this used to return OWNER for every
+   * caller, so any member could manage grants, provisioning and agents. The
+   * flag no longer changes the role: it is always the membership's.
    */
   async resolveWithRole(
     user: User,
     requestedWorkspaceId?: string | null,
   ): Promise<{ workspaceId: string; role: WorkspaceRole }> {
     const workspaceId = await this.resolveAndAuthorize(user, requestedWorkspaceId);
-    if (!this.enabled) {
-      return { workspaceId, role: WorkspaceRole.OWNER };
-    }
     const userKey = MembershipService.membershipKey(user);
     const m = await this.prisma.membership.findUnique({
       where: { userKey_workspaceId: { userKey, workspaceId } },
     });
-    return { workspaceId, role: m?.role ?? WorkspaceRole.VIEWER };
+    const active = !!m && m.status === MembershipStatus.ACTIVE;
+    return { workspaceId, role: active ? m.role : WorkspaceRole.VIEWER };
   }
 
   /**

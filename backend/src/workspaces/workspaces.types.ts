@@ -14,6 +14,15 @@ export type MailboxScopeWire = 'all' | 'owned';
 export type InvitationStatusWire = 'pending' | 'accepted' | 'revoked' | 'expired';
 
 /** A member of a workspace (the per-org RBAC roster). */
+/** EO-VIS-1: one member's grants + what an ADMIN may grant (never a HUMAN mailbox). */
+export interface MemberGrantsView {
+  user_key: string;
+  mailbox_ids: string[];
+  agent_ids: string[];
+  grantable_mailboxes: { id: string; email_address: string; owner_kind: string }[];
+  grantable_agents: { id: string; key: string; display_name: string }[];
+}
+
 export interface MemberView {
   /** == keycloakId ?? User.id (the Membership key). */
   user_key: string;

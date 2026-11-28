@@ -29,7 +29,9 @@ const patRecord = {
   id: 'p1',
   user: { id: 'u1', email: 'owner@example.com' },
   scopes: ['mail:read'],
-  expiresAt: null,
+  // A current token (EO-TOK-2/3): it expires and is bound to one workspace.
+  expiresAt: '2099-01-01T00:00:00.000Z',
+  workspaceId: 'ws1',
   revokedAt: null,
 };
 

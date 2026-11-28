@@ -116,8 +116,8 @@ describe('agent inbox decision workspace roles', () => {
  it('REST: PAT without agent-inbox:approve is refused; with it, or a person session, is allowed',async()=>{
   await patch({role:WorkspaceRole.MEMBER,status:MembershipStatus.ACTIVE});
   const pats=new PatService(prisma);const exp=PatService.defaultExpiry();
-  const weak=(await pats.createPat(userId,'weak',{scopes:['mail:read','mail:write'],expiresAt:exp} as any)).token;
-  const strong=(await pats.createPat(userId,'strong',{scopes:['mail:read','agent-inbox:approve'],expiresAt:exp} as any)).token;
+  const weak=(await pats.createPat(userId,'weak',{scopes:['mail:read','mail:write'],expiresAt:exp,workspaceId:ws} as any)).token;
+  const strong=(await pats.createPat(userId,'strong',{scopes:['mail:read','agent-inbox:approve'],expiresAt:exp,workspaceId:ws} as any)).token;
   const person=(await auth.generateTokenForUser(user)).access_token;
   const call=(token:string,path:string,body:unknown={})=>fetch(`${origin}/workspaces/${ws}/agent-inbox${path}`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
   expect((await call(weak,`/${ITEM_A}/approve`)).status).toBe(403);

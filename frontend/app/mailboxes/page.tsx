@@ -154,7 +154,7 @@ export default function MailboxesPage() {
     async (ws: MyWorkspace, silent = false) => {
       if (!silent) setLoad('loading');
       try {
-        const res = await listMailboxes(ws.workspace_id);
+        const res = await listMailboxes(ws.workspace_id, undefined, { manage: true });
         setItems(res.items);
         setError(null);
         setLoad('ready');

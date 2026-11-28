@@ -22,6 +22,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CopyButton } from '@/components/connect/CopyButton';
 import { Badge, Button, Dialog, Input, Select, useConfirm, type BadgeVariant } from '@/components/ui';
 import { useActiveWorkspace } from '@/components/ActiveWorkspaceProvider';
+import { MemberGrantsPanel } from '@/components/MemberGrantsPanel';
 import { ApiError, type MyWorkspace } from '@/lib/api';
 import {
   createInvite,
@@ -276,6 +277,7 @@ export function ManageMembersDialog({
               {members.map((member) => (
                 <MemberRow
                   key={member.user_key}
+                  workspaceId={workspaceId}
                   member={member}
                   isAdmin={isAdmin}
                   callerRank={callerRank}
@@ -397,6 +399,7 @@ function invitationLink(token: string): string {
 
 /** One member row: identity · status · role (editable for admins) · remove/leave. */
 function MemberRow({
+  workspaceId,
   member,
   isAdmin,
   callerRank,
@@ -406,6 +409,7 @@ function MemberRow({
   onChangeMailboxScope,
   onRemove,
 }: {
+  workspaceId: string;
   member: MemberView;
   isAdmin: boolean;
   callerRank: number;
@@ -418,71 +422,89 @@ function MemberRow({
   const name = member.display_name || member.email || member.user_key;
   // An admin may act on a member at or below their own rank (mirrors the backend).
   const canManage = isAdmin && roleRank(member.role) <= callerRank;
+  // EO-VIS-1: admins manage which shared/agent mailboxes and agents a member may use.
+  const [showAccess, setShowAccess] = useState(false);
 
   return (
-    <li className="flex items-center gap-2 rounded-token px-2 py-1.5 transition-colors duration-fast hover:bg-surface-overlay/50">
-      <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-surface-overlay text-[11px] font-semibold text-secondary">
-        {(name[0] ?? '?').toUpperCase()}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          <span className="truncate text-xs font-medium text-primary">{name}</span>
-          {member.is_self && <span className="shrink-0 text-[10px] text-muted">you</span>}
+    <li className="space-y-1">
+      <div className="flex items-center gap-2 rounded-token px-2 py-1.5 transition-colors duration-fast hover:bg-surface-overlay/50">
+        <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-surface-overlay text-[11px] font-semibold text-secondary">
+          {(name[0] ?? '?').toUpperCase()}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-xs font-medium text-primary">{name}</span>
+            {member.is_self && <span className="shrink-0 text-[10px] text-muted">you</span>}
+          </div>
+          {member.email && member.email !== name && (
+            <span className="block truncate font-mono text-[10px] text-muted">{member.email}</span>
+          )}
         </div>
-        {member.email && member.email !== name && (
-          <span className="block truncate font-mono text-[10px] text-muted">{member.email}</span>
+
+        {member.status !== 'active' && (
+          <Badge variant={STATUS_TONE[member.status]}>{member.status}</Badge>
+        )}
+
+        {canManage ? (
+          <>
+            <Select
+              aria-label={`Role for ${name}`}
+              value={member.role}
+              disabled={busy}
+              onChange={(event) => onChangeRole(event.target.value as WorkspaceRole)}
+              className="w-28 shrink-0 text-xs"
+            >
+              {assignableRoles.map((role) => (
+                <option key={role} value={role}>
+                  {roleLabel(role)}
+                </option>
+              ))}
+            </Select>
+            <Select
+              aria-label={`Mailbox scope for ${name}`}
+              value={member.mailbox_scope}
+              disabled={busy}
+              onChange={(event) => onChangeMailboxScope(event.target.value as MailboxScope)}
+              className="w-32 shrink-0 text-xs"
+            >
+              <option value="all">All mailboxes</option>
+              <option value="owned">Owned only</option>
+            </Select>
+          </>
+        ) : (
+          <>
+            <Badge variant={ROLE_TONE[member.role]}>{roleLabel(member.role)}</Badge>
+            <Badge variant="neutral">
+              {member.mailbox_scope === 'owned' ? 'Owned mailboxes' : 'All mailboxes'}
+            </Badge>
+          </>
+        )}
+
+        {(canManage || member.is_self) && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="shrink-0 px-2 text-[11px]"
+            disabled={busy}
+            onClick={onRemove}
+          >
+            {member.is_self ? 'Leave' : 'Remove'}
+          </Button>
+        )}
+        {isAdmin && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="shrink-0 px-2 text-[11px]"
+            aria-expanded={showAccess}
+            onClick={() => setShowAccess((v) => !v)}
+          >
+            Access
+          </Button>
         )}
       </div>
-
-      {member.status !== 'active' && (
-        <Badge variant={STATUS_TONE[member.status]}>{member.status}</Badge>
-      )}
-
-      {canManage ? (
-        <>
-          <Select
-            aria-label={`Role for ${name}`}
-            value={member.role}
-            disabled={busy}
-            onChange={(event) => onChangeRole(event.target.value as WorkspaceRole)}
-            className="w-28 shrink-0 text-xs"
-          >
-            {assignableRoles.map((role) => (
-              <option key={role} value={role}>
-                {roleLabel(role)}
-              </option>
-            ))}
-          </Select>
-          <Select
-            aria-label={`Mailbox scope for ${name}`}
-            value={member.mailbox_scope}
-            disabled={busy}
-            onChange={(event) => onChangeMailboxScope(event.target.value as MailboxScope)}
-            className="w-32 shrink-0 text-xs"
-          >
-            <option value="all">All mailboxes</option>
-            <option value="owned">Owned only</option>
-          </Select>
-        </>
-      ) : (
-        <>
-          <Badge variant={ROLE_TONE[member.role]}>{roleLabel(member.role)}</Badge>
-          <Badge variant="neutral">
-            {member.mailbox_scope === 'owned' ? 'Owned mailboxes' : 'All mailboxes'}
-          </Badge>
-        </>
-      )}
-
-      {(canManage || member.is_self) && (
-        <Button
-          variant="ghost"
-          size="sm"
-          className="shrink-0 px-2 text-[11px]"
-          disabled={busy}
-          onClick={onRemove}
-        >
-          {member.is_self ? 'Leave' : 'Remove'}
-        </Button>
+      {showAccess && (
+        <MemberGrantsPanel workspaceId={workspaceId} userKey={member.user_key} name={name} />
       )}
     </li>
   );
