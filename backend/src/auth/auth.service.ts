@@ -6,7 +6,7 @@ import { resolveUserAccess, describeAccessList } from './access-list';
 import { encrypt, isEncryptionConfigured } from '../connected-accounts/crypto';
 import { DEFAULT_WORKSPACE_FALLBACK } from '../common/workspace/workspace.util';
 import { NoWorkspaceAccessException } from './no-workspace-access.exception';
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { PAT_PREFIX } from './pat.service';
 import { avatarUrlFromClaims } from './avatar-url';
 import {
@@ -20,6 +20,23 @@ const LOCAL_PASSWORD_SCHEME = 'scrypt';
 const LOCAL_PASSWORD_KEY_LENGTH = 64;
 const LOCAL_PASSWORD_SALT_LENGTH = 16;
 const LOCAL_PASSWORD_SCRYPT_OPTIONS = { N: 16_384, r: 8, p: 1 } as const;
+
+const USERINFO_TIMEOUT_MS = 3_000;
+const USERINFO_CACHE_MAX_ENTRIES = 5_000;
+const USERINFO_CACHE_MAX_TTL_S = 900;
+
+interface UserinfoCacheEntry {
+  email: string | null;
+  emailVerified: boolean;
+  expiresAt: number;
+}
+
+const userinfoCache = new Map<string, UserinfoCacheEntry>();
+
+/** Test helper: clear the userinfo cache between tests. */
+export function __resetUserinfoCacheForTests(): void {
+  userinfoCache.clear();
+}
 
 function trimmedClaim(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -262,6 +279,82 @@ export class AuthService implements OnModuleInit {
   }
 
   /**
+   * Fetch the Keycloak userinfo endpoint for a verified human realm bearer.
+   * Caches the result per bearer digest (sha256, never the raw token) until
+   * min(exp, 900 s). Returns null when the token is not a human session, the
+   * issuer is untrusted, or the fetch fails.
+   */
+  private async fetchUserinfo(
+    issuer: string,
+    tokenSub: string,
+    bearer: string,
+    exp: number | undefined,
+  ): Promise<{ email: string | null; emailVerified: boolean } | null> {
+    const digest = createHash('sha256').update(bearer, 'utf8').digest('hex');
+    const now = Date.now();
+
+    const cached = userinfoCache.get(digest);
+    if (cached && cached.expiresAt > now) {
+      return { email: cached.email, emailVerified: cached.emailVerified };
+    }
+
+    let response: Response;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), USERINFO_TIMEOUT_MS);
+      response = await fetch(`${issuer}/protocol/openid-connect/userinfo`, {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+    } catch {
+      return null;
+    }
+
+    if (!response.ok) {
+      return null;
+    }
+
+    let body: any;
+    try {
+      body = await response.json();
+    } catch {
+      return null;
+    }
+
+    const userinfoSub = typeof body?.sub === 'string' ? body.sub : null;
+    if (!userinfoSub || userinfoSub !== tokenSub) {
+      return null;
+    }
+
+    const email = typeof body?.email === 'string' && body.email.trim() ? body.email.trim() : null;
+    const emailVerified = body?.email_verified === true;
+
+    const ttlS = Math.min(
+      USERINFO_CACHE_MAX_TTL_S,
+      exp ? exp - Math.floor(now / 1000) : USERINFO_CACHE_MAX_TTL_S,
+    );
+    if (ttlS > 0) {
+      if (userinfoCache.size >= USERINFO_CACHE_MAX_ENTRIES) {
+        const firstKey = userinfoCache.keys().next().value;
+        if (firstKey !== undefined) userinfoCache.delete(firstKey);
+      }
+      userinfoCache.set(digest, {
+        email,
+        emailVerified,
+        expiresAt: now + ttlS * 1000,
+      });
+    }
+
+    return { email, emailVerified };
+  }
+
+  /**
    * Resolve (or JIT-provision) the Email-Ops User for a verified Keycloak
    * identity. Resolution order (SUITE-IDENTITY §D1):
    *   1. by keycloakId (== uchub sub) — the canonical key.
@@ -423,7 +516,25 @@ export class AuthService implements OnModuleInit {
         }));
       if (!access.allowed && !invited) {
         this.logger.warn(`Rejected SSO JIT for ${email || '(no email)'} — ${access.reason}`);
-        if (typeof email === 'string' && email.trim()) {
+        // A verified token (forwarded bearer present) with no local user and no
+        // access must get 403 (NoWorkspaceAccessException), never 401 with
+        // error="invalid_token" — that would make a web connector re-run sign-in
+        // in a loop. Unverifiable tokens (no bearer) keep 401.
+        if (forwardedAccessToken && forwardedAccessToken.trim()) {
+          throw new NoWorkspaceAccessException();
+        }
+        throw new UnauthorizedException(
+          'You are not authorized for Email-Ops. Contact your administrator.',
+        );
+      }
+      // Require email_verified === true from a HUMAN session token (no
+      // act/client_id/clientId) before JIT-creating a user via the legacy
+      // access-list path. A federation token whose sub is email-shaped and on
+      // EMAIL_OPS_ACCESS_LIST must not JIT a human User row without a verified
+      // human email.
+      if (!profile?.email_verified || profile?.act || profile?.client_id || profile?.clientId) {
+        this.logger.warn(`Refusing JIT without verified human email for ${email || '(no email)'}`);
+        if (forwardedAccessToken && forwardedAccessToken.trim()) {
           throw new NoWorkspaceAccessException();
         }
         throw new UnauthorizedException(
@@ -707,16 +818,53 @@ export class AuthService implements OnModuleInit {
         );
       }
 
+      const isHumanSession =
+        isKeycloakRealmToken &&
+        !isBrigadeFederationToken &&
+        !payload.act &&
+        !payload.client_id &&
+        !payload.clientId;
+
+      // For a human realm session token without an email claim, fetch the
+      // Keycloak userinfo endpoint to obtain the verified email. The issuer is
+      // already verified by the JWT strategy's JWKS check, so this is safe.
+      let userinfoEmail: string | null = null;
+      let userinfoEmailVerified = false;
+      if (
+        isHumanSession &&
+        typeof payload.email !== 'string' &&
+        typeof forwardedAccessToken === 'string' &&
+        !forwardedAccessToken.trim().startsWith(PAT_PREFIX)
+      ) {
+        const fetched = await this.fetchUserinfo(
+          issuer!,
+          payload.sub,
+          forwardedAccessToken,
+          typeof payload.exp === 'number' ? payload.exp : undefined,
+        );
+        if (fetched) {
+          userinfoEmail = fetched.email;
+          userinfoEmailVerified = fetched.emailVerified;
+        }
+      }
+
+      const email =
+        typeof payload.email === 'string' && payload.email.trim()
+          ? payload.email
+          : subLooksLikeEmail
+            ? (payload.sub as string)
+            : (userinfoEmail ?? undefined);
+
       const profile = {
-        email: payload.email ?? (subLooksLikeEmail ? payload.sub : undefined),
+        email,
         // Only the verified human realm claim can unlock invitation JIT.
         // Federation/service callers retain their existing allow-list behavior.
+        // When the email came from userinfo, AND with the userinfo's verified flag.
         email_verified:
-          isKeycloakRealmToken &&
-          !payload.act &&
-          !payload.client_id &&
-          !payload.clientId &&
-          payload.email_verified === true,
+          isHumanSession &&
+          (typeof payload.email === 'string' && payload.email.trim()
+            ? payload.email_verified === true
+            : userinfoEmailVerified),
         preferred_username: payload.preferred_username,
         given_name: payload.given_name,
         family_name: payload.family_name,
@@ -727,15 +875,21 @@ export class AuthService implements OnModuleInit {
       const humanRealmToken =
         isKeycloakRealmToken &&
         !isBrigadeFederationToken &&
-        AuthService.isHumanRealmToken(payload) &&
+        AuthService.isHumanRealmToken({
+          ...payload,
+          email,
+          email_verified: profile.email_verified,
+        }) &&
         typeof forwardedAccessToken === 'string' &&
         !forwardedAccessToken.trim().startsWith(PAT_PREFIX);
-      return humanRealmToken
-        ? this.validateKeycloakUser(payload.sub, profile, forwardedAccessToken, {
-            cacheEntitlement: true,
-            tokenExp: payload.exp,
-          })
-        : this.validateKeycloakUser(payload.sub, profile);
+      // Always forward the bearer to validateKeycloakUser so it can distinguish
+      // a verified token with no access (403 NoWorkspaceAccessException) from
+      // an unverifiable token (401 UnauthorizedException). The humanRealmToken
+      // flag only controls entitlement caching, not the 403 vs 401 boundary.
+      return this.validateKeycloakUser(payload.sub, profile, forwardedAccessToken, {
+        cacheEntitlement: humanRealmToken,
+        tokenExp: payload.exp,
+      });
     }
 
     // Locally-signed session token.
