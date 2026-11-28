@@ -4,7 +4,12 @@ import { MailboxAccountsController } from './mailbox-accounts.controller';
 import { PAT_HUMAN_SESSION_REQUIRED } from '../common/decorators/human-session-only.decorator';
 
 describe('EO-PATSCOPE-1 F2: a PAT cannot change mailbox ownership', () => {
-  const mailboxes: any = { getMailbox: jest.fn(), assertValidAddress: jest.fn() };
+  // EO-VIS-1 (BATCH V R4-1): PATCH looks the mailbox up manage-aware.
+  const mailboxes: any = {
+    getMailbox: jest.fn(),
+    getManagedMailbox: jest.fn(),
+    assertValidAddress: jest.fn(),
+  };
   const controller = new MailboxAccountsController(
     mailboxes,
     {} as any,
@@ -28,6 +33,7 @@ describe('EO-PATSCOPE-1 F2: a PAT cannot change mailbox ownership', () => {
         await code(controller.update('ws1', pat, WorkspaceRole.OWNER, 'mb1', body as any)),
       ).toBe(PAT_HUMAN_SESSION_REQUIRED);
       expect(mailboxes.getMailbox).not.toHaveBeenCalled();
+      expect(mailboxes.getManagedMailbox).not.toHaveBeenCalled();
     },
   );
 
@@ -44,6 +50,7 @@ describe('EO-PATSCOPE-1 F2: a PAT cannot change mailbox ownership', () => {
 
   it('a PAT PATCH without owner fields is not refused by this gate', async () => {
     mailboxes.getMailbox.mockResolvedValue(null);
+    mailboxes.getManagedMailbox.mockResolvedValue(null);
     await expect(
       controller.update('ws1', pat, WorkspaceRole.OWNER, 'mb1', { display_name: 'x' } as any),
     ).rejects.toThrow(/not found/i);
