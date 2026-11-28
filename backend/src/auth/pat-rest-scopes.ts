@@ -1,5 +1,6 @@
 import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { checkPat, PatRecord } from './pat-scope';
+import { legacyPatRefusal } from './pat.service';
 
 /**
  * REST route -> PAT scope policy (EO-PATSCOPE-1b).
@@ -177,7 +178,28 @@ export function requiredRestScopes(
   return rule ? rule.scopes : null;
 }
 
-/** Throws 403 PAT_ROUTE_NOT_SCOPED / 403 missing-scope / 401 expired|revoked. */
+/**
+ * EO-TOK-3: a legacy token (no expiry, or not bound to one workspace) is a
+ * 401 with the reason and the fix. The auth guard calls this for every PAT
+ * (REST and MCP) before any scope check; enforcePatRestScope calls it too, so
+ * the REST scope path can never admit a legacy token on its own.
+ */
+export function assertPatNotLegacy(pat: {
+  expiresAt: string | null;
+  workspaceId?: string | null;
+}): void {
+  const legacy = legacyPatRefusal(pat);
+  if (legacy) {
+    throw new UnauthorizedException({
+      statusCode: 401,
+      error: 'Unauthorized',
+      reason: 'legacy-token',
+      message: legacy,
+    });
+  }
+}
+
+/** Throws 401 legacy-token / 403 PAT_ROUTE_NOT_SCOPED / 403 missing-scope / 401 expired|revoked. */
 export function enforcePatRestScope(
   pat: PatRecord,
   method: string,
@@ -185,6 +207,7 @@ export function enforcePatRestScope(
   apiPrefix?: string,
   nowIso = new Date().toISOString(),
 ): void {
+  assertPatNotLegacy(pat);
   const required = requiredRestScopes(method, path, apiPrefix);
   if (!required) {
     throw new ForbiddenException({

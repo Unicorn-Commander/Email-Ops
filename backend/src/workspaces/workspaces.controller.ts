@@ -239,6 +239,8 @@ export class WorkspacesController {
     return updated;
   }
 
+  // Grants change who reads what: a signed-in session only, never a PAT.
+  @HumanSessionOnly()
   @Get(':workspaceId/members/:userKey/grants')
   @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({ summary: 'A member’s mailbox and agent grants (EO-VIS-1).' })
@@ -255,6 +257,8 @@ export class WorkspacesController {
     return view;
   }
 
+  // Grants change who reads what: a signed-in session only, never a PAT.
+  @HumanSessionOnly()
   @Put(':workspaceId/members/:userKey/grants')
   @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({ summary: 'Replace a member’s mailbox and agent grants (EO-VIS-1).' })

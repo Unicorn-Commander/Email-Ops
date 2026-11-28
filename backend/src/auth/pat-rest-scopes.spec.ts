@@ -1,10 +1,10 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PATH_METADATA, METHOD_METADATA } from '@nestjs/common/constants';
 import { RequestMethod } from '@nestjs/common';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { PatService } from './pat.service';
-import { requiredRestScopes, PAT_ROUTE_NOT_SCOPED } from './pat-rest-scopes';
+import { enforcePatRestScope, requiredRestScopes, PAT_ROUTE_NOT_SCOPED } from './pat-rest-scopes';
 import { HUMAN_SESSION_ONLY_KEY } from '../common/decorators/human-session-only.decorator';
 import { WorkspacesController } from '../workspaces/workspaces.controller';
 import { MailController } from '../mail/mail.controller';
@@ -28,7 +28,9 @@ function run(method: string, path: string, scopes: string[], bearer = 'eo_pat_AB
       id: 'p1',
       user: { id: 'u1', email: 'owner@example.com' },
       scopes,
-      expiresAt: null,
+      // A current token (EO-TOK-2/3): it expires and is bound to one workspace.
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      workspaceId: 'ws1',
       revokedAt: null,
     }),
   } as unknown as PatService);
@@ -165,5 +167,84 @@ describe('REST PAT scope enforcement', () => {
       }
       expect(requiredRestScopes('POST', `${WS}/suppressions`)).toEqual(['mail:write']);
     });
+  });
+});
+
+// EO-TOK-3m: the legacy refusal lives on the one REST scope path (main's
+// pat-rest-scopes.ts); there is no second scope map that could disagree.
+describe('legacy PAT refusal on the REST scope path (EO-TOK-3m)', () => {
+  const current = {
+    id: 'p1',
+    scopes: ['*'],
+    expiresAt: '2099-01-01T00:00:00.000Z',
+    workspaceId: 'ws1',
+    revokedAt: null,
+  };
+
+  it.each([
+    ['no expiry', { ...current, expiresAt: null }, 'never expires'],
+    ['no bound workspace', { ...current, workspaceId: null }, 'not bound to a workspace'],
+    [
+      'the 20260717 shape (* scope, no expiry, unbound)',
+      { ...current, expiresAt: null, workspaceId: undefined },
+      'never expires',
+    ],
+  ])('enforcePatRestScope refuses a legacy PAT (%s) with 401 legacy-token', (_n, pat, text) => {
+    let err: any;
+    try {
+      enforcePatRestScope(pat as any, 'GET', `${WS}/mail`);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(UnauthorizedException);
+    expect(err.getResponse()).toMatchObject({ reason: 'legacy-token' });
+    expect(err.getResponse().message).toContain(text);
+  });
+
+  it('a current * PAT still passes the same route', () => {
+    expect(() => enforcePatRestScope(current, 'GET', `${WS}/mail`)).not.toThrow();
+  });
+
+  it('the guard refuses a legacy PAT with 401 before the route or scope check', async () => {
+    const req: any = {
+      method: 'GET',
+      path: '/api/v1/not-a-route',
+      route: { path: '/api/v1/not-a-route' },
+      headers: { authorization: 'Bearer eo_pat_ABCDEFGHJKMN' },
+    };
+    const context: any = {
+      getHandler: () => ({}),
+      getClass: () => ({}),
+      switchToHttp: () => ({
+        getRequest: () => req,
+        getResponse: () => ({ setHeader: jest.fn() }),
+      }),
+    };
+    const guard = new JwtAuthGuard(new Reflector(), {
+      resolvePatRecord: jest.fn().mockResolvedValue({
+        id: 'p1',
+        user: { id: 'u1', email: 'owner@example.com' },
+        scopes: ['*'],
+        expiresAt: null,
+        workspaceId: null,
+        revokedAt: null,
+      }),
+    } as unknown as PatService);
+    const err = await guard.canActivate(context).catch((e) => e);
+    expect(err).toBeInstanceOf(UnauthorizedException);
+    expect(err.getResponse()).toMatchObject({ reason: 'legacy-token' });
+  });
+
+  it('member grants routes (EO-VIS-1) refuse every PAT: human session only', () => {
+    const proto = WorkspacesController.prototype as any;
+    for (const h of ['memberGrants', 'setMemberGrants']) {
+      expect(Reflect.getMetadata(HUMAN_SESSION_ONLY_KEY, proto[h])).toBe(true);
+    }
+  });
+
+  it('the parallel BATCH V scope map is gone (one REST scope path)', () => {
+    expect(require('fs').existsSync(require('path').join(__dirname, 'rest-pat-scope.ts'))).toBe(
+      false,
+    );
   });
 });

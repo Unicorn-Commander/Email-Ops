@@ -10,9 +10,9 @@ import { Reflector } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
 import { User } from '@prisma/client';
-import { legacyPatRefusal, PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
+import { PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
 import { checkPat, PatRecord } from '../pat-scope';
-import { enforcePatRestScope } from '../pat-rest-scopes';
+import { assertPatNotLegacy, enforcePatRestScope } from '../pat-rest-scopes';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
 import { MembershipService } from '../../common/workspace/membership.service';
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
@@ -99,17 +99,13 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     }
 
     // EO-TOK-3: a legacy token (no expiry, or no bound workspace) is refused
-    // with the reason and the fix, on every route including MCP.
-    const legacy = legacyPatRefusal(record);
-    if (legacy) {
+    // 401 with the reason and the fix, on every route including MCP.
+    try {
+      assertPatNotLegacy(record);
+    } catch (err) {
       const response = context.switchToHttp().getResponse<Response>();
       setMcpUnauthorizedHeader(request, response, this.configService, true);
-      throw new UnauthorizedException({
-        statusCode: 401,
-        error: 'Unauthorized',
-        reason: 'legacy-token',
-        message: legacy,
-      });
+      throw err;
     }
 
     // Routes that change who has access never accept a PAT, whatever its scopes.
@@ -194,23 +190,6 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     const response = context.switchToHttp().getResponse<Response>();
     setMcpInsufficientScopeHeader(request, response, this.configService);
     throw new NoWorkspaceAccessException();
-  }
-
-  private static pathOf(request: Request): string {
-    // EO171-R3-1: the matched route pattern (e.g. `/api/v1/workspaces/
-    // :workspaceId/agent-inbox/:id/approve`) names the controller Express
-    // actually chose; an encoded slash inside a param cannot move it. A raw
-    // path is used only when no route was matched (tests, or a stub).
-    const routePath = (request as Request & { route?: { path?: unknown } }).route?.path;
-    // A pattern escapes a literal colon (`app-password\:reset`); drop the
-    // escape so the map sees the literal segment.
-    if (typeof routePath === 'string' && routePath) return routePath.replace(/\\(.)/g, '$1');
-    return (
-      (typeof request.path === 'string' && request.path) ||
-      request.originalUrl?.split('?', 1)[0] ||
-      request.url?.split('?', 1)[0] ||
-      ''
-    );
   }
 
   private static extractBearer(request: Request): string | null {
