@@ -17,6 +17,7 @@ import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { DEFAULT_MAX_PENDING_SCHEDULED_SENDS, SchedulingService } from './scheduling.service';
+import { ScheduledSendPayload } from './scheduling.types';
 import { SchedulingWorker } from './scheduling.worker';
 
 describe('SchedulingService', () => {
@@ -574,20 +575,78 @@ describe('SchedulingService', () => {
     expect(tx.scheduledSend.create).not.toHaveBeenCalled();
   });
 
-  it('rejects a disallowed inline attachment when scheduling, before writing', async () => {
-    const { service, tx } = make();
-    await expect(service.scheduleSend(user, {
-      workspaceId: WS,
-      mailboxId: 'mb-1',
-      sendAt: new Date('2030-07-18T10:00:00.000Z'),
-      payload: {
-        toAddress: 'you@example.com',
-        subject: 'Attachment',
-        body: 'See attached',
-        attachments: [{ filename: 'payload.html', content_type: 'text/html', content_base64: 'PHNjcmlwdD4=' }],
-      },
-    })).rejects.toBeInstanceOf(BadRequestException);
-    expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+  describe('EO-UP-1: attachment policy at schedule time', () => {
+    const schedule = (service: SchedulingService, attachments: ScheduledSendPayload['attachments']) =>
+      service.scheduleSend(user, {
+        workspaceId: WS,
+        mailboxId: 'mb-1',
+        sendAt: new Date('2030-07-18T10:00:00.000Z'),
+        payload: {
+          toAddress: 'you@example.com',
+          subject: 'Attachment',
+          body: 'See attached',
+          attachments,
+        },
+      });
+
+    it.each([
+      [
+        'a disallowed inline type',
+        { filename: 'payload.html', content_type: 'text/html', content_base64: 'PHNjcmlwdD4=' },
+      ],
+      [
+        'an allowed extension over a disallowed type',
+        { filename: 'report.pdf', content_type: 'text/html', content_base64: 'PHNjcmlwdD4=' },
+      ],
+      [
+        'a decoy name/type beside the filename/content_type compose will use',
+        {
+          name: 'ok.txt',
+          type: 'text/plain',
+          filename: 'payload.html',
+          content_type: 'text/html',
+          content_base64: 'PHNjcmlwdD4=',
+        },
+      ],
+      ['a disallowed uploaded blob', { blob_id: 'b1', name: 'run.exe', type: 'application/x-dosexec' }],
+      [
+        'bytes that are not base64',
+        { filename: 'a.txt', content_type: 'text/plain', content_base64: '<script>' },
+      ],
+      [
+        'a blob reference that also carries bytes',
+        { blob_id: 'b1', name: 'a.txt', type: 'text/plain', content_base64: 'aGk=' },
+      ],
+    ])('refuses %s with 400 before writing', async (_label, attachment) => {
+      const { service, tx } = make();
+      await expect(schedule(service, [attachment])).rejects.toBeInstanceOf(BadRequestException);
+      expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+    });
+
+    it('still schedules an allowed blob and an allowed inline file', async () => {
+      const { service, tx } = make();
+      const out = await schedule(service, [
+        { blob_id: 'b1', name: 'a.txt', type: 'text/plain' },
+        { filename: 'b.csv', content_type: 'text/csv', content_base64: 'YSxi' },
+      ]);
+      expect(out.scheduled).toBe(true);
+      expect(tx.scheduledSend.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers a mailbox out of reach as before, without judging the attachment', async () => {
+      const { service, tx } = make({
+        tx: {
+          mailboxAccount: { findFirst: jest.fn().mockResolvedValue(null) },
+          user: { findFirst: jest.fn().mockResolvedValue(null) },
+          scheduledSend: { create: jest.fn() },
+        },
+      });
+      const out = await schedule(service, [
+        { filename: 'payload.html', content_type: 'text/html', content_base64: 'PHNjcmlwdD4=' },
+      ]);
+      expect(out).toEqual({ scheduled: false, item: null });
+      expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+    });
   });
 
   describe('EO-COST-2e: the workspace PENDING scheduled-send cap', () => {
