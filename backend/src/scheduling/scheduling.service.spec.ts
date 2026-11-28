@@ -574,6 +574,22 @@ describe('SchedulingService', () => {
     expect(tx.scheduledSend.create).not.toHaveBeenCalled();
   });
 
+  it('rejects a disallowed inline attachment when scheduling, before writing', async () => {
+    const { service, tx } = make();
+    await expect(service.scheduleSend(user, {
+      workspaceId: WS,
+      mailboxId: 'mb-1',
+      sendAt: new Date('2030-07-18T10:00:00.000Z'),
+      payload: {
+        toAddress: 'you@example.com',
+        subject: 'Attachment',
+        body: 'See attached',
+        attachments: [{ filename: 'payload.html', content_type: 'text/html', content_base64: 'PHNjcmlwdD4=' }],
+      },
+    })).rejects.toBeInstanceOf(BadRequestException);
+    expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+  });
+
   describe('EO-COST-2e: the workspace PENDING scheduled-send cap', () => {
     it('refuses a schedule past the cap (409) with the scheduled-send message, not the agent message', async () => {
       const { service, tx } = make();
