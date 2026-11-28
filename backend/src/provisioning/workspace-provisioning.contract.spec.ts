@@ -398,6 +398,29 @@ describe('MemberRemovalService (the one removal function)', () => {
     expect(w.db.tables.agentGrant).toEqual([]);
   });
 
+  // EOREM-4.
+  it('revokes the pending invitations to the person in the same transaction', async () => {
+    const w = world();
+    w.db.tables.invitation.push(
+      { id: 'i1', workspaceId: WS_A, email: 'ADA@example.com', status: 'PENDING' },
+      { id: 'i2', workspaceId: WS_B, email: 'ada@example.com', status: 'PENDING' },
+      { id: 'i3', workspaceId: WS_A, email: 'grace@example.com', status: 'PENDING' },
+    );
+    // A refused removal (the last owner) rolls its invitation revoke back.
+    const before = w.db.snapshot();
+    await expect(
+      w.removal.remove(WS_A, 'sub-grace', { protectLastOwner: true }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(w.db.snapshot()).toBe(before);
+
+    await w.removal.remove(WS_A, 'sub-ada');
+    expect(w.db.tables.invitation.map((i) => [i.id, i.status])).toEqual([
+      ['i1', 'REVOKED'],
+      ['i2', 'PENDING'],
+      ['i3', 'PENDING'],
+    ]);
+  });
+
   it('revokes the unbound token with the last membership', async () => {
     const w = world();
     const c = await credentials(w);

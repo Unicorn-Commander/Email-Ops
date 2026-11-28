@@ -11,7 +11,11 @@ import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-bridge.client';
 import { tenancyEnabled } from '../common/workspace/feature-flags';
-import { lockMemberRows, writeRevoked } from '../common/workspace/membership-revocation';
+import {
+  lockMemberRows,
+  revokePendingInvitationsOf,
+  writeRevoked,
+} from '../common/workspace/membership-revocation';
 import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
 
 /** What one removal revokes, by credential kind. Counts only, never secrets. */
@@ -69,6 +73,8 @@ const NOTHING: RevocationPlan = {
  *   already REVOKED person moves the moment forward;
  * - the person's mailbox and agent grants in this workspace are deleted (they
  *   used to go with the row through the foreign key cascade);
+ * - every PENDING invitation of this workspace addressed to the person is
+ *   revoked in the same transaction, the email compared lowercase (EOREM-4);
  * - credentials bound to this workspace (calendar device keys the person
  *   created here, approval sessions the person remembered here) are revoked
  *   with the membership;
@@ -86,6 +92,9 @@ const NOTHING: RevocationPlan = {
  * the same attempt stay revoked at Davis: the removal did not finish, and a
  * retry completes it (a second revoke of the same key is confirmed, see
  * `revokeAtDavis`).
+ *
+ * Lock order (the same as the invitation accept, so the two never deadlock):
+ * invitations, then the active-owner rows, then the person's membership rows.
  */
 @Injectable()
 export class MemberRemovalService {
@@ -154,6 +163,10 @@ export class MemberRemovalService {
     const captured: { id: string; encrypted: string }[] = [];
     const pendingClears: string[] = [];
     const result = await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+      // EOREM-4: invitations FIRST (the accept locks its invitation, then the
+      // membership), in this transaction, on every removal. A throw below
+      // (last owner, a changed device key) rolls this back with the rest.
+      await revokePendingInvitationsOf(tx, workspaceId, subject);
       if (options.protectLastOwner) {
         await tx.$executeRaw`
           SELECT 1 FROM "memberships"
@@ -164,6 +177,10 @@ export class MemberRemovalService {
       // change and no invitation issued BY this person can slip in before the
       // stamp below, which is therefore read after every lock is held.
       const locked = await lockMemberRows(tx, workspaceId, personKeys);
+      // Second pass, now that the rows are held: an invitation committed since
+      // the first pass (for example by an issuing transaction this removal
+      // just waited behind). It skips, never waits for, one an accept holds.
+      await revokePendingInvitationsOf(tx, workspaceId, subject, { skipLocked: true });
       const fresh = locked.find((row) => row.userKey === subject) ?? null;
       const wasMember = fresh !== null && fresh.status !== MembershipStatus.REVOKED;
       if (

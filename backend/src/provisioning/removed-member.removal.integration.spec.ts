@@ -251,6 +251,100 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       ).resolves.toMatchObject({ removed: true });
       expect(await h.row(here, owner.keycloakId!)).toMatchObject({ status: 'REVOKED' });
     });
+
+    // EOREM-4: one transaction with the membership write.
+    it('a refused removal rolls its invitation revoke back with everything else', async () => {
+      const here = await h.workspace();
+      const owner = await h.user('owner');
+      await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+      const invite = await pendingInvitation(here, owner.email.toLowerCase());
+
+      // The revoke runs first; the last-owner refusal comes after it.
+      await expect(
+        removal.remove(here, owner.keycloakId!, { protectLastOwner: true }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(await invitationStatus(invite)).toBe('PENDING');
+
+      const second = await h.user('owner2');
+      await h.member(here, second.keycloakId!, WorkspaceRole.OWNER);
+      await removal.remove(here, owner.keycloakId!, { protectLastOwner: true });
+      expect(await invitationStatus(invite)).toBe('REVOKED');
+    });
+
+    // EOREM-4: Bob@Example.com (the user row) against bob@example.com (the invitation).
+    it('revokes the pending invitations to the person, lowercase on BOTH sides, in this workspace only', async () => {
+      const here = await h.workspace();
+      const elsewhere = await h.workspace();
+      const stem = `${randomUUID().slice(0, 8)}@${h.tag}.EoRem.Example`;
+      const bob = await h.user('bob', { email: `Bob.${stem}` }); // a local user row, mixed case
+      await h.member(here, bob.keycloakId!);
+      const lower = await pendingInvitation(here, `bob.${stem}`.toLowerCase());
+      const upper = await pendingInvitation(here, `BOB.${stem}`.toUpperCase());
+      const other = await pendingInvitation(elsewhere, `bob.${stem}`.toLowerCase());
+      const stranger = await pendingInvitation(here, `carol.${stem}`.toLowerCase());
+      const accepted = await pendingInvitation(here, `bob.${stem}`.toLowerCase());
+      await h.admin.invitation.update({ where: { id: accepted }, data: { status: 'ACCEPTED' } });
+
+      await removal.remove(here, bob.keycloakId!);
+
+      expect(await invitationStatus(lower)).toBe('REVOKED');
+      expect(await invitationStatus(upper)).toBe('REVOKED');
+      expect(await invitationStatus(other)).toBe('PENDING');
+      expect(await invitationStatus(stranger)).toBe('PENDING');
+      expect(await invitationStatus(accepted)).toBe('ACCEPTED');
+    });
+
+    it('finds the invitations of a local account removed by its user id', async () => {
+      const here = await h.workspace();
+      const local = await h.user('local', { local: true });
+      await h.member(here, local.id);
+      const invite = await pendingInvitation(here, local.email.toLowerCase());
+      await removal.remove(here, local.id);
+      expect(await invitationStatus(invite)).toBe('REVOKED');
+      expect(await h.row(here, local.id)).toMatchObject({ status: 'REVOKED' });
+    });
+
+    it('an accept that overlaps the removal neither deadlocks nor survives it', async () => {
+      const here = await h.workspace();
+      const owner = await h.user('owner');
+      const ada = await h.user('ada');
+      await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(here, ada.keycloakId!);
+      const workspaces = new WorkspacesService(
+        prisma,
+        new MembershipService(prisma, config),
+        removal,
+      );
+      // A pending invitation to a person who is already a member (they joined
+      // another way): accepting it is legal and locks invitation, then member.
+      const invite = await pendingInvitation(here, ada.email.toLowerCase());
+      const token = `tok-${randomUUID()}`;
+      await h.admin.$executeRaw`
+        UPDATE "invitations" SET "tokenHash" = encode(sha256(convert_to(${token}, 'UTF8')), 'hex')
+        WHERE "id" = ${invite}`;
+
+      // Hold the workspace row: the accept stops AFTER it locked its
+      // invitation and BEFORE it reaches the membership row.
+      const [accepted, removed] = await whileHolding(
+        h.admin,
+        (tx) => tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${here} FOR UPDATE`,
+        async (held) => {
+          const accepting = background(workspaces.acceptInvite(ada, token));
+          await waitUntilBlockedBy(h.admin, held.pid);
+          // The removal now runs into the accept. In the old order (membership
+          // first, invitations second) the two wait on each other: 40P01.
+          const removing = background(removal.remove(here, ada.keycloakId!));
+          await waitUntilBlockedBy(h.admin, held.pid, 2);
+          await held.release();
+          return Promise.allSettled([accepting, removing]);
+        },
+      );
+
+      expect(removed).toMatchObject({ status: 'fulfilled' });
+      expect(accepted).toMatchObject({ status: 'fulfilled' });
+      // Whatever the order, the removal is the last word.
+      expect(await h.row(here, ada.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+    });
   });
 
   // The application clock is a year behind the database's. A moment written by

@@ -171,3 +171,40 @@ export async function reviveAt(
       AND ${revivableBefore(Prisma.sql`${args.decidedAt}::timestamp(3)`)}`);
   return changed === 1;
 }
+
+/**
+ * Revoke every PENDING invitation of this workspace addressed to the person
+ * behind `subject` (EOREM-4): the email is compared lowercase on BOTH sides,
+ * and the rows are locked in id order. Unconditional: it runs on every
+ * removal, also when nothing matches. Returns how many it revoked.
+ *
+ * The removal calls it twice. FIRST, before it touches a membership row, and
+ * waiting for any lock: invitations, then memberships, is the order the accept
+ * takes, so the two never deadlock. AGAIN once it holds the person's
+ * membership rows, with `skipLocked`, to catch an invitation committed in
+ * between: an invitation an accept is holding at that point is skipped, not
+ * waited for (the accept is about to block on the membership rows this
+ * removal holds, and is then refused by the stamp and revokes it itself).
+ */
+export async function revokePendingInvitationsOf(
+  tx: RawClient,
+  workspaceId: string,
+  subject: string,
+  opts: { skipLocked?: boolean } = {},
+): Promise<number> {
+  const lock = opts.skipLocked
+    ? Prisma.sql`FOR UPDATE OF i SKIP LOCKED`
+    : Prisma.sql`FOR UPDATE OF i`;
+  return tx.$executeRaw(Prisma.sql`
+    UPDATE "invitations" SET "status" = 'REVOKED'
+    WHERE "id" IN (
+      SELECT i."id" FROM "invitations" AS i
+      WHERE i."workspaceId" = ${workspaceId} AND i."status" = 'PENDING'
+        AND lower(i."email") IN (
+          SELECT lower(u."email") FROM "users" AS u
+          WHERE u."keycloakId" = ${subject} OR u."id" = ${subject}
+        )
+      ORDER BY i."id"
+      ${lock}
+    )`);
+}
