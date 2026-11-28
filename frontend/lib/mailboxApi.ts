@@ -70,12 +70,18 @@ export interface MailboxListResponse {
 const mailboxesBase = (workspaceId: string) =>
   `/workspaces/${encodeURIComponent(workspaceId)}/mailboxes`;
 
-/** List the mailboxes for a workspace. */
+/**
+ * List the mailboxes for a workspace. `manage` (the settings page) asks for
+ * every mailbox account an owner/admin may manage, coworkers' personal
+ * mailboxes included; it returns account details only, never mail.
+ */
 export async function listMailboxes(
   workspaceId: string,
   token?: string,
+  opts: { manage?: boolean } = {},
 ): Promise<MailboxListResponse> {
-  return apiGet<MailboxListResponse>(mailboxesBase(workspaceId), token);
+  const query = opts.manage ? '?manage=true' : '';
+  return apiGet<MailboxListResponse>(`${mailboxesBase(workspaceId)}${query}`, token);
 }
 
 /** Fetch a single mailbox by id (404 if missing). */

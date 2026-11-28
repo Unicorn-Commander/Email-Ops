@@ -24,7 +24,12 @@ export async function listMyWorkspaces(
   membership: MembershipService,
   user: User,
 ): Promise<MyWorkspace[]> {
-  const memberships = await membership.listActiveMemberships(user);
+  // EO171-R2-6: a PAT is bound to one workspace (EO-TOK-2); it lists only that
+  // one, so it cannot enumerate the owner's other workspaces.
+  const bound = (user as { __patAuth?: { workspaceId?: string } }).__patAuth?.workspaceId;
+  const memberships = (await membership.listActiveMemberships(user)).filter(
+    (m) => !bound || m.workspaceId === bound,
+  );
   if (memberships.length === 0) return [];
 
   const ids = memberships.map((m) => m.workspaceId);

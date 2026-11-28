@@ -13,6 +13,7 @@
  */
 
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -42,6 +43,7 @@ import { Request } from 'express';
 import { User } from '@prisma/client';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { MembershipService } from '../common/workspace/membership.service';
 import {
   PatService,
   PAT_DAY_MS,
@@ -84,6 +86,20 @@ export class CreatePatDto {
   mailbox_ids?: string[];
 
   /**
+   * EO-TOK-2: the workspace the token binds. Omitted: the X-Workspace-Id
+   * header, else the caller's default workspace. The caller must be an active
+   * member of it.
+   */
+  @ApiProperty({
+    required: false,
+    description: 'The one workspace this token may act in (required here or as X-Workspace-Id).',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  workspace_id?: string;
+
+  /**
    * Optional lifetime in days. Omitted → PAT_DEFAULT_EXPIRY_DAYS. A
    * never-expiring token cannot be minted at all.
    */
@@ -120,7 +136,10 @@ function assertNotPatAuth(req: Request): void {
 @Controller('auth/pats')
 @UseGuards(JwtAuthGuard)
 export class PatsController {
-  constructor(private readonly pats: PatService) {}
+  constructor(
+    private readonly pats: PatService,
+    private readonly membership: MembershipService,
+  ) {}
 
   @HumanSessionOnly()
   @Post()
@@ -143,6 +162,7 @@ export class PatsController {
       scopes: body.scopes,
       mailboxIds: body.mailbox_ids,
       expiresAt,
+      workspaceId: await this.bindWorkspace(req, user, body.workspace_id),
     });
     return {
       id: minted.id,
@@ -151,9 +171,31 @@ export class PatsController {
       token_prefix: minted.tokenPrefix,
       scopes: minted.scopes,
       mailbox_ids: minted.mailboxIds,
+      workspace_id: minted.workspaceId,
       expires_at: minted.expiresAt,
       created_at: minted.createdAt,
     };
+  }
+
+  /**
+   * EO-TOK-2: the workspace a new token binds: the body, else X-Workspace-Id.
+   * Always an ACTIVE membership of the caller, whatever the tenancy flag (the
+   * binding is the token's fence). EO171-R3-6: a mint that names no workspace
+   * is refused (400); it no longer falls back to the default membership, so a
+   * person in two workspaces never gets a token bound to the wrong one.
+   */
+  private async bindWorkspace(req: Request, user: User, requested?: string): Promise<string> {
+    const header = req.headers?.['x-workspace-id'];
+    const asked = (requested ?? (Array.isArray(header) ? header[0] : header) ?? '').trim();
+    if (!asked) {
+      throw new BadRequestException(
+        'workspace_id is required: a token is bound to exactly one workspace.',
+      );
+    }
+    if (!(await this.membership.isActiveMember(user, asked))) {
+      throw new ForbiddenException('You are not an active member of that workspace.');
+    }
+    return asked;
   }
 
   @Get()
@@ -170,6 +212,7 @@ export class PatsController {
         token_prefix: t.tokenPrefix,
         scopes: t.scopes,
         mailbox_ids: t.mailboxIds,
+        workspace_id: t.workspaceId,
         expires_at: t.expiresAt,
         last_used_at: t.lastUsedAt,
         created_at: t.createdAt,

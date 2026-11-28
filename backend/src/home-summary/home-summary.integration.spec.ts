@@ -170,6 +170,12 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
       data: { workspaceId: wsA, emailAddress: `member-${suffix}@home-summary.example`, ownerKind: MailboxOwnerKind.HUMAN, ownerKey: member.keycloakId! },
     });
 
+    // EO-VIS-1: a grant row for the OWNER (redundant since EO171-R3-8: an
+    // OWNER sees every SHARED mailbox with no row).
+    await prisma.mailboxGrant.create({
+      data: { workspaceId: wsA, memberKey: owner.keycloakId!, mailboxAccountId: mbShared.id },
+    });
+
     const stageMessage = (mailboxAccountId: string | null) =>
       prisma.emailMessage.create({
         data: { workspaceId: wsA, mailboxAccountId, subject: 'seeded subject', body: BODY_MARKER },
@@ -262,8 +268,13 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
     expect(body.metrics.length).toBeLessThanOrEqual(4);
     const drafts = body.metrics.find((m: any) => m.label === 'Drafts waiting your approval');
     const scheduled = body.metrics.find((m: any) => m.label === 'Scheduled sends');
-    expect(drafts.value).toBe(5);
-    expect(scheduled.value).toBe(2);
+    // EO-VIS-1: the OWNER counts the 2 shared drafts + the message-less item
+    // + the draft staged with no mailbox and no drafter (EO171-R3-4: an
+    // OWNER/ADMIN sees it, so it is never orphaned). The member's own HUMAN
+    // mailbox draft is not the OWNER's to approve; same for the member's
+    // scheduled send.
+    expect(drafts.value).toBe(4);
+    expect(scheduled.value).toBe(1);
     for (const metric of body.metrics) {
       expect(metric.href).toMatch(/^https:\/\/email\.example\.test\//);
       expect(metric.href).not.toMatch(/localhost/);
@@ -278,7 +289,7 @@ describe('GET /home-summary (ops-center-home caller, contract v1)', () => {
     expect(status).toBe(200);
     expect(body.state).toBe('ok');
     const drafts = body.metrics.find((m: any) => m.label === 'Drafts waiting your approval');
-    expect(drafts.value).toBe(5);
+    expect(drafts.value).toBe(4);
   });
 
   it('matches the person case-insensitively and trimmed', async () => {

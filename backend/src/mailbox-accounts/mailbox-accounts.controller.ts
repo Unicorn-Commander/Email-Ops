@@ -150,10 +150,18 @@ export class MailboxAccountsController {
 
   @Get()
   @ApiOperation({ summary: 'List the workspace mailboxes (human / agent / shared).' })
-  async list(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
+  async list(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Query('manage') manage?: string,
+  ) {
+    // EO171-R3-3: `?manage=true` lists every mailbox account an OWNER/ADMIN
+    // may manage (metadata only); without it, only the mailboxes the caller
+    // may use.
     const items = await this.mailboxes.listMailboxes(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
+      { manage: manage === 'true' || manage === '1' },
     );
     return { items, count: items.length };
   }
@@ -505,7 +513,10 @@ export class MailboxAccountsController {
   ) {
     refuseTokenOwnershipChange(user, body.owner_kind !== undefined || body.owner_key !== undefined);
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
-    const existing = await this.mailboxes.getMailbox(workspaceId, ucUid, id);
+    // EO171-R4-1: a manage-aware lookup, so an OWNER/ADMIN reaches the
+    // service's manage check for a coworker's HUMAN mailbox; the service
+    // allows only active/owner_key there (EO171-R4-2).
+    const existing = await this.mailboxes.getManagedMailbox(workspaceId, ucUid, id);
     if (!existing) throw new NotFoundException('Mailbox not found in this workspace.');
     // EO-CONN-2a: a kind change is an ownership change too (HUMAN -> SHARED would
     // drop the HUMAN-owner fence), so it takes the same admin gate as owner_key.
@@ -528,11 +539,16 @@ export class MailboxAccountsController {
 
     const decision = await this.policy.authorize(workspaceId, ucUid, role, action);
     if (decision === 'requires_approval') {
+      // EO171-R5-1: the manage-only rule runs at FILING time against the
+      // requester (no self-take-over request can exist), and EO171-R5-3: the
+      // summary carries the patch so the approver does not approve blind.
+      const prepared = await this.mailboxes.prepareMailboxPatch(workspaceId, ucUid, id, patch);
+      if (!prepared) throw new NotFoundException('Mailbox not found in this workspace.');
       const filed = await this.policy.fileRequest(workspaceId, ucUid, {
         kind: existing.owner_kind === MailboxOwnerKind.AGENT ? 'AGENT_MAILBOX' : 'HUMAN_MAILBOX',
         action: 'update',
-        payload: { id, patch },
-        summary: `Update mailbox ${existing.email_address}`,
+        payload: { id, patch: prepared.patch },
+        summary: prepared.summary,
       });
       return { provisioning_request: filed };
     }

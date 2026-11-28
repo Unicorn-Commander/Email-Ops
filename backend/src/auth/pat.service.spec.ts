@@ -1,6 +1,7 @@
 import { NotFoundException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import {
+  legacyPatRefusal,
   PatService,
   PAT_DAY_MS,
   PAT_DEFAULT_EXPIRY_DAYS,
@@ -10,6 +11,7 @@ import { PrismaService } from '../prisma/prisma.service';
 
 /** A valid, in-range mint request — the shape every mint must now supply. */
 const VALID_OPTS = () => ({
+  workspaceId: 'ws-1',
   scopes: ['mail:read'],
   expiresAt: new Date(Date.now() + 30 * PAT_DAY_MS),
 });
@@ -36,6 +38,7 @@ function makePrisma(users: Record<string, { id: string; isActive: boolean }>) {
           tokenPrefix: data.tokenPrefix,
           scopes: data.scopes,
           mailboxIds: data.mailboxIds ?? [],
+          workspaceId: data.workspaceId ?? null,
           expiresAt: data.expiresAt,
           lastUsedAt: null as Date | null,
           createdAt: new Date(),
@@ -139,6 +142,7 @@ describe('PatService', () => {
     const expiresAt = new Date('2027-01-02T03:04:05.000Z');
 
     const minted = await svc.createPat('u1', 'scoped-agent', {
+      workspaceId: 'ws-1',
       scopes: [' mail:read ', 'mail:read', 'mail:*', 'agent-inbox:approve'],
       expiresAt,
     });
@@ -158,6 +162,7 @@ describe('PatService', () => {
     const svc = new PatService(prisma);
 
     const minted = await svc.createPat('u1', 'mailbox-agent', {
+      workspaceId: 'ws-1',
       scopes: ['mail:read'],
       mailboxIds: [' mailbox-a ', 'mailbox-a', 'mailbox-b'],
       expiresAt: VALID_OPTS().expiresAt,
@@ -169,6 +174,7 @@ describe('PatService', () => {
     });
 
     const unscoped = await svc.createPat('u1', 'legacy-agent', {
+      workspaceId: 'ws-1',
       scopes: ['mail:read'],
       mailboxIds: [],
       expiresAt: VALID_OPTS().expiresAt,
@@ -182,13 +188,13 @@ describe('PatService', () => {
 
     const at = VALID_OPTS().expiresAt;
     await expect(
-      svc.createPat('u1', 'bad', { scopes: ['mailish:read'], expiresAt: at }),
+      svc.createPat('u1', 'bad', { workspaceId: 'ws-1', scopes: ['mailish:read'], expiresAt: at }),
     ).rejects.toThrow('Unknown PAT scope');
     await expect(
-      svc.createPat('u1', 'bad', { scopes: ['other:*'], expiresAt: at }),
+      svc.createPat('u1', 'bad', { workspaceId: 'ws-1', scopes: ['other:*'], expiresAt: at }),
     ).rejects.toThrow('Unknown PAT scope');
     await expect(
-      svc.createPat('u1', 'bad', { scopes: [42 as any], expiresAt: at }),
+      svc.createPat('u1', 'bad', { workspaceId: 'ws-1', scopes: [42 as any], expiresAt: at }),
     ).rejects.toThrow('PAT scopes must be strings');
     expect(prisma.personalAccessToken.create).not.toHaveBeenCalled();
   });
@@ -294,7 +300,7 @@ describe('PatService — mint-side hardening', () => {
       const svc = new PatService(prisma);
 
       await expect(
-        svc.createPat('u1', 'x', { expiresAt: futureAt() } as any),
+        svc.createPat('u1', 'x', { workspaceId: 'ws-1', expiresAt: futureAt() } as any),
       ).rejects.toThrow('PAT scopes are required');
       expect(prisma.personalAccessToken.create).not.toHaveBeenCalled();
     });
@@ -304,7 +310,11 @@ describe('PatService — mint-side hardening', () => {
       const svc = new PatService(prisma);
 
       await expect(
-        svc.createPat('u1', 'x', { scopes: null as any, expiresAt: futureAt() }),
+        svc.createPat('u1', 'x', {
+          workspaceId: 'ws-1',
+          scopes: null as any,
+          expiresAt: futureAt(),
+        }),
       ).rejects.toThrow('PAT scopes are required');
       expect(prisma.personalAccessToken.create).not.toHaveBeenCalled();
     });
@@ -314,7 +324,7 @@ describe('PatService — mint-side hardening', () => {
       const svc = new PatService(prisma);
 
       await expect(
-        svc.createPat('u1', 'x', { scopes: [], expiresAt: futureAt() }),
+        svc.createPat('u1', 'x', { workspaceId: 'ws-1', scopes: [], expiresAt: futureAt() }),
       ).rejects.toThrow('PAT scopes must not be empty');
       expect(prisma.personalAccessToken.create).not.toHaveBeenCalled();
     });
@@ -324,15 +334,23 @@ describe('PatService — mint-side hardening', () => {
       const svc = new PatService(prisma);
 
       await expect(
-        svc.createPat('u1', 'x', { scopes: ['   '], expiresAt: futureAt() }),
+        svc.createPat('u1', 'x', { workspaceId: 'ws-1', scopes: ['   '], expiresAt: futureAt() }),
       ).rejects.toThrow(/Unknown PAT scope|must not be empty/);
       await expect(
-        svc.createPat('u1', 'x', { scopes: ['', '\t'], expiresAt: futureAt() }),
+        svc.createPat('u1', 'x', {
+          workspaceId: 'ws-1',
+          scopes: ['', '\t'],
+          expiresAt: futureAt(),
+        }),
       ).rejects.toThrow(/Unknown PAT scope|must not be empty/);
       // A blank entry MIXED with a real one is refused too — it is never
       // silently dropped, which would mint a token the caller did not describe.
       await expect(
-        svc.createPat('u1', 'x', { scopes: ['mail:read', '   '], expiresAt: futureAt() }),
+        svc.createPat('u1', 'x', {
+          workspaceId: 'ws-1',
+          scopes: ['mail:read', '   '],
+          expiresAt: futureAt(),
+        }),
       ).rejects.toThrow('Unknown PAT scope');
       expect(prisma.personalAccessToken.create).not.toHaveBeenCalled();
     });
@@ -342,6 +360,7 @@ describe('PatService — mint-side hardening', () => {
       const svc = new PatService(prisma);
 
       const minted = await svc.createPat('u1', 'power-user', {
+        workspaceId: 'ws-1',
         scopes: ['*'],
         expiresAt: futureAt(),
       });
@@ -354,6 +373,7 @@ describe('PatService — mint-side hardening', () => {
       const svc = new PatService(prisma);
 
       const minted = await svc.createPat('u1', 'mail-agent', {
+        workspaceId: 'ws-1',
         scopes: ['mail:*'],
         expiresAt: futureAt(),
       });
@@ -367,7 +387,11 @@ describe('PatService — mint-side hardening', () => {
       const svc = new PatService(prisma);
 
       await expect(
-        svc.createPat('u1', 'forever', { scopes: ['mail:read'], expiresAt: null as any }),
+        svc.createPat('u1', 'forever', {
+          workspaceId: 'ws-1',
+          scopes: ['mail:read'],
+          expiresAt: null as any,
+        }),
       ).rejects.toThrow('PAT expiry is required');
       expect(prisma.personalAccessToken.create).not.toHaveBeenCalled();
     });
@@ -377,7 +401,7 @@ describe('PatService — mint-side hardening', () => {
       const svc = new PatService(prisma);
 
       await expect(
-        svc.createPat('u1', 'forever', { scopes: ['mail:read'] } as any),
+        svc.createPat('u1', 'forever', { workspaceId: 'ws-1', scopes: ['mail:read'] } as any),
       ).rejects.toThrow('PAT expiry is required');
       expect(prisma.personalAccessToken.create).not.toHaveBeenCalled();
     });
@@ -388,7 +412,11 @@ describe('PatService — mint-side hardening', () => {
 
       const tooFar = new Date(Date.now() + (PAT_MAX_EXPIRY_DAYS + 1) * PAT_DAY_MS);
       await expect(
-        svc.createPat('u1', 'too-long', { scopes: ['mail:read'], expiresAt: tooFar }),
+        svc.createPat('u1', 'too-long', {
+          workspaceId: 'ws-1',
+          scopes: ['mail:read'],
+          expiresAt: tooFar,
+        }),
       ).rejects.toThrow(`at most ${PAT_MAX_EXPIRY_DAYS} days`);
       expect(prisma.personalAccessToken.create).not.toHaveBeenCalled();
     });
@@ -399,6 +427,7 @@ describe('PatService — mint-side hardening', () => {
 
       const atCeiling = new Date(Date.now() + PAT_MAX_EXPIRY_DAYS * PAT_DAY_MS - 1000);
       const minted = await svc.createPat('u1', 'max', {
+        workspaceId: 'ws-1',
         scopes: ['mail:read'],
         expiresAt: atCeiling,
       });
@@ -411,6 +440,7 @@ describe('PatService — mint-side hardening', () => {
 
       const soon = new Date(Date.now() + 1 * PAT_DAY_MS);
       const minted = await svc.createPat('u1', 'short', {
+        workspaceId: 'ws-1',
         scopes: ['mail:read'],
         expiresAt: soon,
       });
@@ -424,6 +454,7 @@ describe('PatService — mint-side hardening', () => {
 
       await expect(
         svc.createPat('u1', 'past', {
+          workspaceId: 'ws-1',
           scopes: ['mail:read'],
           expiresAt: new Date('2020-01-01T00:00:00.000Z'),
         }),
@@ -442,6 +473,7 @@ describe('PatService — mint-side hardening', () => {
       );
 
       const minted = await svc.createPat('u1', 'default', {
+        workspaceId: 'ws-1',
         scopes: ['mail:read'],
         expiresAt: PatService.defaultExpiry(),
       });
@@ -454,7 +486,8 @@ describe('PatService — mint-side hardening', () => {
    * it is BOTH never-expiring AND wildcard-scoped and NOT revoked. The mint-side
    * fix must never reach back and invalidate it.
    */
-  describe('REGRESSION — already-issued legacy tokens keep verifying', () => {
+  // EO-TOK-3: legacy (never-expiring) tokens were honored; they are refused now.
+  describe('EO-TOK-3: already-issued legacy tokens are refused', () => {
     const LEGACY = 'eo_pat_LEGACY000000000000000000000000000A';
 
     async function withLegacyToken() {
@@ -470,17 +503,31 @@ describe('PatService — mint-side hardening', () => {
       return { prisma, store, svc };
     }
 
-    it('a NULL-expiry, wildcard-scoped, unrevoked token still resolves and verifies', async () => {
+    it('a NULL-expiry, wildcard-scoped, unrevoked token resolves (so the guard can explain) but never verifies', async () => {
       const { svc } = await withLegacyToken();
 
-      await expect(svc.resolvePatRecord(LEGACY)).resolves.toMatchObject({
+      const record = await svc.resolvePatRecord(LEGACY);
+      expect(record).toMatchObject({
         user: { id: 'u1' },
         scopes: ['*'],
         expiresAt: null,
+        workspaceId: null,
         revokedAt: null,
       });
-      // The legacy resolver (and therefore the guard) must still ACCEPT it.
-      await expect(svc.resolvePat(LEGACY)).resolves.toMatchObject({ id: 'u1' });
+      expect(legacyPatRefusal(record!)).toContain('never expires');
+      await expect(svc.resolvePat(LEGACY)).resolves.toBeNull();
+    });
+
+    it('an expiring token with no bound workspace is refused too', () => {
+      expect(
+        legacyPatRefusal({ expiresAt: new Date(Date.now() + PAT_DAY_MS).toISOString() }),
+      ).toContain('not bound to a workspace');
+      expect(
+        legacyPatRefusal({
+          expiresAt: new Date(Date.now() + PAT_DAY_MS).toISOString(),
+          workspaceId: 'ws-1',
+        }),
+      ).toBeNull();
     });
 
     it('still stamps lastUsedAt for the legacy token (verification path unchanged)', async () => {
@@ -492,35 +539,31 @@ describe('PatService — mint-side hardening', () => {
       expect(prisma.personalAccessToken.update as jest.Mock).toHaveBeenCalled();
     });
 
-    it('WARNS (never denies) when a legacy credential is used, and leaks no secret', async () => {
+    it('WARNS and refuses when a legacy credential is used, and leaks no secret', async () => {
       const { svc } = await withLegacyToken();
-      const warn = jest
-        .spyOn((svc as any).logger, 'warn')
-        .mockImplementation(() => undefined);
+      const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
 
-      await expect(svc.resolvePat(LEGACY)).resolves.toMatchObject({ id: 'u1' });
+      await expect(svc.resolvePat(LEGACY)).resolves.toBeNull();
 
       expect(warn).toHaveBeenCalled();
       const line = warn.mock.calls.map((c) => String(c[0])).join('\n');
       expect(line).toContain('no expiry');
+      expect(line).toContain('Refused');
       expect(line).toContain('wildcard scope');
       // Display prefix only — never the plaintext, never the sha256 hash.
       expect(line).toContain(LEGACY.slice(0, 12));
       expect(line).not.toContain(LEGACY);
-      expect(line).not.toContain(
-        createHash('sha256').update(LEGACY, 'utf8').digest('hex'),
-      );
+      expect(line).not.toContain(createHash('sha256').update(LEGACY, 'utf8').digest('hex'));
       warn.mockRestore();
     });
 
     it('does NOT warn for a modern scoped, expiring token', async () => {
       const { prisma } = makePrisma({ u1: { id: 'u1', isActive: true } });
       const svc = new PatService(prisma);
-      const warn = jest
-        .spyOn((svc as any).logger, 'warn')
-        .mockImplementation(() => undefined);
+      const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
 
       const minted = await svc.createPat('u1', 'modern', {
+        workspaceId: 'ws-1',
         scopes: ['mail:read'],
         expiresAt: new Date(Date.now() + 30 * PAT_DAY_MS),
       });
@@ -539,6 +582,7 @@ describe('PatService — mint-side hardening', () => {
       const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
 
       const minted = await svc.createPat('u1', 'deliberate-wildcard', {
+        workspaceId: 'ws-1',
         scopes: ['*'],
         expiresAt: new Date(Date.now() + 30 * PAT_DAY_MS),
       });
@@ -555,7 +599,7 @@ describe('PatService — mint-side hardening', () => {
       const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
 
       for (let i = 0; i < 5; i++) {
-        await expect(svc.resolvePat(LEGACY)).resolves.toMatchObject({ id: 'u1' });
+        await expect(svc.resolvePat(LEGACY)).resolves.toBeNull();
       }
 
       const legacyLines = warn.mock.calls

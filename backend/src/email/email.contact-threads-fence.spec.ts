@@ -214,6 +214,14 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
       },
     });
     await seedRow(a.id, 'thr-a', 'A private subject');
+    // EO-VIS-1: what migration 20261124180000 grants an OWNER and an ALL member.
+    await prisma.systemClient.mailboxGrant.createMany({
+      data: [O, M].map((memberKey) => ({
+        workspaceId: WS,
+        memberKey,
+        mailboxAccountId: shared.id,
+      })),
+    });
     await seedRow(shared.id, 'thr-shared', 'Shared subject');
     stalwart = new FakeStalwart();
     service = new EmailService(
@@ -229,6 +237,9 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
 
   async function cleanup() {
     for (const id of [WS, WS2]) {
+      await prisma.systemClient.mailboxGrant.deleteMany({ where: { workspaceId: id } });
+      await prisma.systemClient.agentGrant.deleteMany({ where: { workspaceId: id } });
+      await prisma.systemClient.agent.deleteMany({ where: { workspaceId: id } });
       await prisma.systemClient.agentInboxItem.deleteMany({ where: { workspaceId: id } });
       await prisma.systemClient.emailMessage.deleteMany({ where: { workspaceId: id } });
       await prisma.systemClient.mailboxAccount.deleteMany({ where: { workspaceId: id } });
@@ -442,6 +453,13 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
 
     it('bulk approve by OWNER of a no-mailbox draft is refused and nothing is sent', async () => {
       const { item } = await mailboxless('r2b');
+      // EO-VIS-1: the OWNER sees a mailbox-less draft only from an agent granted to them.
+      const agent = await prisma.systemClient.agent.create({
+        data: { workspaceId: WS, key: B, displayName: 'Drafting agent' },
+      });
+      await prisma.systemClient.agentGrant.create({
+        data: { workspaceId: WS, memberKey: O, agentId: agent.id },
+      });
       const res = await service.bulkApproveAgentInboxItems(WS, O, [item.id]);
       expect(res.items[0]).toMatchObject({ status: 'refused', reason: NO_MAILBOX_TO_SEND_FROM });
       expect(stalwart.sendCalls).toHaveLength(0);

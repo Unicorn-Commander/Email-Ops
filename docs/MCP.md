@@ -38,8 +38,9 @@ The MCP endpoint is guarded by `JwtAuthGuard`. For the token form, send a
   app uses.
 - A locally signed HS256 session JWT returned by `/api/v1/auth/local/login` in
   the self-host profile.
-- An **`eo_pat_…` personal access token** (SUITE-IDENTITY §D9) — a long-lived
-  token you mint for an agent/CLI. Recommended for Claude Code.
+- An **`eo_pat_…` personal access token** (SUITE-IDENTITY §D9): a token you
+  mint for an agent/CLI, bound to ONE workspace and expiring (90 days by
+  default, at most 365). Recommended for Claude Code.
 
 If you see 'no Email-Ops access', your sign-in worked; ask your administrator for access.
 
@@ -53,16 +54,21 @@ a hosted session JWT or a self-host local-admin session JWT:
 `scopes` is **required** — omitting it is a `400`, never an implicit `*`. You may
 still ask for `"*"` or a `prefix:*` wildcard deliberately. `expires_in_days` is
 optional and defaults to **90** (maximum **365**); a never-expiring token cannot
-be minted.
+be minted. `workspace_id` (or an `X-Workspace-Id` header) is **required**: the
+token is bound to that one workspace, any other workspace is a `403`, and a mint
+that names none is a `400`. A token from before this binding (no workspace, or
+no expiry) is refused with `401` reason `legacy-token`: mint a new one and
+revoke the old.
 
 ```bash
 # Mint (the plaintext token is returned exactly ONCE — store it now):
 curl -sX POST https://email-ops.unicorncommander.ai/api/v1/auth/pats \
   -H "Authorization: Bearer <hosted-session-jwt>" \
   -H "Content-Type: application/json" \
-  -d '{"name":"claude-code","scopes":["mail:read","mail:write"],"expires_in_days":90}'
+  -d '{"name":"claude-code","scopes":["mail:read","mail:write"],"expires_in_days":90,"workspace_id":"<workspace-id>"}'
 # -> { "id": "...", "name": "claude-code", "token": "eo_pat_...", "token_prefix": "eo_pat_...",
-#      "scopes": ["mail:read","mail:write"], "expires_at": "...", "created_at": "..." }
+#      "scopes": ["mail:read","mail:write"], "workspace_id": "<workspace-id>",
+#      "expires_at": "...", "created_at": "..." }
 
 # List your tokens (non-secret fields only):
 curl -s https://email-ops.unicorncommander.ai/api/v1/auth/pats -H "Authorization: Bearer <hosted-session-jwt>"
@@ -88,10 +94,15 @@ EMAIL_OPS_SELFHOST_ADMIN_JWT="$(
     -d "{\"email\":\"${EMAIL_OPS_SELFHOST_ADMIN_EMAIL}\",\"password\":\"${EMAIL_OPS_SELFHOST_ADMIN_PASSWORD}\"}" \
     | jq -er '.access_token'
 )"
+EMAIL_OPS_WORKSPACE_ID="$(
+  curl -fsS http://127.0.0.1:3231/api/v1/auth/me/workspaces \
+    -H "Authorization: Bearer ${EMAIL_OPS_SELFHOST_ADMIN_JWT}" \
+    | jq -er '.workspaces[0].workspace_id'
+)"
 curl -fsS -X POST http://127.0.0.1:3231/api/v1/auth/pats \
   -H "Authorization: Bearer ${EMAIL_OPS_SELFHOST_ADMIN_JWT}" \
   -H 'Content-Type: application/json' \
-  -d '{"name":"selfhost-agent","scopes":["mail:read"]}'
+  -d "{\"name\":\"selfhost-agent\",\"scopes\":[\"mail:read\"],\"workspace_id\":\"${EMAIL_OPS_WORKSPACE_ID}\"}"
 unset EMAIL_OPS_SELFHOST_ADMIN_JWT
 ```
 

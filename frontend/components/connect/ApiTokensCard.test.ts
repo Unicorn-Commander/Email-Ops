@@ -36,6 +36,7 @@ describe('API token form', () => {
 
   it('posts name, scopes, expiry, and an optional mailbox allowlist', () => {
     const body = buildCreatePatBody({
+      workspaceId: 'ws-north',
       name: '  Northwind reader  ',
       scopes: ['mail:read', 'agent-inbox:read', 'mail:read'],
       expiresInDays: 90,
@@ -46,10 +47,12 @@ describe('API token form', () => {
       name: 'Northwind reader',
       scopes: ['mail:read', 'agent-inbox:read'],
       expires_in_days: 90,
+      workspace_id: 'ws-north',
     });
     assert.equal('expiresInDays' in body, false);
 
     const scoped = buildCreatePatBody({
+      workspaceId: 'ws-north',
       name: 'James desk',
       scopes: ['mail:read', 'mail:write'],
       expiresInDays: 90,
@@ -60,26 +63,44 @@ describe('API token form', () => {
       scopes: ['mail:read', 'mail:write'],
       expires_in_days: 90,
       mailbox_ids: ['mailbox-a', 'mailbox-b'],
+      workspace_id: 'ws-north',
     });
   });
 
+  // EO171-R3-6: the token binds the SELECTED workspace; no workspace, no mint.
+  it('sends the selected workspace and refuses to build a body without one', () => {
+    for (const workspaceId of [undefined, null, '', '  ']) {
+      assert.deepEqual(
+        buildCreatePatBody({ workspaceId, name: 'Desk', scopes: ['mail:read'], expiresInDays: 90 }),
+        { error: 'Pick a workspace before creating a token.' },
+      );
+    }
+    const body = buildCreatePatBody({
+      workspaceId: ' ws-b ',
+      name: 'Desk',
+      scopes: ['mail:read'],
+      expiresInDays: 90,
+    });
+    assert.equal(isCreatePatBody(body) && body.workspace_id, 'ws-b');
+  });
+
   it('rejects an empty name, no scopes, and an expiry outside 1–365', () => {
-    assert.deepEqual(buildCreatePatBody({ name: '  ', scopes: ['mail:read'], expiresInDays: 90 }), {
+    assert.deepEqual(buildCreatePatBody({ workspaceId: 'ws-north', name: '  ', scopes: ['mail:read'], expiresInDays: 90 }), {
       error: 'Name the token.',
     });
-    assert.deepEqual(buildCreatePatBody({ name: 'Desk', scopes: [], expiresInDays: 90 }), {
+    assert.deepEqual(buildCreatePatBody({ workspaceId: 'ws-north', name: 'Desk', scopes: [], expiresInDays: 90 }), {
       error: 'Pick at least one scope.',
     });
     for (const days of [0, -1, 366, 1.5, Number.NaN]) {
-      const result = buildCreatePatBody({ name: 'Desk', scopes: ['mail:read'], expiresInDays: days });
+      const result = buildCreatePatBody({ workspaceId: 'ws-north', name: 'Desk', scopes: ['mail:read'], expiresInDays: days });
       assert.equal(isCreatePatBody(result), false);
     }
     assert.equal(
-      isCreatePatBody(buildCreatePatBody({ name: 'Desk', scopes: ['mail:read'], expiresInDays: 1 })),
+      isCreatePatBody(buildCreatePatBody({ workspaceId: 'ws-north', name: 'Desk', scopes: ['mail:read'], expiresInDays: 1 })),
       true,
     );
     assert.equal(
-      isCreatePatBody(buildCreatePatBody({ name: 'Desk', scopes: ['mail:read'], expiresInDays: 365 })),
+      isCreatePatBody(buildCreatePatBody({ workspaceId: 'ws-north', name: 'Desk', scopes: ['mail:read'], expiresInDays: 365 })),
       true,
     );
   });

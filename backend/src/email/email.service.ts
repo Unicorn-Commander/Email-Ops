@@ -143,7 +143,11 @@ import {
 } from './autonomy';
 import { mapWithConcurrency, withTimeout } from '../common/async/concurrency';
 import { mayActThroughMailbox } from '../common/mailbox/mailbox-fence';
-import { MailboxOutOfScopeException, resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import {
+  MailboxOutOfScopeException,
+  agentInboxVisibleWhere,
+  resolveMailboxScope,
+} from '../common/mailbox/mailbox-scope';
 import { ApprovalLinksService, kitTarget } from '../approvals/approval-links.service';
 import { StandingApprovalsService } from '../approvals/standing-approvals.service';
 import { ApprovalPendingNotice, StableNotifierService } from '../notify/stable-notifier.service';
@@ -2218,6 +2222,13 @@ export class EmailService {
               },
             })
           : null;
+        // EO-VIS-1: a member composes as (and through) only an agent granted to them.
+        if (agent) {
+          const agentScope = await resolveMailboxScope(tx, workspaceId, ucUid);
+          if (agentScope.governed && !(agentScope.agentKeys ?? []).includes(agent.key)) {
+            throw new ForbiddenException('You have not been granted that agent.');
+          }
+        }
 
         // Kill switch: when the workspace is paused, agent-originated compose
         // is blocked. Human web-client compose remains available so operators
@@ -2750,29 +2761,16 @@ export class EmailService {
 
   /**
    * Agent-inbox email drafts inherit the mailbox scope of their staged message.
-   * Cleanup/SMS items have no email mailbox and remain visible to the normal
-   * workspace queue. A governed OWNED member therefore cannot even probe a
+   * Cleanup/SMS/notice items have no email mailbox: one staged by an agent
+   * follows that agent's grant; one raised by a system source stays in the
+   * normal workspace queue. A governed OWNED member therefore cannot even probe a
    * foreign draft id; the caller sees the same null/404 as an unknown id.
    */
   private agentInboxScopeWhere(
     scope: Awaited<ReturnType<typeof resolveMailboxScope>>,
   ): Prisma.AgentInboxItemWhereInput {
-    if (!scope.governed) return {};
-    // Cleanup/SMS items have no email mailbox and remain visible to the normal
-    // workspace queue; only email drafts inherit the mailbox scope.
-    //
-    // An email draft staged WITHOUT a mailbox (a workspace that has not connected
-    // one yet) belongs to no member's scope. Workspace-wide members (ADMIN, OWNER,
-    // ALL) see it, exactly as they see every mailbox; an OWNED member does not.
-    // Without this branch such a draft was invisible to everyone, including the
-    // OWNER, while the stale-approval sweep kept nudging about it.
-    return {
-      OR: [
-        { messageId: null },
-        { message: { is: { mailboxAccountId: { in: scope.ids } } } },
-        ...(scope.unrestricted ? [{ message: { is: { mailboxAccountId: null } } }] : []),
-      ],
-    };
+    // EO-VIS-1: the one shared predicate (mailbox grants + granted agents).
+    return agentInboxVisibleWhere(scope);
   }
 
   /** A staged hash is checked only when one was recorded. Legacy rows stay unchecked. */
@@ -3192,7 +3190,9 @@ export class EmailService {
     if (scope.governed) {
       const visible = message.mailboxAccountId
         ? scope.ids.includes(message.mailboxAccountId)
-        : scope.unrestricted;
+        : !!message.agentInbox.draftedBy &&
+          ((scope.agentKeys ?? []).includes(message.agentInbox.draftedBy) ||
+            (scope.memberKeys ?? []).includes(message.agentInbox.draftedBy));
       if (!visible) return null;
     }
     return { item: message.agentInbox, message };
@@ -4111,6 +4111,12 @@ export class EmailService {
               where: { id: row.message.mailboxAccountId, workspaceId },
             })
           : await this.mailboxByStagedFrom(tx, workspaceId, row.message.fromAddress);
+        // EO-VIS-1: the send mailbox must be one this caller may use (a staged
+        // From can name a SHARED mailbox the approver was never granted).
+        if (mailbox && scope.governed && !scope.ids.includes(mailbox.id)) {
+          resultById.set(id, { item_id: id, status: 'refused', reason: 'mailbox_not_granted' });
+          continue;
+        }
         if (mailbox && !(await mayActThroughMailbox(tx, mailbox, ucUid))) {
           resultById.set(id, { item_id: id, status: 'refused', reason: 'mailbox_owner_required' });
           continue;
@@ -4775,6 +4781,10 @@ export class EmailService {
             })
           : await this.mailboxByStagedFrom(tx, workspaceId, item.message.fromAddress);
 
+        // EO-VIS-1: only through a mailbox this caller may use.
+        if (mailbox && scope.governed && !scope.ids.includes(mailbox.id)) {
+          throw new ForbiddenException('You have not been granted that mailbox.');
+        }
         // Per-user fence: an approved send goes out THROUGH the mailbox owner's
         // identity (for an external box, their KC-broker token). Only the owner may
         // approve a send from a HUMAN mailbox — an approver can't push mail out of a

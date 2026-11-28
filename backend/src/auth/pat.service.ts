@@ -29,6 +29,29 @@ export const PAT_MAX_EXPIRY_DAYS = 365;
 // Crockford-ish base32: no I, L, O, U (visually ambiguous with 1/1/0/V).
 const PAT_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
+/**
+ * EO-TOK-3: why a still-live token is refused as LEGACY, or null when it is
+ * current. Two shapes the mint path can no longer produce:
+ *   - no expiry: minted before the mint hardening (every token that existed at
+ *     20260717200000 also got the `*` scope); a credential that never expires
+ *     is not honored.
+ *   - no workspace: minted before EO-TOK-2, so it was never bound to one
+ *     workspace and would reach every workspace of its owner.
+ * The fix for both is the same: mint a new token, then revoke this one.
+ */
+export function legacyPatRefusal(record: {
+  expiresAt: string | null;
+  workspaceId?: string | null;
+}): string | null {
+  if (record.expiresAt === null) {
+    return 'Personal access token refused: it never expires (a legacy token). Mint a new token with an expiry, then revoke this one.';
+  }
+  if (!record.workspaceId) {
+    return 'Personal access token refused: it is not bound to a workspace (a legacy token). Mint a new token for one workspace, then revoke this one.';
+  }
+  return null;
+}
+
 export interface MintedPat {
   id: string;
   name: string;
@@ -37,6 +60,8 @@ export interface MintedPat {
   tokenPrefix: string;
   scopes: string[];
   mailboxIds: string[];
+  /** EO-TOK-2: the one workspace the token may act in. */
+  workspaceId: string;
   expiresAt: Date;
   createdAt: Date;
 }
@@ -52,6 +77,11 @@ export interface CreatePatOptions {
   mailboxIds?: string[];
   /** REQUIRED. A never-expiring PAT cannot be minted (max PAT_MAX_EXPIRY_DAYS). */
   expiresAt: Date;
+  /**
+   * REQUIRED (EO-TOK-2). The one workspace the token may act in. The route
+   * authorizes the caller's membership of it before minting.
+   */
+  workspaceId: string;
 }
 
 export interface ResolvedPatRecord {
@@ -61,6 +91,8 @@ export interface ResolvedPatRecord {
 
   scopes: string[];
   mailboxIds: string[];
+  /** EO-TOK-2: the bound workspace; null only on tokens minted before binding. */
+  workspaceId: string | null;
   expiresAt: string | null;
   revokedAt: string | null;
 }
@@ -72,6 +104,7 @@ export type PatSummary = Pick<
   | 'tokenPrefix'
   | 'scopes'
   | 'mailboxIds'
+  | 'workspaceId'
   | 'expiresAt'
   | 'lastUsedAt'
   | 'createdAt'
@@ -132,12 +165,16 @@ export class PatService {
     const scopes = PatService.normalizeScopes(opts?.scopes);
     const mailboxIds = PatService.normalizeMailboxIds(opts?.mailboxIds);
     const expiresAt = PatService.normalizeExpiry(opts?.expiresAt);
+    const workspaceId = opts?.workspaceId?.trim();
+    if (!workspaceId) {
+      throw new BadRequestException('PAT workspace is required: a token binds one workspace');
+    }
     const plaintext = `${PAT_PREFIX}${PatService.randomBody(PAT_BODY_LENGTH)}`;
     const tokenHash = PatService.hash(plaintext);
     const tokenPrefix = plaintext.slice(0, PAT_DISPLAY_PREFIX_LENGTH);
 
     const row = await this.prisma.personalAccessToken.create({
-      data: { userId, name, tokenHash, tokenPrefix, scopes, mailboxIds, expiresAt },
+      data: { userId, name, tokenHash, tokenPrefix, scopes, mailboxIds, workspaceId, expiresAt },
     });
 
     return {
@@ -147,6 +184,7 @@ export class PatService {
       tokenPrefix: row.tokenPrefix,
       scopes,
       mailboxIds,
+      workspaceId,
       expiresAt,
       createdAt: row.createdAt,
     };
@@ -272,6 +310,7 @@ export class PatService {
       // Tokens minted before mailbox scoping have no column value in older
       // fixtures/clients; treat that shape exactly like an empty allowlist.
       mailboxIds: Array.isArray(record.mailboxIds) ? record.mailboxIds : [],
+      workspaceId: record.workspaceId ?? null,
       expiresAt: record.expiresAt?.toISOString() ?? null,
       revokedAt: record.revokedAt?.toISOString() ?? null,
     };
@@ -327,7 +366,7 @@ export class PatService {
 
     const scopeNote = record.scopes.includes('*') ? ' It also carries the wildcard scope (*).' : '';
     this.logger.warn(
-      `Legacy PAT ${tokenPrefix}… in use — no expiry (never expires). Still honored.${scopeNote} ` +
+      `Legacy PAT ${tokenPrefix}… presented: no expiry (never expires). Refused (EO-TOK-3).${scopeNote} ` +
         'It predates the mint hardening and can no longer be reissued in this shape; ' +
         'rotate it to an expiring token, then revoke this one. ' +
         '(Logged once per credential per process.)',
@@ -344,6 +383,7 @@ export class PatService {
     if (!validity.ok && validity.reason !== 'missing-scope') {
       return null;
     }
+    if (legacyPatRefusal(record)) return null;
     return record.user;
   }
 
@@ -357,6 +397,7 @@ export class PatService {
         tokenPrefix: true,
         scopes: true,
         mailboxIds: true,
+        workspaceId: true,
         expiresAt: true,
         lastUsedAt: true,
         createdAt: true,
