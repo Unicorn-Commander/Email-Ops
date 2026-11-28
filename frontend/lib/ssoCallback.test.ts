@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { setStoredUser } from './api';
 import { completeSsoCallback } from './ssoCallback';
 
 it('ignores a URL token and hydrates only from the cookie session', async () => {
@@ -71,4 +72,18 @@ it('lands on /dashboard, or on the approval this browser stored, and nowhere els
 
 it('a callback with no cookie session goes to sign-in and marks nobody signed in', async () => {
   assert.deepEqual(await land({ status: 401 }), { paths: ['/auth/login'], user: null });
+});
+
+it('every sign-in (SSO or local) drops a pinned legacy token', () => {
+  const dom = new JSDOM('', { url: 'https://example.com/auth/login' });
+  const originalWindow = globalThis.window;
+  Object.assign(globalThis, { window: dom.window });
+  try {
+    dom.window.localStorage.setItem('access_token', 'pinned-by-an-old-link');
+    setStoredUser({ id: 'local-admin' });
+    assert.equal(dom.window.localStorage.getItem('access_token'), null);
+  } finally {
+    Object.assign(globalThis, { window: originalWindow });
+    dom.window.close();
+  }
 });
