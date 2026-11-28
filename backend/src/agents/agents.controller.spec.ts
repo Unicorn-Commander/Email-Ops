@@ -108,20 +108,41 @@ describe('AgentsController (delegation + RBAC gate)', () => {
     expect(updateAgent).toHaveBeenLastCalledWith(WS, 'kc-sub-aaron', 'a1', { avatarUrl: null });
   });
 
-  it.each(['javascript:alert(1)', 'data:image/svg+xml,bad', 'http://example.com/a.png', '//example.com/a.png'])
-    ('rejects unsafe avatar_url %s before creating or updating', async (avatar_url) => {
-      const authorizeAndCreateAgent = jest.fn();
-      const updateAgent = jest.fn();
-      const ctl = make({ authorizeAndCreateAgent, updateAgent });
-      await expect(ctl.create(WS, user(), WorkspaceRole.OWNER, {
-        key: 'perry', display_name: 'Perry', avatar_url,
-      } as never)).rejects.toBeInstanceOf(BadRequestException);
-      await expect(ctl.update(WS, user(), WorkspaceRole.OWNER, 'a1', {
+  it.each([
+    'javascript:alert(1)',
+    'data:image/svg+xml,bad',
+    'http://example.com/a.png',
+    '//example.com/a.png',
+    '/\\example.com/a.png',
+    '/\t/example.com/a.png',
+    'https://user:pass@example.com/a.png',
+    'https://example.com/a\u0000.png', // Postgres text refuses NUL: a 500 without the check
+    'relative.png',
+  ])('rejects unsafe avatar_url %j before creating or updating', async (avatar_url) => {
+    const authorizeAndCreateAgent = jest.fn();
+    const updateAgent = jest.fn();
+    const ctl = make({ authorizeAndCreateAgent, updateAgent });
+    await expect(
+      ctl.create(WS, user(), WorkspaceRole.OWNER, {
+        key: 'perry',
+        display_name: 'Perry',
         avatar_url,
-      } as never)).rejects.toBeInstanceOf(BadRequestException);
-      expect(authorizeAndCreateAgent).not.toHaveBeenCalled();
-      expect(updateAgent).not.toHaveBeenCalled();
-    });
+      } as never),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      ctl.update(WS, user(), WorkspaceRole.OWNER, 'a1', { avatar_url } as never),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(authorizeAndCreateAgent).not.toHaveBeenCalled();
+    expect(updateAgent).not.toHaveBeenCalled();
+  });
+
+  it('a blank avatar_url clears the avatar (accepted before, still accepted)', async () => {
+    const updateAgent = jest.fn().mockResolvedValue({ id: 'a1' });
+    await make({ updateAgent }).update(WS, user(), WorkspaceRole.OWNER, 'a1', {
+      avatar_url: ' ',
+    } as never);
+    expect(updateAgent).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'a1', { avatarUrl: null });
+  });
 
   it('POST create is BLOCKED (403) when the provisioning policy denies — service never reached', async () => {
     const authorizeAndCreateAgent = jest.fn().mockRejectedValue(new ForbiddenException('policy denied'));

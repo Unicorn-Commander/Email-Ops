@@ -57,9 +57,10 @@ import { AgentsService } from './agents.service';
 import { BindMailboxInput, CreateAgentInput, UpdateAgentInput } from './agents.types';
 import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
+/** https or app-relative only; a blank value clears the avatar, as it always rendered. */
 function safeAvatarUrl(value: string | null): string | null {
-  if (value == null) return value;
-  if (/\s|\\/.test(value))
+  if (value == null || !value.trim()) return null;
+  if (/[\s\\\x00-\x1f\x7f]/.test(value))
     throw new BadRequestException('avatar_url must be HTTPS or app-relative.');
   if (value.startsWith('/') && !value.startsWith('//')) return value;
   try {
