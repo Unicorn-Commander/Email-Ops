@@ -216,21 +216,26 @@ export class AuthService implements OnModuleInit {
       },
     });
 
+    // EOREM-2: this runs at boot and on every local sign-in, so it follows the
+    // sign-in rule. It creates the OWNER row only when the admin has none,
+    // re-asserts OWNER on a row that is ACTIVE, and never changes the status
+    // of one that is REVOKED or SUSPENDED: a removed bootstrap admin stays
+    // removed until an owner invites or re-adds them.
+    const userKey = user.keycloakId ?? user.id;
     await prisma.membership.upsert({
-      where: {
-        userKey_workspaceId: {
-          userKey: user.keycloakId ?? user.id,
-          workspaceId: config.workspaceId,
-        },
-      },
-      update: { role: 'OWNER', status: 'ACTIVE', isDefault: true },
+      where: { userKey_workspaceId: { userKey, workspaceId: config.workspaceId } },
+      update: {},
       create: {
-        userKey: user.keycloakId ?? user.id,
+        userKey,
         workspaceId: config.workspaceId,
         role: 'OWNER',
         status: 'ACTIVE',
         isDefault: true,
       },
+    });
+    await prisma.membership.updateMany({
+      where: { userKey, workspaceId: config.workspaceId, status: 'ACTIVE' },
+      data: { role: 'OWNER', isDefault: true },
     });
 
     this.logger.log('Local bootstrap admin and OWNER workspace membership are ready');

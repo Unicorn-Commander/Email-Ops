@@ -42,7 +42,13 @@ function makePrisma(seed: { workspaces?: any[]; memberships?: any[] } = {}) {
         return memberships.get(`${key.userKey}:${key.workspaceId}`) ?? null;
       }),
       findFirst: jest.fn(async ({ where }: any) => {
-        return [...memberships.values()].find((row) => row.userKey === where.userKey) ?? null;
+        return (
+          [...memberships.values()].find(
+            (row) =>
+              row.userKey === where.userKey &&
+              (where.status === undefined || row.status === where.status),
+          ) ?? null
+        );
       }),
       create: jest.fn(async ({ data }: any) => {
         const row = {
@@ -57,6 +63,16 @@ function makePrisma(seed: { workspaces?: any[]; memberships?: any[] } = {}) {
         const row = memberships.get(`${key.userKey}:${key.workspaceId}`)!;
         Object.assign(row, data);
         return row;
+      }),
+      // The role raise is a conditional write (EOREM-2): it carries its own
+      // status filter, so a REVOKED row is never matched.
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        const row = memberships.get(`${where.userKey}:${where.workspaceId}`);
+        if (!row || (where.status?.not !== undefined && row.status === where.status.not)) {
+          return { count: 0 };
+        }
+        Object.assign(row, data);
+        return { count: 1 };
       }),
     },
   };
@@ -238,17 +254,52 @@ describe('WorkspaceProvisioningService.ensureEntitledWorkspace', () => {
       });
     });
 
-    it('returns a REVOKED membership to ACTIVE on a positive control-plane answer', async () => {
-      const { prisma, memberships } = existing(MembershipStatus.REVOKED);
-      const service = new WorkspaceProvisioningService(prisma);
+    // EOREM-2. This used to read "returns a REVOKED membership to ACTIVE on a
+    // positive control-plane answer": that was the hole. A removal leaves a
+    // REVOKED row, and the person's next entitled sign-in brought them back.
+    it('leaves a REVOKED membership REVOKED, whatever the control plane answers', async () => {
+      for (const entitledRole of ['member', 'owner']) {
+        const { prisma, tx, memberships } = existing(MembershipStatus.REVOKED);
+        const before = { ...memberships.get(`fixture-member-sub:${orgId}`) };
+        const service = new WorkspaceProvisioningService(prisma);
 
-      const result = await service.ensureEntitledWorkspace({
-        user: member,
-        entitlement: { orgId, role: 'member' },
+        const result = await service.ensureEntitledWorkspace({
+          user: member,
+          entitlement: { orgId, role: entitledRole },
+        });
+
+        expect(result.membership.status).toBe(MembershipStatus.REVOKED);
+        // Not one field of the row moved: no status, no role raise.
+        expect(memberships.get(`fixture-member-sub:${orgId}`)).toEqual(before);
+        expect(tx.membership.update).not.toHaveBeenCalled();
+        expect(tx.membership.create).not.toHaveBeenCalled();
+
+        const requestTime = new MembershipService(
+          { membership: tx.membership } as unknown as PrismaService,
+          new ConfigService({ EMAIL_OPS_TENANCY_ENABLED: 'true' }),
+        );
+        await expect(requestTime.isActiveMember(member, orgId)).resolves.toBe(false);
+      }
+    });
+
+    it('a removal that commits between the read and the role write still wins', async () => {
+      const { prisma, tx, memberships } = existing(MembershipStatus.ACTIVE);
+      // The row is read ACTIVE, then a removal commits before the write.
+      tx.membership.findUnique.mockImplementationOnce(async ({ where }: any) => {
+        const key = where.userKey_workspaceId;
+        const row = memberships.get(`${key.userKey}:${key.workspaceId}`);
+        const seen = { ...row };
+        row.status = MembershipStatus.REVOKED;
+        return seen;
       });
-
-      expect(result.membership.status).toBe(MembershipStatus.ACTIVE);
-      expect(memberships.get(`fixture-member-sub:${orgId}`)?.status).toBe(MembershipStatus.ACTIVE);
+      await new WorkspaceProvisioningService(prisma).ensureEntitledWorkspace({
+        user: member,
+        entitlement: { orgId, role: 'owner' },
+      });
+      expect(memberships.get(`fixture-member-sub:${orgId}`)).toMatchObject({
+        role: WorkspaceRole.MEMBER,
+        status: MembershipStatus.REVOKED,
+      });
     });
 
     it('never moves a role down, whatever the status', async () => {

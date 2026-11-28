@@ -32,6 +32,7 @@ function makePrisma() {
     },
     membership: {
       upsert: jest.fn(async ({ create }: any) => create),
+      updateMany: jest.fn(async () => ({ count: 1 })),
     },
   } as unknown as PrismaService;
   return { prisma, user: () => user };
@@ -82,6 +83,31 @@ describe('AuthService local bootstrap admin', () => {
     expect(jwt.sign).toHaveBeenCalledWith(
       expect.objectContaining({ sub: 'local-admin-id', email: EMAIL, role: 'MEMBER' }),
     );
+  });
+
+  // EOREM-2: the bootstrap sign-in creates the row only when there is none and
+  // never writes a status over an existing one (the old upsert set ACTIVE on
+  // every boot and every local sign-in, which reinstated a removed admin).
+  it('never lifts a REVOKED or SUSPENDED membership of the bootstrap admin', async () => {
+    const { prisma } = makePrisma();
+    const jwt = { sign: jest.fn().mockReturnValue('local-session') } as any;
+    await new AuthService(jwt, prisma).localLogin(EMAIL, PASSWORD);
+
+    for (const [args] of (prisma as any).membership.upsert.mock.calls) {
+      expect(args.update).toEqual({});
+    }
+    const calls = (prisma as any).membership.updateMany.mock.calls;
+    expect(calls.length).toBeGreaterThan(0);
+    for (const [args] of calls) {
+      // OWNER is re-asserted only on a row that is ACTIVE right now.
+      expect(args.where).toEqual({
+        userKey: 'local-admin-id',
+        workspaceId: '0190a000-7e57-7000-8000-00000000e001',
+        status: 'ACTIVE',
+      });
+      expect(args.data).toEqual({ role: 'OWNER', isDefault: true });
+      expect(args.data).not.toHaveProperty('status');
+    }
   });
 
   it('rejects a wrong password without issuing a token', async () => {

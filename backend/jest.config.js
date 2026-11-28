@@ -63,6 +63,7 @@ const INTEGRATION_SPECS = [
   // EOREM-1..7: a removed member stays removed. Real PostgreSQL, runtime role,
   // three session time zones (every fence is SQL: a predicate, a lock, a clock).
   'provisioning/removed-member.removal.integration.spec.ts',
+  'auth/removed-member.sign-in.integration.spec.ts',
 ];
 
 const base = {

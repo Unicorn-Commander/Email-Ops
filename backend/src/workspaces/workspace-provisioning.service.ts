@@ -38,7 +38,9 @@ export interface EnsureEntitledWorkspaceResult {
  * canonical target; when no mapping exists, the historical org-id workspace is
  * created and stamped so subsequent logins resolve to it. This service only
  * writes that workspace and the caller's membership; it never renames an
- * existing mirror or changes memberships in another workspace.
+ * existing mirror or changes memberships in another workspace. It creates the
+ * caller's membership only when NO row exists for them in that workspace, and
+ * never changes the status of one that does (EOREM-2).
  */
 @Injectable()
 export class WorkspaceProvisioningService {
@@ -140,35 +142,44 @@ export class WorkspaceProvisioningService {
 
     let membership: Membership;
     if (existingMembership) {
+      // EOREM-2: sign-in never brings a membership back. A REVOKED row is a
+      // removal on record and a SUSPENDED one an owner's pause; neither status
+      // is written here, however fresh the entitlement answer is. The ways
+      // back are deliberate acts (an invitation issued after the removal, or
+      // an admin re-add), and the request-time check answers this person 403
+      // for this workspace until one of them happens.
+      //
+      // The role still follows the entitlement upward for a member who is
+      // ACTIVE or paused (never downward). A REVOKED row is left exactly as
+      // the removal wrote it: the WHERE below excludes it, so a removal that
+      // commits between the read above and this write also wins.
       const role =
         roleRank(existingMembership.role) >= roleRank(fields.desiredRole)
           ? existingMembership.role
           : fields.desiredRole;
-      const update: Prisma.MembershipUpdateInput = {};
-      if (role !== existingMembership.role) update.role = role;
-      // A SUSPENDED (paused) membership stays suspended until an owner changes
-      // it: sign-in never changes it. A REVOKED membership may return to ACTIVE
-      // here only because this function runs on the control plane's fresh
-      // entitlement answer listing the person for this organization again.
-      if (existingMembership.status === MembershipStatus.REVOKED) {
-        update.status = MembershipStatus.ACTIVE;
+      membership = existingMembership;
+      if (
+        role !== existingMembership.role &&
+        existingMembership.status !== MembershipStatus.REVOKED
+      ) {
+        const raised = await tx.membership.updateMany({
+          where: {
+            userKey: fields.userKey,
+            workspaceId,
+            status: { not: MembershipStatus.REVOKED },
+          },
+          data: { role },
+        });
+        if (raised.count === 1) membership = { ...existingMembership, role };
       }
-      membership = Object.keys(update).length
-        ? await tx.membership.update({
-            where: {
-              userKey_workspaceId: {
-                userKey: fields.userKey,
-                workspaceId,
-              },
-            },
-            data: update,
-          })
-        : existingMembership;
     } else {
       const hasAnyMembership = await tx.membership.findFirst({
         where: { userKey: fields.userKey },
         select: { workspaceId: true },
       });
+      // A removal racing this first sign-in either sees this row and revokes
+      // it, or wrote its REVOKED row first: then this create fails on the
+      // primary key, the caller replays, and the branch above leaves it alone.
       membership = await tx.membership.create({
         data: {
           userKey: fields.userKey,
