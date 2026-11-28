@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test:components": "tsx --tsconfig tsconfig.component-tests.json --test components/agent-inbox/StandingApprovalForm.test.tsx components/agent-inbox/placeholder-rules.test.ts components/agent-inbox/queue.test.ts components/calendar/CalendarMailboxPicker.test.tsx components/calendar/CalendarCoreView.test.tsx components/EmailHealthPanel.test.tsx app/accounts/DisconnectControl.test.tsx components/mail/SchedulePicker.test.tsx components/mail/ScheduleViews.test.tsx components/connect/ApiTokensCard.test.ts components/connect/ConnectYourAiPanel.test.ts components/AgentAvatar.test.ts lib/scheduleTime.test.ts lib/ssoCallback.test.ts"
+    "test:components": "tsx --tsconfig tsconfig.component-tests.json --test components/agent-inbox/StandingApprovalForm.test.tsx components/agent-inbox/placeholder-rules.test.ts components/agent-inbox/queue.test.ts components/calendar/CalendarMailboxPicker.test.tsx components/calendar/CalendarCoreView.test.tsx components/EmailHealthPanel.test.tsx app/accounts/DisconnectControl.test.tsx components/mail/SchedulePicker.test.tsx components/mail/ScheduleViews.test.tsx components/connect/ApiTokensCard.test.ts components/connect/ConnectYourAiPanel.test.ts components/AgentAvatar.test.ts lib/scheduleTime.test.ts lib/ssoCallback.test.ts app/auth/sso-callback/page.test.tsx"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.15",

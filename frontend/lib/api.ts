@@ -2,9 +2,9 @@
  * Minimal browser API client for Email-Ops (Phase 1).
  *
  * The auth model mirrors the suite pattern: the backend owns the Keycloak OIDC
- * dance and issues a local session JWT, which the browser stores in localStorage
- * and sends as a Bearer token. This is intentionally tiny — the Phase 2 mailbox
- * cockpit + the agent-inbox approval UI replace it with a typed data layer.
+ * dance and issues a local session JWT in an HttpOnly cookie; a token is never read
+ * from a URL. This is intentionally tiny — the Phase 2 mailbox cockpit + the
+ * agent-inbox approval UI replace it with a typed data layer.
  */
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, '') || '/api/v1';
@@ -26,6 +26,16 @@ export function getToken(): string | null {
 export function setStoredUser(user: unknown): void {
   if (typeof window === 'undefined') return;
   window.localStorage.setItem(USER_KEY, JSON.stringify(user));
+  dropLegacyToken();
+}
+
+/**
+ * EO-CORS-1: nothing stores a token any more. Drop one an old `?token=` link left
+ * behind, or it would speak for the browser again once the cookie session ends.
+ */
+export function dropLegacyToken(): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(TOKEN_KEY);
 }
 
 export function getStoredUser<T = unknown>(): T | null {

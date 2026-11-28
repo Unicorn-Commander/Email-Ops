@@ -1,5 +1,5 @@
 import { approvalReturnPath } from './approvalsApi';
-import { fetchProfile, setStoredUser } from './api';
+import { dropLegacyToken, fetchProfile, setStoredUser } from './api';
 
 /** The backend has already set the HttpOnly cookie; URL parameters are untrusted. */
 export async function completeSsoCallback(
@@ -7,6 +7,7 @@ export async function completeSsoCallback(
   isCancelled: () => boolean = () => false,
 ): Promise<void> {
   try {
+    dropLegacyToken(); // the profile below is the cookie's, never a pinned token's
     const user = await fetchProfile();
     if (isCancelled()) return;
     setStoredUser(user);
