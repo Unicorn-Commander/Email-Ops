@@ -1,4 +1,4 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { UnauthorizedException, ServiceUnavailableException } from '@nestjs/common';
 import { AuthService, __resetUserinfoCacheForTests } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { NoWorkspaceAccessException, NO_WORKSPACE_ACCESS_RESPONSE } from './no-workspace-access.exception';
@@ -380,25 +380,55 @@ describe('AuthService connector first touch', () => {
     expect(prisma.user.create).not.toHaveBeenCalled();
   });
 
-  it('caches a raised userinfo failure per bearer digest: no retry until expiry', async () => {
+  it('does not cache a raised userinfo failure: the blip is retried, not sticky', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
     fetchMock.mockRejectedValue(new Error('network error'));
 
+    // A transient network failure is answered retryable (503) — NOT the
+    // "no account" 403 — and the failure is NOT cached, so the next
+    // request re-tries the endpoint instead of inheriting the blip.
     await expect(
       service.validateJwtPayload(
         { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
         BEARER,
       ),
-    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    ).rejects.toMatchObject({ status: 503 });
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toMatchObject({ status: 503 });
 
-    // The negative verdict is cached: a second call must not fetch again.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('caches a definitive endpoint 403 refusal: one fetch per bearer', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+    fetchMock.mockResolvedValue({ ok: false, status: 403, json: async () => ({}) });
+
+    // An endpoint 401/403 is a DEFINITIVE refusal of this bearer (cached,
+    // answered 403): unlike a blip, the second call must not fetch again.
     await expect(
       service.validateJwtPayload(
         { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
         BEARER,
       ),
-    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    ).rejects.toMatchObject({
+      status: 403,
+      response: NO_WORKSPACE_ACCESS_RESPONSE,
+    });
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      response: NO_WORKSPACE_ACCESS_RESPONSE,
+    });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -451,25 +481,19 @@ describe('AuthService connector first touch', () => {
     expect(fetchMock).toHaveBeenCalledTimes(5001);
   });
 
-  it('rejects redirects on the userinfo call (redirect: error)', async () => {
+  it('rejects redirects on the userinfo call (redirect: error, answered 503)', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
-    const redirectResponse = {
-      ok: false,
-      status: 302,
-      headers: new Map([['location', 'https://evil.example.com/']]),
-      json: async () => {
-        throw new Error('must not be read on a redirect');
-      },
-    };
-    fetchMock.mockResolvedValue(redirectResponse);
+    // With redirect: 'error', a redirect REJECTS the fetch (the real
+    // fetch never resolves it): a raised failure, answered retryable.
+    fetchMock.mockRejectedValue(new Error('redirect not allowed'));
 
     await expect(
       service.validateJwtPayload(
         { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
         BEARER,
       ),
-    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    ).rejects.toMatchObject({ status: 503 });
 
     expect(fetchMock).toHaveBeenCalledWith(
       `${REALM_ISSUER}/protocol/openid-connect/userinfo`,
@@ -497,9 +521,9 @@ describe('AuthService connector first touch', () => {
         { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
         BEARER,
       );
-      const assertion = expect(pending).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+      const assertion = expect(pending).rejects.toMatchObject({ status: 503 });
       // Advance past the 3s deadline; the abort timer fires and the service
-      // records a raised (negative) verdict.
+      // answers the raised failure retryable (503) without caching it.
       await jest.advanceTimersByTimeAsync(3_100);
       await assertion;
 
@@ -513,11 +537,13 @@ describe('AuthService connector first touch', () => {
     }
   });
 
-  it('treats a transient userinfo network failure as a raised refusal (403), not a no-email 401', async () => {
+  it('answers a transient userinfo network failure retryable (503), not a no-account 403', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
     fetchMock.mockRejectedValue(new Error('network error'));
 
+    // A blip during a first touch must NOT tell the connector "signed in
+    // but no access" (the sticky 403) — it is a retryable 503.
     await expect(
       service.validateJwtPayload(
         {
@@ -527,15 +553,12 @@ describe('AuthService connector first touch', () => {
         },
         BEARER,
       ),
-    ).rejects.toMatchObject({
-      status: 403,
-      response: NO_WORKSPACE_ACCESS_RESPONSE,
-    });
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('treats a userinfo non-2xx response as a raised refusal (403)', async () => {
+  it('answers a userinfo 5xx response retryable (503), not a no-account 403', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
     fetchMock.mockResolvedValue({ ok: false, status: 500, json: async () => ({}) });
@@ -549,13 +572,10 @@ describe('AuthService connector first touch', () => {
         },
         BEARER,
       ),
-    ).rejects.toMatchObject({
-      status: 403,
-      response: NO_WORKSPACE_ACCESS_RESPONSE,
-    });
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
-  it('treats malformed userinfo JSON as a raised refusal (403)', async () => {
+  it('answers malformed userinfo JSON retryable (503), not a no-account 403', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
     fetchMock.mockResolvedValue({
@@ -571,7 +591,7 @@ describe('AuthService connector first touch', () => {
         { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
         BEARER,
       ),
-    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
   it('does not link an unlinked local row when the userinfo email is unverified', async () => {
@@ -675,13 +695,61 @@ describe('AuthService connector first touch', () => {
     __resetUserinfoCacheForTests();
     prisma.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
     fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', false, 'kc-connector-2'));
+    // A definitive no-verified-email verdict on an unlinked sub is a 403
+    // "no access" answer (never the 401 invalid_token sign-in loop).
     await expect(
       service.validateJwtPayload(
         { iss: REALM_ISSUER, sub: 'kc-connector-2', email_verified: false },
         'fixture-bearer-token-2',
       ),
-    ).rejects.toBeInstanceOf(UnauthorizedException);
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
     expect(prisma.user.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers a definitive no-email userinfo verdict with 403, not the 401 sign-in loop (N2)', async () => {
+    // The endpoint succeeds with a MATCHING sub but carries no email at all:
+    // the verified token still has "no verified email" and no local user.
+    // That is a permanent 403 no-account answer — never 401 invalid_token,
+    // which would make a web connector re-run sign-in in a loop.
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ sub: KC_SUB, email_verified: false }),
+    });
+
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+
+    // The definitive "no email" verdict is cached: the second call does not
+    // fetch again and still gets the 403 (not a 503 blip answer).
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it('still gets 401 (no account) for a no-email token with NO bearer (unverifiable)', async () => {
+    // Without a forwarded bearer the token cannot be checked against the
+    // endpoint: it keeps the legacy 401 refusal, byte-for-byte main behavior.
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+
+    await expect(
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(prisma.user.create).not.toHaveBeenCalled();
   });
 
   it('refuses JIT when email_verified is false from a non-human token on the legacy path', async () => {
