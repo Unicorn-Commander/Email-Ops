@@ -345,10 +345,42 @@ describe('JwtStrategy.validate forwards the bearer for a no-email human realm se
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('a verified no-email token whose userinfo fails gets 403 (not a 401 sign-in loop)', async () => {
+  it('a verified no-email token whose userinfo blips gets a retryable 503 (not a cached 403)', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
     fetchMock.mockRejectedValue(new Error('network error'));
+
+    const strategy = makeStrategyForService();
+    // A transient Keycloak failure during a first touch must be a retryable
+    // 503 — not the 403 no-account answer (a sticky denial), and not the 401
+    // invalid_token (a web connector sign-in loop). The strategy lets the
+    // 503 propagate to the caller as-is.
+    await expect(
+      strategy.validate(
+        { headers: { authorization: `Bearer ${BEARER}` } } as any,
+        {
+          iss: REALM_ISSUER,
+          sub: KC_SUB,
+          email_verified: true,
+          exp: Math.floor(Date.now() / 1000) + 300,
+        },
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a verified no-email token with a definitive no-verified-email verdict gets 403 via the strategy', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+    // The endpoint succeeds (matching sub) but has no verified email: the
+    // definitive no-account answer is 403, and the strategy must NOT collapse
+    // it into a 401 (it rethrows ForbiddenException as-is).
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ sub: KC_SUB, email_verified: false }),
+    });
 
     const strategy = makeStrategyForService();
     await expect(
