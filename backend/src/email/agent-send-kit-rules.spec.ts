@@ -146,6 +146,13 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     const [r, t] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(100000) + '\u0000'));
     expect(r).toBe(false);
     expect(t).toBeLessThan(MAX_SAFE_MATCH_MS);
+    // The cap itself, without a clock: this kit accepts up to 51,200 characters, so
+    // only the body cap can refuse the one-over body, at both doors.
+    const wide = def('{x}'.repeat(64), { x: 'a{0,200}'.repeat(4) });
+    const atCap = 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS);
+    expect(agentSendKitBodyMatches(wide, atCap)).toBe(true);
+    expect(agentSendKitBodyMatches(wide, atCap + 'a')).toBe(false);
+    expect(compileAgentSendKitBody(wide)(atCap + 'a')).toBe(false);
   });
 
   it('adjacent placeholders on a max-size non-matching body stay bounded', () => {
