@@ -1,4 +1,6 @@
+import { UnauthorizedException } from '@nestjs/common';
 import { AuthService } from './auth.service';
+import { NoWorkspaceAccessException } from './no-workspace-access.exception';
 import { PrismaService } from '../prisma/prisma.service';
 import { decrypt } from '../connected-accounts/crypto';
 
@@ -335,22 +337,40 @@ describe('AuthService.validateKeycloakUser identity sync', () => {
 });
 
 describe('AuthService.validateKeycloakUser local email linking', () => {
-  it('never links an unverified email claim to an unlinked local user', async () => {
-    const local = { id: 'local-1', email: 'person@example.com', keycloakId: null, isActive: true };
+  const make = (keycloakId: string | null) => {
+    const local = { id: 'local-1', email: 'person@example.com', keycloakId, isActive: true };
     const prisma = {
       user: {
-        findUnique: jest.fn(async ({ where }: any) => where.email ? local : null),
+        findUnique: jest.fn(async ({ where }: any) => (where.email ? local : null)),
         update: jest.fn(),
         create: jest.fn(),
       },
     } as unknown as PrismaService;
-    const service = new AuthService({} as any, prisma);
-    await expect(service.validateKeycloakUser('attacker-sub', {
-      email: 'person@example.com',
-      email_verified: false,
-    })).rejects.toThrow();
-    expect(prisma.user.findUnique).toHaveBeenCalledWith({ where: { keycloakId: 'attacker-sub' } });
-    expect(prisma.user.findUnique).not.toHaveBeenCalledWith({ where: { email: 'person@example.com' } });
+    return { prisma, service: new AuthService({} as any, prisma) };
+  };
+
+  it('never links an unverified email claim to an unlinked local user', async () => {
+    const { prisma, service } = make(null);
+    await expect(
+      service.validateKeycloakUser('attacker-sub', {
+        email: 'person@example.com',
+        email_verified: false,
+      }),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses a Brigade token whose email belongs to another sub as an identity conflict (401)', async () => {
+    const { prisma, service } = make('kc-owner');
+    await expect(
+      service.validateJwtPayload({
+        iss: 'https://brigade.unicorncommander.ai',
+        sub: 'brigade-sub-1',
+        email: 'person@example.com',
+        email_verified: true,
+      }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
     expect(prisma.user.update).not.toHaveBeenCalled();
     expect(prisma.user.create).not.toHaveBeenCalled();
   });
