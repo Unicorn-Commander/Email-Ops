@@ -60,6 +60,9 @@ const INTEGRATION_SPECS = [
   'notify/stale-approval-sweep.claims.integration.spec.ts',
   // EO-VIS-1: mailbox visibility by grant, personas on the runtime role.
   'common/mailbox/mailbox-grants.integration.spec.ts',
+  // EOREM-1..7: a removed member stays removed. Real PostgreSQL, runtime role,
+  // three session time zones (every fence is SQL: a predicate, a lock, a clock).
+  'provisioning/removed-member.removal.integration.spec.ts',
 ];
 
 const base = {

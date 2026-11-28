@@ -1,0 +1,173 @@
+import { MailboxScope, MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
+
+/**
+ * A removed member stays removed (EOREM-1..7).
+ *
+ * Removal keeps the membership row as REVOKED and stamps the moment in
+ * `revokedAt`. Nothing issued before that moment may bring the person back.
+ * This file holds the ONE clock and the ONE predicate every writer uses, so
+ * the rule cannot drift between the removal, the invitation accept, the admin
+ * re-add and the operator scripts:
+ *
+ *  - the clock is the DATABASE's (`DB_NOW`), never the app's, read in the same
+ *    statement that writes the row and after the row locks are held;
+ *  - every REVOKED to ACTIVE write carries `revivableBefore(moment)` inside its
+ *    UPDATE's WHERE (never read, compare in JavaScript, then write);
+ *  - a REVOKED row whose `revokedAt` is NULL is CLOSED: no moment is later
+ *    than an unknown one. Removing the person again stamps it.
+ *
+ * Lock order, the same in every transaction that touches these rows:
+ * invitations, then the workspace row, then the active-owner rows, then the
+ * person's membership rows.
+ */
+
+type RawClient = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
+
+/**
+ * The database clock in the form the TIMESTAMP(3) (no zone) columns hold: UTC.
+ * Bare now() / clock_timestamp() would be converted with the SESSION TimeZone
+ * on the way into such a column and shift the fence by the zone offset.
+ */
+export const DB_NOW = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC')`;
+
+/**
+ * THE revive predicate, on a `memberships` row aliased `m`: the row is REVOKED,
+ * its moment is known, and that moment is strictly before `moment`.
+ */
+export function revivableBefore(moment: Prisma.Sql): Prisma.Sql {
+  return Prisma.sql`m."status" = 'REVOKED' AND m."revokedAt" IS NOT NULL AND m."revokedAt" < ${moment}`;
+}
+
+export interface LockedMemberRow {
+  userKey: string;
+  role: WorkspaceRole;
+  status: MembershipStatus;
+  revokedAt: Date | null;
+  isDefault: boolean;
+}
+
+/**
+ * Lock one person's membership rows in one workspace (every key they are known
+ * by) and return them as they are NOW. FOR UPDATE for a writer; FOR SHARE for
+ * a caller whose own authority must hold until its transaction commits.
+ */
+export async function lockMemberRows(
+  tx: RawClient,
+  workspaceId: string,
+  userKeys: string[],
+  mode: 'UPDATE' | 'SHARE' = 'UPDATE',
+): Promise<LockedMemberRow[]> {
+  const keys = [...new Set(userKeys.filter(Boolean))];
+  if (keys.length === 0) return [];
+  const strength = mode === 'SHARE' ? Prisma.sql`FOR SHARE` : Prisma.sql`FOR UPDATE`;
+  return tx.$queryRaw<LockedMemberRow[]>(Prisma.sql`
+    SELECT "userKey", "role"::text AS "role", "status"::text AS "status", "revokedAt", "isDefault"
+    FROM "memberships"
+    WHERE "workspaceId" = ${workspaceId} AND "userKey" IN (${Prisma.join(keys)})
+    ORDER BY "userKey"
+    ${strength}`);
+}
+
+/**
+ * THE write that revokes a membership. One statement, run after the locks are
+ * held:
+ *
+ *  - an existing row (any status, REVOKED included) becomes REVOKED and its
+ *    moment moves to the LATEST of what it had, the control plane's `eventAt`
+ *    and the database clock, so a repeated removal always advances the fence;
+ *  - no row: a REVOKED row at the lowest role is written, so a sign-in or an
+ *    older invitation cannot create the membership the removal just refused;
+ *  - a row another transaction is creating right now: the INSERT waits for it
+ *    and the conflict arm revokes it (never "nothing to do").
+ */
+export async function writeRevoked(
+  tx: RawClient,
+  workspaceId: string,
+  userKey: string,
+  eventAt: Date | null = null,
+): Promise<void> {
+  const event = eventAt
+    ? Prisma.sql`(${eventAt.toISOString()}::timestamptz AT TIME ZONE 'UTC')`
+    : Prisma.sql`NULL::timestamp`;
+  await tx.$executeRaw(Prisma.sql`
+    INSERT INTO "memberships" AS m
+      ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt")
+    VALUES
+      (${userKey}, ${workspaceId}, 'VIEWER', 'REVOKED', false, ${DB_NOW}, GREATEST(${DB_NOW}, ${event}))
+    ON CONFLICT ("userKey", "workspaceId") DO UPDATE
+      SET "status" = 'REVOKED',
+          "isDefault" = false,
+          "revokedAt" = GREATEST(m."revokedAt", ${event}, ${DB_NOW})`);
+}
+
+/**
+ * Revoke a row only while it still has the status the caller recorded (the
+ * operator prune). Same stamp rule as `writeRevoked`. True when it changed.
+ */
+export async function writeRevokedIfStatus(
+  tx: RawClient,
+  workspaceId: string,
+  userKey: string,
+  expected: MembershipStatus,
+): Promise<boolean> {
+  const changed = await tx.$executeRaw(Prisma.sql`
+    UPDATE "memberships" AS m
+    SET "status" = 'REVOKED',
+        "isDefault" = false,
+        "revokedAt" = GREATEST(m."revokedAt", ${DB_NOW})
+    WHERE m."workspaceId" = ${workspaceId} AND m."userKey" = ${userKey}
+      AND m."status" = ${expected}::"MembershipStatus"`);
+  return changed === 1;
+}
+
+/**
+ * The database clock, read once, as UTC text. A deliberate re-add records its
+ * moment with this BEFORE it takes any lock: if a removal commits while the
+ * re-add waits, the removal is the later decision and the re-add is refused.
+ * (Reading the clock inside the UPDATE would not do: PostgreSQL evaluates a
+ * volatile function again when it re-checks a row after a lock wait, so the
+ * waiting re-add would always look newer than the removal it waited for.)
+ */
+export async function readDbNow(tx: RawClient): Promise<string> {
+  const rows = await tx.$queryRaw<{ now: string }[]>(
+    Prisma.sql`SELECT to_char(${DB_NOW}, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS "now"`,
+  );
+  return rows[0].now;
+}
+
+/**
+ * Way back (b) and the operator's undo: a deliberate re-add decided at
+ * `decidedAt` (from `readDbNow`). A removal stamped at or after that moment
+ * wins, including a control plane `eventAt` up to five minutes ahead. The
+ * moment is cut to the column's precision so the compare cannot be opened by
+ * sub-millisecond rounding. `status` is ACTIVE for the members API; the prune
+ * undo may restore SUSPENDED.
+ */
+export async function reviveAt(
+  tx: RawClient,
+  args: {
+    workspaceId: string;
+    userKey: string;
+    decidedAt: string;
+    status?: MembershipStatus;
+    role?: WorkspaceRole;
+    mailboxScope?: MailboxScope;
+    isDefault?: boolean;
+  },
+): Promise<boolean> {
+  const sets: Prisma.Sql[] = [
+    Prisma.sql`"status" = ${args.status ?? MembershipStatus.ACTIVE}::"MembershipStatus"`,
+    Prisma.sql`"revokedAt" = NULL`,
+  ];
+  if (args.role !== undefined) sets.push(Prisma.sql`"role" = ${args.role}::"WorkspaceRole"`);
+  if (args.mailboxScope !== undefined) {
+    sets.push(Prisma.sql`"mailboxScope" = ${args.mailboxScope}::"MailboxScope"`);
+  }
+  if (args.isDefault !== undefined) sets.push(Prisma.sql`"isDefault" = ${args.isDefault}`);
+  const changed = await tx.$executeRaw(Prisma.sql`
+    UPDATE "memberships" AS m
+    SET ${Prisma.join(sets, ', ')}
+    WHERE m."workspaceId" = ${args.workspaceId} AND m."userKey" = ${args.userKey}
+      AND ${revivableBefore(Prisma.sql`${args.decidedAt}::timestamp(3)`)}`);
+  return changed === 1;
+}

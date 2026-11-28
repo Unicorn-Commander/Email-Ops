@@ -21,6 +21,7 @@ import { Test } from '@nestjs/testing';
 import { randomUUID } from 'crypto';
 import * as jwt from 'jsonwebtoken';
 import { PrismaService } from '../prisma/prisma.service';
+import { NOT_MEMBERSHIP_SQL, runMembershipSql } from '../../test/fake-membership-sql';
 import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-bridge.client';
 import { ApprovalSessionService } from '../approvals/approval-session.service';
 import { ApprovalTokensService } from '../approvals/approval-tokens.service';
@@ -77,12 +78,52 @@ class FakeDb {
     calendarDeviceKey: [],
     approvalSession: [],
     personalAccessToken: [],
+    invitation: [],
+    mailboxGrant: [],
+    agentGrant: [],
   };
   creates: Record<string, number> = {};
   activeTransactions = 0;
+  /** Set to make the next membership REVOKED write fail (a rollback test). */
+  failRevokedWrite: Error | null = null;
 
   snapshot() {
     return JSON.stringify(this.tables, (_k, v) => v);
+  }
+
+  /**
+   * The snapshot without the moment each membership row carries. A repeated
+   * removal moves that moment forward (EOREM-1) and changes nothing else.
+   */
+  snapshotIgnoringRevokedMoment() {
+    return JSON.stringify({
+      ...this.tables,
+      membership: this.tables.membership.map(({ revokedAt: _moment, ...row }) => row),
+    });
+  }
+
+  member(userKey: string, workspaceId: string): Row | undefined {
+    return this.tables.membership.find(
+      (m) => m.userKey === userKey && m.workspaceId === workspaceId,
+    );
+  }
+
+  /**
+   * The raw statements of membership-revocation.ts, read by their shape (see
+   * test/fake-membership-sql.ts). The SQL itself is proven on a real
+   * PostgreSQL in the removed-member integration specs.
+   */
+  private raw(first: any, rest: any[], otherwise: unknown): unknown {
+    const sql: string = Array.isArray(first) ? first.join('?') : String(first?.sql ?? '');
+    if (this.failRevokedWrite && /INSERT INTO "memberships" AS m/.test(sql)) {
+      const error = this.failRevokedWrite;
+      this.failRevokedWrite = null;
+      throw error;
+    }
+    const result = runMembershipSql(this.tables as any, first, rest);
+    // Anything else (the owner-row lock, SELECT ... FOR UPDATE): nothing to
+    // model in memory; answer as the fake always did.
+    return result === NOT_MEMBERSHIP_SQL ? otherwise : result;
   }
 
   client(): any {
@@ -125,10 +166,15 @@ class FakeDb {
         if (index < 0) throw new Error(`${name} not found`);
         return db.tables[name].splice(index, 1)[0];
       },
+      deleteMany: async ({ where }: any = {}) => {
+        const before = db.tables[name].length;
+        db.tables[name] = db.tables[name].filter((r) => !matches(r, where));
+        return { count: before - db.tables[name].length };
+      },
     });
     const client: any = Object.fromEntries(Object.keys(db.tables).map((n) => [n, model(n)]));
-    client.$executeRaw = async () => 0;
-    client.$queryRaw = async () => [];
+    client.$executeRaw = async (first: any, ...rest: any[]) => db.raw(first, rest, 0);
+    client.$queryRaw = async (first: any, ...rest: any[]) => db.raw(first, rest, []);
     const transact = async (fn: (tx: any) => Promise<unknown>) => {
       const before = JSON.parse(JSON.stringify(db.tables), (_k, v) =>
         typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) ? new Date(v) : v,
@@ -266,14 +312,21 @@ function world(env: Record<string, string> = {}) {
 async function credentials(w: ReturnType<typeof world>) {
   const sessionA = await w.sessions.create(WS_A, { ...w.ada, __humanSession: true } as any);
   const sessionB = await w.sessions.create(WS_B, { ...w.ada, __humanSession: true } as any);
-  const pat = (
-    await w.pats.createPat('user-ada', 'cli', {
+  const mint = async (name: string, workspaceId: string) =>
+    w.pats.createPat('user-ada', name, {
       scopes: ['*'],
       expiresAt: new Date(Date.now() + 86_400_000),
-      workspaceId: WS_A,
-    } as any)
-  ).token;
-  return { sessionA, sessionB, pat };
+      workspaceId,
+    } as any);
+  // One token minted for each workspace (EO-TOK-2 binds a token at mint)...
+  const pat = (await mint('cli-a', WS_A)).token;
+  const patB = (await mint('cli-b', WS_B)).token;
+  // ...and one from before the binding existed: bound to no workspace.
+  const legacy = await mint('cli-legacy', WS_A);
+  w.db.tables.personalAccessToken.find((row) => row.id === legacy.id)!.workspaceId = null;
+  const unboundRevoked = () =>
+    w.db.tables.personalAccessToken.find((row) => row.id === legacy.id)!.revokedAt !== null;
+  return { sessionA, sessionB, pat, patB, unboundRevoked };
 }
 
 const NOTHING_REVOKED = {
@@ -311,33 +364,58 @@ describe('MemberRemovalService (the one removal function)', () => {
     // After: the workspace-bound credentials are refused.
     expect(w.davis.authenticate('davis-app-a')).toBe(false);
     await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
-    expect(
-      w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_A),
-    ).toBe(false);
+    // The tokens are kept while another active membership exists.
+    await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+    // EOREM-1: the membership row is KEPT, as REVOKED, with its moment.
+    expect(w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'REVOKED', isDefault: false });
+    expect(w.db.member('sub-ada', WS_A)!.revokedAt).toBeInstanceOf(Date);
 
     // Bound to another workspace: untouched.
     expect(w.davis.authenticate('davis-app-b')).toBe(true);
     await expect(w.sessions.resolve(c.sessionB)).resolves.toMatchObject({ id: 'user-ada' });
+    await expect(w.pats.resolvePat(c.patB)).resolves.toMatchObject({ id: 'user-ada' });
+    expect(w.db.member('sub-ada', WS_B)).toMatchObject({ status: 'ACTIVE' });
 
     // Unbound PAT: kept while another active membership exists.
-    await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+    expect(c.unboundRevoked()).toBe(false);
+  });
+
+  it('deletes the member’s grants with the row (the cascade no longer fires)', async () => {
+    const w = world();
+    w.db.tables.mailboxGrant.push(
+      { id: 'g1', workspaceId: WS_A, memberKey: 'sub-ada', mailboxAccountId: 'mbx-1' },
+      { id: 'g2', workspaceId: WS_B, memberKey: 'sub-ada', mailboxAccountId: 'mbx-2' },
+      { id: 'g3', workspaceId: WS_A, memberKey: 'sub-grace', mailboxAccountId: 'mbx-1' },
+    );
+    w.db.tables.agentGrant.push({
+      id: 'a1',
+      workspaceId: WS_A,
+      memberKey: 'sub-ada',
+      agentId: 'x',
+    });
+    await w.removal.remove(WS_A, 'sub-ada');
+    expect(w.db.tables.mailboxGrant.map((g) => g.id).sort()).toEqual(['g2', 'g3']);
+    expect(w.db.tables.agentGrant).toEqual([]);
   });
 
   it('revokes the unbound token with the last membership', async () => {
     const w = world();
     const c = await credentials(w);
     await w.removal.remove(WS_A, 'sub-ada');
-    await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+    expect(c.unboundRevoked()).toBe(false);
+    await expect(w.pats.resolvePat(c.patB)).resolves.toMatchObject({ id: 'user-ada' });
 
     const last = await w.removal.remove(WS_B, 'sub-ada');
     expect(last.revoked).toEqual({
       calendar_device_keys: 1,
       approval_sessions: 1,
-      personal_access_tokens: 1,
+      // Every live token of the person.
+      personal_access_tokens: 3,
       refresh_token: 0,
       revocation_pending: 0,
     });
-    await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
+    expect(c.unboundRevoked()).toBe(true);
+    await expect(w.pats.resolvePat(c.patB)).resolves.toBeNull();
     expect(w.davis.authenticate('davis-app-b')).toBe(false);
     await expect(w.sessions.resolve(c.sessionB)).rejects.toBeInstanceOf(UnauthorizedException);
   });
@@ -348,15 +426,28 @@ describe('MemberRemovalService (the one removal function)', () => {
     w.db.tables.membership.find((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_B)!.status =
       'SUSPENDED';
     const result = await w.removal.remove(WS_A, 'sub-ada');
-    expect(result.revoked.personal_access_tokens).toBe(1);
+    // Every live token of the person: the two bound ones and the unbound one.
+    expect(result.revoked.personal_access_tokens).toBe(3);
+    expect(c.unboundRevoked()).toBe(true);
     await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
+  });
+
+  it('does not count a REVOKED membership elsewhere as keeping the unbound token', async () => {
+    const w = world();
+    const c = await credentials(w);
+    await w.removal.remove(WS_B, 'sub-ada'); // the row in B stays, REVOKED
+    expect(c.unboundRevoked()).toBe(false);
+    const result = await w.removal.remove(WS_A, 'sub-ada');
+    expect(result.revoked.personal_access_tokens).toBe(3);
+    expect(c.unboundRevoked()).toBe(true);
   });
 
   it('revokes the unbound token at once when this app does not enforce membership', async () => {
     const w = world({ EMAIL_OPS_TENANCY_ENABLED: 'false' });
     const c = await credentials(w);
     const result = await w.removal.remove(WS_A, 'sub-ada');
-    expect(result.revoked.personal_access_tokens).toBe(1);
+    expect(result.revoked.personal_access_tokens).toBe(3);
+    expect(c.unboundRevoked()).toBe(true);
     await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
     // Still nothing bound to the other workspace is touched.
     expect(w.davis.authenticate('davis-app-b')).toBe(true);
@@ -367,13 +458,15 @@ describe('MemberRemovalService (the one removal function)', () => {
     const c = await credentials(w);
     await w.removal.remove(WS_A, 'sub-ada');
     await w.removal.remove(WS_B, 'sub-ada');
-    w.db.tables.membership.push(
-      { userKey: 'sub-ada', workspaceId: WS_A, role: 'MEMBER', status: 'ACTIVE' },
-      { userKey: 'sub-ada', workspaceId: WS_B, role: 'MEMBER', status: 'ACTIVE' },
-    );
+    // Added again: the kept rows return to ACTIVE.
+    for (const workspaceId of [WS_A, WS_B]) {
+      Object.assign(w.db.member('sub-ada', workspaceId)!, { status: 'ACTIVE', revokedAt: null });
+    }
     expect(w.davis.authenticate('davis-app-a')).toBe(false);
     await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
     await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
+    await expect(w.pats.resolvePat(c.patB)).resolves.toBeNull();
+    expect(c.unboundRevoked()).toBe(true);
     expect(w.db.tables.calendarDeviceKey.every((k) => k.revokedAt instanceof Date)).toBe(true);
   });
 
@@ -390,7 +483,12 @@ describe('MemberRemovalService (the one removal function)', () => {
     await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toMatchObject({ removed: true });
   });
 
-  it('is a no-op for an unknown subject and for a repeat', async () => {
+  // EOREM-1 changed this contract. It used to be "a no-op for an unknown
+  // subject and for a repeat": the row was deleted, so there was nothing left
+  // to do. The row now stays, so an unknown subject gets a REVOKED row (their
+  // next sign-in must not create a membership the control plane just refused)
+  // and a repeat moves the moment forward. No credential is revoked twice.
+  it('for an unknown subject and for a repeat: revokes no credential, leaves the REVOKED row', async () => {
     const w = world();
     await credentials(w);
     expect(await w.removal.remove(WS_A, 'sub-nobody')).toEqual({
@@ -403,12 +501,26 @@ describe('MemberRemovalService (the one removal function)', () => {
         revocation_pending: 0,
       },
     });
+    expect(w.db.member('sub-nobody', WS_A)).toMatchObject({
+      role: 'VIEWER',
+      status: 'REVOKED',
+      isDefault: false,
+    });
+    expect(w.db.member('sub-nobody', WS_A)!.revokedAt).toBeInstanceOf(Date);
+    expect(w.db.member('sub-nobody', WS_B)).toBeUndefined();
+
     await w.removal.remove(WS_A, 'sub-ada');
-    const before = w.db.snapshot();
+    const first = w.db.member('sub-ada', WS_A)!.revokedAt as Date;
+    const before = w.db.snapshotIgnoringRevokedMoment();
     const davisCalls = w.davis.revoked.length;
-    expect((await w.removal.remove(WS_A, 'sub-ada')).removed).toBe(false);
-    expect(w.db.snapshot()).toBe(before);
+    const repeat = await w.removal.remove(WS_A, 'sub-ada');
+    expect(repeat).toEqual({ removed: false, revoked: { ...NOTHING_REVOKED } });
+    expect(w.db.snapshotIgnoringRevokedMoment()).toBe(before);
     expect(w.davis.revoked.length).toBe(davisCalls);
+    expect(w.db.member('sub-ada', WS_A)!.status).toBe('REVOKED');
+    expect((w.db.member('sub-ada', WS_A)!.revokedAt as Date).getTime()).toBeGreaterThanOrEqual(
+      first.getTime(),
+    );
   });
 
   it('says what it will revoke before the removal, and nothing after', async () => {
@@ -422,9 +534,13 @@ describe('MemberRemovalService (the one removal function)', () => {
       refresh_token: 0,
     });
     await w.removal.remove(WS_A, 'sub-ada');
-    await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toMatchObject({
+    // The REVOKED row is not a member.
+    await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toEqual({
       member: false,
       calendar_device_keys: 0,
+      approval_sessions: 0,
+      personal_access_tokens: 0,
+      refresh_token: 0,
     });
   });
 
@@ -443,7 +559,8 @@ describe('MemberRemovalService (the one removal function)', () => {
       const expected = {
         calendar_device_keys: 1,
         approval_sessions: 1,
-        personal_access_tokens: 1,
+        // No active membership anywhere: every live token of the person.
+        personal_access_tokens: 3,
         refresh_token: 0,
       };
       await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toEqual({
@@ -458,19 +575,22 @@ describe('MemberRemovalService (the one removal function)', () => {
       expect(w.davis.authenticate('davis-app-a')).toBe(false);
       await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
       await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
+      // EOREM-1: no row here before, a REVOKED row at the lowest role after.
+      expect(w.db.member('sub-ada', WS_A)).toMatchObject({ role: 'VIEWER', status: 'REVOKED' });
 
       // Another workspace: untouched.
       expect(w.davis.authenticate('davis-app-b')).toBe(true);
       await expect(w.sessions.resolve(c.sessionB)).resolves.toMatchObject({ id: 'user-ada' });
+      expect(w.db.member('sub-ada', WS_B)).toBeUndefined();
 
       // The second call revokes nothing more.
-      const before = w.db.snapshot();
+      const before = w.db.snapshotIgnoringRevokedMoment();
       const davisCalls = w.davis.revoked.length;
       await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
         removed: false,
         revoked: { ...NOTHING_REVOKED },
       });
-      expect(w.db.snapshot()).toBe(before);
+      expect(w.db.snapshotIgnoringRevokedMoment()).toBe(before);
       expect(w.davis.revoked.length).toBe(davisCalls);
     });
 
@@ -497,12 +617,13 @@ describe('MemberRemovalService (the one removal function)', () => {
       });
       expect(w.davis.authenticate('davis-app-a')).toBe(false);
       await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
+      // The tokens stay while another active membership exists.
       await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+      expect(c.unboundRevoked()).toBe(false);
+      await expect(w.pats.resolvePat(c.patB)).resolves.toMatchObject({ id: 'user-ada' });
       expect(w.davis.authenticate('davis-app-b')).toBe(true);
       await expect(w.sessions.resolve(c.sessionB)).resolves.toMatchObject({ id: 'user-ada' });
-      expect(
-        w.db.tables.membership.some((m) => m.workspaceId === WS_B && m.userKey === 'sub-ada'),
-      ).toBe(true);
+      expect(w.db.member('sub-ada', WS_B)).toMatchObject({ status: 'ACTIVE' });
     });
 
     it('tenancy off: the unbound token goes too, the other workspace stays untouched', async () => {
@@ -512,7 +633,7 @@ describe('MemberRemovalService (the one removal function)', () => {
       const expected = {
         calendar_device_keys: 1,
         approval_sessions: 1,
-        personal_access_tokens: 1,
+        personal_access_tokens: 3,
         refresh_token: 0,
       };
       await expect(w.removal.plan(WS_A, 'sub-ada')).resolves.toEqual({
@@ -526,15 +647,16 @@ describe('MemberRemovalService (the one removal function)', () => {
       expect(w.davis.authenticate('davis-app-a')).toBe(false);
       await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
       await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
+      expect(c.unboundRevoked()).toBe(true);
       expect(w.davis.authenticate('davis-app-b')).toBe(true);
       await expect(w.sessions.resolve(c.sessionB)).resolves.toMatchObject({ id: 'user-ada' });
 
-      const before = w.db.snapshot();
+      const before = w.db.snapshotIgnoringRevokedMoment();
       await expect(w.removal.remove(WS_A, 'sub-ada')).resolves.toEqual({
         removed: false,
         revoked: { ...NOTHING_REVOKED },
       });
-      expect(w.db.snapshot()).toBe(before);
+      expect(w.db.snapshotIgnoringRevokedMoment()).toBe(before);
     });
 
     it('a retry after a failed Davis call finishes even when the row is already gone', async () => {
@@ -556,11 +678,14 @@ describe('MemberRemovalService (the one removal function)', () => {
 
   it('protects the last owner only when asked (the app screen asks)', async () => {
     const w = world();
+    const before = w.db.snapshot();
     await expect(
       w.removal.remove(WS_A, 'sub-grace', { protectLastOwner: true }),
     ).rejects.toBeInstanceOf(BadRequestException);
-    expect(w.db.tables.membership.some((m) => m.userKey === 'sub-grace')).toBe(true);
+    expect(w.db.snapshot()).toBe(before);
+    expect(w.db.member('sub-grace', WS_A)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
     await expect(w.removal.remove(WS_A, 'sub-grace')).resolves.toMatchObject({ removed: true });
+    expect(w.db.member('sub-grace', WS_A)).toMatchObject({ status: 'REVOKED' });
   });
 
   it('the app’s own member screen uses the same function and rule', async () => {
@@ -572,6 +697,10 @@ describe('MemberRemovalService (the one removal function)', () => {
     await expect(w.sessions.resolve(c.sessionA)).rejects.toBeInstanceOf(UnauthorizedException);
     expect(w.davis.authenticate('davis-app-b')).toBe(true);
     await expect(w.pats.resolvePat(c.pat)).resolves.toMatchObject({ id: 'user-ada' });
+    await expect(w.pats.resolvePat(c.patB)).resolves.toMatchObject({ id: 'user-ada' });
+    expect(c.unboundRevoked()).toBe(false);
+    // A second DELETE answers "no such member" (the controller's 404).
+    await expect(workspaces.removeMember(WS_A, w.grace as any, 'sub-ada')).resolves.toBe(false);
     // Last-owner protection still holds on the app's own screen.
     await expect(workspaces.removeMember(WS_A, w.grace as any, 'sub-grace')).rejects.toBeInstanceOf(
       BadRequestException,
@@ -654,9 +783,8 @@ describe('member removal Keycloak refresh-token revocation', () => {
       expect(w.db.activeTransactions).toBe(0);
       expect(w.user.kcRefreshTokenEnc === null).toBe(true);
       expect(w.user.kcRefreshUpdatedAt > previousStamp).toBe(true);
-      expect(
-        w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_A),
-      ).toBe(false);
+      // Committed before the realm call: the row is REVOKED (kept, EOREM-1).
+      expect(w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'REVOKED' });
       expect(url).toBe(
         'https://identity.example.com/realms/fixture/protocol/openid-connect/revoke',
       );
@@ -676,9 +804,7 @@ describe('member removal Keycloak refresh-token revocation', () => {
       revoked: { refresh_token: 1, revocation_pending: 0 },
     });
     expect(fetchStub.mock.calls.length).toBe(1);
-    expect(
-      w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_B),
-    ).toBe(true);
+    expect(w.db.member('sub-ada', WS_B)).toMatchObject({ status: 'ACTIVE' });
     expect((await w.removal.plan(WS_B, 'sub-ada')).refresh_token).toBe(0);
     await w.removal.remove(WS_B, 'sub-ada');
     expect(fetchStub.mock.calls.length).toBe(1);
@@ -804,9 +930,7 @@ describe('member removal Keycloak refresh-token revocation', () => {
     });
     expect(w.user.kcRefreshTokenEnc === rotated[1]).toBe(true);
     expect(w.user.kcRefreshUpdatedAt).toEqual(new Date(previousStamp.getTime() + 2000));
-    expect(
-      w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_A),
-    ).toBe(false);
+    expect(w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'REVOKED' });
     expect(reread.mock.calls.length).toBe(1);
     expect(clear.mock.calls.length).toBe(2);
     expect(fetchStub.mock.calls.length).toBe(0);
@@ -822,10 +946,11 @@ describe('member removal Keycloak refresh-token revocation', () => {
     expect(fetchStub).not.toHaveBeenCalled();
   });
 
-  it('rolls back the clear and does not revoke when membership deletion fails', async () => {
+  // The membership write is no longer a delete (EOREM-1): fail the REVOKED write.
+  it('rolls back the clear and does not revoke when the membership write fails', async () => {
     const w = storedWorld();
     const before = w.db.snapshot();
-    jest.spyOn(w.prisma.membership, 'delete').mockRejectedValueOnce(new Error('fixture rollback'));
+    w.db.failRevokedWrite = new Error('fixture rollback');
     await expect(w.removal.remove(WS_A, 'sub-ada')).rejects.toThrow('fixture rollback');
     expect(w.db.snapshot() === before).toBe(true);
     expect(fetchStub).not.toHaveBeenCalled();
@@ -1122,11 +1247,25 @@ describe('provisioning routes with the flag ON', () => {
       UnauthorizedException,
     );
     expect(started.w.davis.authenticate('davis-app-b')).toBe(true);
+    expect(started.w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'REVOKED' });
 
-    const before = started.w.db.snapshot();
+    // A repeat revokes nothing more; only the REVOKED moment may move forward.
+    const before = started.w.db.snapshotIgnoringRevokedMoment();
     expect((await started.call('DELETE', `/${WS_A}/members/sub-ada`)).status).toBe(204);
+    expect(started.w.db.snapshotIgnoringRevokedMoment()).toBe(before);
+    // An unknown subject: 204, no credential touched, and a REVOKED row so
+    // that their first sign-in cannot create the membership (EOREM-1).
+    const rows = started.w.db.tables.membership.length;
     expect((await started.call('DELETE', `/${WS_A}/members/sub-nobody`)).status).toBe(204);
-    expect(started.w.db.snapshot()).toBe(before);
+    expect(started.w.db.tables.membership.length).toBe(rows + 1);
+    expect(started.w.db.member('sub-nobody', WS_A)).toMatchObject({
+      role: 'VIEWER',
+      status: 'REVOKED',
+    });
+    started.w.db.tables.membership = started.w.db.tables.membership.filter(
+      (m) => m.userKey !== 'sub-nobody',
+    );
+    expect(started.w.db.snapshotIgnoringRevokedMoment()).toBe(before);
     expect((await started.call('DELETE', '/ws-unknown/members/sub-ada')).status).toBe(404);
   });
 
@@ -1151,9 +1290,7 @@ describe('provisioning routes with the flag ON', () => {
     w.davis.failFor.clear();
     const retried = await started.call('DELETE', `/${WS_A}/members/sub-ada`);
     expect(retried.status).toBe(204);
-    expect(
-      w.db.tables.membership.some((m) => m.userKey === 'sub-ada' && m.workspaceId === WS_A),
-    ).toBe(false);
+    expect(w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'REVOKED' });
     const keysA = w.db.tables.calendarDeviceKey.filter((k) => k.workspaceId === WS_A);
     expect(keysA.map((k) => k.davisAppId).sort()).toEqual(['davis-app-a', 'davis-app-a2']);
     expect(keysA.every((k) => k.revokedAt instanceof Date)).toBe(true);

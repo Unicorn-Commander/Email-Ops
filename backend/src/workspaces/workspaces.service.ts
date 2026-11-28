@@ -193,13 +193,14 @@ export class WorkspacesService {
 
   // ── members ─────────────────────────────────────────────────────────────
 
-  /** The org roster. Any active member may view. */
+  /** The org roster. Any active member may view. A REVOKED row is a removal on
+   * record, not a member: it is never listed (EOREM-7). */
   async listMembers(workspaceId: string, user: User): Promise<MemberView[]> {
     await this.requireMember(workspaceId, user);
     const callerKeys = new Set(this.callerKeys(user));
 
     const memberships = await this.prisma.membership.findMany({
-      where: { workspaceId },
+      where: { workspaceId, status: { not: MembershipStatus.REVOKED } },
       orderBy: [{ role: 'desc' }, { createdAt: 'asc' }],
     });
     const users = await this.usersByKey(memberships.map((m) => m.userKey));

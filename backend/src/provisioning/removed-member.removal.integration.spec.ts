@@ -1,0 +1,334 @@
+import { randomUUID } from 'crypto';
+import { BadRequestException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { MembershipStatus, WorkspaceRole } from '@prisma/client';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { PatService } from '../auth/pat.service';
+import { CalendarBridgeClient } from '../calendar/calendar-bridge.client';
+import { PrismaService } from '../prisma/prisma.service';
+import { MembershipService } from '../common/workspace/membership.service';
+import { WorkspacesService } from '../workspaces/workspaces.service';
+import {
+  APP_CLOCK_BEHIND_MS,
+  appClockOneYearBehind,
+  background,
+  Harness,
+  openHarness,
+  waitUntilBlockedBy,
+  whileHolding,
+  ZONES,
+} from '../../test/removed-member-harness';
+import { MemberRemovalService } from './member-removal.service';
+
+/**
+ * EOREM-1, EOREM-4, EOREM-6 on a real PostgreSQL, as the runtime role, under
+ * three session time zones: what a removal leaves behind.
+ *
+ *   the row stays, REVOKED, with a moment from the DATABASE clock (never the
+ *   app's, never zone-shifted), read after the row locks are held;
+ *   a repeat, a subject with no row and a row someone is creating right now
+ *   all end REVOKED and stamped;
+ *   the grants go (the foreign key cascade no longer fires), the pending
+ *   invitations go (lowercase on both sides, same transaction), and the token
+ *   minted for the workspace goes.
+ */
+describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
+  let h: Harness;
+  const bridge = { revokeKey: jest.fn() } as unknown as CalendarBridgeClient;
+  const config = new ConfigService({ EMAIL_OPS_TENANCY_ENABLED: 'true' });
+
+  beforeAll(async () => {
+    h = await openHarness('rm');
+  });
+  afterAll(async () => {
+    jest.useRealTimers();
+    await h?.close();
+  });
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function sharedMailbox(workspaceId: string): Promise<string> {
+    const row = await h.admin.mailboxAccount.create({
+      data: {
+        workspaceId,
+        emailAddress: `desk-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`,
+        provider: 'stalwart',
+        ownerKind: 'SHARED',
+        kind: 'shared',
+      },
+    });
+    return row.id;
+  }
+
+  async function pendingInvitation(workspaceId: string, email: string): Promise<string> {
+    const row = await h.admin.invitation.create({
+      data: {
+        workspaceId,
+        email,
+        tokenHash: randomUUID(),
+        invitedByKey: 'seed',
+        expiresAt: new Date(Date.now() + 86_400_000),
+      },
+    });
+    return row.id;
+  }
+
+  const invitationStatus = async (id: string) =>
+    (await h.admin.invitation.findUniqueOrThrow({ where: { id } })).status;
+
+  describe.each(ZONES)('session TimeZone %s', (zone) => {
+    let prisma: PrismaService;
+    let removal: MemberRemovalService;
+
+    beforeAll(async () => {
+      prisma = await h.runtime(zone);
+      removal = new MemberRemovalService(prisma, bridge, config);
+    });
+
+    it('keeps the row as REVOKED, stamped by the database clock; grants in this workspace go', async () => {
+      const here = await h.workspace();
+      const elsewhere = await h.workspace();
+      const ada = await h.user('ada');
+      const key = ada.keycloakId!;
+      await h.member(here, key, WorkspaceRole.ADMIN, MembershipStatus.ACTIVE, { isDefault: true });
+      await h.member(elsewhere, key);
+      for (const workspaceId of [here, elsewhere]) {
+        const mailboxAccountId = await sharedMailbox(workspaceId);
+        const agent = await h.admin.agent.create({
+          data: { workspaceId, key: `agent-${randomUUID().slice(0, 6)}`, displayName: 'Agent' },
+        });
+        await h.admin.mailboxGrant.create({
+          data: { workspaceId, memberKey: key, mailboxAccountId },
+        });
+        await h.admin.agentGrant.create({
+          data: { workspaceId, memberKey: key, agentId: agent.id },
+        });
+      }
+
+      const before = await h.dbNow();
+      const result = await removal.remove(here, key);
+      const after = await h.dbNow();
+
+      expect(result.removed).toBe(true);
+      const row = (await h.row(here, key))!;
+      // Kept, not deleted; the role is what it was; never the default again.
+      expect(row).toMatchObject({ status: 'REVOKED', role: 'ADMIN', isDefault: false });
+      // The DATABASE clock, in UTC, whatever this session's TimeZone is.
+      expect(row.revokedAt).not.toBeNull();
+      expect(row.revokedAt!).toBeGreaterThanOrEqual(Math.floor(before) - 1);
+      expect(row.revokedAt!).toBeLessThanOrEqual(Math.ceil(after) + 1);
+
+      // The grants hung off the row through the foreign key; the row stayed.
+      expect(
+        await h.admin.mailboxGrant.count({ where: { workspaceId: here, memberKey: key } }),
+      ).toBe(0);
+      expect(await h.admin.agentGrant.count({ where: { workspaceId: here, memberKey: key } })).toBe(
+        0,
+      );
+      // Another workspace: untouched.
+      expect(await h.row(elsewhere, key)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+      expect(
+        await h.admin.mailboxGrant.count({ where: { workspaceId: elsewhere, memberKey: key } }),
+      ).toBe(1);
+      expect(
+        await h.admin.agentGrant.count({ where: { workspaceId: elsewhere, memberKey: key } }),
+      ).toBe(1);
+    });
+
+    it('a subject with no row gets a REVOKED row at the lowest role; five at once leave one row', async () => {
+      const here = await h.workspace();
+      const subject = `kc-never-seen-${randomUUID()}`;
+      const before = await h.dbNow();
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () => removal.remove(here, subject)),
+      );
+      const after = await h.dbNow();
+      expect(results.map((r) => r.removed)).toEqual([false, false, false, false, false]);
+      expect(
+        await h.admin.membership.count({ where: { workspaceId: here, userKey: subject } }),
+      ).toBe(1);
+      const row = (await h.row(here, subject))!;
+      expect(row).toMatchObject({ status: 'REVOKED', role: 'VIEWER', isDefault: false });
+      expect(row.revokedAt!).toBeGreaterThanOrEqual(Math.floor(before) - 1);
+      expect(row.revokedAt!).toBeLessThanOrEqual(Math.ceil(after) + 1);
+    });
+
+    it('a repeat moves the moment forward', async () => {
+      const here = await h.workspace();
+      const ada = await h.user('ada');
+      const key = ada.keycloakId!;
+      await h.member(here, key);
+
+      await expect(removal.remove(here, key)).resolves.toMatchObject({ removed: true });
+      const first = (await h.row(here, key))!.revokedAt!;
+      await sleep(8);
+      // Already REVOKED: nothing is "removed", and the moment still advances.
+      await expect(removal.remove(here, key)).resolves.toMatchObject({ removed: false });
+      const second = (await h.row(here, key))!.revokedAt!;
+      expect(second).toBeGreaterThan(first);
+    });
+
+    it('stamps a REVOKED row that has no moment (written by the previous backend)', async () => {
+      const here = await h.workspace();
+      const ada = await h.user('ada');
+      await h.member(here, ada.keycloakId!, WorkspaceRole.MEMBER, MembershipStatus.REVOKED);
+      expect((await h.row(here, ada.keycloakId!))!.revokedAt).toBeNull();
+      const before = await h.dbNow();
+      await removal.remove(here, ada.keycloakId!);
+      expect((await h.row(here, ada.keycloakId!))!.revokedAt!).toBeGreaterThanOrEqual(
+        Math.floor(before) - 1,
+      );
+    });
+
+    it('reads the moment AFTER its row lock: nothing that held the row is newer than the stamp', async () => {
+      const here = await h.workspace();
+      const ada = await h.user('ada');
+      const key = ada.keycloakId!;
+      await h.member(here, key, WorkspaceRole.ADMIN);
+
+      // Another transaction holds the row (it does not modify it), as an
+      // invitation issued by this very person does while it commits.
+      let whileHeld = 0;
+      await whileHolding(
+        h.admin,
+        (tx) =>
+          tx.$queryRaw`SELECT 1 FROM "memberships"
+                       WHERE "workspaceId" = ${here} AND "userKey" = ${key} FOR SHARE`,
+        async (held) => {
+          const removing = background(removal.remove(here, key));
+          await waitUntilBlockedBy(h.admin, held.pid);
+          await sleep(40);
+          whileHeld = await h.dbNow();
+          await held.release();
+          await removing;
+        },
+      );
+
+      // A stamp taken before the wait would be OLDER than `whileHeld`.
+      expect((await h.row(here, key))!.revokedAt!).toBeGreaterThanOrEqual(Math.floor(whileHeld));
+    });
+
+    it('a row being created right now is revoked, not skipped (removal racing a first sign-in)', async () => {
+      const here = await h.workspace();
+      const subject = `kc-racing-${randomUUID()}`;
+      // A first sign-in has inserted the ACTIVE row and not committed yet.
+      await whileHolding(
+        h.admin,
+        (tx) =>
+          tx.$executeRaw`INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status")
+                         VALUES (${subject}, ${here}, 'OWNER', 'ACTIVE')`,
+        async (signIn) => {
+          const removing = background(removal.remove(here, subject));
+          await waitUntilBlockedBy(h.admin, signIn.pid);
+          await signIn.release(); // the sign-in commits; the removal sees the row
+          await removing;
+        },
+      );
+      expect(await h.row(here, subject)).toMatchObject({ status: 'REVOKED', isDefault: false });
+      expect((await h.row(here, subject))!.revokedAt).not.toBeNull();
+    });
+
+    it('last-owner protection is unchanged', async () => {
+      const here = await h.workspace();
+      const owner = await h.user('owner');
+      await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+
+      await expect(
+        removal.remove(here, owner.keycloakId!, { protectLastOwner: true }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(await h.row(here, owner.keycloakId!)).toMatchObject({
+        status: 'ACTIVE',
+        role: 'OWNER',
+        revokedAt: null,
+      });
+
+      // With a second owner it goes through.
+      const second = await h.user('owner2');
+      await h.member(here, second.keycloakId!, WorkspaceRole.OWNER);
+      await expect(
+        removal.remove(here, owner.keycloakId!, { protectLastOwner: true }),
+      ).resolves.toMatchObject({ removed: true });
+      expect(await h.row(here, owner.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+    });
+  });
+
+  // The application clock is a year behind the database's. A moment written by
+  // `new Date()` would be a year old; one written by the database is now.
+  describe('with the app clock a year behind the database clock', () => {
+    let prisma: PrismaService;
+    let removal: MemberRemovalService;
+
+    beforeAll(async () => {
+      prisma = await h.runtime('UTC');
+      removal = new MemberRemovalService(prisma, bridge, config);
+    });
+    beforeEach(() => appClockOneYearBehind());
+    afterEach(() => jest.useRealTimers());
+
+    it('stamps the removal, the repeat and the no-row removal with the DATABASE clock', async () => {
+      expect(Date.now()).toBeLessThan((await h.dbNow()) - APP_CLOCK_BEHIND_MS / 2);
+      const here = await h.workspace();
+      const ada = await h.user('ada');
+      await h.member(here, ada.keycloakId!);
+      const never = `kc-never-${randomUUID()}`;
+
+      const before = await h.dbNow();
+      await removal.remove(here, ada.keycloakId!);
+      await removal.remove(here, never);
+      expect((await h.row(here, ada.keycloakId!))!.revokedAt!).toBeGreaterThanOrEqual(
+        Math.floor(before) - 1,
+      );
+      expect((await h.row(here, never))!.revokedAt!).toBeGreaterThanOrEqual(Math.floor(before) - 1);
+
+      const again = await h.dbNow();
+      await removal.remove(here, ada.keycloakId!);
+      expect((await h.row(here, ada.keycloakId!))!.revokedAt!).toBeGreaterThanOrEqual(
+        Math.floor(again) - 1,
+      );
+    });
+  });
+
+  // The migration's backfill, run as written (scoped to one workspace so it
+  // cannot touch rows of a suite running beside this one).
+  describe.each(ZONES)('the migration backfill under session TimeZone %s', (zone) => {
+    it('stamps REVOKED rows that have no moment with UTC now, and nothing else', async () => {
+      const sql = readFileSync(
+        join(
+          __dirname,
+          '../../prisma/migrations/20261128000000_membership_revoked_at/migration.sql',
+        ),
+        'utf8',
+      );
+      const backfill = /UPDATE "memberships"\s+SET "revokedAt" = [^;]+;/.exec(
+        sql.replace(/^--.*$/gm, ''),
+      )?.[0];
+      expect(backfill).toBeDefined();
+
+      const here = await h.workspace();
+      const fixed = new Date('2026-06-01T12:00:00.000Z');
+      await h.member(here, 'revoked-null', WorkspaceRole.MEMBER, MembershipStatus.REVOKED);
+      await h.member(here, 'revoked-stamped', WorkspaceRole.MEMBER, MembershipStatus.REVOKED);
+      await h.admin.membership.update({
+        where: { userKey_workspaceId: { userKey: 'revoked-stamped', workspaceId: here } },
+        data: { revokedAt: fixed },
+      });
+      await h.member(here, 'active', WorkspaceRole.MEMBER, MembershipStatus.ACTIVE);
+      await h.member(here, 'suspended', WorkspaceRole.MEMBER, MembershipStatus.SUSPENDED);
+
+      const before = await h.dbNow();
+      await h.admin.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SET LOCAL TIME ZONE '${zone}'`);
+        await tx.$executeRawUnsafe(backfill!.replace(/;\s*$/, ` AND "workspaceId" = '${here}';`));
+      });
+      const after = await h.dbNow();
+
+      const stamped = (await h.row(here, 'revoked-null'))!.revokedAt!;
+      expect(stamped).toBeGreaterThanOrEqual(Math.floor(before) - 1_000);
+      expect(stamped).toBeLessThanOrEqual(Math.ceil(after) + 1);
+      expect((await h.row(here, 'revoked-stamped'))!.revokedAt).toBe(fixed.getTime());
+      expect((await h.row(here, 'active'))!.revokedAt).toBeNull();
+      expect((await h.row(here, 'suspended'))!.revokedAt).toBeNull();
+    });
+  });
+});
