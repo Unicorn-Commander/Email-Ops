@@ -254,7 +254,7 @@ export class WorkspacesService {
     const target = await this.prisma.membership.findUnique({
       where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
     });
-    if (!target) return null;
+    if (!target || target.status === MembershipStatus.REVOKED) return null;
     return this.prisma.withWorkspace(workspaceId, MembershipService.membershipKey(user), (tx) =>
       this.grantsView(tx, workspaceId, targetUserKey),
     );
@@ -271,7 +271,7 @@ export class WorkspacesService {
     const target = await this.prisma.membership.findUnique({
       where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
     });
-    if (!target) return null;
+    if (!target || target.status === MembershipStatus.REVOKED) return null;
     const callerKey = MembershipService.membershipKey(user);
     // EO171-R2-3 (decision): an ADMIN/OWNER may grant themselves a SHARED or
     // AGENT mailbox or an agent; a lower role never can (requireRole above).
@@ -279,6 +279,12 @@ export class WorkspacesService {
     // member themselves) and the service logs a distinct self-grant line.
     const selfGrant = targetUserKey === callerKey || targetUserKey === user.id;
     return this.prisma.withWorkspace(workspaceId, callerKey, async (tx) => {
+      // EOREM-1: the grants no longer go with the row (it stays, REVOKED), so
+      // a grant must never be written onto a row a removal is revoking. Hold
+      // the member's row FOR SHARE and re-read it: the removal takes the same
+      // row FOR UPDATE before it deletes the grants.
+      const [locked] = await lockMemberRows(tx, workspaceId, [targetUserKey], 'SHARE');
+      if (!locked || locked.status === MembershipStatus.REVOKED) return null;
       await replaceMemberGrants(tx, workspaceId, targetUserKey, next, callerKey);
       if (selfGrant) {
         this.logger.warn(
@@ -334,7 +340,8 @@ export class WorkspacesService {
    * call read, so a change that lands in between is a 409, never overwritten.
    *  - suspend / resume: ACTIVE ⇄ SUSPENDED;
    *  - `revoked`: the removal itself (the one function that writes REVOKED);
-   *  - `active` on a REVOKED member: the explicit admin re-add (EOREM-3 b). */
+   *  - `active` on a REVOKED member: the explicit admin re-add (EOREM-3 b).
+   * A REVOKED row is not a member: any other change to it is a 404. */
   async updateMember(
     workspaceId: string,
     user: User,
@@ -352,6 +359,9 @@ export class WorkspacesService {
       where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
     });
     if (!target) return null;
+    if (target.status === MembershipStatus.REVOKED && patch.status !== MembershipStatus.ACTIVE) {
+      return null;
+    }
 
     // An admin cannot act on someone who outranks them (e.g. demote an owner).
     if (
@@ -392,6 +402,9 @@ export class WorkspacesService {
         where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
       });
       if (!fresh) return null;
+      if (fresh.status === MembershipStatus.REVOKED && patch.status !== MembershipStatus.ACTIVE) {
+        return null;
+      }
       const losesOwner =
         fresh.role === WorkspaceRole.OWNER &&
         fresh.status === MembershipStatus.ACTIVE &&
@@ -494,7 +507,7 @@ export class WorkspacesService {
     const target = await this.prisma.membership.findUnique({
       where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
     });
-    if (!target) return null;
+    if (!target || target.status === MembershipStatus.REVOKED) return null;
     return this.removal.plan(workspaceId, targetUserKey);
   }
 

@@ -723,8 +723,10 @@ describe('MemberRemovalService (the one removal function)', () => {
     await expect(w.pats.resolvePat(c.pat)).resolves.toBeNull();
     await expect(w.pats.resolvePat(c.patB)).resolves.toMatchObject({ id: 'user-ada' });
     expect(c.unboundRevoked()).toBe(false);
-    // A second DELETE answers "no such member" (the controller's 404).
+    // A second DELETE answers "no such member" (the controller's 404), and the
+    // confirm step no longer finds one either.
     await expect(workspaces.removeMember(WS_A, w.grace as any, 'sub-ada')).resolves.toBe(false);
+    await expect(workspaces.removalPlan(WS_A, w.grace as any, 'sub-ada')).resolves.toBeNull();
     // Last-owner protection still holds on the app's own screen.
     await expect(workspaces.removeMember(WS_A, w.grace as any, 'sub-grace')).rejects.toBeInstanceOf(
       BadRequestException,

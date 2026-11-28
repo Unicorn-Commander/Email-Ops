@@ -302,6 +302,32 @@ describe('WorkspaceProvisioningService.ensureEntitledWorkspace', () => {
       });
     });
 
+    it('a REVOKED row in another workspace does not cost the default flag', async () => {
+      const { prisma, memberships } = makePrisma({
+        workspaces: [{ id: 'gone-workspace', slug: 'gone', displayName: 'Gone' }],
+        memberships: [
+          {
+            userKey: 'fixture-member-sub',
+            workspaceId: 'gone-workspace',
+            role: WorkspaceRole.VIEWER,
+            status: MembershipStatus.REVOKED,
+            isDefault: false,
+          },
+        ],
+      });
+      await new WorkspaceProvisioningService(prisma).ensureEntitledWorkspace({
+        user: member,
+        entitlement: { orgId, role: 'member' },
+      });
+      expect(memberships.get(`fixture-member-sub:${orgId}`)).toMatchObject({
+        status: MembershipStatus.ACTIVE,
+        isDefault: true,
+      });
+      expect(memberships.get('fixture-member-sub:gone-workspace')?.status).toBe(
+        MembershipStatus.REVOKED,
+      );
+    });
+
     it('never moves a role down, whatever the status', async () => {
       for (const status of [
         MembershipStatus.ACTIVE,

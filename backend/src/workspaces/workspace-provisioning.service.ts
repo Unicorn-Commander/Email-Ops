@@ -173,8 +173,10 @@ export class WorkspaceProvisioningService {
         if (raised.count === 1) membership = { ...existingMembership, role };
       }
     } else {
+      // A REVOKED row elsewhere is not a membership: it must not cost the
+      // person the default flag on their first real workspace.
       const hasAnyMembership = await tx.membership.findFirst({
-        where: { userKey: fields.userKey },
+        where: { userKey: fields.userKey, status: MembershipStatus.ACTIVE },
         select: { workspaceId: true },
       });
       // A removal racing this first sign-in either sees this row and revokes

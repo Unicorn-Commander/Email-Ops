@@ -620,6 +620,94 @@ describe('the ways back for a removed member (EOREM-3, EOREM-5, EOREM-7)', () =>
 
     // ── EOREM-7: every reader treats REVOKED as "not a member" ──────────────
 
+    it('readers: a REVOKED row is not on the roster, has no grants, no plan, no mailbox', async () => {
+      const { ws, owner, ada, key } = await org();
+      const never = `kc-never-${randomUUID()}`;
+      const mailbox = await h.admin.mailboxAccount.create({
+        data: {
+          workspaceId: ws,
+          emailAddress: `desk-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`,
+          provider: 'stalwart',
+          ownerKind: 'SHARED',
+          kind: 'shared',
+        },
+      });
+      const grant = { mailboxIds: [mailbox.id], agentIds: [] };
+
+      // While she is a member: on the roster, grantable, plannable.
+      expect((await w.workspaces.listMembers(ws, owner)).map((m) => m.user_key)).toContain(key);
+      await expect(w.workspaces.setMemberGrants(ws, owner, key, grant)).resolves.toMatchObject({
+        mailbox_ids: [mailbox.id],
+      });
+      await expect(w.workspaces.removalPlan(ws, owner, key)).resolves.toMatchObject({
+        member: true,
+      });
+
+      await w.removal.remove(ws, key);
+      await w.removal.remove(ws, never); // a subject with no row: a REVOKED row too
+      const removedAt = (await h.row(ws, key))!.revokedAt!;
+
+      const roster = await w.workspaces.listMembers(ws, owner);
+      expect(roster.map((m) => m.user_key)).toEqual([owner.keycloakId]);
+      expect(roster.every((m) => m.status === 'active')).toBe(true);
+      await expect(w.workspaces.getMemberGrants(ws, owner, key)).resolves.toBeNull();
+      await expect(w.workspaces.setMemberGrants(ws, owner, key, grant)).resolves.toBeNull();
+      expect(await h.admin.mailboxGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+        0,
+      );
+      await expect(w.workspaces.removalPlan(ws, owner, key)).resolves.toBeNull();
+      await expect(w.removal.plan(ws, key)).resolves.toMatchObject({ member: false });
+      // Every change other than the re-add answers "no such member" and writes nothing.
+      await expect(
+        w.workspaces.updateMember(ws, owner, key, { role: WorkspaceRole.ADMIN }),
+      ).resolves.toBeNull();
+      await expect(
+        w.workspaces.updateMember(ws, owner, key, { status: MembershipStatus.SUSPENDED }),
+      ).resolves.toBeNull();
+      expect(await h.row(ws, key)).toMatchObject({ status: 'REVOKED', role: 'MEMBER' });
+      // A second DELETE answers "no such member", and still moves the moment.
+      await sleep(3);
+      await expect(w.workspaces.removeMember(ws, owner, key)).resolves.toBe(false);
+      expect((await h.row(ws, key))!.revokedAt!).toBeGreaterThan(removedAt);
+      // She can no longer see the roster herself.
+      await expect(w.workspaces.listMembers(ws, ada)).rejects.toBeInstanceOf(ForbiddenException);
+
+      await w.prisma.withWorkspace(ws, key, async (tx) => {
+        // Nothing is granted to a removed creator (the row is still there to hang it on).
+        expect(await memberKeyFor(tx, ws, key)).toBeNull();
+        await grantToCreator(tx, ws, key, { mailboxAccountId: mailbox.id, ownerKind: 'SHARED' });
+        // The scope every service path resolves (scheduler, approval replays): governed and empty.
+        expect(await resolveMailboxScope(tx as any, ws, key)).toMatchObject({
+          governed: true,
+          unrestricted: false,
+          ids: [],
+        });
+      });
+      expect(await h.admin.mailboxGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+        0,
+      );
+    });
+
+    it('a grant written while the member is being removed does not land on the REVOKED row', async () => {
+      const { ws, owner, key } = await org();
+      const mailbox = await h.admin.mailboxAccount.create({
+        data: {
+          workspaceId: ws,
+          emailAddress: `desk-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`,
+          provider: 'stalwart',
+          ownerKind: 'SHARED',
+          kind: 'shared',
+        },
+      });
+      const granting = await overtakenByRemoval(ws, key, () =>
+        w.workspaces.setMemberGrants(ws, owner, key, { mailboxIds: [mailbox.id], agentIds: [] }),
+      );
+      expect(granting).toEqual({ status: 'fulfilled', value: null });
+      expect(await h.admin.mailboxGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+        0,
+      );
+    });
+
     // ── the operator prune (a writer of REVOKED, and its undo) ──────────────
 
     it('the bootstrap prune stamps what it revokes, and its undo carries the same predicate', async () => {
