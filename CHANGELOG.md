@@ -20,6 +20,18 @@ of record (`email-ops.example.com`).
 - Snooze wake: the worker stamps `snoozed_threads.surfacingAt` on its claim; a wake whose thread move was never confirmed (a crash between claim and move) is re-claimed after 5 minutes and moved again.
 
 
+### Release note: deploy-day PAT break (PR #171, EO-TOK-2/3)
+- Every personal access token minted before migration `20261124190000_pat_workspace` has `workspaceId` NULL, and every token with no expiry, is refused with 401 `legacy-token` on every route, REST and MCP, from the moment the new backend runs. Nothing is deleted; the rows stay so you can see which integrations broke.
+- Token owners must mint a new token from a signed-in session (it names one workspace and an expiry) and revoke the old one.
+- Before deploy, count the tokens that will stop working (read-only):
+
+  ```sql
+  SELECT count(*) FROM personal_access_tokens
+  WHERE ("workspaceId" IS NULL OR "expiresAt" IS NULL) AND "revokedAt" IS NULL;
+  ```
+
+  Run it after `20261124190000_pat_workspace` is applied, or drop the `"workspaceId" IS NULL OR` term on a database where the column does not exist yet (there every live token is affected). Production on 2026-11-24 had 0 rows in `personal_access_tokens`.
+
 ## [0.6.0] — 2026-07-17
 
 Wave 1 - Truth & safety: copy-truth documentation sweep + login copy updates.
