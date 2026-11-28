@@ -32,6 +32,16 @@ describe('compose attachment policy', () => {
     });
   });
 
+  it.each(['filename', 'name'])('takes control characters out of a caller-chosen %s', (key) => {
+    expect(
+      normalizeComposeAttachment({
+        blob_id: 'b1',
+        [key]: 'q3\r\nX-Injected: 1.txt',
+        type: 'text/plain',
+      }),
+    ).toEqual({ blobId: 'b1', filename: 'q3__X-Injected: 1.txt', contentType: 'text/plain' });
+  });
+
   it('rejects a file over the default 10 MiB per-file cap', () => {
     expect(() =>
       validateComposeAttachments([

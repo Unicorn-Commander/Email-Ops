@@ -147,7 +147,9 @@ export function normalizeComposeAttachment(raw: unknown): NormalizedComposeAttac
   const value = raw as ComposeAttachmentWireInput;
   const documentId = asNonEmptyString(value.documentId ?? value.document_id);
   const blobId = asNonEmptyString(value.blobId ?? value.blob_id);
-  const filename = asNonEmptyString(value.filename ?? value.name);
+  // EO-UP-2: a caller can name an uploaded blob (or inline bytes) anything here, so the
+  // control characters go at this shared door too, not only at the upload route.
+  const filename = asNonEmptyString(value.filename ?? value.name)?.replace(/[\x00-\x1f\x7f]/g, '_');
   const contentType = asNonEmptyString(value.contentType ?? value.content_type ?? value.type);
   const contentBase64 = asNonEmptyString(value.contentBase64 ?? value.content_base64);
 
