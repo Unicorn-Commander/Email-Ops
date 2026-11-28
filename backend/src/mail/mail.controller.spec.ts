@@ -213,6 +213,13 @@ describe('MailController (webmail wave)', () => {
   });
 
   describe('GET .../blobs/:blobId', () => {
+    it.each(['bad\rname.txt', 'bad\nname.txt'])('400s on a control-character name before fetching the blob', async (name) => {
+      const downloadAttachment = jest.fn();
+      await expect(make({ downloadAttachment }).downloadBlob(
+        WS, user(), 'mb-1', 'blob-1', fakeRes(), name,
+      )).rejects.toBeInstanceOf(BadRequestException);
+      expect(downloadAttachment).not.toHaveBeenCalled();
+    });
     function fakeRes() {
       return { set: jest.fn(), send: jest.fn() } as any;
     }

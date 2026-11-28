@@ -356,6 +356,8 @@ export class MailboxAccountsController {
       'Content-Type': 'application/x-apple-aspen-config',
       'Content-Disposition': `attachment; filename="${profile.filename}"`,
       'Content-Length': String(Buffer.byteLength(profile.xml)),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
     });
     res.send(profile.xml);
   }
