@@ -73,6 +73,9 @@ import { composeAttachmentPolicy, validateComposeAttachments } from '../email/co
 import { BulkThreadAction, ComposeInput, MailFolder } from '../email/email.types';
 
 const MAIL_FOLDERS: MailFolder[] = ['inbox', 'archive', 'spam', 'trash', 'sent', 'drafts'];
+function safeFilename(value: string): string {
+  return value.split(/[\\/]/).pop()!.replace(/[\x00-\x1f\x7f"\\]/g, '_').trim() || 'attachment';
+}
 function normalizeFolder(raw?: string): MailFolder {
   const f = (raw ?? '').toLowerCase() as MailFolder;
   return MAIL_FOLDERS.includes(f) ? f : 'inbox';
@@ -705,12 +708,13 @@ export class MailController {
     @UploadedFile() file?: { buffer: Buffer; originalname: string; mimetype: string; size: number },
   ) {
     if (!file?.buffer) throw new BadRequestException('Multipart field `file` is required.');
+    const filename = safeFilename(file.originalname || 'attachment');
     try {
       validateComposeAttachments(
         [
           {
             blob_id: 'upload-validation',
-            filename: file.originalname || 'attachment',
+            filename,
             content_type: file.mimetype || 'application/octet-stream',
             size: file.buffer.length,
           },
@@ -726,7 +730,7 @@ export class MailController {
       mailboxId,
       file.buffer,
       file.mimetype || 'application/octet-stream',
-      file.originalname || 'attachment',
+      filename,
     );
     if (!result) {
       throw new NotImplementedException(

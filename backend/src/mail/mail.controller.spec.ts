@@ -318,6 +318,19 @@ describe('MailController (webmail wave)', () => {
       expect(uploadAttachment).toHaveBeenCalledWith(WS, 'kc-aaron', 'mb-1', expect.any(Buffer), 'text/plain', 'f.txt');
       expect(out).toEqual({ blob_id: 'b1', name: 'f.txt', type: 'text/plain', size: 1 });
     });
+
+    it('sanitizes CR/LF and quotes before storing an uploaded filename', async () => {
+      const uploadAttachment = jest.fn().mockResolvedValue({ blob_id: 'b1' });
+      await make({ uploadAttachment }).uploadAttachment(WS, user(), 'mb-1', {
+        buffer: Buffer.from('x'),
+        originalname: 'report\r\n"q3".txt',
+        mimetype: 'text/plain',
+        size: 1,
+      });
+      const storedName = uploadAttachment.mock.calls[0][5];
+      expect(storedName).toBe('report___q3_.txt');
+      expect(storedName).not.toMatch(/[\r\n"]/);
+    });
   });
 
   describe('POST .../compose', () => {
