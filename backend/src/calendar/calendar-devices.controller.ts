@@ -25,6 +25,7 @@ import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util'
 import { CalendarDevicesService } from './calendar-devices.service';
 import { CalendarService } from './calendar.service';
 import { CalendarCoreClient } from './core.client';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 class CalendarDeviceCreateDto {
   @IsOptional() @IsString() @MinLength(1) @MaxLength(320) mailboxId?: string;
@@ -94,6 +95,7 @@ export class CalendarDevicesController {
     return { items, count: items.length };
   }
 
+  @HumanSessionOnly()
   @Post()
   @Throttle({ short: { ttl: 60_000, limit: 5 }, long: { ttl: 3_600_000, limit: 30 } })
   async create(
@@ -123,6 +125,7 @@ export class CalendarDevicesController {
     );
   }
 
+  @HumanSessionOnly()
   @Delete(':id')
   @Throttle({ short: { ttl: 60_000, limit: 5 }, long: { ttl: 3_600_000, limit: 30 } })
   async revoke(

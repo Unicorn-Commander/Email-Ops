@@ -1,7 +1,12 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { AgentInboxState, MessageDisposition, WorkspaceRole } from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
-import { BULK_DISPOSITION_CONCURRENCY, EmailOpsTools, MCP_ATTACHMENT_MAX_BYTES } from './mcp.tools';
+import {
+  BULK_DISPOSITION_CONCURRENCY,
+  BULK_DISPOSITION_MAX_THREADS,
+  EmailOpsTools,
+  MCP_ATTACHMENT_MAX_BYTES,
+} from './mcp.tools';
 import { EmailService } from '../email/email.service';
 import { AgentsService } from '../agents/agents.service';
 import { EmailHealthService } from '../email-health/email-health.service';
@@ -632,6 +637,98 @@ describe('EmailOpsTools', () => {
       });
       expect(res.succeeded).toEqual(ids);
       expect(peak).toBeLessThanOrEqual(BULK_DISPOSITION_CONCURRENCY);
+    });
+
+    it('EO-COST-2b: refuses a bulk_disposition batch over 200 thread_ids (manifest cap is advisory)', async () => {
+      const email: Partial<EmailService> = {
+        applyThreadDisposition: jest.fn(),
+      };
+      const t = toolsWith(email);
+      const ids = Array.from({ length: BULK_DISPOSITION_MAX_THREADS + 1 }, (_, i) => `t${i}`);
+      await expect(
+        t.bulkDisposition({} as any, {
+          workspace_id: 'ws-1',
+          thread_ids: ids,
+          disposition: 'TRASH',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(email.applyThreadDisposition).not.toHaveBeenCalled();
+    });
+
+    it('EO-COST-2b: accepts a batch of exactly 200 thread_ids', async () => {
+      const email: Partial<EmailService> = {
+        applyThreadDisposition: jest
+          .fn()
+          .mockImplementation(async (_w, _u, id) => view(id, { moved: true })),
+      };
+      const t = toolsWith(email);
+      const ids = Array.from({ length: BULK_DISPOSITION_MAX_THREADS }, (_, i) => `t${i}`);
+      const res = await t.bulkDisposition({} as any, {
+        workspace_id: 'ws-1',
+        thread_ids: ids,
+        disposition: 'TRASH',
+      });
+      expect(res.failed).toEqual([]);
+      expect(res.succeeded).toHaveLength(BULK_DISPOSITION_MAX_THREADS);
+    });
+  });
+
+  describe('EO-COST-2a: sweep_hard_bounces since_days cap via the MCP tool path', () => {
+    function toolsWith(suppressions: any): EmailOpsTools {
+      const m = {
+        assertCanReviewInbox: jest.fn().mockResolvedValue('ws-1'),
+      } as any;
+      return new EmailOpsTools(
+        m,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        suppressions,
+      );
+    }
+
+    it('forwards a since_days over 90 to the service, which refuses it', async () => {
+      const suppressions = {
+        sweepHardBounces: jest
+          .fn()
+          .mockRejectedValue(new BadRequestException('sinceDays must be at most 90.')),
+      };
+      const t = toolsWith(suppressions);
+      await expect(
+        t.sweepHardBounces({} as any, { workspace_id: 'ws-1', since_days: 91 }),
+      ).rejects.toThrow('sinceDays must be at most 90.');
+      expect(suppressions.sweepHardBounces).toHaveBeenCalledWith('ws-1', {
+        mailboxId: undefined,
+        sinceDays: 91,
+        dryRun: undefined,
+      });
+    });
+
+    it('forwards a since_days at exactly 90 to the service, which accepts it', async () => {
+      const suppressions = {
+        sweepHardBounces: jest.fn().mockResolvedValue({
+          scanned: 0,
+          hard_bounces: 0,
+          added: 0,
+          already_present: 0,
+          skipped_soft: 0,
+        }),
+      };
+      const t = toolsWith(suppressions);
+      const res = await t.sweepHardBounces({} as any, { workspace_id: 'ws-1', since_days: 90 });
+      expect(res.scanned).toBe(0);
+      expect(suppressions.sweepHardBounces).toHaveBeenCalledWith('ws-1', {
+        mailboxId: undefined,
+        sinceDays: 90,
+        dryRun: undefined,
+      });
     });
   });
 

@@ -48,8 +48,24 @@ import { AgentViewService } from '../agent-view/agent-view.service';
 import { MailRulesService } from '../mail-rules/mail-rules.service';
 import { TrustedCorrespondentsService } from '../trusted-correspondents/trusted-correspondents.service';
 import { SuppressionService } from '../unsubscribe/suppression.service';
+import {
+  AGENT_SEND_KIT_MAX_ALT_RULE_CHARS,
+  assertPlaceholderRulesSize,
+} from '../email/agent-send-kit';
 import { enforceMcpToolScope, McpToolName, PatTaggedIdentity } from './mcp-scopes';
 
+// EO-ABUSE-1-R6-1 / EO-ABUSE-2 F2: edge size limits on a new rule map. A source is
+// capped at 1024 here and assertPlaceholderRulesSize applies the exact rule (64
+// chars, or 1024 for a rule holding one literal-alternation group).
+export const placeholderRulesSchema = z
+  .record(z.string(), z.string().max(AGENT_SEND_KIT_MAX_ALT_RULE_CHARS))
+  .superRefine((rules, ctx) => {
+    try {
+      assertPlaceholderRulesSize(rules);
+    } catch (err) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: (err as Error).message });
+    }
+  });
 const EMAIL_MODE = z.enum(['send', 'draft']);
 const COMPOSE_ATTACHMENT = z
   .object({
@@ -850,7 +866,7 @@ export class McpService {
         inputSchema: {
           workspace_id: z.string().optional(),
           provider: z.enum(['gmail', 'microsoft']),
-          sender_group: z.array(z.string()),
+          sender_group: z.array(z.string()).max(50),
         },
       },
       async (args: any) => wrap(await connectedTools.unsubscribeSender(user, args)),
@@ -1014,7 +1030,7 @@ export class McpService {
           mailbox_id: z.string().min(1).max(200),
           body_template: z.string().min(1).max(100000),
           subject: z.string().min(1).max(500),
-          placeholder_rules: z.record(z.string(), z.string()).optional(),
+          placeholder_rules: placeholderRulesSchema.optional(),
           optional_lines: z.array(z.number().int().nonnegative()).max(100).optional(),
           cap_per_day: z.number().int().min(1).max(100000),
           expires_at: z.string().datetime(),
@@ -1076,7 +1092,7 @@ export class McpService {
           kit_id: z.string().min(1).max(200),
           title: z.string().min(1).max(200),
           body_template: z.string().max(100000),
-          placeholder_rules: z.record(z.string(), z.string()).optional(),
+          placeholder_rules: placeholderRulesSchema.optional(),
           optional_lines: z.array(z.number().int().nonnegative()).max(100).optional(),
           subjects: z.array(z.string().min(1).max(500)).min(1).max(100),
           recipients: z.array(z.string().min(1).max(320)).min(1).max(1000),
@@ -1130,7 +1146,7 @@ export class McpService {
           kit_id: z.string().min(1).max(200),
           template_sha256: z.string().length(64),
           body_template: z.string().max(100000).optional(),
-          placeholder_rules: z.record(z.string(), z.string()).optional(),
+          placeholder_rules: placeholderRulesSchema.optional(),
           optional_lines: z.array(z.number().int().nonnegative()).max(100).optional(),
           subjects: z.array(z.string().min(1).max(500)).min(1).max(100).optional(),
           recipients: z.array(z.string().min(1).max(320)).min(1).max(1000).optional(),
@@ -1274,7 +1290,7 @@ export class McpService {
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1).max(200).optional(),
-          since_days: z.number().int().min(1).optional(),
+          since_days: z.number().int().min(1).max(90).optional(),
           dry_run: z.boolean().optional(),
         },
       },

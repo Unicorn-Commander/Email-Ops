@@ -14,9 +14,17 @@ import { EmailService, NO_MAILBOX_TO_SEND_FROM } from '../email/email.service';
 import { ExternalImapProvider } from '../external-imap/external-imap.provider';
 import { businessDayWindow } from '../common/business-time';
 import { ComposeInput } from '../email/email.types';
+import {
+  SEND_EXCEEDS_CAP_CODE,
+  isSendCapLockTimeoutError,
+  isSendExceedsCapError,
+  isWorkspaceSendCapError,
+  sendCapDeferralMs,
+} from '../email/workspace-send-cap';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
+import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { ucUidOf } from '../common/workspace/workspace.util';
 import { mayActThroughMailbox } from '../common/mailbox/mailbox-fence';
@@ -33,6 +41,14 @@ import {
 const SCHEDULER_SOURCE = 'email-ops-client';
 /** Not in the trusted compose set, so an agent replay cannot skip the send gate. */
 const SCHEDULER_AGENT_SOURCE = 'scheduled-agent';
+
+/**
+ * EO-COST-2e: the workspace's default PENDING scheduled-send cap. The guard is
+ * the SAME one the agent/mailbox creates use (race-free: advisory lock in the
+ * same transaction as the insert); the dial is a code DEFAULT, not a policy
+ * column, so this stays a hard backstop.
+ */
+export const DEFAULT_MAX_PENDING_SCHEDULED_SENDS = 50;
 
 @Injectable()
 export class SchedulingService {
@@ -357,17 +373,12 @@ export class SchedulingService {
     if ((payload.attachments?.length ?? 0) > 5 || attachmentBytes > 10 * 1024 * 1024)
       return { scheduled: false, item: null };
 
-    const row = await this.prisma.withWorkspace(input.workspaceId, ucUid, (tx) =>
-      tx.scheduledSend.create({
-        data: {
-          workspaceId: input.workspaceId,
-          mailboxId: input.mailboxId,
-          payload: payload as unknown as Prisma.InputJsonValue,
-          sendAt: input.sendAt,
-          createdBy: ucUid || null,
-        },
-      }),
-    );
+    const row = await this.prisma.withWorkspace(input.workspaceId, ucUid, (tx) => {
+      // EO-COST-2e: a workspace that stacks PENDING scheduled sends past the cap
+      // is refused (409, before the insert) — the worker fires them in order, so
+      // an unbounded pile is both a queue-DoS and a cost sink.
+      return this.createPendingScheduledSend(tx, input, payload, ucUid);
+    });
     return { scheduled: true, item: this.scheduledView(row) };
   }
 
@@ -544,7 +555,20 @@ export class SchedulingService {
     });
 
     let sent = 0;
+    // EO-ABUSE-1-F6: workspaces already held by the send cap this tick.
+    const capped = new Set<string>();
+    // Workspaces whose send-cap lock timed out this tick: skip them, no deferral.
+    const lockBusy = new Set<string>();
     for (const row of rows) {
+      if (lockBusy.has(row.workspaceId)) {
+        // Skip path: we hold no claim, so never touch a row another worker has CLAIMED.
+        await this.nudgeScheduledSend(row, now, [ScheduledSendState.PENDING]);
+        continue;
+      }
+      if (capped.has(row.workspaceId)) {
+        await this.deferScheduledSendForCap(row, now).catch(() => undefined);
+        continue;
+      }
       try {
         // Claim (PENDING) or reclaim (stale CLAIMED) atomically — guard on the
         // exact state+claimedAt we read so only one worker wins the race.
@@ -594,6 +618,23 @@ export class SchedulingService {
         }
         await this.markScheduledSend(row, ScheduledSendState.FAILED);
       } catch (err) {
+        if (isSendCapLockTimeoutError(err)) {
+          // Lock wait timed out: nothing was sent or counted. Release the claim and
+          // move sendAt one tick on (NEW4), so a busy workspace's rows do not hold
+          // the head of the due queue; the deferral count is not touched.
+          lockBusy.add(row.workspaceId);
+          this.logger.warn(`scheduled send lock wait timed out row=${row.id}; retry next tick`);
+          await this.nudgeScheduledSend(row, now);
+          continue;
+        }
+        if (isWorkspaceSendCapError(err)) {
+          // Held by the workspace send cap: nothing was sent, so keep the row
+          // and retry in a later window instead of dropping the user's send.
+          capped.add(row.workspaceId);
+          this.logger.warn(`scheduled send deferred by workspace send cap row=${row.id}`);
+          await this.deferScheduledSendForCap(row, now).catch(() => undefined);
+          continue;
+        }
         this.logger.warn(`scheduled send failed row=${row.id}: ${(err as Error).message}`);
         await this.markScheduledSend(row, ScheduledSendState.FAILED).catch(() => undefined);
       }
@@ -649,6 +690,10 @@ export class SchedulingService {
       },
     });
     let sent = 0;
+    // EO-ABUSE-1-F5: workspaces already held by the send cap this tick.
+    const capped = new Set<string>();
+    // Workspaces whose send-cap lock timed out this tick: skip them, no deferral.
+    const lockBusy = new Set<string>();
     for (const row of rows) {
       const payload = row.payload;
       const payloadObject =
@@ -726,6 +771,14 @@ export class SchedulingService {
         });
         if (defer) continue;
       }
+      if (lockBusy.has(row.workspaceId)) {
+        await this.nudgeAgentSend(row, payloadObject, now).catch(() => undefined);
+        continue;
+      }
+      if (capped.has(row.workspaceId)) {
+        await this.deferAgentSendForCap(row, payloadObject, now).catch(() => undefined);
+        continue;
+      }
       try {
         const result = await this.email.approveAgentInboxItem(
           row.workspaceId,
@@ -748,26 +801,166 @@ export class SchedulingService {
           );
         }
       } catch (err) {
+        if (isSendCapLockTimeoutError(err)) {
+          // Nothing was sent or counted: no deferral, the next tick retries.
+          lockBusy.add(row.workspaceId);
+          this.logger.warn(
+            `deferred agent send lock wait timed out row=${row.id}; retry next tick`,
+          );
+          await this.nudgeAgentSend(row, payloadObject, now).catch(() => undefined);
+          continue;
+        }
+        if (isWorkspaceSendCapError(err)) {
+          // Nothing was sent or claimed: push the draft to a later window (with
+          // backoff) so it leaves the due set and cannot starve other tenants.
+          capped.add(row.workspaceId);
+          this.logger.warn(`deferred agent send held by workspace send cap row=${row.id}`);
+          await this.deferAgentSendForCap(row, payloadObject, now).catch(() => undefined);
+          continue;
+        }
         this.logger.warn(`deferred agent send failed row=${row.id}: ${(err as Error).message}`);
-        if (row.message?.id && (err as Error).message === NO_MAILBOX_TO_SEND_FROM) {
-          // Permanent: a mailbox-less draft never becomes sendable by retrying.
-          // Park it as FAILED with the stable reason and exhausted attempts so
-          // the due-set query stops returning it every tick.
+        const permanentReason =
+          (err as Error).message === NO_MAILBOX_TO_SEND_FROM
+            ? NO_MAILBOX_TO_SEND_FROM
+            : isSendExceedsCapError(err)
+              ? SEND_EXCEEDS_CAP_CODE
+              : null;
+        if (row.message?.id && permanentReason) {
+          // Permanent: a mailbox-less draft, or one larger than the whole daily
+          // cap, never becomes sendable by retrying. Park it as FAILED with a
+          // stable reason and exhausted attempts so the due-set query stops
+          // returning it every tick.
           await this.prisma.systemClient.emailMessage
             .updateMany({
               where: { id: row.message.id, status: { not: EmailMessageStatus.SENT } },
               data: {
                 status: EmailMessageStatus.FAILED,
                 sendAttempts: 3,
-                sendFailureReason: NO_MAILBOX_TO_SEND_FROM,
+                sendFailureReason: permanentReason,
               },
             })
-            .catch(() => undefined);
+            .catch((e) =>
+              this.logger.error(
+                `parking deferred agent send failed row=${row.id} reason=${permanentReason}: ${e}`,
+              ),
+            );
         }
       }
       if (sent >= take) break;
     }
     return sent;
+  }
+
+  /** One scheduler tick: how far a lock-busy row moves out of the due window (NEW4). */
+  private lockBusyNudgeMs(): number {
+    const n = Number.parseInt(process.env.SCHEDULING_WORKER_INTERVAL_MS ?? '30000', 10);
+    return Number.isFinite(n) && n > 0 ? n : 30000;
+  }
+
+  private async nudgeScheduledSend(
+    row: Pick<ScheduledSend, 'id'>,
+    now: Date,
+    states: ScheduledSendState[] = [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED],
+  ): Promise<void> {
+    await this.prisma.systemClient.scheduledSend
+      .updateMany({
+        where: {
+          id: row.id,
+          state: { in: states },
+        },
+        data: {
+          state: ScheduledSendState.PENDING,
+          claimedAt: null,
+          sendAt: new Date(now.getTime() + this.lockBusyNudgeMs()),
+        },
+      })
+      .catch((e) => this.logger.error(`scheduled send nudge failed row=${row.id}: ${e}`));
+  }
+
+  /** Like deferAgentSendForCap but one tick and no deferral-count bump. */
+  private async nudgeAgentSend(
+    row: { id: string; workspaceId: string; message: { id: string } | null },
+    payloadObject: Record<string, unknown>,
+    now: Date,
+  ): Promise<void> {
+    if (!row.message) return;
+    const next = new Date(now.getTime() + this.lockBusyNudgeMs());
+    const messageId = row.message.id;
+    await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
+      const moved = await tx.emailMessage.updateMany({
+        where: {
+          id: messageId,
+          status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+        },
+        data: { sendAt: next },
+      });
+      if (moved.count === 1) {
+        await tx.agentInboxItem.update({
+          where: { id: row.id },
+          data: {
+            payload: { ...payloadObject, sends_at: next.toISOString() } as Prisma.InputJsonValue,
+          },
+        });
+      }
+    });
+  }
+
+  private async deferScheduledSendForCap(
+    row: Pick<ScheduledSend, 'id' | 'payload'>,
+    now: Date,
+  ): Promise<void> {
+    const base =
+      row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload)
+        ? (row.payload as Record<string, unknown>)
+        : {};
+    const n = typeof base.sendCapDeferrals === 'number' ? base.sendCapDeferrals : 0;
+    await this.prisma.systemClient.scheduledSend.updateMany({
+      // EO-ABUSE-1-N1: also PENDING, so a row never claimed this tick (its
+      // workspace was already capped) still leaves the due window.
+      where: {
+        id: row.id,
+        state: { in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED] },
+      },
+      data: {
+        state: ScheduledSendState.PENDING,
+        claimedAt: null,
+        sendAt: new Date(now.getTime() + sendCapDeferralMs(n)),
+        payload: { ...base, sendCapDeferrals: n + 1 } as Prisma.InputJsonValue,
+      },
+    });
+  }
+
+  private async deferAgentSendForCap(
+    row: { id: string; workspaceId: string; message: { id: string } | null },
+    payloadObject: Record<string, unknown>,
+    now: Date,
+  ): Promise<void> {
+    if (!row.message) return;
+    const n =
+      typeof payloadObject.send_cap_deferrals === 'number' ? payloadObject.send_cap_deferrals : 0;
+    const next = new Date(now.getTime() + sendCapDeferralMs(n));
+    const messageId = row.message.id;
+    await this.prisma.withWorkspace(row.workspaceId, null, async (tx) => {
+      const moved = await tx.emailMessage.updateMany({
+        where: {
+          id: messageId,
+          status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+        },
+        data: { sendAt: next },
+      });
+      if (moved.count === 1) {
+        await tx.agentInboxItem.update({
+          where: { id: row.id },
+          data: {
+            payload: {
+              ...payloadObject,
+              sends_at: next.toISOString(),
+              send_cap_deferrals: n + 1,
+            } as Prisma.InputJsonValue,
+          },
+        });
+      }
+    });
   }
 
   private async markScheduledSend(
@@ -856,6 +1049,33 @@ export class SchedulingService {
     });
     if (!mailbox || this.mailProvider.handles(mailbox)) return null;
     return mailbox;
+  }
+
+  private async createPendingScheduledSend(
+    tx: WorkspaceTxClient,
+    input: { workspaceId: string; mailboxId: string; sendAt: Date },
+    payload: ScheduledSendPayload,
+    ucUid: string | null,
+  ): Promise<ScheduledSend> {
+    await assertUnderWorkspaceCap(
+      tx,
+      'scheduled_send',
+      input.workspaceId,
+      DEFAULT_MAX_PENDING_SCHEDULED_SENDS,
+      () =>
+        tx.scheduledSend.count({
+          where: { workspaceId: input.workspaceId, state: ScheduledSendState.PENDING },
+        }),
+    );
+    return tx.scheduledSend.create({
+      data: {
+        workspaceId: input.workspaceId,
+        mailboxId: input.mailboxId,
+        payload: payload as unknown as Prisma.InputJsonValue,
+        sendAt: input.sendAt,
+        createdBy: ucUid || null,
+      },
+    });
   }
 
   private async mayActThroughMailbox(

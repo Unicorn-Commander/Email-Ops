@@ -1,4 +1,10 @@
-import { MailboxAccount, MailboxOwnerKind, MailboxProvisionState, User, WorkspaceRole } from '@prisma/client';
+import {
+  MailboxAccount,
+  MailboxOwnerKind,
+  MailboxProvisionState,
+  User,
+  WorkspaceRole,
+} from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
 import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { MailEngineAdminPort } from '../mail-engine-admin/mail-engine-admin.port';
@@ -80,7 +86,9 @@ describe('provision_mailbox is_default', () => {
       provisioningPolicy: { findUnique: jest.fn().mockResolvedValue(null) },
     };
     const prisma = {
-      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) => fn(tx)),
+      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) =>
+        fn(tx),
+      ),
     };
     const mailboxes = new MailboxAccountsService(
       prisma as unknown as PrismaService,
@@ -177,7 +185,9 @@ describe('provision_mailbox is_default', () => {
       .mockResolvedValue({ status: 'pending_approval', request: { id: 'req-1' } });
     const tools = new EmailOpsTools(
       {
-        resolveWithRole: jest.fn().mockResolvedValue({ workspaceId: WS, role: WorkspaceRole.MEMBER }),
+        resolveWithRole: jest
+          .fn()
+          .mockResolvedValue({ workspaceId: WS, role: WorkspaceRole.MEMBER }),
       } as unknown as MembershipService,
       {} as never,
       {} as never,

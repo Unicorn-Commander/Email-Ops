@@ -1,4 +1,9 @@
-import { ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+} from '@nestjs/common';
 import {
   AgentInboxState,
   EmailMessageStatus,
@@ -7,10 +12,11 @@ import {
 } from '@prisma/client';
 import { RECIPIENT_SUPPRESSED } from '../unsubscribe/suppression.service';
 import { EmailService, NO_MAILBOX_TO_SEND_FROM } from '../email/email.service';
+import { SEND_EXCEEDS_CAP_CODE } from '../email/workspace-send-cap';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { SchedulingService } from './scheduling.service';
+import { DEFAULT_MAX_PENDING_SCHEDULED_SENDS, SchedulingService } from './scheduling.service';
 import { SchedulingWorker } from './scheduling.worker';
 
 describe('SchedulingService', () => {
@@ -28,72 +34,215 @@ describe('SchedulingService', () => {
     active: true,
   };
 
-  it.each([true, false])('reconciles a stranded claim with Sent lookup result %s without sending', async (found) => {
-    const now = new Date('2026-11-12T12:00:00Z');
-    const row = { id: 'item-claim', workspaceId: WS, draftedBy: 'fictional-agent',
-      messageId: 'message-claim', payload: {}, message: { outboundMessageId: '<claim@example.com>',
-        mailboxAccountId: mailbox.id, sendAt: null, sendAttempts: 1 } };
-    const tx = { emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
-      agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
-      agentActionEvent: { create: jest.fn().mockResolvedValue({}) } };
-    const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
-      emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
-      mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) } };
-    const { service, stalwart, email } = make({ tx, systemClient });
-    stalwart.listFolderThreads = jest.fn().mockResolvedValue({ threads: found ? [{ id: 'thread-1' }] : [], total: found ? 1 : 0 });
-    stalwart.getThreadDetail = jest.fn().mockResolvedValue(found ? [{ messageIdHeader: 'claim@example.com' }] : []);
-    expect(await service.reconcileAgentInboxClaims(now)).toBe(1);
-    expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ status: found ? EmailMessageStatus.SENT : EmailMessageStatus.PENDING_APPROVAL }),
-    }));
-    expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(found ? 0 : 1);
-    expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(1);
-    expect(stalwart.listFolderThreads).toHaveBeenCalledWith(mailbox.emailAddress,
-      { folder: 'sent', query: '', limit: 100, offset: 0 });
-    expect(email.composeEmail).not.toHaveBeenCalled();
-  });
+  it.each([true, false])(
+    'reconciles a stranded claim with Sent lookup result %s without sending',
+    async (found) => {
+      const now = new Date('2026-11-12T12:00:00Z');
+      const row = {
+        id: 'item-claim',
+        workspaceId: WS,
+        draftedBy: 'fictional-agent',
+        messageId: 'message-claim',
+        payload: {},
+        message: {
+          outboundMessageId: '<claim@example.com>',
+          mailboxAccountId: mailbox.id,
+          sendAt: null,
+          sendAttempts: 1,
+        },
+      };
+      const tx = {
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+        agentActionEvent: { create: jest.fn().mockResolvedValue({}) },
+      };
+      const systemClient = {
+        agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) },
+      };
+      const { service, stalwart, email } = make({ tx, systemClient });
+      stalwart.listFolderThreads = jest
+        .fn()
+        .mockResolvedValue({ threads: found ? [{ id: 'thread-1' }] : [], total: found ? 1 : 0 });
+      stalwart.getThreadDetail = jest
+        .fn()
+        .mockResolvedValue(found ? [{ messageIdHeader: 'claim@example.com' }] : []);
+      expect(await service.reconcileAgentInboxClaims(now)).toBe(1);
+      expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: found ? EmailMessageStatus.SENT : EmailMessageStatus.PENDING_APPROVAL,
+          }),
+        }),
+      );
+      expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(found ? 0 : 1);
+      expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(1);
+      expect(stalwart.listFolderThreads).toHaveBeenCalledWith(mailbox.emailAddress, {
+        folder: 'sent',
+        query: '',
+        limit: 100,
+        offset: 0,
+      });
+      expect(email.composeEmail).not.toHaveBeenCalled();
+    },
+  );
 
-  it.each(['cap', 'pace'])('defers a clean failed scheduled retry when the %s gate applies', async (gate) => {
-    const now = new Date('2026-11-12T12:00:00Z');
-    const row = { id: 'item-retry', workspaceId: WS, reviewedByUcUid: UC,
-      payload: { sends_at: now.toISOString() }, message: { id: 'message-retry',
-        mailboxAccountId: mailbox.id, sendAt: now, status: EmailMessageStatus.FAILED,
-        fromAddress: 'sender@example.com', kitId: gate === 'cap' ? 'kit-1' : null, sendAttempts: 1 } };
-    const tx = { emailMessage: {
-      findFirst: jest.fn().mockResolvedValue(gate === 'pace'
-        ? { sentAt: new Date(now.getTime() - 60_000) } : null),
-      count: jest.fn().mockResolvedValue(1),
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
-      agentSendKit: { findFirst: jest.fn().mockResolvedValue({ capPerDay: 1 }) },
-      agentInboxItem: { update: jest.fn().mockResolvedValue({}) } };
-    const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) } };
-    const { service, email } = make({ tx, systemClient });
-    email.approveAgentInboxItem = jest.fn();
-    expect(await service.fireDueAgentInboxSends(now)).toBe(0);
-    expect(email.approveAgentInboxItem).not.toHaveBeenCalled();
-    expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: { sendAt: expect.any(Date) },
-    }));
-    expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(1);
-  });
+  it.each(['cap', 'pace'])(
+    'defers a clean failed scheduled retry when the %s gate applies',
+    async (gate) => {
+      const now = new Date('2026-11-12T12:00:00Z');
+      const row = {
+        id: 'item-retry',
+        workspaceId: WS,
+        reviewedByUcUid: UC,
+        payload: { sends_at: now.toISOString() },
+        message: {
+          id: 'message-retry',
+          mailboxAccountId: mailbox.id,
+          sendAt: now,
+          status: EmailMessageStatus.FAILED,
+          fromAddress: 'sender@example.com',
+          kitId: gate === 'cap' ? 'kit-1' : null,
+          sendAttempts: 1,
+        },
+      };
+      const tx = {
+        emailMessage: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue(
+              gate === 'pace' ? { sentAt: new Date(now.getTime() - 60_000) } : null,
+            ),
+          count: jest.fn().mockResolvedValue(1),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        agentSendKit: { findFirst: jest.fn().mockResolvedValue({ capPerDay: 1 }) },
+        agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+      };
+      const systemClient = { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) } };
+      const { service, email } = make({ tx, systemClient });
+      email.approveAgentInboxItem = jest.fn();
+      expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+      expect(email.approveAgentInboxItem).not.toHaveBeenCalled();
+      expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { sendAt: expect.any(Date) },
+        }),
+      );
+      expect(tx.agentInboxItem.update).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('parks a deferred mailbox-less item with the stable reason so it stops retrying', async () => {
     const now = new Date('2026-11-12T12:00:00Z');
-    const row = { id: 'item-nomb', workspaceId: WS, reviewedByUcUid: UC,
-      payload: { sends_at: now.toISOString() }, message: { id: 'message-nomb',
-        mailboxAccountId: null, sendAt: now, status: EmailMessageStatus.PENDING_APPROVAL,
-        fromAddress: null, kitId: null, sendAttempts: 0 } };
+    const row = {
+      id: 'item-nomb',
+      workspaceId: WS,
+      reviewedByUcUid: UC,
+      payload: { sends_at: now.toISOString() },
+      message: {
+        id: 'message-nomb',
+        mailboxAccountId: null,
+        sendAt: now,
+        status: EmailMessageStatus.PENDING_APPROVAL,
+        fromAddress: null,
+        kitId: null,
+        sendAttempts: 0,
+      },
+    };
     const systemClient = {
       agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
-      emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) } };
+      emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
     const { service, email } = make({ systemClient });
     email.approveAgentInboxItem = jest.fn().mockRejectedValue(new Error(NO_MAILBOX_TO_SEND_FROM));
     expect(await service.fireDueAgentInboxSends(now)).toBe(0);
-    expect(systemClient.emailMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ id: 'message-nomb' }),
-      data: { status: EmailMessageStatus.FAILED, sendAttempts: 3,
-        sendFailureReason: NO_MAILBOX_TO_SEND_FROM },
-    }));
+    expect(systemClient.emailMessage.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: 'message-nomb' }),
+        data: {
+          status: EmailMessageStatus.FAILED,
+          sendAttempts: 3,
+          sendFailureReason: NO_MAILBOX_TO_SEND_FROM,
+        },
+      }),
+    );
+  });
+
+  it('parks a deferred send larger than the daily cap FAILED so it stops spinning (R3-1)', async () => {
+    const now = new Date('2026-11-12T12:00:00Z');
+    const row = {
+      id: 'item-big',
+      workspaceId: WS,
+      reviewedByUcUid: UC,
+      payload: { sends_at: now.toISOString() },
+      message: {
+        id: 'message-big',
+        mailboxAccountId: mailbox.id,
+        sendAt: now,
+        status: EmailMessageStatus.PENDING_APPROVAL,
+        fromAddress: null,
+        kitId: null,
+        sendAttempts: 0,
+      },
+    };
+    const systemClient = {
+      agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+      emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    const { service, email } = make({ systemClient });
+    email.approveAgentInboxItem = jest.fn().mockRejectedValue(
+      new BadRequestException({
+        statusCode: 400,
+        code: SEND_EXCEEDS_CAP_CODE,
+        message: 'too many recipients',
+      }),
+    );
+    expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+    expect(systemClient.emailMessage.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: 'message-big' }),
+        data: {
+          status: EmailMessageStatus.FAILED,
+          sendAttempts: 3,
+          sendFailureReason: SEND_EXCEEDS_CAP_CODE,
+        },
+      }),
+    );
+  });
+
+  it('logs, and does not swallow, a failed park write (F6)', async () => {
+    const now = new Date('2026-11-12T12:00:00Z');
+    const row = {
+      id: 'item-park',
+      workspaceId: WS,
+      reviewedByUcUid: UC,
+      payload: { sends_at: now.toISOString() },
+      message: {
+        id: 'message-park',
+        mailboxAccountId: mailbox.id,
+        sendAt: now,
+        status: EmailMessageStatus.PENDING_APPROVAL,
+        fromAddress: null,
+        kitId: null,
+        sendAttempts: 0,
+      },
+    };
+    const systemClient = {
+      agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+      emailMessage: { updateMany: jest.fn().mockRejectedValue(new Error('db down')) },
+    };
+    const { service, email } = make({ systemClient });
+    email.approveAgentInboxItem = jest.fn().mockRejectedValue(new Error(NO_MAILBOX_TO_SEND_FROM));
+    const logger = (service as unknown as { logger: { warn: () => void; error: () => void } })
+      .logger;
+    jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+    await service.fireDueAgentInboxSends(now);
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('parking deferred agent send failed row=item-park'),
+    );
   });
 
   function snoozed(overrides: Record<string, unknown> = {}) {
@@ -126,29 +275,37 @@ describe('SchedulingService', () => {
     };
   }
 
-  function make(opts: {
-    tx?: Record<string, unknown>;
-    systemClient?: Record<string, unknown>;
-    configured?: boolean;
-    handles?: boolean;
-    move?: boolean;
-    composeStatus?: string;
-    threadDetail?: { subject: string | null }[];
-  } = {}) {
-    const tx = opts.tx ?? {
-      mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) },
-      user: { findFirst: jest.fn().mockResolvedValue(null) },
-      snoozedThread: {
-        create: jest.fn().mockResolvedValue(snoozed()),
-        findFirst: jest.fn().mockResolvedValue(snoozed()),
-        findMany: jest.fn().mockResolvedValue([snoozed()]),
-        update: jest.fn().mockResolvedValue(snoozed({ state: SnoozedThreadState.CANCELLED })),
-      },
-      scheduledSend: {
-        create: jest.fn().mockResolvedValue(scheduled()),
-        findMany: jest.fn().mockResolvedValue([scheduled()]),
-        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-      },
+  function make(
+    opts: {
+      tx?: Record<string, unknown>;
+      systemClient?: Record<string, unknown>;
+      configured?: boolean;
+      handles?: boolean;
+      move?: boolean;
+      composeStatus?: string;
+      threadDetail?: { subject: string | null }[];
+    } = {},
+  ) {
+    // The workspace-cap guard (EO-COST-2e) takes its advisory lock via
+    // tx.$executeRaw, so the shared tx mock always carries it.
+    const tx = {
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      ...(opts.tx ?? {
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) },
+        user: { findFirst: jest.fn().mockResolvedValue(null) },
+        snoozedThread: {
+          create: jest.fn().mockResolvedValue(snoozed()),
+          findFirst: jest.fn().mockResolvedValue(snoozed()),
+          findMany: jest.fn().mockResolvedValue([snoozed()]),
+          update: jest.fn().mockResolvedValue(snoozed({ state: SnoozedThreadState.CANCELLED })),
+        },
+        scheduledSend: {
+          create: jest.fn().mockResolvedValue(scheduled()),
+          count: jest.fn().mockResolvedValue(0),
+          findMany: jest.fn().mockResolvedValue([scheduled()]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+      }),
     };
     const systemClient = opts.systemClient ?? {
       snoozedThread: {
@@ -165,12 +322,16 @@ describe('SchedulingService', () => {
     };
     const prisma = {
       systemClient,
-      withWorkspace: jest.fn((_workspaceId: string, _ucUid: string | null, fn: (t: unknown) => unknown) => fn(tx)),
+      withWorkspace: jest.fn(
+        (_workspaceId: string, _ucUid: string | null, fn: (t: unknown) => unknown) => fn(tx),
+      ),
     } as unknown as PrismaService;
     const stalwart = {
       isConfigured: jest.fn().mockReturnValue(opts.configured ?? true),
       moveThreadToFolder: jest.fn().mockResolvedValue(opts.move ?? true),
-      getThreadDetail: jest.fn().mockResolvedValue(opts.threadDetail ?? [{ subject: 'Engine subject' }]),
+      getThreadDetail: jest
+        .fn()
+        .mockResolvedValue(opts.threadDetail ?? [{ subject: 'Engine subject' }]),
     } as unknown as StalwartPort;
     const mailProvider = {
       handles: jest.fn().mockReturnValue(opts.handles ?? false),
@@ -187,7 +348,14 @@ describe('SchedulingService', () => {
       }),
     } as unknown as EmailService;
     const service = new SchedulingService(prisma, stalwart, mailProvider, email);
-    return { service, prisma, tx: tx as any, systemClient: systemClient as any, stalwart: stalwart as any, email: email as any };
+    return {
+      service,
+      prisma,
+      tx: tx as any,
+      systemClient: systemClient as any,
+      stalwart: stalwart as any,
+      email: email as any,
+    };
   }
 
   it('snoozes a sovereign thread by moving it out of Inbox and recording state', async () => {
@@ -199,10 +367,21 @@ describe('SchedulingService', () => {
       until: new Date('2026-07-18T10:00:00.000Z'),
     });
 
-    expect(stalwart.moveThreadToFolder).toHaveBeenCalledWith('founder@acme.test', 'thr-1', 'archive');
-    expect(tx.snoozedThread.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ workspaceId: WS, mailboxId: 'mb-1', threadId: 'thr-1', createdBy: UC }),
-    }));
+    expect(stalwart.moveThreadToFolder).toHaveBeenCalledWith(
+      'founder@acme.test',
+      'thr-1',
+      'archive',
+    );
+    expect(tx.snoozedThread.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          threadId: 'thr-1',
+          createdBy: UC,
+        }),
+      }),
+    );
     expect(out.snoozed).toBe(true);
     expect(out.item?.state).toBe('active');
   });
@@ -223,10 +402,12 @@ describe('SchedulingService', () => {
     const { service, tx } = make();
     const out = await service.listSnoozed(user, WS, 'mb-1');
 
-    expect(tx.snoozedThread.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { workspaceId: WS, mailboxId: 'mb-1', state: SnoozedThreadState.ACTIVE },
-      orderBy: { snoozeUntil: 'asc' },
-    }));
+    expect(tx.snoozedThread.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { workspaceId: WS, mailboxId: 'mb-1', state: SnoozedThreadState.ACTIVE },
+        orderBy: { snoozeUntil: 'asc' },
+      }),
+    );
     expect(out).toHaveLength(1);
     expect(out[0]).toMatchObject({ id: 'snz-1', thread_id: 'thr-1', subject: 'Weekly digest' });
   });
@@ -242,9 +423,11 @@ describe('SchedulingService', () => {
     });
     // The reader had the subject in hand — no need to hit the engine for it.
     expect(stalwart.getThreadDetail).not.toHaveBeenCalled();
-    expect(tx.snoozedThread.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ subject: 'Quarterly board deck' }), // trimmed
-    }));
+    expect(tx.snoozedThread.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ subject: 'Quarterly board deck' }), // trimmed
+      }),
+    );
   });
 
   it('resolves the subject from the engine when the caller omits it (agent path)', async () => {
@@ -259,9 +442,11 @@ describe('SchedulingService', () => {
     });
     expect(stalwart.getThreadDetail).toHaveBeenCalledWith('founder@acme.test', 'thr-1');
     // The most recent non-empty subject wins (matches what the reader shows).
-    expect(tx.snoozedThread.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ subject: 'Most recent' }),
-    }));
+    expect(tx.snoozedThread.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ subject: 'Most recent' }),
+      }),
+    );
   });
 
   it('stores a null subject when the engine lookup degrades (never throws)', async () => {
@@ -274,9 +459,11 @@ describe('SchedulingService', () => {
       until: new Date('2026-07-18T10:00:00.000Z'),
     });
     expect(out.snoozed).toBe(true); // the snooze still succeeds; only the label degrades
-    expect(tx.snoozedThread.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ subject: null }),
-    }));
+    expect(tx.snoozedThread.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ subject: null }),
+      }),
+    );
   });
 
   it('refuses external mailboxes cleanly without creating snooze state', async () => {
@@ -302,13 +489,15 @@ describe('SchedulingService', () => {
       payload: { toAddress: 'you@acme.test', subject: 'Later', body: 'Body' },
     });
 
-    expect(tx.scheduledSend.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        workspaceId: WS,
-        mailboxId: 'mb-1',
-        payload: expect.objectContaining({ toAddress: 'you@acme.test' }),
+    expect(tx.scheduledSend.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          payload: expect.objectContaining({ toAddress: 'you@acme.test' }),
+        }),
       }),
-    }));
+    );
     expect(out.scheduled).toBe(true);
     expect(out.item?.state).toBe('pending');
   });
@@ -319,7 +508,10 @@ describe('SchedulingService', () => {
       user: { findFirst: jest.fn().mockResolvedValue(null) },
       scheduledSend: {
         findFirst: jest.fn().mockResolvedValue(
-          scheduled({ state: ScheduledSendState.SENT, sentAt: new Date('2026-07-18T10:00:30.000Z') }),
+          scheduled({
+            state: ScheduledSendState.SENT,
+            sentAt: new Date('2026-07-18T10:00:30.000Z'),
+          }),
         ),
       },
     };
@@ -382,6 +574,72 @@ describe('SchedulingService', () => {
     expect(tx.scheduledSend.create).not.toHaveBeenCalled();
   });
 
+  describe('EO-COST-2e: the workspace PENDING scheduled-send cap', () => {
+    it('refuses a schedule past the cap (409) with the scheduled-send message, not the agent message', async () => {
+      const { service, tx } = make();
+      tx.scheduledSend.count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS);
+      await expect(
+        service.scheduleSend(user, {
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          sendAt: new Date('2030-07-18T10:00:00.000Z'),
+          payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+        }),
+      ).rejects.toThrow(
+        `This workspace has reached its limit of ${DEFAULT_MAX_PENDING_SCHEDULED_SENDS} pending scheduled sends`,
+      );
+      expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+    });
+
+    it('uses its own advisory lock key (scheduled_send-cap), not the agent key', async () => {
+      const { service, tx } = make();
+      tx.scheduledSend.count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS);
+      await expect(
+        service.scheduleSend(user, {
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          sendAt: new Date('2030-07-18T10:00:00.000Z'),
+          payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      // The advisory lock key must be 'scheduled_send-cap:<ws>', distinct from 'agent-cap:<ws>'.
+      const callArgs = (tx.$executeRaw as jest.Mock).mock.calls[0];
+      const lockKey = callArgs[callArgs.length - 1];
+      expect(lockKey).toContain('scheduled_send-cap:');
+      expect(lockKey).not.toContain('agent-cap:');
+    });
+
+    it('refuses only the workspace-wide PENDING count (SENT rows do not count)', async () => {
+      const { service, tx } = make();
+      const count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS);
+      tx.scheduledSend.count = count;
+      await expect(
+        service.scheduleSend(user, {
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          sendAt: new Date('2030-07-18T10:00:00.000Z'),
+          payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(count).toHaveBeenCalledWith({
+        where: { workspaceId: WS, state: ScheduledSendState.PENDING },
+      });
+    });
+
+    it('still schedules one under the cap', async () => {
+      const { service, tx } = make();
+      tx.scheduledSend.count = jest.fn().mockResolvedValue(DEFAULT_MAX_PENDING_SCHEDULED_SENDS - 1);
+      const out = await service.scheduleSend(user, {
+        workspaceId: WS,
+        mailboxId: 'mb-1',
+        sendAt: new Date('2030-07-18T10:00:00.000Z'),
+        payload: { toAddress: 'you@acme.test', subject: 'x', body: 'y' },
+      });
+      expect(out.scheduled).toBe(true);
+      expect(tx.scheduledSend.create).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('fires a scheduled send with claim-then-send idempotency', async () => {
     const row = scheduled();
     const systemClient = {
@@ -404,12 +662,16 @@ describe('SchedulingService', () => {
     expect(first).toBe(1);
     expect(second).toBe(0);
     expect(email.composeEmail).toHaveBeenCalledTimes(1);
-    expect(email.composeEmail).toHaveBeenCalledWith(WS, UC, expect.objectContaining({
-      mode: 'send',
-      externalSource: 'email-ops-client',
-      externalRef: 'scheduled-send:sch-1',
-      fromMailboxAccountId: 'mb-1',
-    }));
+    expect(email.composeEmail).toHaveBeenCalledWith(
+      WS,
+      UC,
+      expect.objectContaining({
+        mode: 'send',
+        externalSource: 'email-ops-client',
+        externalRef: 'scheduled-send:sch-1',
+        fromMailboxAccountId: 'mb-1',
+      }),
+    );
   });
 
   const later = new Date('2030-07-18T10:00:00.000Z');
@@ -445,9 +707,7 @@ describe('SchedulingService', () => {
     });
     const stored = tx.scheduledSend.create.mock.calls[0][0].data.payload;
     expect(stored.creatorPrincipal).toBe('human-web');
-    systemClient.scheduledSend.findMany.mockResolvedValue([
-      scheduled({ payload: stored }),
-    ]);
+    systemClient.scheduledSend.findMany.mockResolvedValue([scheduled({ payload: stored })]);
     systemClient.scheduledSend.updateMany.mockResolvedValue({ count: 1 });
     systemClient.mailboxAccount.findFirst.mockResolvedValue({ id: 'mb-1' });
 
@@ -469,7 +729,11 @@ describe('SchedulingService', () => {
     });
     const stored = tx.scheduledSend.create.mock.calls[0][0].data.payload;
     expect(stored.creatorPrincipal).toBe('agent');
-    email.composeEmail.mockResolvedValue({ id: 'msg-1', status: 'pending_approval', mode: 'draft' });
+    email.composeEmail.mockResolvedValue({
+      id: 'msg-1',
+      status: 'pending_approval',
+      mode: 'draft',
+    });
     systemClient.scheduledSend.findMany.mockResolvedValue([
       scheduled({ createdBy: 'pat-uc', payload: stored }),
     ]);
@@ -528,39 +792,42 @@ describe('SchedulingService', () => {
   it.each([
     ['human-web', user, undefined],
     ['agent', patUser, 'agent' as const],
-  ])('honours suppression for a %s scheduled send and does not mark it sent', async (_label, principal, kind) => {
-    const { service, email, systemClient } = make();
-    const payload = {
-      toAddress: 'person@example.com',
-      subject: 'Later',
-      body: 'Body',
-      ...(kind ? { creatorPrincipal: kind } : { creatorPrincipal: 'human-web' as const }),
-    };
-    const row = scheduled({
-      createdBy: principal.__ucUid,
-      payload,
-    });
-    const client = dueClient(row);
-    systemClient.scheduledSend.findMany = client.scheduledSend.findMany;
-    systemClient.scheduledSend.updateMany = client.scheduledSend.updateMany;
-    systemClient.mailboxAccount.findFirst = client.mailboxAccount.findFirst;
-    email.composeEmail.mockRejectedValue(new ForbiddenException(RECIPIENT_SUPPRESSED));
+  ])(
+    'honours suppression for a %s scheduled send and does not mark it sent',
+    async (_label, principal, kind) => {
+      const { service, email, systemClient } = make();
+      const payload = {
+        toAddress: 'person@example.com',
+        subject: 'Later',
+        body: 'Body',
+        ...(kind ? { creatorPrincipal: kind } : { creatorPrincipal: 'human-web' as const }),
+      };
+      const row = scheduled({
+        createdBy: principal.__ucUid,
+        payload,
+      });
+      const client = dueClient(row);
+      systemClient.scheduledSend.findMany = client.scheduledSend.findMany;
+      systemClient.scheduledSend.updateMany = client.scheduledSend.updateMany;
+      systemClient.mailboxAccount.findFirst = client.mailboxAccount.findFirst;
+      email.composeEmail.mockRejectedValue(new ForbiddenException(RECIPIENT_SUPPRESSED));
 
-    expect(await service.fireDueScheduledSends(dueAt)).toBe(0);
-    expect(email.composeEmail).toHaveBeenCalledTimes(1);
-    if (kind === 'agent') {
-      expect(email.composeEmail.mock.calls[0][2].externalSource).toBe('scheduled-agent');
-      expect(email.composeEmail.mock.calls[0][2].composeCaller).toEqual({ kind: 'agent' });
-    } else {
-      expect(email.composeEmail.mock.calls[0][2].externalSource).toBe('email-ops-client');
-      expect(email.composeEmail.mock.calls[0][2].composeCaller).toBeUndefined();
-    }
-    expect(client.scheduledSend.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ state: ScheduledSendState.FAILED }),
-      }),
-    );
-  });
+      expect(await service.fireDueScheduledSends(dueAt)).toBe(0);
+      expect(email.composeEmail).toHaveBeenCalledTimes(1);
+      if (kind === 'agent') {
+        expect(email.composeEmail.mock.calls[0][2].externalSource).toBe('scheduled-agent');
+        expect(email.composeEmail.mock.calls[0][2].composeCaller).toEqual({ kind: 'agent' });
+      } else {
+        expect(email.composeEmail.mock.calls[0][2].externalSource).toBe('email-ops-client');
+        expect(email.composeEmail.mock.calls[0][2].composeCaller).toBeUndefined();
+      }
+      expect(client.scheduledSend.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ state: ScheduledSendState.FAILED }),
+        }),
+      );
+    },
+  );
 
   it('wakes a snoozed thread by restoring it to Inbox', async () => {
     const row = snoozed();
@@ -583,7 +850,12 @@ describe('SchedulingService', () => {
   });
 
   describe('EO167-F-11: a claimed snooze whose thread did not move is released', () => {
-    function wake(opts: { move?: boolean; moveThrows?: boolean; mailbox?: boolean; configured?: boolean }) {
+    function wake(opts: {
+      move?: boolean;
+      moveThrows?: boolean;
+      mailbox?: boolean;
+      configured?: boolean;
+    }) {
       const updateMany = jest.fn().mockResolvedValue({ count: 1 });
       const systemClient = {
         snoozedThread: { findMany: jest.fn().mockResolvedValue([snoozed()]), updateMany },
@@ -591,7 +863,9 @@ describe('SchedulingService', () => {
         mailboxAccount: {
           findFirst: jest
             .fn()
-            .mockResolvedValue(opts.mailbox === false ? null : { emailAddress: 'founder@acme.test' }),
+            .mockResolvedValue(
+              opts.mailbox === false ? null : { emailAddress: 'founder@acme.test' },
+            ),
         },
       };
       const made = make({ systemClient, move: opts.move, configured: opts.configured });
@@ -603,7 +877,8 @@ describe('SchedulingService', () => {
     const released = (updateMany: jest.Mock) =>
       updateMany.mock.calls.some(
         ([a]) =>
-          a.where.state === SnoozedThreadState.SURFACED && a.data.state === SnoozedThreadState.ACTIVE,
+          a.where.state === SnoozedThreadState.SURFACED &&
+          a.data.state === SnoozedThreadState.ACTIVE,
       );
 
     it.each([
@@ -668,7 +943,9 @@ describe('SchedulingService', () => {
     const cancelUpdate = jest.fn().mockResolvedValue({ count: 1 });
     const tx = {
       mailboxAccount: {
-        findFirst: jest.fn().mockResolvedValue({ ...mailbox, ownerKind: 'HUMAN', ownerKey: 'someone-else' }),
+        findFirst: jest
+          .fn()
+          .mockResolvedValue({ ...mailbox, ownerKind: 'HUMAN', ownerKey: 'someone-else' }),
       },
       user: { findFirst: jest.fn().mockResolvedValue(null) },
       scheduledSend: {
@@ -697,9 +974,12 @@ describe('SchedulingService', () => {
   it('worker runOnce is reentrant-safe', async () => {
     let release!: () => void;
     const service = {
-      surfaceDueSnoozes: jest.fn(() => new Promise<number>((resolve) => {
-        release = () => resolve(1);
-      })),
+      surfaceDueSnoozes: jest.fn(
+        () =>
+          new Promise<number>((resolve) => {
+            release = () => resolve(1);
+          }),
+      ),
       fireDueScheduledSends: jest.fn().mockResolvedValue(1),
     };
     const worker = new SchedulingWorker(
@@ -734,7 +1014,10 @@ describe('SchedulingService', () => {
       surfaceDueSnoozes: jest.fn().mockResolvedValue(0),
       fireDueScheduledSends: jest.fn().mockResolvedValue(0),
     };
-    await new SchedulingWorker(service as unknown as SchedulingService, workerPrisma(false)).runOnce();
+    await new SchedulingWorker(
+      service as unknown as SchedulingService,
+      workerPrisma(false),
+    ).runOnce();
     expect(service.surfaceDueSnoozes).not.toHaveBeenCalled();
     expect(service.fireDueScheduledSends).not.toHaveBeenCalled();
   });
@@ -836,10 +1119,14 @@ describe('SchedulingService', () => {
       },
     });
     const unknown = inboxRow({
-      id: 'unknown-outcome', state: AgentInboxState.PENDING,
+      id: 'unknown-outcome',
+      state: AgentInboxState.PENDING,
       payload: { sends_at: duePendingAt.toISOString() },
-      message: { mailboxAccountId: 'mb-unknown', status: EmailMessageStatus.UNKNOWN_OUTCOME,
-        sendAt: duePendingAt },
+      message: {
+        mailboxAccountId: 'mb-unknown',
+        status: EmailMessageStatus.UNKNOWN_OUTCOME,
+        sendAt: duePendingAt,
+      },
     });
     const fixture = [...oldRows, alreadySent, future, unknown, duePending, dueApproved];
 
@@ -858,8 +1145,7 @@ describe('SchedulingService', () => {
       }) => {
         const where = args.where ?? {};
         let rows = fixture.slice();
-        const stateIn =
-          typeof where.state === 'object' && where.state ? where.state.in : undefined;
+        const stateIn = typeof where.state === 'object' && where.state ? where.state.in : undefined;
         const stateEq = typeof where.state === 'string' ? where.state : undefined;
         if (stateIn) rows = rows.filter((row) => stateIn.includes(row.state));
         else if (stateEq) rows = rows.filter((row) => row.state === stateEq);
@@ -869,10 +1155,13 @@ describe('SchedulingService', () => {
           rows = rows.filter((row) => {
             const message = row.message;
             if (!message) return false;
-            if (messageFilter.status &&
+            if (
+              messageFilter.status &&
               (typeof messageFilter.status === 'string'
                 ? message.status !== messageFilter.status
-                : !messageFilter.status.in?.includes(message.status))) return false;
+                : !messageFilter.status.in?.includes(message.status))
+            )
+              return false;
             const lte = messageFilter.sendAt?.lte;
             if (
               lte &&
@@ -903,9 +1192,11 @@ describe('SchedulingService', () => {
       },
     );
     const { service, email } = make({
-      systemClient: { agentInboxItem: { findMany },
+      systemClient: {
+        agentInboxItem: { findMany },
         emailMessage: { findFirst: jest.fn().mockResolvedValue(null) },
-        agentSendKit: { findFirst: jest.fn().mockResolvedValue(null) } },
+        agentSendKit: { findFirst: jest.fn().mockResolvedValue(null) },
+      },
     });
     email.approveAgentInboxItem = jest.fn().mockResolvedValue({
       inbox: { state: 'approved' },
@@ -918,15 +1209,19 @@ describe('SchedulingService', () => {
     const fired = await service.fireDueAgentInboxSends(now);
 
     expect(fired).toBe(2);
-    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({
-        state: { in: [AgentInboxState.APPROVED, AgentInboxState.PENDING] },
-        message: { is: expect.objectContaining({
-          status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
-          sendAt: { lte: now },
-        }) },
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          state: { in: [AgentInboxState.APPROVED, AgentInboxState.PENDING] },
+          message: {
+            is: expect.objectContaining({
+              status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+              sendAt: { lte: now },
+            }),
+          },
+        }),
       }),
-    }));
+    );
     expect(email.approveAgentInboxItem).toHaveBeenCalledTimes(2);
     expect(email.approveAgentInboxItem).toHaveBeenNthCalledWith(1, WS, UC, 'due-approved', {
       note: 'scheduled send',
@@ -999,5 +1294,348 @@ describe('SchedulingService', () => {
     expect(email.approveAgentInboxItem).toHaveBeenCalledTimes(2);
     expect(warn).toHaveBeenCalledWith('deferred agent send failed row=due-fail: engine down');
     warn.mockRestore();
+  });
+
+  describe('EO-ABUSE-1-F5/F6: the workspace send cap defers, never drops or spins', () => {
+    const capError = () =>
+      new HttpException(
+        { statusCode: 429, code: 'workspace_daily_send_cap_exceeded', message: 'cap' },
+        429,
+      );
+    const now = new Date('2026-11-25T12:00:00.000Z');
+
+    it('F6: a user-scheduled send held by the cap goes back to PENDING with a later sendAt', async () => {
+      const row = scheduled();
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn().mockRejectedValue(capError());
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      expect(await service.fireDueScheduledSends(now)).toBe(0);
+
+      const calls = systemClient.scheduledSend.updateMany.mock.calls.map((c) => c[0]);
+      expect(calls.some((c) => c.data.state === ScheduledSendState.FAILED)).toBe(false);
+      const defer = calls.find((c) => c.data.state === ScheduledSendState.PENDING);
+      expect(defer.where).toEqual({
+        id: row.id,
+        state: { in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED] },
+      });
+      expect(defer.data.sendAt.getTime()).toBe(now.getTime() + 30 * 60 * 1000);
+      expect(defer.data.claimedAt).toBeNull();
+      expect(defer.data.payload.sendCapDeferrals).toBe(1);
+    });
+
+    it('F6: backoff doubles with each deferral and caps at 6 h', async () => {
+      const row = scheduled({ payload: { ...scheduled().payload, sendCapDeferrals: 2 } });
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn().mockRejectedValue(capError());
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+      await service.fireDueScheduledSends(now);
+      const defer = systemClient.scheduledSend.updateMany.mock.calls
+        .map((c) => c[0])
+        .find((c) => c.data.state === ScheduledSendState.PENDING);
+      expect(defer.data.sendAt.getTime()).toBe(now.getTime() + 2 * 60 * 60 * 1000);
+    });
+
+    it('F6: other workspaces still send and a capped workspace is not re-tried this tick', async () => {
+      const capped1 = scheduled({ id: 'sch-capped-1', workspaceId: 'ws-capped' });
+      const capped2 = scheduled({ id: 'sch-capped-2', workspaceId: 'ws-capped' });
+      const other = scheduled({ id: 'sch-other', workspaceId: 'ws-other' });
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([capped1, capped2, other]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn(async (workspaceId: string) => {
+        if (workspaceId === 'ws-capped') throw capError();
+        return { status: 'sent' };
+      });
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      expect(await service.fireDueScheduledSends(now)).toBe(1);
+      expect(email.composeEmail).toHaveBeenCalledTimes(2); // capped-1 once, other once
+      const deferred = systemClient.scheduledSend.updateMany.mock.calls
+        .map((c) => c[0])
+        .filter((c) => c.data.state === ScheduledSendState.PENDING)
+        .map((c) => c.where.id);
+      expect(deferred).toEqual(['sch-capped-1', 'sch-capped-2']);
+    });
+
+    const lockTimeoutError = () =>
+      new HttpException(
+        { statusCode: 503, code: 'workspace_send_cap_lock_timeout', message: 'busy' },
+        503,
+      );
+    const quiet = (service: unknown) =>
+      jest
+        .spyOn((service as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+    it('F3F4/NEW4: a lock-wait timeout releases the claim, nudges one tick, no backoff bump', async () => {
+      const row = scheduled();
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row, scheduled({ id: 'sch-2' })]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn().mockRejectedValue(lockTimeoutError());
+      quiet(service);
+      expect(await service.fireDueScheduledSends(now)).toBe(0);
+      // One wait per workspace per tick: the second row is skipped, not re-tried.
+      expect(email.composeEmail).toHaveBeenCalledTimes(1);
+      const writes = systemClient.scheduledSend.updateMany.mock.calls.map((c) => c[0]);
+      const release = writes.find((c) => c.where.id === row.id && c.data.sendAt);
+      expect(release.data.state).toBe(ScheduledSendState.PENDING);
+      expect(release.data.claimedAt).toBeNull();
+      // NEW4: both rows leave the due window by one tick; the deferral count is untouched.
+      expect(writes.filter((c) => c.data.sendAt).map((c) => c.where.id)).toEqual([row.id, 'sch-2']);
+      for (const c of writes) {
+        if (c.data.sendAt) expect(c.data.sendAt.getTime()).toBe(now.getTime() + 30000);
+      }
+      // R6-4: the skip path holds no claim, so it matches PENDING only; our own release may match both.
+      const skip = writes.find((c) => c.where.id === 'sch-2' && c.data.sendAt);
+      expect(skip.where.state.in).toEqual([ScheduledSendState.PENDING]);
+      expect(release.where.state.in).toContain(ScheduledSendState.CLAIMED);
+      expect(writes.some((c) => 'payload' in c.data)).toBe(false);
+      expect(writes.some((c) => c.data.state === ScheduledSendState.FAILED)).toBe(false);
+    });
+
+    it('F3F4: a lock-wait timeout on a deferred agent send nudges one tick without a deferral bump (R6-5)', async () => {
+      const row = {
+        id: 'item-busy',
+        workspaceId: WS,
+        reviewedByUcUid: UC,
+        payload: { sends_at: now.toISOString() },
+        message: {
+          id: 'message-busy',
+          mailboxAccountId: 'mb-1',
+          sendAt: now,
+          status: EmailMessageStatus.PENDING_APPROVAL,
+          fromAddress: null,
+          kitId: null,
+          sendAttempts: 0,
+        },
+      };
+      const systemClient = {
+        agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      };
+      const tx = {
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+      };
+      const { service, email } = make({ systemClient, tx });
+      email.approveAgentInboxItem = jest.fn().mockRejectedValue(lockTimeoutError());
+      quiet(service);
+      expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+      // The write goes through withWorkspace (tx), not the system client.
+      const next = new Date(now.getTime() + 30000);
+      expect(tx.emailMessage.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ id: 'message-busy' }), data: { sendAt: next } }),
+      );
+      const update = tx.agentInboxItem.update.mock.calls[0][0];
+      expect(update.data.payload.sends_at).toBe(next.toISOString());
+      expect('send_cap_deferrals' in update.data.payload).toBe(false);
+    });
+
+    it('N2: a send larger than the whole cap is FAILED visibly, never deferred', async () => {
+      const row = scheduled();
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn().mockRejectedValue(
+        new BadRequestException({
+          code: 'send_exceeds_daily_cap',
+          message: 'too many recipients',
+        }),
+      );
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+      await service.fireDueScheduledSends(now);
+      const calls = systemClient.scheduledSend.updateMany.mock.calls.map((c) => c[0]);
+      expect(calls.some((c) => c.data.state === ScheduledSendState.FAILED)).toBe(true);
+      expect(calls.some((c) => c.data.state === ScheduledSendState.PENDING)).toBe(false);
+    });
+
+    it('N1: a capped workspace leaves the due window so another tenant is not held', async () => {
+      // Stateful fake: PENDING rows are due while sendAt <= now; take limits the window.
+      const rowsDb = [
+        scheduled({ id: 'c1', workspaceId: 'ws-capped', sendAt: new Date(now.getTime() - 4000) }),
+        scheduled({ id: 'c2', workspaceId: 'ws-capped', sendAt: new Date(now.getTime() - 3000) }),
+        scheduled({ id: 'c3', workspaceId: 'ws-capped', sendAt: new Date(now.getTime() - 2000) }),
+        scheduled({ id: 'o1', workspaceId: 'ws-other', sendAt: new Date(now.getTime() - 1000) }),
+      ].map((r) => ({ ...r, state: ScheduledSendState.PENDING, claimedAt: null as Date | null }));
+      const matches = (r: Record<string, any>, where: Record<string, any>): boolean =>
+        Object.entries(where).every(([k, v]) => {
+          if (k === 'state' && v && typeof v === 'object') return v.in.includes(r.state);
+          return r[k] === v;
+        });
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn(async ({ take }: { take: number }) =>
+            rowsDb
+              .filter((r) => r.state === ScheduledSendState.PENDING && r.sendAt <= now)
+              .sort((a, b) => a.sendAt.getTime() - b.sendAt.getTime())
+              .slice(0, take),
+          ),
+          updateMany: jest.fn(async ({ where, data }: { where: any; data: any }) => {
+            const hit = rowsDb.filter((r) => matches(r, where));
+            hit.forEach((r) => Object.assign(r, data));
+            return { count: hit.length };
+          }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+      };
+      const { service, email } = make({ systemClient });
+      email.composeEmail = jest.fn(async (workspaceId: string) => {
+        if (workspaceId === 'ws-capped') throw capError();
+        return { status: 'sent' };
+      });
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      // Window of 3 is filled by the capped workspace; the other tenant waits one tick.
+      await service.fireDueScheduledSends(now, 3);
+      expect(rowsDb.filter((r) => r.workspaceId === 'ws-capped').every((r) => r.sendAt > now)).toBe(
+        true,
+      );
+      // Next tick the capped rows are out of the due set: the other tenant sends.
+      expect(await service.fireDueScheduledSends(now, 3)).toBe(1);
+      expect((email.composeEmail as jest.Mock).mock.calls.map((c) => c[0])).toEqual([
+        'ws-capped',
+        'ws-other',
+      ]);
+    });
+
+    it('F5: a deferred agent send held by the cap keeps its row, moves sendAt, and leaves the due set', async () => {
+      const row = {
+        id: 'due-capped',
+        workspaceId: WS,
+        state: AgentInboxState.PENDING,
+        reviewedByUcUid: UC,
+        payload: { sends_at: now.toISOString(), agent_principal: true },
+        message: {
+          id: 'msg-capped',
+          mailboxAccountId: 'mb-1',
+          status: EmailMessageStatus.PENDING_APPROVAL,
+          sendAt: now,
+          fromAddress: null,
+          kitId: null,
+          sendAttempts: 0,
+        },
+      };
+      const tx = {
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+      };
+      const { service, email } = make({
+        tx,
+        systemClient: { agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) } },
+      });
+      email.approveAgentInboxItem = jest.fn().mockRejectedValue(capError());
+      jest
+        .spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      expect(await service.fireDueAgentInboxSends(now)).toBe(0);
+
+      const next = new Date(now.getTime() + 30 * 60 * 1000);
+      expect(tx.emailMessage.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: 'msg-capped',
+          status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+        },
+        data: { sendAt: next },
+      });
+      expect(tx.agentInboxItem.update).toHaveBeenCalledWith({
+        where: { id: 'due-capped' },
+        data: {
+          payload: expect.objectContaining({
+            sends_at: next.toISOString(),
+            send_cap_deferrals: 1,
+          }),
+        },
+      });
+    });
+
+    it('F5: a capped workspace is deferred without further attempts and does not block another', async () => {
+      const mk = (id: string, workspaceId: string) => ({
+        id,
+        workspaceId,
+        state: AgentInboxState.PENDING,
+        reviewedByUcUid: UC,
+        payload: { sends_at: now.toISOString(), agent_principal: true },
+        message: {
+          id: `m-${id}`,
+          mailboxAccountId: 'mb-1',
+          status: EmailMessageStatus.PENDING_APPROVAL,
+          sendAt: now,
+          fromAddress: null,
+          kitId: null,
+          sendAttempts: 0,
+        },
+      });
+      const rows = [mk('c1', 'ws-capped'), mk('c2', 'ws-capped'), mk('o1', 'ws-other')];
+      const tx = {
+        emailMessage: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        agentInboxItem: { update: jest.fn().mockResolvedValue({}) },
+      };
+      const { service, email } = make({
+        tx,
+        systemClient: { agentInboxItem: { findMany: jest.fn().mockResolvedValue(rows) } },
+      });
+      email.approveAgentInboxItem = jest.fn(async (workspaceId: string) => {
+        if (workspaceId === 'ws-capped') throw capError();
+        return { inbox: { state: 'approved' }, message: { status: 'sent' } };
+      });
+      jest
+        .spyOn(
+          (service as unknown as { logger: { warn: () => void; log: () => void } }).logger,
+          'warn',
+        )
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn(
+          (service as unknown as { logger: { warn: () => void; log: () => void } }).logger,
+          'log',
+        )
+        .mockImplementation(() => undefined);
+
+      expect(await service.fireDueAgentInboxSends(now)).toBe(1);
+      expect(email.approveAgentInboxItem).toHaveBeenCalledTimes(2); // c1, o1
+      expect(tx.agentInboxItem.update.mock.calls.map((c) => c[0].where.id)).toEqual(['c1', 'c2']);
+    });
   });
 });

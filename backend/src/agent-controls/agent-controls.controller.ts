@@ -21,6 +21,7 @@ import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator
 import { roleAtLeast } from '../common/workspace/role-rank';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { AgentControlsService, parseWindowDays } from './agent-controls.service';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 class SetControlsDto {
   @IsBoolean()
@@ -41,6 +42,7 @@ export class AgentControlsController {
     return this.controls.getControls(workspaceId, ucUidOf(user as WithWorkspaceClaim));
   }
 
+  @HumanSessionOnly()
   @Put('agent-controls')
   @ApiOperation({
     summary:

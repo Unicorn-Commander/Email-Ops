@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { User } from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
@@ -102,25 +102,29 @@ describe('ConnectedAccountsTools', () => {
   });
 
   it('blocks inbox stats without email-ops in enforce mode', async () => {
-    await expect(
-      tools().getInboxStats(user, { provider: 'gmail' }),
-    ).rejects.toThrow(ForbiddenException);
+    await expect(tools().getInboxStats(user, { provider: 'gmail' })).rejects.toThrow(
+      ForbiddenException,
+    );
     expect(connectedAccounts.getInboxStats).not.toHaveBeenCalled();
   });
 
   it('allows inbox stats in open mode without the SKU', async () => {
     process.env.UC_ENTITLEMENT_MODE = 'open';
-    await expect(
-      tools().getInboxStats(user, { provider: 'gmail' }),
-    ).resolves.toEqual({ available: true, provider: 'gmail', stats: {} });
+    await expect(tools().getInboxStats(user, { provider: 'gmail' })).resolves.toEqual({
+      available: true,
+      provider: 'gmail',
+      stats: {},
+    });
     expect(connectedAccounts.getInboxStats).toHaveBeenCalledWith(user, 'gmail');
   });
 
   it('allows inbox analysis in open mode without the SKU', async () => {
     process.env.UC_ENTITLEMENT_MODE = 'open';
-    await expect(
-      tools().analyzeInbox(user, { provider: 'microsoft' }),
-    ).resolves.toEqual({ available: true, provider: 'microsoft', analysis: {} });
+    await expect(tools().analyzeInbox(user, { provider: 'microsoft' })).resolves.toEqual({
+      available: true,
+      provider: 'microsoft',
+      analysis: {},
+    });
     expect(connectedAccounts.analyzeInbox).toHaveBeenCalledWith(user, 'microsoft');
   });
 
@@ -150,5 +154,40 @@ describe('ConnectedAccountsTools', () => {
       'TRASH',
       {},
     );
+  });
+
+  describe('EO-COST-2d: unsubscribe_sender sender_group cap via the MCP tool path', () => {
+    it('forwards a sender_group over 50 to the service, which refuses it', async () => {
+      const entitled = { ...user, __entitlements: ['email-ops'] } as User;
+      (connectedAccounts.stageCleanupRequest as jest.Mock).mockRejectedValueOnce(
+        new BadRequestException('senderGroup must include at most 50 senders.'),
+      );
+      const senders = Array.from({ length: 51 }, (_, i) => `sender${i}@example.com`);
+      await expect(
+        tools().unsubscribeSender(entitled, { provider: 'gmail', sender_group: senders }),
+      ).rejects.toThrow('senderGroup must include at most 50 senders.');
+      expect(connectedAccounts.stageCleanupRequest).toHaveBeenCalledWith(
+        entitled,
+        'gmail',
+        'unsubscribe',
+        'UNSUBSCRIBE',
+        { senderGroup: senders },
+      );
+    });
+
+    it('forwards a sender_group at exactly 50 to the service, which accepts it', async () => {
+      const entitled = { ...user, __entitlements: ['email-ops'] } as User;
+      const senders = Array.from({ length: 50 }, (_, i) => `sender${i}@example.com`);
+      await expect(
+        tools().unsubscribeSender(entitled, { provider: 'gmail', sender_group: senders }),
+      ).resolves.toEqual(expect.objectContaining({ status: 'pending', staged: true }));
+      expect(connectedAccounts.stageCleanupRequest).toHaveBeenCalledWith(
+        entitled,
+        'gmail',
+        'unsubscribe',
+        'UNSUBSCRIBE',
+        { senderGroup: senders },
+      );
+    });
   });
 });

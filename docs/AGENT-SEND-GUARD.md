@@ -144,3 +144,72 @@ Ensure the normal scheduling worker is enabled (the default is a 30-second sweep
 `SCHEDULING_WORKER_DISABLED=true` disables it). The frontend already has the
 agent-inbox review surface; this API adds `sends_at` and attachment metadata for
 the UI badge/Skip treatment.
+
+## Workspace daily send cap (EO-ABUSE-1b)
+
+Every send that leaves through `compose mode=send` (REST and MCP) or agent-inbox
+approval is counted against one per-workspace rolling 24 h recipient cap,
+`EO_WORKSPACE_DAILY_SEND_CAP` (default `500` when unset, `0` = no cap). Recipients
+are counted (to + cc + bcc, de-duplicated within a message), not messages. The
+count and the insert/claim run in one transaction behind a per-workspace advisory
+lock, so concurrent sends cannot overshoot. Over the cap the call fails with HTTP
+429 and code `workspace_daily_send_cap_exceeded`; nothing is sent and no row is
+written. A due scheduled send or deferred agent draft held by the cap keeps its
+row and is retried later (30 min, doubling to 6 h). The 500 default has not been
+measured against production per-workspace volume. The kit `cap_per_day` guard is
+separate and unchanged.
+
+Not counted: mail-rule forwards (destination limited to a workspace-owned
+target) and native unsubscribe mailto requests (bounded by the approved batch).
+
+## Kit placeholder rules (EO-ABUSE-1a, EO-ABUSE-2)
+
+A `placeholder_rules` entry is limited to literals, `.`, character classes,
+`\d \w \s` (and negations), `\p{..}`, and a `?` or bounded `{m,n}` (n <= 200)
+quantifier on one atom: no groups, alternation, anchors, backreferences,
+lookarounds, or `*`/`+`. A template may use at most 64 placeholders. The body is
+matched by a linear-time matcher (no backtracking), but linear is not free: cost is
+bounded only by the budgets below, so those budgets are the limits, not the matcher.
+An agent body longer than 20,000 UTF-16 units is a no-match before any matching.
+
+EO-ABUSE-2 adds exactly one more form: a single top-level group of a bounded
+literal alternation, `(lit1|lit2|...)`, alone or between literal prefix/suffix as
+above. Grammar: 2 to 32 alternatives; each alternative 1 to 64 characters of ASCII
+letters, digits, space and `, . - ' & /` only (a `.` is a literal dot here, not a
+wildcard); no nested group, no second group, no quantifier on the group, no other
+metacharacter, no empty alternative; the whole rule at most 1024 characters. The
+long allowance is granted on the parsed shape (a rule that parses with one alternation
+group), not on a `(` in the text: any other rule stays at 200 stored / 64 new, so
+`\(` or `[(]` buys nothing. It matches by exact literal membership
+(one linear scan per alternative, never a backtracking regex), and each alternative
+counts as one atom against the 400-atom budget. Example:
+`(California|Connecticut|New York|Oregon)`. Everything else stays refused. New input
+is still capped at 2 KB of rules in total. MCP `placeholder_rules` input (propose
+tools and the manifest) follows the same limits: a source up to 1024 characters is
+accepted at the edge and the exact 64 / 1024 rule is then applied.
+
+EO-ABUSE-2 F9 adds one more form, for thousands-separated numbers: a group whose body
+is ONE literal character (letters, digits, space, `, . - ' & /`) followed by ONE
+character class (`[..]`, `\d`, `\w`, `\s`) with an exact count `{n}` (1..16), repeated by
+`*` (meaning `{0,8}`) or `{0,k}` (k 1..8): `[0-9]{1,3}(,[0-9]{3})*` matches `1`,
+`999`, `1,000`, `22,364` and refuses `1,00`, `1,0000`, `,123`. The literal must not be a
+member of the class (`(,[0-9,]{3})*` is refused), so iterations cannot overlap; no
+nested group, no `+`, no quantifier on anything inside. It is matched by k x (n + 1)
+linear passes in the position-set matcher and counted that way against the atom
+budget. A rule holds at most one group of either form.
+
+Rule input is small by construction (round 5): at most 32 rules, each source at most
+64 characters, 2 KB in total; a rule the template does not reference is refused; at
+most 16 distinct variable-width atoms and 64 distinct atoms in one kit; at most 400
+expanded atoms; a template whose minimum width exceeds the 20,000-char body cap is
+refused. Widths and the body cap both count UTF-16 units. The size limits (rule count,
+source length, bytes, unused rules) apply to NEW input only: a stored kit or standing
+approval is never refused by them (it re-validates with `allowUnusedRules`), while the
+evaluation budgets (atoms, distinct sources, body cap) still apply to it. A placeholder
+used only in a subject counts as used. All of this runs at build/approve time (the kit is compiled when built) and
+again at evaluation, where a stored kit that fails fails closed. The standing-request
+DTO checks rule-map size before anything compiles.
+
+If the per-workspace send-cap lock cannot be taken within 5 s the call fails with 503
+`workspace_send_cap_lock_timeout`; nothing is counted. The scheduler retries that row
+next tick with no backoff bump.

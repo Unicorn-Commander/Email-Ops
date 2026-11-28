@@ -71,7 +71,9 @@ describe('TrustedCorrespondentTools', () => {
   });
 
   it('trust_correspondent surfaces the service validation error (never swallowed)', async () => {
-    (trusted.add as jest.Mock).mockRejectedValue(new BadRequestException('A valid email address is required.'));
+    (trusted.add as jest.Mock).mockRejectedValue(
+      new BadRequestException('A valid email address is required.'),
+    );
     await expect(tools().trustCorrespondent(user, { address: 'junk' })).rejects.toBeInstanceOf(
       BadRequestException,
     );
@@ -79,13 +81,17 @@ describe('TrustedCorrespondentTools', () => {
 
   it('untrust_correspondent → { ok:true } on delete; the standard miss shape otherwise', async () => {
     (trusted.removeByAddress as jest.Mock).mockResolvedValue(true);
-    await expect(tools().untrustCorrespondent(user, { address: 'jane@ext.test' })).resolves.toEqual({
-      ok: true,
-    });
+    await expect(tools().untrustCorrespondent(user, { address: 'jane@ext.test' })).resolves.toEqual(
+      {
+        ok: true,
+      },
+    );
     expect(trusted.removeByAddress).toHaveBeenCalledWith('ws-1', 'uc-user-1', 'jane@ext.test');
 
     (trusted.removeByAddress as jest.Mock).mockResolvedValue(false);
-    await expect(tools().untrustCorrespondent(user, { address: 'ghost@ext.test' })).resolves.toEqual({
+    await expect(
+      tools().untrustCorrespondent(user, { address: 'ghost@ext.test' }),
+    ).resolves.toEqual({
       ok: false,
       reason: 'address is not a trusted correspondent in this workspace',
     });

@@ -12,6 +12,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import {
@@ -21,6 +22,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
 } from 'class-validator';
@@ -46,9 +48,11 @@ class CreateSuppressionDto {
   @IsOptional() @IsString() @MaxLength(2000) note?: string;
 }
 
-class SweepBouncesDto {
+export class SweepBouncesDto {
   @IsOptional() @IsString() @MaxLength(200) mailbox_id?: string;
-  @IsOptional() @IsInt() @Min(1) since_days?: number;
+  // EO-COST-2a: the sweep fans out engine calls over the window; 90 days is the
+  // hard cap (values over 90 = 400 via ValidationPipe).
+  @IsOptional() @IsInt() @Min(1) @Max(90) since_days?: number;
   @IsOptional() @IsBoolean() dry_run?: boolean;
 }
 
@@ -174,6 +178,7 @@ export class SuppressionController {
     );
   }
 
+  @HumanSessionOnly()
   @Delete(':id')
   @ApiOperation({ summary: 'Remove a suppression; signed-in human only.' })
   @ApiResponse({ status: 200, description: '{ ok: true }' })

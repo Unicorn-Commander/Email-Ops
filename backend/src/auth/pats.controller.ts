@@ -50,6 +50,7 @@ import {
   PAT_DEFAULT_EXPIRY_DAYS,
   PAT_MAX_EXPIRY_DAYS,
 } from './pat.service';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
 export class CreatePatDto {
   @IsString()
@@ -140,6 +141,7 @@ export class PatsController {
     private readonly membership: MembershipService,
   ) {}
 
+  @HumanSessionOnly()
   @Post()
   @ApiOperation({ summary: 'Mint a new personal access token (plaintext shown once).' })
   @ApiResponse({ status: 201, description: 'The created token — `token` is shown exactly once.' })
@@ -219,6 +221,7 @@ export class PatsController {
     };
   }
 
+  @HumanSessionOnly()
   @Delete(':id')
   @HttpCode(204)
   @ApiOperation({ summary: "Soft-revoke one of the caller's own personal access tokens." })

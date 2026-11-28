@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import {
   AgentSendKitDefinition,
   AgentSendKitMessage,
-  agentSendKitBodyRegex,
+  compileAgentSendKitBody,
   agentSendKitRefusalReason,
   buildAgentSendKitDefinition,
   recipientHash,
@@ -50,6 +50,7 @@ export function recipientRules(raw: unknown): RecipientRules {
 }
 
 export function standingTemplate(input: {
+  allowUnusedRules?: boolean;
   bodyTemplate: string;
   subjects: string[];
   placeholderRules?: Record<string, string>;
@@ -70,7 +71,7 @@ export function standingTemplate(input: {
     ) {
       throw new Error('A standing template needs one subject and a nonempty body.');
     }
-    agentSendKitBodyRegex(definition);
+    compileAgentSendKitBody(definition);
     return definition;
   } catch (error) {
     throw new BadRequestException((error as Error).message);
@@ -153,6 +154,8 @@ export function standingRefusalReason(
       subjects: row.subjects,
       placeholderRules: row.placeholderRules as Record<string, string>,
       optionalLines: row.optionalLines as number[],
+      // A stored default-rule row keeps the unused default `token` rule.
+      allowUnusedRules: true,
     });
     if (standingTemplateSha256(definition) !== row.templateSha256) return 'template_mismatch';
     const rules = recipientRules(row.recipientRules);

@@ -211,7 +211,7 @@ agent-origin path is `external_source` set to the agent key and no
 | `reject_agent_inbox_item` | Reject draft (never sends) | `workspace_id?`, `item_id`, `note?` | No |
 | `withdraw_agent_inbox_draft` | The staging application takes back its own pending draft (state `withdrawn`, never sends) | `workspace_id?`, `external_source`, `external_ref`, `note?` | No |
 | `get_agent_inbox_draft` | Read one draft's state by the caller's own compose tuple, without a compose call | `workspace_id?`, `external_source`, `external_ref` | Yes |
-| `propose_send_kit` | Propose a personalised kit for a human to see and approve; the proposal is not send-authorizing | `workspace_id?`, `kit_id`, `title`, `body_template`, `placeholder_rules?`, `optional_lines?`, `subjects`, `recipients`, `from_address`, `cap_per_day`, `expires_at`, `note?` | No |
+| `propose_send_kit` | Propose a personalised kit for a human to see and approve; the proposal is not send-authorizing | `workspace_id?`, `kit_id`, `title`, `body_template`, `placeholder_rules?` (<= 32 rules, source <= 64 chars, <= 2 KB, each used in the template or a subject; safe subset only, see AGENT-SEND-GUARD.md), `optional_lines?`, `subjects`, `recipients`, `from_address`, `cap_per_day`, `expires_at`, `note?` | No |
 | `list_send_kits` | List send-kit proposals and approvals, including computed `EXPIRED`, `RETURNED`, and `SUPERSEDED` states plus `unsent_count`, optionally filtered by state | `workspace_id?`, `state?` (`PROPOSED`/`APPROVED`/`REJECTED`/`EXPIRED`/`RETURNED`/`SUPERSEDED`) | Yes |
 | `get_send_kit` | Get the full send-kit definition, including retained/unsent recipients, `unsent_count`, and a return note when present | `workspace_id?`, `kit_id` | Yes |
 | `approve_send_kit` | Human-approve a PROPOSED kit by the exact displayed `template_sha256`; the L1b full-definition form remains accepted | `workspace_id?`, `kit_id`, `template_sha256` plus legacy definition fields | No |
@@ -373,6 +373,18 @@ address, then scope every other call to one of them.
   `email-ops` entitlement, re-derived from the verified token.
 - **PAT scope:** a PAT authenticates as its owner but cannot manage tokens
   (403 on `/auth/pats`); revocation is immediate (soft-revoke).
+- **PAT on REST routes (EO-PATSCOPE-1):** outside `/mcp` a PAT is held to a
+  route -> scope map (`backend/src/auth/pat-rest-scopes.ts`, matched on the
+  Express route pattern, not the raw URL). Reads need `mail:read` (or
+  `agent-inbox:read`, `ui:control`, `cleaner:run` per area); mail/calendar
+  writes `mail:write`; anything that puts mail on the wire (compose, scheduled
+  sends, vacation auto-responder, approve/reject) `agent-inbox:approve`;
+  mailbox create/edit and mail domains `admin:provision`. Two 403 codes:
+  `PAT_HUMAN_SESSION_REQUIRED` (route changes who has access: members,
+  workspaces, tokens, grants, mailbox `owner_kind`/`owner_key`, credentials;
+  PATs are always refused) and `PAT_ROUTE_NOT_SCOPED` (no map entry: refused).
+  A token lacking the scope gets 403 `missing-scope`. `GET .../members` is
+  deliberately on `mail:read`.
 - **Human-in-the-loop:** `mode=draft` and L0/L1 agents stage into the agent
   inbox; nothing leaves until a human approves. Autonomous (L2) sends are
   recorded in the activity rail (see the in-app **Help**, `?` in the mail top

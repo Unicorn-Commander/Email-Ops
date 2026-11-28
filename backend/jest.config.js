@@ -34,6 +34,7 @@ const INTEGRATION_SPECS = [
   'ui-commands/ui-commands.spec.ts',
   'webhooks/engagement-capture.spec.ts',
   'email/email.service.spec.ts',
+  'email/workspace-send-cap.integration.spec.ts',
   'email/email.cross-tenant.spec.ts',
   'email/email.intra-tenant.spec.ts',
   'email/email.mailbox-scope.spec.ts',
@@ -70,6 +71,7 @@ const base = {
   },
   transformIgnorePatterns: [],
   testEnvironment: 'node',
+  setupFiles: ['<rootDir>/../jest.setup-env.js'],
 };
 
 // Integration project: match exactly the enumerated specs (testMatch globs).

@@ -11,11 +11,15 @@ import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
 import { User } from '@prisma/client';
 import { legacyPatRefusal, PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
-import { checkPat, PatRecord, scopeSatisfies } from '../pat-scope';
-import { restRequiredScope } from '../rest-pat-scope';
+import { checkPat, PatRecord } from '../pat-scope';
+import { enforcePatRestScope } from '../pat-rest-scopes';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
 import { MembershipService } from '../../common/workspace/membership.service';
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
+import {
+  HUMAN_SESSION_ONLY_KEY,
+  PAT_HUMAN_SESSION_REQUIRED,
+} from '../../common/decorators/human-session-only.decorator';
 import { tenancyEnabled } from '../../common/workspace/feature-flags';
 import {
   hasBearerToken,
@@ -85,6 +89,8 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     }
 
     // Authentication freshness is global, including non-MCP protected routes.
+    // Scope authorization for MCP stays at the MCP dispatch choke point;
+    // REST routes are scoped below (pat-rest-scopes.ts).
     const validity = checkPat(record, '*', new Date().toISOString());
     if (!validity.ok && validity.reason !== 'missing-scope') {
       const response = context.switchToHttp().getResponse<Response>();
@@ -106,28 +112,33 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       });
     }
 
-    // EO-TOK-1: a PAT on a REST route must hold the route's scope (MCP keeps
-    // its own per-tool check at dispatch). A `mail:read` token cannot write.
+    // Routes that change who has access never accept a PAT, whatever its scopes.
+    const humanOnly = this.reflector.getAllAndOverride<boolean>(HUMAN_SESSION_ONLY_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (humanOnly === true) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: PAT_HUMAN_SESSION_REQUIRED,
+        message:
+          'This action requires a signed-in user session; personal access tokens are refused.',
+      });
+    }
+
+    // REST (non-MCP) routes: the PAT must hold the scope(s) this route costs.
+    // Unmapped routes are refused. MCP keeps its own per-tool dispatch check.
     if (!isMcpRequest(request)) {
-      const required = restRequiredScope(request.method, JwtAuthGuard.pathOf(request));
-      // EO171-R2-1: a route the scope map does not know is refused (deny by
-      // default) rather than guessed at.
-      if (required === null) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          reason: 'route-not-allowed',
-          message: 'This route does not accept a personal access token',
-        });
-      }
-      if (!scopeSatisfies(record.scopes, required)) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          reason: 'missing-scope',
-          message: `Personal access token requires scope ${required}`,
-        });
-      }
+      enforcePatRestScope(
+        record,
+        request.method,
+        // The matched route PATTERN (canonical case, `:param` placeholders), not the
+        // raw URL: Express routes case-insensitively, so '/Compose' must not
+        // dodge the '/compose' rule. No matched route = no rule = refused.
+        (request as any).route?.path ?? '',
+        this.configService?.get<string>('API_PREFIX') ?? 'api/v1',
+      );
     }
 
     const augmented = record.user as PatAuthenticatedUser;
