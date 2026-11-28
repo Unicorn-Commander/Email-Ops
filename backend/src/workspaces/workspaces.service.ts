@@ -49,6 +49,16 @@ import {
   replaceMemberGrants,
 } from '../common/mailbox/member-grants';
 import { MembershipService } from '../common/workspace/membership.service';
+import {
+  insertActiveMembership,
+  invitationIsStale,
+  issueInvitation,
+  LockedMemberRow,
+  lockMemberRows,
+  readDbNow,
+  reviveAt,
+  reviveByInvitation,
+} from '../common/workspace/membership-revocation';
 import { MemberRemovalService, RevocationPlan } from '../provisioning/member-removal.service';
 import { MyWorkspace } from '../common/workspace/list-my-workspaces';
 import { roleAtLeast, roleRank } from '../common/workspace/role-rank';
@@ -67,7 +77,7 @@ import {
 } from './workspaces.types';
 
 /** Invitations live for two weeks unless re-issued. */
-const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const INVITE_TTL_DAYS = 14;
 
 /** 409 with a machine-readable code (the members and invitations API). */
 function conflict(code: string, message: string): ConflictException {
@@ -323,13 +333,19 @@ export class WorkspacesService {
    * Status changes (EOREM-5): every write is conditional on the status this
    * call read, so a change that lands in between is a 409, never overwritten.
    *  - suspend / resume: ACTIVE ⇄ SUSPENDED;
-   *  - `revoked`: the removal itself (the one function that writes REVOKED). */
+   *  - `revoked`: the removal itself (the one function that writes REVOKED);
+   *  - `active` on a REVOKED member: the explicit admin re-add (EOREM-3 b). */
   async updateMember(
     workspaceId: string,
     user: User,
     targetUserKey: string,
     patch: UpdateMemberInput,
   ): Promise<MemberView | null> {
+    // The moment of a re-add is the moment it was ASKED for: read the database
+    // clock before anything else, so a removal that commits while this call is
+    // still running is the later decision and wins.
+    const decidedAt =
+      patch.status === MembershipStatus.ACTIVE ? await readDbNow(this.prisma) : null;
     const callerRole = await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
 
     const target = await this.prisma.membership.findUnique({
@@ -384,21 +400,38 @@ export class WorkspacesService {
       if (losesOwner && (await this.activeOwnerCount(workspaceId, tx)) <= 1) {
         throw new BadRequestException('An organization must keep at least one active owner.');
       }
-      // Conditional on the status just read: a removal, pause or resume that
-      // commits between that read and this write is never overwritten. A row
-      // that leaves REVOKED here no longer carries its moment (EOREM-1).
-      const { count } = await tx.membership.updateMany({
-        where: { userKey: targetUserKey, workspaceId, status: fresh.status },
-        data:
-          fresh.status === MembershipStatus.REVOKED && patch.status !== undefined
-            ? { ...data, revokedAt: null }
-            : data,
-      });
-      if (count !== 1) {
-        throw conflict(
-          'membership_status_changed',
-          'This member was changed by someone else just now. Reload and try again.',
-        );
+      if (fresh.status === MembershipStatus.REVOKED && patch.status === MembershipStatus.ACTIVE) {
+        // The explicit re-add. One UPDATE whose WHERE carries the check: the
+        // row is still REVOKED, its moment is known, and that moment is before
+        // this request (`decidedAt`). A removal stamped later, a control-plane
+        // eventAt still ahead, or a row with no moment at all: 0 rows, 409.
+        const revived = await reviveAt(tx, {
+          workspaceId,
+          userKey: targetUserKey,
+          decidedAt: decidedAt!,
+          role: patch.role,
+          mailboxScope: patch.mailboxScope,
+        });
+        if (!revived) {
+          throw conflict(
+            'stale_membership_event',
+            'This person was removed at or after this request (or at an unrecorded moment). ' +
+              'Remove them again and re-add them, or send a new invitation.',
+          );
+        }
+      } else {
+        // Conditional on the status just read: a removal, pause or resume that
+        // commits between that read and this write is never overwritten.
+        const { count } = await tx.membership.updateMany({
+          where: { userKey: targetUserKey, workspaceId, status: fresh.status },
+          data,
+        });
+        if (count !== 1) {
+          throw conflict(
+            'membership_status_changed',
+            'This member was changed by someone else just now. Reload and try again.',
+          );
+        }
       }
       return tx.membership.findUnique({
         where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
@@ -424,7 +457,9 @@ export class WorkspacesService {
   }
 
   /** Remove a member. ADMIN+ to remove others; any member may remove THEMSELVES
-   * (leave the org). Cannot remove the last active owner. False → 404. */
+   * (leave the org). Cannot remove the last active owner. False → 404: no such
+   * row, or the person was already removed (the removal still runs and moves
+   * their REVOKED moment forward: the latest decision is a removal). */
   async removeMember(workspaceId: string, user: User, targetUserKey: string): Promise<boolean> {
     const isSelf = this.callerKeys(user).includes(targetUserKey);
     const callerRole = isSelf
@@ -466,7 +501,14 @@ export class WorkspacesService {
   // ── invitations (admin surface) ──────────────────────────────────────────
 
   /** Invite an email into the org at a role. ADMIN+; cannot invite above the
-   * caller's own rank. Re-inviting a still-pending email refreshes that invite. */
+   * caller's own rank. Re-inviting a still-pending email refreshes that invite.
+   *
+   * EOREM-3 (a): an invitation is one of the ways back for a removed person,
+   * so it may be issued to someone whose membership is REVOKED. It counts only
+   * when it is issued AFTER the removal, by someone who is still an admin when
+   * it commits: `createdAt` is the database clock, and the inviter's own
+   * membership is held FOR SHARE and re-read inside the transaction (an admin
+   * being removed right now cannot leave an invitation behind for later). */
   async invite(workspaceId: string, user: User, input: InviteInput): Promise<InviteView> {
     const callerRole = await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
     const role = input.role ?? WorkspaceRole.MEMBER;
@@ -478,45 +520,98 @@ export class WorkspacesService {
       throw new BadRequestException('A valid email address is required.');
     }
 
-    // If that email already maps to ANY membership, there is nothing to invite —
-    // including a SUSPENDED/REVOKED one: re-inviting must not be a back door that
-    // silently reactivates a deliberately-suspended member at their old role.
-    const existingUser = await this.prisma.user.findUnique({ where: { email } });
-    if (existingUser) {
-      const keys = [
-        MembershipService.membershipKey(existingUser),
-        existingUser.id,
-        existingUser.keycloakId ?? '',
-      ].filter(Boolean);
-      // Canonical (keycloakId) row first, so the answer never depends on row order.
-      const member = await this.membershipByKeys(this.prisma, workspaceId, keys);
-      if (member) {
-        throw new BadRequestException(
-          member.status === MembershipStatus.ACTIVE
-            ? 'That person is already a member of this organization.'
-            : 'That person already has a suspended/revoked membership: reactivate them in the members list instead of re-inviting.',
-        );
-      }
-    }
-
     const invitedByKey = MembershipService.membershipKey(user);
     const token = randomBytes(24).toString('base64url');
     const tokenHash = sha256Hex(token);
-    const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
 
-    const pending = await this.prisma.invitation.findFirst({
-      where: { workspaceId, email, status: InvitationStatus.PENDING },
+    const invite = await this.prisma.$transaction(async (tx) => {
+      // Lock order: invitations, then memberships (as accept and removal do).
+      await tx.$queryRaw`
+        SELECT "id" FROM "invitations"
+        WHERE "workspaceId" = ${workspaceId} AND "email" = ${email} AND "status"::text = 'PENDING'
+        ORDER BY "id"
+        FOR UPDATE`;
+      await this.assertStillMayIssue(tx, workspaceId, user, role);
+
+      // If that email already maps to a LIVE membership, there is nothing to
+      // invite: an ACTIVE member is in, and re-inviting must not be a back door
+      // that reactivates a deliberately SUSPENDED member. A REVOKED (removed)
+      // person may be invited again: that is the way back.
+      const existingUser = await tx.user.findUnique({ where: { email } });
+      if (existingUser) {
+        const keys = [
+          MembershipService.membershipKey(existingUser),
+          existingUser.id,
+          existingUser.keycloakId ?? '',
+        ].filter(Boolean);
+        // Canonical (keycloakId) row first, so the answer never depends on row order.
+        const member = await this.membershipByKeys(tx, workspaceId, keys);
+        if (member && member.status !== MembershipStatus.REVOKED) {
+          throw new BadRequestException(
+            member.status === MembershipStatus.ACTIVE
+              ? 'That person is already a member of this organization.'
+              : 'That person has a suspended membership: resume them in the members list instead of re-inviting.',
+          );
+        }
+      }
+
+      const pending = await tx.invitation.findFirst({
+        where: { workspaceId, email, status: InvitationStatus.PENDING },
+      });
+      const id = pending?.id ?? randomUUID();
+      await issueInvitation(tx, {
+        id,
+        existing: pending !== null,
+        workspaceId,
+        email,
+        role,
+        tokenHash,
+        invitedByKey,
+        ttlDays: INVITE_TTL_DAYS,
+      });
+      return tx.invitation.findUniqueOrThrow({ where: { id } });
     });
-    const invite = pending
-      ? await this.prisma.invitation.update({
-          where: { id: pending.id },
-          data: { role, tokenHash, invitedByKey, createdAt: new Date(), expiresAt },
-        })
-      : await this.prisma.invitation.create({
-          data: { workspaceId, email, role, tokenHash, invitedByKey, expiresAt },
-        });
 
     return this.toInviteView(invite, token);
+  }
+
+  /**
+   * Inside an issuing transaction: lock the caller's own membership rows FOR
+   * SHARE and re-read them. The caller must STILL be an ADMIN+ who outranks
+   * (or equals) `role` when the invitation commits. A removal of the caller
+   * takes the same rows FOR UPDATE before it stamps `revokedAt`, so either it
+   * waits for this transaction (and its stamp is then later than this
+   * invitation), or this read sees the caller REVOKED and refuses.
+   */
+  private async assertStillMayIssue(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    user: User,
+    role: WorkspaceRole,
+  ): Promise<void> {
+    const keys = this.callerKeys(user);
+    const rows = await lockMemberRows(tx, workspaceId, keys, 'SHARE');
+    const mine = this.decidingRow(rows, keys);
+    if (
+      !mine ||
+      mine.status !== MembershipStatus.ACTIVE ||
+      !roleAtLeast(mine.role, WorkspaceRole.ADMIN)
+    ) {
+      throw new ForbiddenException('This action requires the admin role or higher.');
+    }
+    if (roleRank(role) > roleRank(mine.role)) {
+      throw new ForbiddenException('Cannot invite at a role above your own.');
+    }
+  }
+
+  /** The row that decides for a person: the first of `keys` (canonical first)
+   * that has one. Same tiebreak as `membershipByKeys`, on rows already read. */
+  private decidingRow(rows: LockedMemberRow[], keys: string[]): LockedMemberRow | null {
+    for (const key of keys) {
+      const row = rows.find((r) => r.userKey === key);
+      if (row) return row;
+    }
+    return null;
   }
 
   /** Pending invitations for an org. ADMIN+. Raw tokens are never re-read. */
@@ -529,7 +624,10 @@ export class WorkspacesService {
     return Promise.all(invites.map((i) => this.toInviteView(i)));
   }
 
-  /** Rotate a pending invitation's capability. ADMIN+. False → 404. */
+  /** Rotate a pending invitation's capability. ADMIN+. False → 404.
+   * A re-issue IS an issue (EOREM-3): it moves `createdAt` to the database
+   * clock, so it is held to the same rule as `invite` (the caller is still an
+   * admin when it commits, and may not issue above their own rank). */
   async reissueInvite(
     workspaceId: string,
     user: User,
@@ -546,18 +644,20 @@ export class WorkspacesService {
         where: { id: inviteId, workspaceId, status: InvitationStatus.PENDING },
       });
       if (!invite) return null;
+      await this.assertStillMayIssue(tx, workspaceId, user, invite.role);
 
       const token = randomBytes(24).toString('base64url');
-      const now = new Date();
-      const updated = await tx.invitation.update({
-        where: { id: invite.id },
-        data: {
-          tokenHash: sha256Hex(token),
-          invitedByKey: MembershipService.membershipKey(user),
-          createdAt: now,
-          expiresAt: new Date(now.getTime() + INVITE_TTL_MS),
-        },
+      await issueInvitation(tx, {
+        id: invite.id,
+        existing: true,
+        workspaceId,
+        email: invite.email,
+        role: invite.role,
+        tokenHash: sha256Hex(token),
+        invitedByKey: MembershipService.membershipKey(user),
+        ttlDays: INVITE_TTL_DAYS,
       });
+      const updated = await tx.invitation.findUniqueOrThrow({ where: { id: invite.id } });
       return { invite: updated, token };
     });
 
@@ -591,7 +691,21 @@ export class WorkspacesService {
       orderBy: { createdAt: 'desc' },
     });
     const now = Date.now();
-    const live = invites.filter((i) => !i.expiresAt || i.expiresAt.getTime() > now);
+    const unexpired = invites.filter((i) => !i.expiresAt || i.expiresAt.getTime() > now);
+    if (unexpired.length === 0) return [];
+    // EOREM-3: an invitation issued before the caller was removed from that
+    // workspace is dead (the accept refuses and revokes it); do not list it.
+    const keys = this.callerKeys(user);
+    const mine = await this.prisma.membership.findMany({
+      where: { userKey: { in: keys }, workspaceId: { in: unexpired.map((i) => i.workspaceId) } },
+      select: { userKey: true, workspaceId: true, status: true, revokedAt: true },
+    });
+    const live = unexpired.filter((i) => {
+      // The canonical row decides alone, exactly as the accept judges it.
+      const rows = mine.filter((m) => m.workspaceId === i.workspaceId);
+      const deciding = keys.map((key) => rows.find((m) => m.userKey === key)).find(Boolean);
+      return !invitationIsStale(deciding, i.createdAt);
+    });
     if (live.length === 0) return [];
 
     const workspaces = await this.membership.findWorkspaces(live.map((i) => i.workspaceId));
@@ -610,13 +724,20 @@ export class WorkspacesService {
   }
 
   /** Accept a live invitation exactly once, atomically with its membership.
-   * Existing active membership keeps its role; suspended membership is refused. */
+   * Existing active membership keeps its role; suspended membership is refused.
+   *
+   * EOREM-3 (a): over a REVOKED membership the invitation is the way back only
+   * when it was created AFTER the removal. That check lives in ONE conditional
+   * UPDATE (`reviveByInvitation`), and the member takes the invitation's role.
+   * An older invitation is marked REVOKED, the mark is COMMITTED, and only
+   * then is the accept refused (a throw inside the transaction would undo the
+   * mark and leave the dead invitation pending). */
   async acceptInvite(user: User, token: string): Promise<MyWorkspace> {
     const t = (token ?? '').trim();
     if (!t) throw new BadRequestException('An invitation token is required.');
     const tokenHash = sha256Hex(t);
 
-    return this.prisma.$transaction(async (tx) => {
+    const outcome = await this.prisma.$transaction(async (tx) => {
       // Serialize accept/revoke/reissue on the same invitation. Re-read after
       // the lock; a consumed/rotated capability must not authorize a retry.
       await tx.$queryRaw`SELECT id FROM invitations WHERE "tokenHash" = ${tokenHash} FOR UPDATE`;
@@ -638,41 +759,83 @@ export class WorkspacesService {
         throw new ForbiddenException('This organization is not active.');
       }
       const userKey = MembershipService.membershipKey(user);
+      const keys = this.callerKeys(user);
+      // The person's own rows, locked AFTER the invitation: the removal takes
+      // the same two in the same order, so the two never deadlock, and a
+      // removal that got here first is committed before this read.
       // Same tiebreak as callerMembership: the canonical row decides alone, so
       // a SUSPENDED keycloakId row refuses even beside a stale ACTIVE legacy row.
-      const existing = await this.membershipByKeys(tx, invite.workspaceId, this.callerKeys(user));
-      // An outstanding invite is never a suspension/revocation override.
-      if (existing && existing.status !== MembershipStatus.ACTIVE) {
+      let existing = this.decidingRow(await lockMemberRows(tx, invite.workspaceId, keys), keys);
+      const prior = await tx.membership.count({
+        where: { userKey: { in: keys }, status: MembershipStatus.ACTIVE },
+      });
+      if (!existing) {
+        const created = await insertActiveMembership(tx, {
+          workspaceId: invite.workspaceId,
+          userKey,
+          role: invite.role,
+          isDefault: prior === 0,
+        });
+        // Not created: a removal (or a sign-in) wrote this person's row while
+        // the insert waited. Read what it wrote and judge that row instead.
+        if (!created) {
+          existing = this.decidingRow(await lockMemberRows(tx, invite.workspaceId, keys), keys);
+          if (!existing) {
+            throw conflict('membership_status_changed', 'Membership changed just now. Try again.');
+          }
+        }
+      }
+      // An outstanding invite is never a suspension override.
+      if (existing?.status === MembershipStatus.SUSPENDED) {
         throw new ForbiddenException(
           'Membership is suspended or revoked; contact the organization owner.',
         );
       }
-      const prior = await tx.membership.count({
-        where: { userKey: { in: this.callerKeys(user) }, status: MembershipStatus.ACTIVE },
-      });
-      const mine =
-        existing ??
-        (await tx.membership.create({
-          data: {
-            userKey,
+      if (existing?.status === MembershipStatus.REVOKED) {
+        const revived = await reviveByInvitation(tx, {
+          invitationId: invite.id,
+          userKey: existing.userKey,
+          makeDefault: prior === 0,
+        });
+        if (!revived) {
+          // Issued before the removal (or the removal's moment is unknown).
+          await tx.invitation.update({
+            where: { id: invite.id },
+            data: { status: InvitationStatus.REVOKED },
+          });
+          return { stale: true as const };
+        }
+      }
+      const mine = await tx.membership.findUniqueOrThrow({
+        where: {
+          userKey_workspaceId: {
+            userKey: existing?.userKey ?? userKey,
             workspaceId: invite.workspaceId,
-            role: invite.role,
-            status: MembershipStatus.ACTIVE,
-            isDefault: prior === 0,
           },
-        }));
+        },
+      });
       await tx.invitation.update({
         where: { id: invite.id },
         data: { status: InvitationStatus.ACCEPTED, acceptedByKey: userKey, acceptedAt: new Date() },
       });
       return {
-        workspace_id: invite.workspaceId,
-        slug: ws.slug,
-        display_name: ws.displayName,
-        role: roleToWire(mine.role),
-        is_default: mine.isDefault,
+        stale: false as const,
+        workspace: {
+          workspace_id: invite.workspaceId,
+          slug: ws.slug,
+          display_name: ws.displayName,
+          role: roleToWire(mine.role),
+          is_default: mine.isDefault,
+        },
       };
     });
+    if (outcome.stale) {
+      throw new ForbiddenException(
+        'This invitation was issued before you were removed from the organization. ' +
+          'Ask an owner for a new one.',
+      );
+    }
+    return outcome.workspace;
   }
 
   // ── RBAC + identity helpers ──────────────────────────────────────────────

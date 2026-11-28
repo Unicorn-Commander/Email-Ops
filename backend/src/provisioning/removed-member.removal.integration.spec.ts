@@ -169,6 +169,35 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       expect(second).toBeGreaterThan(first);
     });
 
+    // EOREM-3 (c): the control plane's DELETE may say when it decided.
+    it('an eventAt never moves the moment back, and one ahead of the clock is kept', async () => {
+      const here = await h.workspace();
+      const ada = await h.user('ada');
+      const key = ada.keycloakId!;
+      await h.member(here, key);
+      await removal.remove(here, key);
+      const second = (await h.row(here, key))!.revokedAt!;
+
+      // An OLD eventAt: the database clock still advances the moment.
+      await sleep(8);
+      await removal.remove(here, key, { eventAt: new Date('2020-01-01T00:00:00Z') });
+      const third = (await h.row(here, key))!.revokedAt!;
+      expect(third).toBeGreaterThan(second);
+
+      // An eventAt AHEAD of the clock is kept as given (the later of the two)...
+      const ahead = new Date(Math.floor(await h.dbNow()) + 120_000);
+      await removal.remove(here, key, { eventAt: ahead });
+      expect((await h.row(here, key))!.revokedAt).toBe(ahead.getTime());
+      // ...and a plain removal after it does not pull the moment back to now.
+      await removal.remove(here, key);
+      expect((await h.row(here, key))!.revokedAt).toBe(ahead.getTime());
+
+      // On a subject with no row the eventAt is honoured the same way.
+      const never = `kc-never-${randomUUID()}`;
+      await removal.remove(here, never, { eventAt: ahead });
+      expect((await h.row(here, never))!.revokedAt).toBe(ahead.getTime());
+    });
+
     it('stamps a REVOKED row that has no moment (written by the previous backend)', async () => {
       const here = await h.workspace();
       const ada = await h.user('ada');

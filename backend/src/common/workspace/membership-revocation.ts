@@ -38,6 +38,22 @@ export function revivableBefore(moment: Prisma.Sql): Prisma.Sql {
   return Prisma.sql`m."status" = 'REVOKED' AND m."revokedAt" IS NOT NULL AND m."revokedAt" < ${moment}`;
 }
 
+/**
+ * The read-side twin of `revivableBefore`, for code that only asks "is this
+ * invitation dead because the person was removed" (the sign-in identity gate,
+ * the invitee's own list). `row` is the person's deciding membership row in the
+ * invitation's workspace; both dates come from the database clock. True when
+ * that row is REVOKED and the invitation was not issued strictly after the
+ * removal (an unknown moment counts as "not after").
+ */
+export function invitationIsStale(
+  row: { status: MembershipStatus; revokedAt: Date | null } | null | undefined,
+  issuedAt: Date,
+): boolean {
+  if (!row || row.status !== MembershipStatus.REVOKED) return false;
+  return row.revokedAt === null || row.revokedAt.getTime() >= issuedAt.getTime();
+}
+
 export interface LockedMemberRow {
   userKey: string;
   role: WorkspaceRole;
@@ -117,6 +133,27 @@ export async function writeRevokedIfStatus(
         "revokedAt" = GREATEST(m."revokedAt", ${DB_NOW})
     WHERE m."workspaceId" = ${workspaceId} AND m."userKey" = ${userKey}
       AND m."status" = ${expected}::"MembershipStatus"`);
+  return changed === 1;
+}
+
+/**
+ * Way back (a): an invitation created AFTER the removal, accepted. The compare
+ * is column to column inside the UPDATE (the invitation's `createdAt` against
+ * the row's `revokedAt`, both written by the database clock), and the member
+ * takes the INVITATION's role. False: the row is not REVOKED any more, or the
+ * invitation is older than the removal (or the moment is unknown).
+ */
+export async function reviveByInvitation(
+  tx: RawClient,
+  args: { invitationId: string; userKey: string; makeDefault: boolean },
+): Promise<boolean> {
+  const changed = await tx.$executeRaw(Prisma.sql`
+    UPDATE "memberships" AS m
+    SET "status" = 'ACTIVE', "role" = i."role", "revokedAt" = NULL, "isDefault" = ${args.makeDefault}
+    FROM "invitations" AS i
+    WHERE i."id" = ${args.invitationId} AND i."status" = 'PENDING'
+      AND m."workspaceId" = i."workspaceId" AND m."userKey" = ${args.userKey}
+      AND ${revivableBefore(Prisma.sql`i."createdAt"`)}`);
   return changed === 1;
 }
 
@@ -207,4 +244,63 @@ export async function revokePendingInvitationsOf(
       ORDER BY i."id"
       ${lock}
     )`);
+}
+
+/**
+ * Create the membership an accepted invitation grants, unless a row already
+ * exists. ON CONFLICT DO NOTHING, not a caught unique violation: PostgreSQL
+ * aborts the transaction on the violation, and the caller still has to read
+ * the row a concurrent removal (or sign-in) wrote first. True when it inserted.
+ */
+export async function insertActiveMembership(
+  tx: RawClient,
+  args: { workspaceId: string; userKey: string; role: WorkspaceRole; isDefault: boolean },
+): Promise<boolean> {
+  const inserted = await tx.$executeRaw(Prisma.sql`
+    INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt")
+    VALUES (${args.userKey}, ${args.workspaceId}, ${args.role}::"WorkspaceRole", 'ACTIVE',
+            ${args.isDefault}, ${DB_NOW})
+    ON CONFLICT ("userKey", "workspaceId") DO NOTHING`);
+  return inserted === 1;
+}
+
+/**
+ * Issue an invitation: a new row, or a still-PENDING one refreshed in place
+ * (`existing`). Either way `createdAt` is the DATABASE clock, read in the
+ * writing statement: the same clock `revokedAt` comes from, and an invitation
+ * revives a removed member only when this value is later than the removal.
+ * `expiresAt` is derived from the same single reading. A refresh that finds
+ * the row no longer PENDING changes nothing and returns false.
+ */
+export async function issueInvitation(
+  tx: RawClient,
+  args: {
+    id: string;
+    existing: boolean;
+    workspaceId: string;
+    email: string;
+    role: WorkspaceRole;
+    tokenHash: string;
+    invitedByKey: string;
+    ttlDays: number;
+  },
+): Promise<boolean> {
+  const clock = Prisma.sql`(SELECT ${DB_NOW} AS "now") AS c`;
+  const expires = Prisma.sql`c."now" + make_interval(days => ${args.ttlDays}::int)`;
+  const written = args.existing
+    ? await tx.$executeRaw(Prisma.sql`
+        UPDATE "invitations" AS i
+        SET "role" = ${args.role}::"WorkspaceRole", "tokenHash" = ${args.tokenHash},
+            "invitedByKey" = ${args.invitedByKey}, "createdAt" = c."now", "expiresAt" = ${expires}
+        FROM ${clock}
+        WHERE i."id" = ${args.id} AND i."workspaceId" = ${args.workspaceId}
+          AND i."status" = 'PENDING'`)
+    : await tx.$executeRaw(Prisma.sql`
+        INSERT INTO "invitations"
+          ("id", "workspaceId", "email", "role", "tokenHash", "status", "invitedByKey",
+           "createdAt", "expiresAt")
+        SELECT ${args.id}, ${args.workspaceId}, ${args.email}, ${args.role}::"WorkspaceRole",
+               ${args.tokenHash}, 'PENDING', ${args.invitedByKey}, c."now", ${expires}
+        FROM ${clock}`);
+  return written === 1;
 }

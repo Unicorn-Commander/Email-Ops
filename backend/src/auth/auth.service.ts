@@ -22,6 +22,7 @@ import {
   resolveOrgEntitlement,
 } from './org-entitlements.client';
 import { WorkspaceProvisioningService } from '../workspaces/workspace-provisioning.service';
+import { invitationIsStale } from '../common/workspace/membership-revocation';
 
 const LOCAL_PASSWORD_SCHEME = 'scrypt';
 const LOCAL_PASSWORD_KEY_LENGTH = 64;
@@ -554,15 +555,7 @@ export class AuthService implements OnModuleInit {
         profile?.email_verified === true &&
         typeof email === 'string' &&
         !!email.trim() &&
-        !!(await this.prisma.invitation.findFirst({
-          where: {
-            email: email.trim().toLowerCase(),
-            status: InvitationStatus.PENDING,
-            workspace: { status: 'active' },
-            expiresAt: { gt: new Date() },
-          },
-          select: { id: true },
-        }));
+        (await this.hasLiveInvitation(email, keycloakId));
       if (!access.allowed && !invited) {
         this.logger.warn(`Rejected SSO JIT for ${email || '(no email)'} — ${access.reason}`);
         if (typeof email === 'string' && email.trim()) {
@@ -612,6 +605,35 @@ export class AuthService implements OnModuleInit {
       data: { lastLoginAt: new Date(), avatarUrl, ...identitySync },
     });
     return user;
+  }
+
+  /**
+   * EOREM-3: does a PENDING invitation admit this identity? An invitation
+   * into a workspace the subject was removed from counts only when it was
+   * created AFTER the removal (the rule the accept enforces in SQL); one
+   * issued before it is dead and admits nobody. Every pending invitation is
+   * checked: a dead one never hides a live one into another workspace.
+   */
+  private async hasLiveInvitation(email: string, keycloakId: string): Promise<boolean> {
+    const where = {
+      email: email.trim().toLowerCase(),
+      status: InvitationStatus.PENDING,
+      workspace: { status: 'active' },
+      expiresAt: { gt: new Date() },
+    };
+    // The common case (no invitation at all) stays the one query it was.
+    const any = await this.prisma.invitation.findFirst({ where, select: { id: true } });
+    if (!any) return false;
+    const pending = await this.prisma.invitation.findMany({
+      where,
+      select: { workspaceId: true, createdAt: true },
+    });
+    const rows = await this.prisma.membership.findMany({
+      where: { userKey: keycloakId, workspaceId: { in: pending.map((i) => i.workspaceId) } },
+      select: { workspaceId: true, status: true, revokedAt: true },
+    });
+    const byWorkspace = new Map(rows.map((row) => [row.workspaceId, row]));
+    return pending.some((i) => !invitationIsStale(byWorkspace.get(i.workspaceId), i.createdAt));
   }
 
   /**

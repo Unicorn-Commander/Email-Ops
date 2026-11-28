@@ -180,9 +180,345 @@ describe('the ways back for a removed member (EOREM-3, EOREM-5, EOREM-7)', () =>
 
     // ── (a) invitations ─────────────────────────────────────────────────────
 
+    it('(a) an invitation created after the removal is the way back, at the INVITATION’s role', async () => {
+      const { ws, owner, ada, key } = await org(WorkspaceRole.ADMIN);
+      await w.removal.remove(ws, key);
+      const removedAt = (await h.row(ws, key))!.revokedAt!;
+
+      // A removed person may be invited again (a paused or active one may not).
+      await sleep(3);
+      const invite = await w.workspaces.invite(ws, owner, {
+        email: ada.email,
+        role: WorkspaceRole.VIEWER,
+      });
+      expect(await h.invitationCreatedAt(invite.id)).toBeGreaterThan(removedAt);
+
+      const res = await accept(ada, invite.token!);
+      expect(res.status).toBe(201);
+      expect(res.body.workspace).toMatchObject({ workspace_id: ws, role: 'viewer' });
+      // The invitation's role, not the ADMIN they had; the moment is cleared.
+      expect(await h.row(ws, key)).toMatchObject({
+        status: 'ACTIVE',
+        role: 'VIEWER',
+        revokedAt: null,
+      });
+      expect((await invitation(invite.id)).status).toBe('ACCEPTED');
+    });
+
+    it('(a) an invitation OLDER than the removal is refused, and the refusal commits it as REVOKED', async () => {
+      const ws = await h.workspace();
+      const owner = await h.user('owner');
+      await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+      const sub = `kc-${h.tag}-late-${randomUUID().slice(0, 8)}`;
+      const email = `late-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`;
+
+      // Invited; then the control plane removes the subject, who has no user
+      // row here yet, so the removal cannot find the invitation by email.
+      const invite = await w.workspaces.invite(ws, owner, { email, role: WorkspaceRole.ADMIN });
+      await sleep(3);
+      await w.removal.remove(ws, sub);
+      expect((await invitation(invite.id)).status).toBe('PENDING');
+      expect(await h.row(ws, sub)).toMatchObject({ status: 'REVOKED', role: 'VIEWER' });
+
+      // The sign-in identity gate does not count it: no user row is created.
+      await expect(
+        w.auth.validateKeycloakUser(sub, { email, email_verified: true }),
+      ).rejects.toThrow();
+      expect(await h.admin.user.findUnique({ where: { email } })).toBeNull();
+
+      // The person reaches the app another way (here: the row exists), sees no
+      // invitation to accept, and the old link is refused.
+      const late = await h.admin.user.create({
+        data: { id: randomUUID(), keycloakId: sub, email, username: sub },
+      });
+      expect(await w.workspaces.listMyInvites(late)).toEqual([]);
+      const res = await accept(late, invite.token!);
+      expect(res.status).toBe(403);
+      expect(res.body.message).toMatch(/issued before you were removed/);
+      // COMMITTED as revoked, although the request was refused.
+      expect((await invitation(invite.id)).status).toBe('REVOKED');
+      expect(await h.row(ws, sub)).toMatchObject({ status: 'REVOKED', role: 'VIEWER' });
+      expect(await h.admin.membership.count({ where: { userKey: sub, status: 'ACTIVE' } })).toBe(0);
+      // Nothing left to retry.
+      expect((await accept(late, invite.token!)).status).toBe(400);
+    });
+
+    it('(a) the same invitation RE-ISSUED after the removal is the way back; the old link is dead', async () => {
+      const ws = await h.workspace();
+      const owner = await h.user('owner');
+      await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+      const sub = `kc-${h.tag}-again-${randomUUID().slice(0, 8)}`;
+      const email = `again-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`;
+      const invite = await w.workspaces.invite(ws, owner, { email, role: WorkspaceRole.MEMBER });
+      await sleep(3);
+      await w.removal.remove(ws, sub);
+      const removedAt = (await h.row(ws, sub))!.revokedAt!;
+
+      await sleep(3);
+      const reissued = (await w.workspaces.reissueInvite(ws, owner, invite.id))!;
+      expect(await h.invitationCreatedAt(invite.id)).toBeGreaterThan(removedAt);
+      // Now it admits the identity...
+      const late = await w.auth.validateKeycloakUser(sub, { email, email_verified: true });
+      expect((await w.workspaces.listMyInvites(late)).map((i) => i.id)).toEqual([invite.id]);
+      // ...the old link finds nothing, and the new one seats them.
+      expect((await accept(late, invite.token!)).status).toBe(404);
+      expect((await accept(late, reissued.token!)).status).toBe(201);
+      expect(await h.row(ws, sub)).toMatchObject({
+        status: 'ACTIVE',
+        role: 'MEMBER',
+        revokedAt: null,
+      });
+    });
+
+    it('a dead invitation never hides a live one into another workspace (identity gate)', async () => {
+      const first = await h.workspace();
+      const second = await h.workspace();
+      const owner = await h.user('owner');
+      await h.member(first, owner.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(second, owner.keycloakId!, WorkspaceRole.OWNER);
+      const sub = `kc-${h.tag}-two-${randomUUID().slice(0, 8)}`;
+      const email = `two-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`;
+      await w.workspaces.invite(second, owner, { email }); // live, and the OLDER of the two
+      await sleep(3);
+      await w.workspaces.invite(first, owner, { email }); // dead after the removal below
+      await sleep(3);
+      await w.removal.remove(first, sub);
+      const user = await w.auth.validateKeycloakUser(sub, { email, email_verified: true });
+      expect((await w.workspaces.listMyInvites(user)).map((i) => i.workspace_id)).toEqual([second]);
+    });
+
+    it('a REVOKED row with NO moment is closed to every way back until it is removed again', async () => {
+      const ws = await h.workspace();
+      const owner = await h.user('owner');
+      const ada = await h.user('ada');
+      await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+      // Written by the previous backend: REVOKED, no moment.
+      await h.member(ws, ada.keycloakId!, WorkspaceRole.MEMBER, MembershipStatus.REVOKED);
+      const key = ada.keycloakId!;
+
+      // A brand-new invitation: still refused (no moment is "before" it).
+      const invite = await w.workspaces.invite(ws, owner, { email: ada.email });
+      const res = await accept(ada, invite.token!);
+      expect(res.status).toBe(403);
+      expect((await invitation(invite.id)).status).toBe('REVOKED');
+      // The admin re-add: 409.
+      const readd = w.workspaces.updateMember(ws, owner, key, { status: MembershipStatus.ACTIVE });
+      await expect(readd).rejects.toBeInstanceOf(ConflictException);
+      expect(codeOf(await readd.catch((e) => e))).toBe('stale_membership_event');
+      expect(await h.row(ws, key)).toMatchObject({ status: 'REVOKED', revokedAt: null });
+
+      // The cure: remove again (it stamps the row), then either way back works.
+      expect(await w.workspaces.removeMember(ws, owner, key)).toBe(false);
+      expect((await h.row(ws, key))!.revokedAt).not.toBeNull();
+      await sleep(3);
+      const fresh = await w.workspaces.invite(ws, owner, { email: ada.email });
+      expect((await accept(ada, fresh.token!)).status).toBe(201);
+      expect(await h.row(ws, key)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+    });
+
+    it('the compare is strict: the very millisecond of the removal is not "after" it', async () => {
+      const { ws, owner, ada, key } = await org();
+      await w.removal.remove(ws, key);
+      const removedAt = (await h.row(ws, key))!.revokedAt!;
+
+      // An invitation stamped in the same millisecond as the removal.
+      const invite = await w.workspaces.invite(ws, owner, { email: ada.email });
+      await h.admin.$executeRaw`
+        UPDATE "invitations" AS i SET "createdAt" = m."revokedAt"
+        FROM "memberships" AS m
+        WHERE i."id" = ${invite.id} AND m."workspaceId" = ${ws} AND m."userKey" = ${key}`;
+      expect(await h.invitationCreatedAt(invite.id)).toBe(removedAt);
+      expect(await w.workspaces.listMyInvites(ada)).toEqual([]);
+      expect((await accept(ada, invite.token!)).status).toBe(403);
+      expect(await h.row(ws, key)).toMatchObject({ status: 'REVOKED', revokedAt: removedAt });
+
+      // A re-add decided at that same millisecond (and inside it: the moment
+      // is cut to the column's precision, so 0.4 ms later is still the same).
+      const at = (plusMs: number) =>
+        new Date(removedAt + plusMs).toISOString().replace('Z', plusMs === 0 ? '400' : '000');
+      await expect(
+        reviveAt(w.prisma, { workspaceId: ws, userKey: key, decidedAt: at(0) }),
+      ).resolves.toBe(false);
+      expect(await h.row(ws, key)).toMatchObject({ status: 'REVOKED' });
+      // One millisecond later it is.
+      await expect(
+        reviveAt(w.prisma, { workspaceId: ws, userKey: key, decidedAt: at(1) }),
+      ).resolves.toBe(true);
+      expect(await h.row(ws, key)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+    });
+
+    it('a control-plane eventAt AHEAD of the clock holds every way back until it passes', async () => {
+      const { ws, owner, ada, key } = await org();
+      const ahead = new Date(Math.floor(await h.dbNow()) + 120_000);
+      await w.removal.remove(ws, key, { eventAt: ahead });
+
+      const invite = await w.workspaces.invite(ws, owner, { email: ada.email });
+      expect((await accept(ada, invite.token!)).status).toBe(403);
+      await expect(
+        w.workspaces.updateMember(ws, owner, key, { status: MembershipStatus.ACTIVE }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(await h.row(ws, key)).toMatchObject({ status: 'REVOKED', revokedAt: ahead.getTime() });
+    });
+
     // ── who may issue, and when the invitation counts from ────────────────
 
+    it('stamps a new, a refreshed and a re-issued invitation with the database clock', async () => {
+      const { ws, owner } = await org();
+      const email = `new-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`;
+      const window = async <T>(fn: () => Promise<T>) => {
+        const before = await h.dbNow();
+        const result = await fn();
+        return { result, before: Math.floor(before) - 1, after: Math.ceil(await h.dbNow()) + 1 };
+      };
+      const day = 86_400_000;
+
+      const created = await window(() => w.workspaces.invite(ws, owner, { email }));
+      const id = created.result.id;
+      let at = await h.invitationCreatedAt(id);
+      expect(at).toBeGreaterThanOrEqual(created.before);
+      expect(at).toBeLessThanOrEqual(created.after);
+      // The view carries the same moments, and the expiry is 14 days after it.
+      expect(Date.parse(created.result.created_at)).toBe(at);
+      expect(Date.parse(created.result.expires_at!) - at).toBe(14 * day);
+
+      await sleep(5);
+      const refreshed = await window(() => w.workspaces.invite(ws, owner, { email }));
+      expect(refreshed.result.id).toBe(id);
+      at = await h.invitationCreatedAt(id);
+      expect(at).toBeGreaterThanOrEqual(refreshed.before);
+      expect(at).toBeLessThanOrEqual(refreshed.after);
+
+      await sleep(5);
+      const reissued = await window(() => w.workspaces.reissueInvite(ws, owner, id));
+      at = await h.invitationCreatedAt(id);
+      expect(at).toBeGreaterThanOrEqual(reissued.before);
+      expect(at).toBeLessThanOrEqual(reissued.after);
+      expect(Date.parse(reissued.result!.expires_at!) - at).toBe(14 * day);
+    });
+
+    it('an admin who is being removed cannot leave an invitation behind', async () => {
+      const { ws, ada, key } = await org(WorkspaceRole.ADMIN);
+      const email = `friend-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`;
+
+      // The removal holds Ada's row; her invitation has passed the first role
+      // check and now waits for that row.
+      const inviting = await overtakenByRemoval(ws, key, () =>
+        w.workspaces.invite(ws, ada, { email }),
+      );
+      expect(reasonOf(inviting)).toBeInstanceOf(ForbiddenException);
+      expect(await h.admin.invitation.count({ where: { workspaceId: ws, email } })).toBe(0);
+    });
+
+    it('an invitation an admin commits while their removal waits is OLDER than that removal', async () => {
+      const { ws, ada, key } = await org(WorkspaceRole.ADMIN);
+      const email = ada.email; // the worst case: an invitation to herself
+      const id = randomUUID();
+      // What the issuing transaction does: hold her own row FOR SHARE, write the
+      // invitation with the database clock, commit.
+      await whileHolding(
+        h.admin,
+        async (tx) => {
+          await tx.$queryRaw`SELECT 1 FROM "memberships"
+                             WHERE "workspaceId" = ${ws} AND "userKey" = ${key} FOR SHARE`;
+          await tx.$executeRaw`
+            INSERT INTO "invitations" ("id", "workspaceId", "email", "role", "tokenHash", "status",
+                                       "invitedByKey", "createdAt", "expiresAt")
+            VALUES (${id}, ${ws}, ${email}, 'OWNER', ${randomUUID()}, 'PENDING', ${key},
+                    (clock_timestamp() AT TIME ZONE 'UTC'),
+                    (clock_timestamp() AT TIME ZONE 'UTC') + interval '14 days')`;
+        },
+        async (issuing) => {
+          const removing = background(w.removal.remove(ws, key));
+          await waitUntilBlockedBy(h.admin, issuing.pid);
+          await sleep(20);
+          await issuing.release();
+          await removing;
+        },
+      );
+
+      // The removal's moment is read after the wait, so it is the later one,
+      // and the invitation went with the removal anyway (it was to her email).
+      expect((await h.row(ws, key))!.revokedAt!).toBeGreaterThan(await h.invitationCreatedAt(id));
+      expect((await invitation(id)).status).toBe('REVOKED');
+    });
+
+    it('a re-issue is held to the issuer’s rank, and invite still refuses ACTIVE and SUSPENDED people', async () => {
+      const { ws, owner, ada, key } = await org(WorkspaceRole.ADMIN);
+      const email = `boss-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`;
+      const invite = await w.workspaces.invite(ws, owner, { email, role: WorkspaceRole.OWNER });
+      // An ADMIN may not re-issue (that is: issue) an OWNER invitation.
+      await expect(w.workspaces.reissueInvite(ws, ada, invite.id)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      await expect(w.workspaces.reissueInvite(ws, owner, invite.id)).resolves.toMatchObject({
+        id: invite.id,
+      });
+
+      await expect(w.workspaces.invite(ws, owner, { email: ada.email })).rejects.toThrow(
+        /already a member/,
+      );
+      await w.workspaces.updateMember(ws, owner, key, { status: MembershipStatus.SUSPENDED });
+      await expect(w.workspaces.invite(ws, owner, { email: ada.email })).rejects.toThrow(
+        /suspended membership/,
+      );
+    });
+
     // ── (b) the explicit admin re-add ───────────────────────────────────────
+
+    it('(b) an admin re-adds a removed member through the members API', async () => {
+      const { ws, owner, key } = await org(WorkspaceRole.MANAGER);
+      const bob = await h.user('bob');
+      await h.member(ws, bob.keycloakId!, WorkspaceRole.OWNER);
+      await w.removal.remove(ws, key);
+      await w.removal.remove(ws, bob.keycloakId!);
+
+      // The re-add: ACTIVE, the moment cleared, the role kept...
+      await sleep(3);
+      const readded = await w.workspaces.updateMember(ws, owner, key, {
+        status: MembershipStatus.ACTIVE,
+      });
+      expect(readded).toMatchObject({ user_key: key, status: 'active', role: 'manager' });
+      expect(await h.row(ws, key)).toMatchObject({
+        status: 'ACTIVE',
+        role: 'MANAGER',
+        revokedAt: null,
+      });
+      // ...or set in the same request.
+      const asViewer = await w.workspaces.updateMember(ws, owner, bob.keycloakId!, {
+        status: MembershipStatus.ACTIVE,
+        role: WorkspaceRole.VIEWER,
+      });
+      expect(asViewer).toMatchObject({ status: 'active', role: 'viewer' });
+
+      // Rank still holds: an ADMIN cannot re-add a removed OWNER.
+      const carol = await h.user('carol');
+      const admin = await h.user('admin');
+      await h.member(ws, carol.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(ws, admin.keycloakId!, WorkspaceRole.ADMIN);
+      await w.removal.remove(ws, carol.keycloakId!);
+      await expect(
+        w.workspaces.updateMember(ws, admin, carol.keycloakId!, {
+          status: MembershipStatus.ACTIVE,
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(await h.row(ws, carol.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+    });
+
+    it('(b) a re-add that waits behind a NEWER removal is refused (the moment is the request’s)', async () => {
+      const { ws, owner, key } = await org();
+      await w.removal.remove(ws, key);
+      await sleep(3);
+
+      // The re-add is asked for now; before its UPDATE gets the row, another
+      // removal of the same person commits.
+      const readding = await overtakenByRemoval(ws, key, () =>
+        w.workspaces.updateMember(ws, owner, key, { status: MembershipStatus.ACTIVE }),
+      );
+      const error = reasonOf(readding);
+      expect(error).toBeInstanceOf(ConflictException);
+      expect(codeOf(error)).toBe('stale_membership_event');
+      expect(await h.row(ws, key)).toMatchObject({ status: 'REVOKED' });
+    });
 
     // ── EOREM-5: suspend / resume ───────────────────────────────────────────
 
@@ -337,6 +673,81 @@ describe('the ways back for a removed member (EOREM-3, EOREM-5, EOREM-7)', () =>
         revokedAt: null,
       });
       expect(await h.row(ws, c.keycloakId!)).toMatchObject({ status: 'REVOKED', revokedAt: null });
+    });
+  });
+
+  // The application clock is a year behind the database's: an invitation
+  // stamped by `new Date()` would look a year OLDER than a removal made today
+  // and could never bring anyone back (or, with the skew the other way, would
+  // outrank a removal it predates).
+  describe('with the app clock a year behind the database clock', () => {
+    let w: World;
+    beforeAll(async () => {
+      w = await world('UTC');
+    });
+    beforeEach(() => appClockOneYearBehind());
+    afterEach(() => jest.useRealTimers());
+
+    it('a new, a refreshed and a re-issued invitation each outrank an earlier removal', async () => {
+      expect(Date.now()).toBeLessThan((await h.dbNow()) - APP_CLOCK_BEHIND_MS / 2);
+      const ws = await h.workspace();
+      const owner = await h.user('owner');
+      await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+
+      const cases: Array<[string, (email: string) => Promise<{ id: string; token: string }>]> = [
+        ['new', async (email) => w.workspaces.invite(ws, owner, { email }) as any],
+        [
+          'refreshed',
+          async (email) => {
+            // Pending from long before the removal, then invited again.
+            const old = await w.workspaces.invite(ws, owner, { email });
+            await h.admin.$executeRaw`
+              UPDATE "invitations" SET "createdAt" = "createdAt" - interval '30 days'
+              WHERE "id" = ${old.id}`;
+            return w.workspaces.invite(ws, owner, { email }) as any;
+          },
+        ],
+        [
+          're-issued',
+          async (email) => {
+            const old = await w.workspaces.invite(ws, owner, { email });
+            await h.admin.$executeRaw`
+              UPDATE "invitations" SET "createdAt" = "createdAt" - interval '30 days'
+              WHERE "id" = ${old.id}`;
+            return (await w.workspaces.reissueInvite(ws, owner, old.id)) as any;
+          },
+        ],
+      ];
+      for (const [label, issue] of cases) {
+        const ada = await h.user(`ada-${label}`);
+        await h.member(ws, ada.keycloakId!);
+        await w.removal.remove(ws, ada.keycloakId!);
+        const removedAt = (await h.row(ws, ada.keycloakId!))!.revokedAt!;
+        await new Promise((resolve) => setTimeout(resolve, 3));
+        const invite = await issue(ada.email);
+        expect([label, (await h.invitationCreatedAt(invite.id)) > removedAt]).toEqual([
+          label,
+          true,
+        ]);
+        await expect(w.workspaces.acceptInvite(ada, invite.token)).resolves.toMatchObject({
+          workspace_id: ws,
+        });
+        expect(await h.row(ws, ada.keycloakId!)).toMatchObject({ status: 'ACTIVE' });
+      }
+    });
+
+    it('an admin re-add is decided by the database clock, not this node’s', async () => {
+      const ws = await h.workspace();
+      const owner = await h.user('owner');
+      const ada = await h.user('ada');
+      await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(ws, ada.keycloakId!);
+      await w.removal.remove(ws, ada.keycloakId!);
+      await new Promise((resolve) => setTimeout(resolve, 3));
+      // With the app clock as the moment, "a year ago" would be before the removal: 409.
+      await expect(
+        w.workspaces.updateMember(ws, owner, ada.keycloakId!, { status: MembershipStatus.ACTIVE }),
+      ).resolves.toMatchObject({ status: 'active' });
     });
   });
 });

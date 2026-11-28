@@ -51,6 +51,12 @@ export interface MemberRemovalOptions {
    * this; the control plane owns membership and is not second-guessed.
    */
   protectLastOwner?: boolean;
+  /**
+   * When the control plane decided the removal. The row is stamped with the
+   * LATER of this and the database clock: never earlier than now, so a late
+   * or replayed DELETE cannot move the fence back.
+   */
+  eventAt?: Date | null;
 }
 
 const NOTHING: RevocationPlan = {
@@ -268,7 +274,7 @@ export class MemberRemovalService {
 
       // EOREM-1: the row stays, REVOKED, stamped by the database clock in this
       // one statement (after the locks above). Never a delete.
-      await writeRevoked(tx, workspaceId, subject);
+      await writeRevoked(tx, workspaceId, subject, options.eventAt ?? null);
       // The grants hung off the row through ON DELETE CASCADE; the row no
       // longer goes, so they are deleted here. A re-added member starts with
       // no grant nobody chose.

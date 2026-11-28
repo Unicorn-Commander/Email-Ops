@@ -1190,6 +1190,28 @@ describe('provisioning routes with the flag ON', () => {
     });
   });
 
+  // EOREM-3: the workspace POST carries an `owner`; it must never bring a
+  // removed owner back. It cannot: the owner is validated and dropped, and
+  // this route writes no membership at all.
+  it('POST with a removed owner never reinstates them (the route writes no membership)', async () => {
+    const { w } = started;
+    await w.removal.remove(WS_A, 'sub-grace');
+    const before = JSON.stringify(w.db.tables.membership);
+    const replay = await started.call('POST', '', {
+      org_id: ORG,
+      owner: { subject: 'sub-grace', email: 'grace@example.com' },
+    });
+    expect(replay).toMatchObject({ status: 201, body: { workspace_id: WS_A } });
+    const fresh = await started.call('POST', '', {
+      ...CONTRACT_BODY,
+      owner: { subject: 'sub-grace', email: 'grace@example.com' },
+    });
+    expect(fresh.status).toBe(201);
+    expect(JSON.stringify(w.db.tables.membership)).toBe(before);
+    expect(w.db.member('sub-grace', WS_A)).toMatchObject({ status: 'REVOKED' });
+    expect(w.db.member('sub-grace', fresh.body.workspace_id)).toBeUndefined();
+  });
+
   it('POST ignores a field the control plane adds later, and still checks the known ones', async () => {
     const res = await started.call('POST', '', {
       ...CONTRACT_BODY,
@@ -1290,6 +1312,64 @@ describe('provisioning routes with the flag ON', () => {
     );
     expect(started.w.db.snapshotIgnoringRevokedMoment()).toBe(before);
     expect((await started.call('DELETE', '/ws-unknown/members/sub-ada')).status).toBe(404);
+  });
+
+  it('DELETE member: an optional eventAt stamps the later of it and now', async () => {
+    const { w } = started;
+    const stamp = (key: string) => (w.db.member(key, WS_A)!.revokedAt as Date).getTime();
+
+    // No body, an empty body, a null eventAt: "now".
+    for (const body of [undefined, {}, { eventAt: null }]) {
+      const startedAt = Date.now();
+      expect((await started.call('DELETE', `/${WS_A}/members/sub-ada`, body)).status).toBe(204);
+      expect(stamp('sub-ada')).toBeGreaterThanOrEqual(startedAt);
+    }
+    // An old eventAt never moves the moment back.
+    const current = stamp('sub-ada');
+    const old = await started.call('DELETE', `/${WS_A}/members/sub-ada`, {
+      eventAt: '2020-01-01T00:00:00Z',
+    });
+    expect(old.status).toBe(204);
+    expect(stamp('sub-ada')).toBeGreaterThanOrEqual(current);
+    // One ahead of the clock (within five minutes) is kept as given.
+    const ahead = new Date(Date.now() + 2 * 60_000).toISOString();
+    expect(
+      (await started.call('DELETE', `/${WS_A}/members/sub-ada`, { eventAt: ahead })).status,
+    ).toBe(204);
+    expect(stamp('sub-ada')).toBe(new Date(ahead).getTime());
+    // A field this app does not know never turns a removal into a 400.
+    const withExtra = await started.call('DELETE', `/${WS_A}/members/sub-grace`, {
+      eventAt: new Date().toISOString().replace('Z', '+00:00'),
+      email: 'grace@example.com',
+      reason: 'offboarded',
+    });
+    expect(withExtra.status).toBe(204);
+    expect(w.db.member('sub-grace', WS_A)).toMatchObject({ status: 'REVOKED' });
+  });
+
+  it.each([
+    ['a date without a time', '2026-11-28'],
+    ['a time without a zone', '2026-11-28T10:00:00'],
+    ['a loose date string', '11/28/2026 10:00'],
+    ['a number', 1795000000000],
+    ['a digit string', '2'],
+    ['an impossible day', '2026-02-31T00:00:00Z'],
+    ['an impossible offset', '2026-11-28T10:00:00+99:99'],
+    ['an empty string', ''],
+    ['more than five minutes ahead', new Date(Date.now() + 6 * 60_000).toISOString()],
+  ])('DELETE member: eventAt as %s is a 400 and removes nobody', async (_label, eventAt) => {
+    const before = started.w.db.snapshot();
+    const res = await started.call('DELETE', `/${WS_A}/members/sub-ada`, { eventAt });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body)).toContain('eventAt');
+    expect(started.w.db.snapshot()).toBe(before);
+    expect(started.w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'ACTIVE' });
+  });
+
+  it('DELETE member: a body that is not a JSON object is a 400', async () => {
+    const before = started.w.db.snapshot();
+    expect((await started.call('DELETE', `/${WS_A}/members/sub-ada`, [])).status).toBe(400);
+    expect(started.w.db.snapshot()).toBe(before);
   });
 
   it('DELETE member: a partial Davis failure is 502 with the DB unchanged, and a retry completes', async () => {

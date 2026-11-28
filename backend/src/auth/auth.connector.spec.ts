@@ -28,7 +28,8 @@ describe('AuthService connector first touch', () => {
       create: jest.Mock;
       update: jest.Mock;
     };
-    invitation: { findFirst: jest.Mock };
+    invitation: { findFirst: jest.Mock; findMany: jest.Mock };
+    membership: { findMany: jest.Mock };
   };
 
   beforeEach(() => {
@@ -62,7 +63,13 @@ describe('AuthService connector first touch', () => {
       },
       invitation: {
         findFirst: jest.fn().mockResolvedValue(null),
+        // EOREM-3: when an invitation exists, the gate reads every pending one
+        // (with its creation moment) and the subject's membership rows.
+        findMany: jest
+          .fn()
+          .mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: new Date('2026-11-01') }]),
       },
+      membership: { findMany: jest.fn().mockResolvedValue([]) },
     };
 
     service = new AuthService({} as any, prisma as unknown as PrismaService);
@@ -705,6 +712,51 @@ describe('AuthService connector first touch', () => {
         'fixture-bearer-token-2',
       ),
     ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    expect(prisma.user.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('an invitation issued before the subject was removed admits no identity (EOREM-3)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+    const issued = new Date('2026-11-01T00:00:00Z');
+    const token = () => ({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: false });
+    prisma.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
+    prisma.invitation.findMany.mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: issued }]);
+    fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', true));
+
+    // Removed AFTER the invitation, at the same instant, or at an unknown
+    // moment: the invitation is dead, no user row is created.
+    for (const revokedAt of [new Date(issued.getTime() + 1), issued, null]) {
+      prisma.membership.findMany.mockResolvedValue([
+        { workspaceId: 'ws-invited', status: 'REVOKED', revokedAt },
+      ]);
+      await expect(service.validateJwtPayload(token(), BEARER)).rejects.toBeInstanceOf(
+        NoWorkspaceAccessException,
+      );
+    }
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(prisma.membership.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({ where: { userKey: KC_SUB, workspaceId: { in: ['ws-invited'] } } }),
+    );
+
+    // A second, live invitation into another workspace still admits.
+    prisma.invitation.findMany.mockResolvedValue([
+      { workspaceId: 'ws-invited', createdAt: issued },
+      { workspaceId: 'ws-other', createdAt: issued },
+    ]);
+    await expect(service.validateJwtPayload(token(), BEARER)).resolves.toMatchObject({
+      id: 'new-user-id',
+    });
+
+    // Removed BEFORE the invitation was issued: it is the way back.
+    prisma.user.create.mockClear();
+    prisma.invitation.findMany.mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: issued }]);
+    prisma.membership.findMany.mockResolvedValue([
+      { workspaceId: 'ws-invited', status: 'REVOKED', revokedAt: new Date(issued.getTime() - 1) },
+    ]);
+    await expect(service.validateJwtPayload(token(), BEARER)).resolves.toMatchObject({
+      id: 'new-user-id',
+    });
     expect(prisma.user.create).toHaveBeenCalledTimes(1);
   });
 

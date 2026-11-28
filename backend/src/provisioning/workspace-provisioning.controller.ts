@@ -27,6 +27,7 @@ import {
   validateSync,
 } from 'class-validator';
 import { OpsCenterServiceJwtGuard, ProvisioningEnabledGuard } from './workspace-provisioning.auth';
+import { parseOptionalEventAt } from './event-at';
 import { MemberRemovalService } from './member-removal.service';
 import {
   PatchProvisionedWorkspaceInput,
@@ -298,16 +299,26 @@ export class WorkspaceProvisioningController {
   @ApiOperation({
     summary: 'Remove a person and revoke the credentials bound to this workspace.',
   })
-  @ApiResponse({ status: 204, description: 'Removed, or was not a member. A repeat is a no-op.' })
+  @ApiResponse({
+    status: 204,
+    description:
+      'Removed, or was not a member. The person stays REVOKED here; a repeat moves that moment forward.',
+  })
+  @ApiResponse({ status: 400, description: 'eventAt is malformed or more than 5 minutes ahead.' })
   @ApiResponse({ status: 404, description: 'Unknown workspace.' })
   @ApiResponse({ status: 502, description: 'Davis could not confirm a device-key revoke.' })
   async removeMember(
     @Param('workspaceId') workspaceId: string,
     @Param('subject') subject: string,
+    // Read raw, like the create body: optional, and unknown fields are dropped.
+    @Body() body?: Record<string, unknown>,
   ): Promise<void> {
+    // EOREM-3: an optional `eventAt` (when the control plane decided). The
+    // row is stamped with the LATER of it and the database clock.
+    const eventAt = parseOptionalEventAt(body);
     const workspace = await this.provisioning.findMappedById(workspaceId);
     const key = subject?.trim();
     if (!key || key.length > 255) return;
-    await this.removal.remove(workspace.id, key);
+    await this.removal.remove(workspace.id, key, { eventAt });
   }
 }
