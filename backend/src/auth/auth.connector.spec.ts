@@ -7,9 +7,9 @@ import { __resetAccessListCacheForTests } from './access-list';
 
 /**
  * Tests for the "connector first touch" feature: a verified Keycloak realm
- * human-session token without an email claim triggers a userinfo fetch to
- * obtain the verified email, and the legacy JIT path requires email_verified
- * from a human session token.
+ * human-session token without an email claim triggers a userinfo fetch (only
+ * when the sub is not already linked) to obtain the verified email, and the
+ * legacy JIT path requires email_verified from a human session token.
  */
 describe('AuthService connector first touch', () => {
   const REALM_ISSUER = 'https://auth.example.test/realms/uchub';
@@ -33,7 +33,9 @@ describe('AuthService connector first touch', () => {
 
   beforeEach(() => {
     originalFetch = global.fetch;
-    fetchMock = jest.fn();
+    fetchMock = jest.fn().mockImplementation(async (url: string) => {
+      throw new Error(`unexpected fetch call in test: ${url}`);
+    });
     global.fetch = fetchMock as any;
     createdUser = null;
 
@@ -85,6 +87,7 @@ describe('AuthService connector first touch', () => {
     __resetUserinfoCacheForTests();
     __resetAccessListCacheForTests();
     delete process.env.EMAIL_OPS_ACCESS_LIST;
+    delete process.env.BRIGADE_TRUSTED_ISSUERS;
     jest.restoreAllMocks();
   });
 
@@ -144,6 +147,39 @@ describe('AuthService connector first touch', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('does not fetch userinfo when the sub is already linked to a local user', async () => {
+    const linkedUser = {
+      id: 'linked-user-id',
+      email: 'linked@example.com',
+      username: 'linked',
+      keycloakId: KC_SUB,
+      isActive: true,
+    };
+    prisma.user.findUnique.mockImplementation(async ({ where }: any) =>
+      where.keycloakId === KC_SUB ? linkedUser : null,
+    );
+    // The final update write (lastLoginAt / avatar sync) returns the linked
+    // row — the mock's spread of `createdUser` (null here) would otherwise
+    // clobber the row's fields.
+    prisma.user.update.mockImplementation(async ({ where, data }: any) => ({
+      ...linkedUser,
+      ...data,
+    }));
+
+    const user = await service.validateJwtPayload(
+      { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+      BEARER,
+    );
+
+    // The linked user is resolved by keycloakId and returned — no fetch, no
+    // create, no link.
+    expect(user.id).toBe('linked-user-id');
+    expect(user.email).toBe('linked@example.com');
+    expect(user.isActive).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
   it('does not fetch userinfo for an act/client_id token', async () => {
     fetchMock.mockResolvedValue(makeUserinfoResponse('fetched@example.com', true));
 
@@ -156,15 +192,20 @@ describe('AuthService connector first touch', () => {
         },
         BEARER,
       ),
-    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    ).rejects.toBeInstanceOf(UnauthorizedException);
 
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(prisma.user.create).not.toHaveBeenCalled();
   });
 
-  it('refuses when userinfo sub does not match token sub', async () => {
+  it('refuses when userinfo sub does not match token sub (403, not 401)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
     fetchMock.mockResolvedValue(makeUserinfoResponse('fetched@example.com', true, 'different-sub'));
 
-    // A verified token with no local user and no access gets 403
+    // A verified token whose userinfo names a DIFFERENT identity is a permanent
+    // refusal for this bearer: 403 no_workspace_access, never the 401 that
+    // makes a connector re-run sign-in.
     await expect(
       service.validateJwtPayload(
         {
@@ -176,6 +217,7 @@ describe('AuthService connector first touch', () => {
       ),
     ).rejects.toMatchObject({
       status: 403,
+      response: NO_WORKSPACE_ACCESS_RESPONSE,
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -204,11 +246,14 @@ describe('AuthService connector first touch', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('returns 401 for an unverifiable token (no bearer)', async () => {
+  it('returns 403 (NoWorkspaceAccessException) for an unlisted email without a bearer', async () => {
     // Use an email NOT on the access list
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
 
+    // The email-claim 403-vs-401 split is byte-for-byte main behavior:
+    // any non-empty email that is not listed -> 403 (regardless of bearer),
+    // because the email claim itself is the "verified identity" signal.
     await expect(
       service.validateJwtPayload({
         iss: REALM_ISSUER,
@@ -216,7 +261,74 @@ describe('AuthService connector first touch', () => {
         email: 'nobody@example.com',
         email_verified: true,
       }),
-    ).rejects.toBeInstanceOf(UnauthorizedException);
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the email-claim 403 behavior byte-for-byte: unverified email not listed -> 403 with bearer', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+
+    await expect(
+      service.validateJwtPayload(
+        {
+          iss: REALM_ISSUER,
+          sub: KC_SUB,
+          email: TEST_EMAIL,
+          email_verified: false,
+        },
+        BEARER,
+      ),
+    ).rejects.toMatchObject({
+      status: 403,
+      response: NO_WORKSPACE_ACCESS_RESPONSE,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the email-claim 403 behavior byte-for-byte: no bearer -> 403 (same as with bearer)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+
+    // The email-claim path is byte-for-byte main behavior: non-empty email
+    // not listed -> 403 regardless of whether a bearer is forwarded.
+    await expect(
+      service.validateJwtPayload({
+        iss: REALM_ISSUER,
+        sub: KC_SUB,
+        email: TEST_EMAIL,
+        email_verified: false,
+      }),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('Brigade token with email, not listed: 403 byte-for-byte (with or without bearer)', async () => {
+    process.env.BRIGADE_TRUSTED_ISSUERS = 'https://brigade.unicorncommander.ai';
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+    const brigadePayload = {
+      iss: 'https://brigade.unicorncommander.ai',
+      sub: 'brigade-sub-1',
+      email: TEST_EMAIL,
+      email_verified: false,
+    };
+
+    await expect(
+      service.validateJwtPayload(brigadePayload, BEARER),
+    ).rejects.toMatchObject({
+      status: 403,
+      response: NO_WORKSPACE_ACCESS_RESPONSE,
+    });
+
+    await expect(
+      service.validateJwtPayload(brigadePayload),
+    ).rejects.toMatchObject({
+      status: 403,
+      response: NO_WORKSPACE_ACCESS_RESPONSE,
+    });
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -226,16 +338,67 @@ describe('AuthService connector first touch', () => {
     __resetAccessListCacheForTests();
     fetchMock.mockResolvedValue(makeUserinfoResponse('cached@example.com', true));
 
+    // First call: the sub is unlinked, so the endpoint is fetched and the
+    // user is JIT-created.
+    await service.validateJwtPayload(
+      { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+      BEARER,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(prisma.user.create).toHaveBeenCalledTimes(1);
+
+    // Second call with the same bearer: the sub is now linked, so the
+    // endpoint must NOT be fetched again (F4).
+    prisma.user.findUnique.mockImplementation(async ({ where }: any) =>
+      where.keycloakId === KC_SUB ? { ...createdUser! } : null,
+    );
     await service.validateJwtPayload(
       { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
       BEARER,
     );
 
-    // Second call with the same bearer should hit the cache
-    await service.validateJwtPayload(
-      { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-      BEARER,
-    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(prisma.user.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not fetch userinfo for a PAT-prefixed bearer', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = `pat@example.com:OWNER`;
+    __resetAccessListCacheForTests();
+
+    // A PAT bearer is never forwarded to the service for the userinfo fetch
+    // (the strategy's forwardableBearer excludes PAT_PREFIX). The no-email
+    // token is denied by the legacy path with the main 401 (the PAT bearer
+    // is not a "verified human session" for the 403 split).
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        'eo_pat_should_not_fetch',
+      ),
+    ).rejects.toMatchObject({ status: 401 });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it('caches a raised userinfo failure per bearer digest: no retry until expiry', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+    fetchMock.mockRejectedValue(new Error('network error'));
+
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+
+    // The negative verdict is cached: a second call must not fetch again.
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -260,13 +423,101 @@ describe('AuthService connector first touch', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('handles userinfo fetch error gracefully (verified token with no email gets 403)', async () => {
-    // Use an email NOT on the access list
+  it('caps the cache at 5,000 entries (oldest digest evicted)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = `cap-list@example.com:OWNER`;
+    __resetAccessListCacheForTests();
+    // Each request carries the token sub IN the bearer, so the userinfo mock
+    // can echo the correct sub back for each digest.
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      expect(url).toBe(`${REALM_ISSUER}/protocol/openid-connect/userinfo`);
+      const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+      const sub = auth.replace('Bearer ', '').replace(/-bearer$/, '');
+      return makeUserinfoResponse('cap-list@example.com', true, sub);
+    });
+
+    for (let i = 0; i < 5000; i += 1) {
+      const sub = `kc-cap-${i}`;
+      await service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub, email_verified: true },
+        `${sub}-bearer`,
+      );
+    }
+    // The 5,001st bearer must still work: the oldest entry was evicted.
+    await service.validateJwtPayload(
+      { iss: REALM_ISSUER, sub: 'kc-cap-5000', email_verified: true },
+      'kc-cap-5000-bearer',
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(5001);
+  });
+
+  it('rejects redirects on the userinfo call (redirect: error)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+    const redirectResponse = {
+      ok: false,
+      status: 302,
+      headers: new Map([['location', 'https://evil.example.com/']]),
+      json: async () => {
+        throw new Error('must not be read on a redirect');
+      },
+    };
+    fetchMock.mockResolvedValue(redirectResponse);
+
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${REALM_ISSUER}/protocol/openid-connect/userinfo`,
+      expect.objectContaining({ redirect: 'error' }),
+    );
+  });
+
+  it('aborts the userinfo call after the 3s timeout (raised failure)', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+      __resetAccessListCacheForTests();
+      // The mock fetch never resolves; it only rejects when the AbortSignal
+      // fires (the service's 3s deadline) — exactly like a hung endpoint.
+      fetchMock.mockImplementation(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            (init?.signal as AbortSignal | undefined)?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            });
+          }),
+      );
+
+      const pending = service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      );
+      const assertion = expect(pending).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+      // Advance past the 3s deadline; the abort timer fires and the service
+      // records a raised (negative) verdict.
+      await jest.advanceTimersByTimeAsync(3_100);
+      await assertion;
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledWith(
+        `${REALM_ISSUER}/protocol/openid-connect/userinfo`,
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('treats a transient userinfo network failure as a raised refusal (403), not a no-email 401', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
     fetchMock.mockRejectedValue(new Error('network error'));
 
-    // No email from token, no email from userinfo (fetch failed) → verified token with no access → 403
     await expect(
       service.validateJwtPayload(
         {
@@ -280,9 +531,11 @@ describe('AuthService connector first touch', () => {
       status: 403,
       response: NO_WORKSPACE_ACCESS_RESPONSE,
     });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('handles userinfo non-2xx response gracefully (verified token with no email gets 403)', async () => {
+  it('treats a userinfo non-2xx response as a raised refusal (403)', async () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
     fetchMock.mockResolvedValue({ ok: false, status: 500, json: async () => ({}) });
@@ -302,26 +555,133 @@ describe('AuthService connector first touch', () => {
     });
   });
 
-  it('ANDs userinfo email_verified with the machine guard for the invitation path', async () => {
-    process.env.EMAIL_OPS_ACCESS_LIST = `invited@example.com:OWNER`;
+  it('treats malformed userinfo JSON as a raised refusal (403)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
     __resetAccessListCacheForTests();
-    fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', true));
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new Error('not json');
+      },
+    });
 
-    // Mock an invitation to exist
-    prisma.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+  });
+
+  it('does not link an unlinked local row when the userinfo email is unverified', async () => {
+    // The access list allows the fetched email, but the userinfo reports the
+    // email as UNVERIFIED: the email must not be used to link or JIT a row.
+    process.env.EMAIL_OPS_ACCESS_LIST = `unverified@example.com:OWNER`;
+    __resetAccessListCacheForTests();
+    fetchMock.mockResolvedValue(makeUserinfoResponse('unverified@example.com', false));
+
+    // An unlinked local row with that email must NOT be linked to this sub.
+    const unlinkedRow = {
+      id: 'local-row-id',
+      email: 'unverified@example.com',
+      username: 'unverified',
+      keycloakId: null,
+      isActive: true,
+    };
+    prisma.user.findUnique.mockImplementation(async ({ where }: any) => {
+      if (where.keycloakId !== undefined) return null;
+      if (where.email === 'unverified@example.com') return unlinkedRow;
+      return null;
+    });
+
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    // The row must NOT have been linked (no keycloakId write on it) and no
+    // user row must have been created.
+    const linkCall = prisma.user.update.mock.calls.find(
+      (call: any[]) => call[0]?.where?.id === 'local-row-id' && call[0]?.data?.keycloakId,
+    );
+    expect(linkCall).toBeUndefined();
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it('links an unlinked local row when the userinfo email is verified', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = `verified@example.com:OWNER`;
+    __resetAccessListCacheForTests();
+    fetchMock.mockResolvedValue(makeUserinfoResponse('verified@example.com', true));
+    const unlinkedRow = {
+      id: 'local-row-id',
+      email: 'verified@example.com',
+      username: 'verified',
+      keycloakId: null,
+      isActive: true,
+    };
+    prisma.user.findUnique.mockImplementation(async ({ where }: any) => {
+      if (where.keycloakId !== undefined) return null;
+      if (where.email === 'verified@example.com') return unlinkedRow;
+      return null;
+    });
+    // The linking update returns the row WITH its keycloakId set (Prisma
+    // returns the updated row).
+    prisma.user.update.mockImplementation(async ({ where, data }: any) => {
+      if (where.id === 'local-row-id' && data.keycloakId) {
+        return { ...unlinkedRow, keycloakId: data.keycloakId };
+      }
+      return { ...unlinkedRow, ...data, id: unlinkedRow.id };
+    });
 
     const user = await service.validateJwtPayload(
-      {
-        iss: REALM_ISSUER,
-        sub: KC_SUB,
-        email_verified: false,
-      },
+      { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
       BEARER,
     );
 
-    // Should have been created via the invitation path
+    expect(user.id).toBe('local-row-id');
+    expect(user.email).toBe('verified@example.com');
+    expect(user.isActive).toBe(true);
+    // The row was linked: a keycloakId write on exactly that row.
+    const linkCall = prisma.user.update.mock.calls.find(
+      (call: any[]) => call[0]?.where?.id === 'local-row-id' && call[0]?.data?.keycloakId,
+    );
+    expect(linkCall).toBeDefined();
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it('ANDs userinfo email_verified for the invitation path: verified -> JIT, unverified -> refused', async () => {
+    // The email is NOT on the access list, but a live invitation exists.
+    process.env.EMAIL_OPS_ACCESS_LIST = 'someone-else@example.com:OWNER';
+    __resetAccessListCacheForTests();
+
+    // Verified userinfo: the invitation gate (email_verified === true) admits
+    // the JIT.
+    prisma.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
+    fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', true));
+    const user = await service.validateJwtPayload(
+      { iss: REALM_ISSUER, sub: KC_SUB, email_verified: false },
+      BEARER,
+    );
     expect(user.id).toBe('new-user-id');
+    expect(prisma.user.create).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Same setup, but the userinfo says the email is NOT verified: the
+    // invitation gate (email_verified === true) must refuse the JIT. A new
+    // sub + new bearer so the (negative) verdict is not served from cache.
+    __resetUserinfoCacheForTests();
+    prisma.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
+    fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', false, 'kc-connector-2'));
+    await expect(
+      service.validateJwtPayload(
+        { iss: REALM_ISSUER, sub: 'kc-connector-2', email_verified: false },
+        'fixture-bearer-token-2',
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(prisma.user.create).toHaveBeenCalledTimes(1);
   });
 
   it('refuses JIT when email_verified is false from a non-human token on the legacy path', async () => {
@@ -331,21 +691,54 @@ describe('AuthService connector first touch', () => {
     process.env.EMAIL_OPS_ACCESS_LIST = 'fed@example.com:OWNER';
     __resetAccessListCacheForTests();
 
-    try {
-      await expect(
-        service.validateJwtPayload({
-          iss: 'https://brigade.unicorncommander.ai',
-          sub: 'fed@example.com',
-          // no email_verified, no act, no client_id
-        }),
-      ).rejects.toBeInstanceOf(UnauthorizedException);
+    await expect(
+      service.validateJwtPayload({
+        iss: 'https://brigade.unicorncommander.ai',
+        sub: 'fed@example.com',
+        // no email_verified, no act, no client_id
+      }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
 
-      // No user should have been created
-      expect(prisma.user.create).not.toHaveBeenCalled();
-    } finally {
-      delete process.env.BRIGADE_TRUSTED_ISSUERS;
-      delete process.env.EMAIL_OPS_ACCESS_LIST;
-      __resetAccessListCacheForTests();
-    }
+    // No user should have been created
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses JIT for a realm service token (client_id) with an email-shaped sub on the list', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'svc@example.com:OWNER';
+    __resetAccessListCacheForTests();
+
+    await expect(
+      service.validateJwtPayload(
+        {
+          iss: REALM_ISSUER,
+          sub: 'svc@example.com',
+          client_id: 'email-ops-service',
+        },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses JIT for an actor token (act) with an email-shaped sub on the list', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'actor@example.com:OWNER';
+    __resetAccessListCacheForTests();
+
+    await expect(
+      service.validateJwtPayload(
+        {
+          iss: REALM_ISSUER,
+          sub: 'actor@example.com',
+          act: { client_id: 'customer-ops', sub: 'person-1' },
+        },
+        BEARER,
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
