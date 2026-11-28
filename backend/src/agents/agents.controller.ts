@@ -14,6 +14,7 @@
  */
 
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -55,6 +56,20 @@ import { ProvisionDecision } from '../provisioning/provisioning-policy';
 import { AgentsService } from './agents.service';
 import { BindMailboxInput, CreateAgentInput, UpdateAgentInput } from './agents.types';
 import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
+
+function safeAvatarUrl(value: string | null): string | null {
+  if (value == null) return value;
+  if (/\s|\\/.test(value))
+    throw new BadRequestException('avatar_url must be HTTPS or app-relative.');
+  if (value.startsWith('/') && !value.startsWith('//')) return value;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password) return value;
+  } catch {
+    /* invalid URL */
+  }
+  throw new BadRequestException('avatar_url must be HTTPS or app-relative.');
+}
 
 /** Body for POST (create). Snake_case keys (the wire vocabulary). */
 class CreateAgentDto {
@@ -214,7 +229,7 @@ export class AgentsController {
       key: body.key,
       displayName: body.display_name,
       description: body.description ?? null,
-      avatarUrl: body.avatar_url ?? null,
+      avatarUrl: safeAvatarUrl(body.avatar_url ?? null),
       mailboxAccountId: body.mailbox_account_id ?? null,
       autonomyLevel: body.autonomy_level,
       recipientPolicy: body.recipient_policy ?? null,
@@ -264,7 +279,7 @@ export class AgentsController {
     const patch: UpdateAgentInput = {};
     if (body.display_name !== undefined) patch.displayName = body.display_name;
     if (body.description !== undefined) patch.description = body.description;
-    if (body.avatar_url !== undefined) patch.avatarUrl = body.avatar_url;
+    if (body.avatar_url !== undefined) patch.avatarUrl = safeAvatarUrl(body.avatar_url);
     if (body.mailbox_account_id !== undefined) patch.mailboxAccountId = body.mailbox_account_id;
     if (body.autonomy_level !== undefined) patch.autonomyLevel = body.autonomy_level;
     if (body.recipient_policy !== undefined) patch.recipientPolicy = body.recipient_policy;

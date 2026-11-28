@@ -1,4 +1,4 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { AgentAutonomyLevel, User, WorkspaceRole } from '@prisma/client';
 import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
@@ -107,6 +107,21 @@ describe('AgentsController (delegation + RBAC gate)', () => {
     await ctl.update(WS, user(), WorkspaceRole.OWNER, 'a1', { avatar_url: null } as never);
     expect(updateAgent).toHaveBeenLastCalledWith(WS, 'kc-sub-aaron', 'a1', { avatarUrl: null });
   });
+
+  it.each(['javascript:alert(1)', 'data:image/svg+xml,bad', 'http://example.com/a.png', '//example.com/a.png'])
+    ('rejects unsafe avatar_url %s before creating or updating', async (avatar_url) => {
+      const authorizeAndCreateAgent = jest.fn();
+      const updateAgent = jest.fn();
+      const ctl = make({ authorizeAndCreateAgent, updateAgent });
+      await expect(ctl.create(WS, user(), WorkspaceRole.OWNER, {
+        key: 'perry', display_name: 'Perry', avatar_url,
+      } as never)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(ctl.update(WS, user(), WorkspaceRole.OWNER, 'a1', {
+        avatar_url,
+      } as never)).rejects.toBeInstanceOf(BadRequestException);
+      expect(authorizeAndCreateAgent).not.toHaveBeenCalled();
+      expect(updateAgent).not.toHaveBeenCalled();
+    });
 
   it('POST create is BLOCKED (403) when the provisioning policy denies — service never reached', async () => {
     const authorizeAndCreateAgent = jest.fn().mockRejectedValue(new ForbiddenException('policy denied'));
