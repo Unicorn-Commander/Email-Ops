@@ -423,7 +423,7 @@ export class AuthService implements OnModuleInit {
     //    EMAIL_OPS_ALLOW_KEYCLOAK_REBIND (default OFF = fail closed), for a
     //    Keycloak realm migration where users keep their email but get a new sub
     //    — and even then the operator must also re-key memberships.
-    if (!user && email) {
+    if (!user && email && profile?.email_verified === true) {
       const byEmail = await this.prisma.user.findUnique({ where: { email } });
       if (byEmail) {
         if (!byEmail.keycloakId) {
