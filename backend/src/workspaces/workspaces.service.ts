@@ -23,6 +23,7 @@
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   InternalServerErrorException,
@@ -35,6 +36,7 @@ import {
   Invitation,
   InvitationStatus,
   MailboxOwnerKind,
+  Membership,
   MembershipStatus,
   Prisma,
   User,
@@ -66,6 +68,11 @@ import {
 
 /** Invitations live for two weeks unless re-issued. */
 const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** 409 with a machine-readable code (the members and invitations API). */
+function conflict(code: string, message: string): ConflictException {
+  return new ConflictException({ statusCode: 409, error: 'Conflict', code, message });
+}
 export const CALENDAR_BACKEND_VALUES = ['legacy', 'core'] as const;
 export type CalendarBackend = (typeof CALENDAR_BACKEND_VALUES)[number];
 
@@ -311,7 +318,12 @@ export class WorkspacesService {
 
   /** Change a member's role/status. ADMIN+. Cannot act on a higher-ranked member,
    * cannot grant above the caller's own rank, cannot strand the org with 0
-   * active owners. Returns null when the target isn't in the org (→ 404). */
+   * active owners. Returns null when the target isn't in the org (→ 404).
+   *
+   * Status changes (EOREM-5): every write is conditional on the status this
+   * call read, so a change that lands in between is a 409, never overwritten.
+   *  - suspend / resume: ACTIVE ⇄ SUSPENDED;
+   *  - `revoked`: the removal itself (the one function that writes REVOKED). */
   async updateMember(
     workspaceId: string,
     user: User,
@@ -336,7 +348,20 @@ export class WorkspacesService {
       throw new ForbiddenException('Cannot grant a role above your own.');
     }
 
-    const data: Prisma.MembershipUpdateInput = {
+    // EOREM-1: REVOKED has ONE writer. Revoking through this route is the same
+    // removal the DELETE runs (credentials, grants, invitations, the stamp).
+    if (patch.status === MembershipStatus.REVOKED) {
+      if (patch.role !== undefined || patch.mailboxScope !== undefined) {
+        throw new BadRequestException('A removal takes no other change.');
+      }
+      await this.removal.remove(workspaceId, targetUserKey, { protectLastOwner: true });
+      const removed = await this.prisma.membership.findUnique({
+        where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
+      });
+      return removed ? this.toMemberView(removed, user) : null;
+    }
+
+    const data: Prisma.MembershipUpdateManyMutationInput = {
       ...(patch.role !== undefined ? { role: patch.role } : {}),
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.mailboxScope !== undefined ? { mailboxScope: patch.mailboxScope } : {}),
@@ -359,23 +384,42 @@ export class WorkspacesService {
       if (losesOwner && (await this.activeOwnerCount(workspaceId, tx)) <= 1) {
         throw new BadRequestException('An organization must keep at least one active owner.');
       }
-      return tx.membership.update({
+      // Conditional on the status just read: a removal, pause or resume that
+      // commits between that read and this write is never overwritten. A row
+      // that leaves REVOKED here no longer carries its moment (EOREM-1).
+      const { count } = await tx.membership.updateMany({
+        where: { userKey: targetUserKey, workspaceId, status: fresh.status },
+        data:
+          fresh.status === MembershipStatus.REVOKED && patch.status !== undefined
+            ? { ...data, revokedAt: null }
+            : data,
+      });
+      if (count !== 1) {
+        throw conflict(
+          'membership_status_changed',
+          'This member was changed by someone else just now. Reload and try again.',
+        );
+      }
+      return tx.membership.findUnique({
         where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
-        data,
       });
     });
     if (!updated) return null;
-    const u = (await this.usersByKey([targetUserKey])).get(targetUserKey);
+    return this.toMemberView(updated, user);
+  }
+
+  private async toMemberView(m: Membership, caller: User): Promise<MemberView> {
+    const u = (await this.usersByKey([m.userKey])).get(m.userKey);
     return {
-      user_key: updated.userKey,
+      user_key: m.userKey,
       email: u?.email ?? null,
       display_name: u ? this.userDisplayName(u) : null,
-      role: roleToWire(updated.role),
-      status: statusToWire(updated.status),
-      mailbox_scope: mailboxScopeToWire(updated.mailboxScope),
-      is_default: updated.isDefault,
-      is_self: this.callerKeys(user).includes(targetUserKey),
-      created_at: updated.createdAt.toISOString(),
+      role: roleToWire(m.role),
+      status: statusToWire(m.status),
+      mailbox_scope: mailboxScopeToWire(m.mailboxScope),
+      is_default: m.isDefault,
+      is_self: this.callerKeys(caller).includes(m.userKey),
+      created_at: m.createdAt.toISOString(),
     };
   }
 

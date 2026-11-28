@@ -64,6 +64,7 @@ const INTEGRATION_SPECS = [
   // three session time zones (every fence is SQL: a predicate, a lock, a clock).
   'provisioning/removed-member.removal.integration.spec.ts',
   'auth/removed-member.sign-in.integration.spec.ts',
+  'workspaces/removed-member.ways-back.integration.spec.ts',
 ];
 
 const base = {
