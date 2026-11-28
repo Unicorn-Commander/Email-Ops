@@ -28,6 +28,8 @@ const USERINFO_CACHE_MAX_TTL_S = 900;
 interface UserinfoCacheEntry {
   email: string | null;
   emailVerified: boolean;
+  /** Raised errors (network/timeout/HTTP/JSON) resolve to undefined on re-read. */
+  error: boolean;
   expiresAt: number;
 }
 
@@ -281,22 +283,46 @@ export class AuthService implements OnModuleInit {
   /**
    * Fetch the Keycloak userinfo endpoint for a verified human realm bearer.
    * Caches the result per bearer digest (sha256, never the raw token) until
-   * min(exp, 900 s). Returns null when the token is not a human session, the
-   * issuer is untrusted, or the fetch fails.
+   * min(exp, 900 s), including negative results (an endpoint failure or a sub
+   * mismatch is remembered so one blip cannot retry Keycloak on every request).
+   *
+   * Returns:
+   *   - `null` when NO verdict exists (cache disabled by ttl <= 0, or the fetch
+   *     raised before a verdict could be cached) — callers keep the legacy
+   *     no-email behavior.
+   *   - a verdict object otherwise; a raised error verdicts to
+   *     `{ email: null, emailVerified: false, error: true }`.
    */
   private async fetchUserinfo(
     issuer: string,
     tokenSub: string,
     bearer: string,
     exp: number | undefined,
-  ): Promise<{ email: string | null; emailVerified: boolean } | null> {
+  ): Promise<{ email: string | null; emailVerified: boolean; error?: boolean } | null> {
     const digest = createHash('sha256').update(bearer, 'utf8').digest('hex');
     const now = Date.now();
+    const ttlS = Math.min(
+      USERINFO_CACHE_MAX_TTL_S,
+      exp ? exp - Math.floor(now / 1000) : USERINFO_CACHE_MAX_TTL_S,
+    );
 
     const cached = userinfoCache.get(digest);
     if (cached && cached.expiresAt > now) {
-      return { email: cached.email, emailVerified: cached.emailVerified };
+      return { email: cached.email, emailVerified: cached.emailVerified, error: cached.error };
     }
+
+    const remember = (verdict: {
+      email: string | null;
+      emailVerified: boolean;
+      error: boolean;
+    }) => {
+      if (ttlS <= 0) return;
+      if (userinfoCache.size >= USERINFO_CACHE_MAX_ENTRIES) {
+        const firstKey = userinfoCache.keys().next().value;
+        if (firstKey !== undefined) userinfoCache.delete(firstKey);
+      }
+      userinfoCache.set(digest, { ...verdict, expiresAt: now + ttlS * 1000 });
+    };
 
     let response: Response;
     try {
@@ -313,44 +339,36 @@ export class AuthService implements OnModuleInit {
       });
       clearTimeout(timer);
     } catch {
-      return null;
+      // A transient network/timeout failure: negative verdict, cached so the
+      // connector is not retried against Keycloak on every request.
+      remember({ email: null, emailVerified: false, error: true });
+      return { email: null, emailVerified: false, error: true };
     }
 
     if (!response.ok) {
-      return null;
+      remember({ email: null, emailVerified: false, error: true });
+      return { email: null, emailVerified: false, error: true };
     }
 
     let body: any;
     try {
       body = await response.json();
     } catch {
-      return null;
+      remember({ email: null, emailVerified: false, error: true });
+      return { email: null, emailVerified: false, error: true };
     }
 
     const userinfoSub = typeof body?.sub === 'string' ? body.sub : null;
     if (!userinfoSub || userinfoSub !== tokenSub) {
-      return null;
+      // The endpoint answered but for a DIFFERENT identity: a permanent refusal
+      // for this bearer (it is not "the user has no email"), cached too.
+      remember({ email: null, emailVerified: false, error: true });
+      return { email: null, emailVerified: false, error: true };
     }
 
     const email = typeof body?.email === 'string' && body.email.trim() ? body.email.trim() : null;
     const emailVerified = body?.email_verified === true;
-
-    const ttlS = Math.min(
-      USERINFO_CACHE_MAX_TTL_S,
-      exp ? exp - Math.floor(now / 1000) : USERINFO_CACHE_MAX_TTL_S,
-    );
-    if (ttlS > 0) {
-      if (userinfoCache.size >= USERINFO_CACHE_MAX_ENTRIES) {
-        const firstKey = userinfoCache.keys().next().value;
-        if (firstKey !== undefined) userinfoCache.delete(firstKey);
-      }
-      userinfoCache.set(digest, {
-        email,
-        emailVerified,
-        expiresAt: now + ttlS * 1000,
-      });
-    }
-
+    remember({ email, emailVerified, error: false });
     return { email, emailVerified };
   }
 
@@ -516,11 +534,7 @@ export class AuthService implements OnModuleInit {
         }));
       if (!access.allowed && !invited) {
         this.logger.warn(`Rejected SSO JIT for ${email || '(no email)'} — ${access.reason}`);
-        // A verified token (forwarded bearer present) with no local user and no
-        // access must get 403 (NoWorkspaceAccessException), never 401 with
-        // error="invalid_token" — that would make a web connector re-run sign-in
-        // in a loop. Unverifiable tokens (no bearer) keep 401.
-        if (forwardedAccessToken && forwardedAccessToken.trim()) {
+        if (typeof email === 'string' && email.trim()) {
           throw new NoWorkspaceAccessException();
         }
         throw new UnauthorizedException(
@@ -531,12 +545,10 @@ export class AuthService implements OnModuleInit {
       // act/client_id/clientId) before JIT-creating a user via the legacy
       // access-list path. A federation token whose sub is email-shaped and on
       // EMAIL_OPS_ACCESS_LIST must not JIT a human User row without a verified
-      // human email.
-      if (!profile?.email_verified || profile?.act || profile?.client_id || profile?.clientId) {
-        this.logger.warn(`Refusing JIT without verified human email for ${email || '(no email)'}`);
-        if (forwardedAccessToken && forwardedAccessToken.trim()) {
-          throw new NoWorkspaceAccessException();
-        }
+      // human email. (Reachable only with a non-empty email: the no-email
+      // denial above keeps the main-line byte-for-byte.)
+      if (!profile?.email_verified) {
+        this.logger.warn(`Refusing JIT without a verified human email for ${email}`);
         throw new UnauthorizedException(
           'You are not authorized for Email-Ops. Contact your administrator.',
         );
@@ -825,46 +837,69 @@ export class AuthService implements OnModuleInit {
         !payload.client_id &&
         !payload.clientId;
 
+      const bearerPresent =
+        typeof forwardedAccessToken === 'string' &&
+        forwardedAccessToken.trim().length > 0 &&
+        !forwardedAccessToken.trim().startsWith(PAT_PREFIX);
+
       // For a human realm session token without an email claim, fetch the
       // Keycloak userinfo endpoint to obtain the verified email. The issuer is
-      // already verified by the JWT strategy's JWKS check, so this is safe.
-      let userinfoEmail: string | null = null;
-      let userinfoEmailVerified = false;
-      if (
-        isHumanSession &&
-        typeof payload.email !== 'string' &&
-        typeof forwardedAccessToken === 'string' &&
-        !forwardedAccessToken.trim().startsWith(PAT_PREFIX)
-      ) {
-        const fetched = await this.fetchUserinfo(
-          issuer!,
-          payload.sub,
-          forwardedAccessToken,
-          typeof payload.exp === 'number' ? payload.exp : undefined,
-        );
-        if (fetched) {
-          userinfoEmail = fetched.email;
-          userinfoEmailVerified = fetched.emailVerified;
-        }
-      }
-
-      const email =
+      // already verified by the JWT strategy's JWKS check, so this is safe. The
+      // sub is FIRST checked against the stored keycloakId: an already-linked
+      // sub never needs the endpoint, so existing logins keep their zero-
+      // outbound-call behavior (and a Keycloak blip cannot lock them out).
+      let email: string | undefined =
         typeof payload.email === 'string' && payload.email.trim()
           ? payload.email
           : subLooksLikeEmail
             ? (payload.sub as string)
-            : (userinfoEmail ?? undefined);
+            : undefined;
+      let emailVerified: boolean | undefined;
+      let userinfoRaised = false;
+
+      if (isHumanSession && typeof payload.email !== 'string') {
+        if (!subLooksLikeEmail) {
+          // Canonical key lookup — the same stored key the linking fallback uses.
+          const linked = await this.prisma.user.findUnique({ where: { keycloakId: payload.sub } });
+          if (!linked && bearerPresent) {
+            const fetched = await this.fetchUserinfo(
+              issuer!,
+              payload.sub,
+              forwardedAccessToken!,
+              typeof payload.exp === 'number' ? payload.exp : undefined,
+            );
+            // A null verdict (expired-token cache skip) keeps the legacy
+            // no-email behavior.
+            if (fetched === null) {
+              emailVerified = undefined;
+            } else if (fetched.error) {
+              // Endpoint failure / sub mismatch: a permanent refusal for this
+              // bearer (403 below), never the "transient blip = no account"
+              // 401.
+              userinfoRaised = true;
+              email = undefined;
+            } else {
+              // Only a VERIFIED userinfo email is used — neither for the
+              // linking fallback nor for JIT — so an unverified email cannot
+              // bind an unlinked local row to this sub or seed a new row.
+              if (fetched.emailVerified) {
+                email = fetched.email ?? undefined;
+              }
+              emailVerified = fetched.emailVerified;
+            }
+          }
+        }
+      } else if (typeof payload.email === 'string' && payload.email.trim()) {
+        emailVerified =
+          isHumanSession && !isBrigadeFederationToken && payload.email_verified === true;
+      }
 
       const profile = {
         email,
         // Only the verified human realm claim can unlock invitation JIT.
         // Federation/service callers retain their existing allow-list behavior.
-        // When the email came from userinfo, AND with the userinfo's verified flag.
-        email_verified:
-          isHumanSession &&
-          (typeof payload.email === 'string' && payload.email.trim()
-            ? payload.email_verified === true
-            : userinfoEmailVerified),
+        // When the email came from userinfo, it IS the userinfo's verified flag.
+        email_verified: emailVerified,
         preferred_username: payload.preferred_username,
         given_name: payload.given_name,
         family_name: payload.family_name,
@@ -872,6 +907,14 @@ export class AuthService implements OnModuleInit {
         avatar_url: payload.avatar_url,
         attributes: payload.attributes,
       };
+      // A verified token whose userinfo REFUSED the sub (endpoint failure,
+      // HTTP error, bad JSON, or sub mismatch) must get 403
+      // (NoWorkspaceAccessException) — never a 401 invalid_token that makes a
+      // web connector re-run sign-in in a loop. Unverifiable tokens (no
+      // bearer) keep their existing 401.
+      if (userinfoRaised) {
+        throw new NoWorkspaceAccessException();
+      }
       const humanRealmToken =
         isKeycloakRealmToken &&
         !isBrigadeFederationToken &&
@@ -880,8 +923,7 @@ export class AuthService implements OnModuleInit {
           email,
           email_verified: profile.email_verified,
         }) &&
-        typeof forwardedAccessToken === 'string' &&
-        !forwardedAccessToken.trim().startsWith(PAT_PREFIX);
+        bearerPresent;
       // Always forward the bearer to validateKeycloakUser so it can distinguish
       // a verified token with no access (403 NoWorkspaceAccessException) from
       // an unverifiable token (401 UnauthorizedException). The humanRealmToken
