@@ -767,7 +767,13 @@ describe('EmailOpsTools', () => {
       expect(res.mime_type).toContain('wordprocessingml');
       expect(res.size).toBe(Buffer.from('PK\x03\x04zip').length);
       expect(Buffer.from(res.content_base64, 'base64').toString()).toBe('PK\x03\x04zip');
-      expect(email.downloadAttachment).toHaveBeenCalledWith('ws-1', '', 'mb-1', 'msg-1::att-1');
+      expect(email.downloadAttachment).toHaveBeenCalledWith(
+        'ws-1',
+        '',
+        'mb-1',
+        'msg-1::att-1',
+        MCP_ATTACHMENT_MAX_BYTES,
+      );
     });
 
     it('backfills name/mime from thread metadata when the byte-fetch lacks them (Gmail lane)', async () => {
@@ -896,6 +902,37 @@ describe('EmailOpsTools', () => {
       expect(res.size).toBe(MCP_ATTACHMENT_MAX_BYTES + 1);
       expect(res.max_bytes).toBe(MCP_ATTACHMENT_MAX_BYTES);
       expect(String(res.error)).toContain(String(MCP_ATTACHMENT_MAX_BYTES + 1));
+    });
+
+    it('EO-UP-1: passes the cap down and returns the cap error when the engine refuses before buffering', async () => {
+      // The engine refuses on size metadata (tooBig) with empty bytes — the tool
+      // must surface the cap error and never emit content_base64.
+      const email: Partial<EmailService> = {
+        downloadAttachment: jest.fn().mockResolvedValue({
+          data: Buffer.alloc(0),
+          contentType: null,
+          filename: null,
+          tooBig: true,
+          size: 16 * 1024 * 1024,
+        }),
+      };
+      const t = toolsWith(email);
+      const res: any = await t.getAttachment({} as any, {
+        workspace_id: 'ws-1',
+        mailbox_id: 'mb-1',
+        blob_id: 'blob-16m',
+      });
+      expect(email.downloadAttachment).toHaveBeenCalledWith(
+        'ws-1',
+        '',
+        'mb-1',
+        'blob-16m',
+        MCP_ATTACHMENT_MAX_BYTES,
+      );
+      expect(res.content_base64).toBeUndefined();
+      expect(res.size).toBe(16 * 1024 * 1024);
+      expect(res.max_bytes).toBe(MCP_ATTACHMENT_MAX_BYTES);
+      expect(String(res.error)).toContain(String(16 * 1024 * 1024));
     });
 
     it('unknown blob / unreachable mailbox → NotFoundException (the service degrades to null)', async () => {

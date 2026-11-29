@@ -1488,7 +1488,14 @@ export class EmailService {
     ucUid: string | null,
     mailboxId: string,
     blobId: string,
-  ): Promise<{ data: Buffer; contentType: string | null; filename?: string | null } | null> {
+    maxBytes?: number,
+  ): Promise<{
+    data: Buffer;
+    contentType: string | null;
+    filename?: string | null;
+    tooBig?: boolean;
+    size?: number;
+  } | null> {
     const mailbox = await this.resolveMailboxForCaller(workspaceId, ucUid, mailboxId);
     if (!mailbox) return null;
     if (this.mailProvider.handles(mailbox)) {
@@ -1504,7 +1511,9 @@ export class EmailService {
       // callers that need a name when it's null backfill from thread metadata.
       return res ? { data: res.data, contentType: res.contentType, filename: res.filename } : null;
     }
-    return this.stalwart.downloadBlob(mailbox.emailAddress, blobId);
+    // Sovereign blob store: pass the cap so an over-size blob is refused on its
+    // size metadata before the bytes are buffered (EO-UP-1).
+    return this.stalwart.downloadBlob(mailbox.emailAddress, blobId, maxBytes);
   }
 
   /**

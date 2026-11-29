@@ -787,6 +787,41 @@ describe('JamesClient', () => {
       ).toBeGreaterThanOrEqual(6);
     });
 
+    it('EO-UP-1: refuses an over-cap blob on Content-Length WITHOUT buffering the body', async () => {
+      const CAP = 15 * 1024 * 1024;
+      let buffered = false;
+      const fetchSpy = jest.fn().mockImplementation(async (url: string) => {
+        const textUrl = String(url);
+        if (textUrl.endsWith('/session')) return jsonResponse(DSN_SESSION);
+        if (textUrl.includes('/download/')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: {
+              get: (name: string) =>
+                name.toLowerCase() === 'content-length'
+                  ? String(CAP + 1)
+                  : name.toLowerCase() === 'content-type'
+                    ? 'application/octet-stream'
+                    : null,
+            },
+            arrayBuffer: async () => {
+              buffered = true;
+              return new ArrayBuffer(CAP + 1);
+            },
+          } as unknown as Response;
+        }
+        return jsonResponse({ methodResponses: [] });
+      });
+      global.fetch = fetchSpy as any;
+      const client = new JamesClient(makeConfig({ JAMES_JMAP_URL: 'https://james.example.net/jmap/' }));
+      const res = await client.downloadBlob('mailbox-555@example.com', 'blob-16m', CAP);
+      expect(res?.tooBig).toBe(true);
+      expect(res?.size).toBe(CAP + 1);
+      expect(res?.data.length).toBe(0);
+      expect(buffered).toBe(false);
+    });
+
     it('setThreadRead patches $seen on every message in the thread (two-step: resolve ids, then Email/set)', async () => {
       const fetchSpy = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
         if (String(url).endsWith('/session')) return jsonResponse(SESSION);

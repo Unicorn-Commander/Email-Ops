@@ -649,11 +649,21 @@ export class EmailOpsTools {
       ucUid,
       args.mailbox_id,
       args.blob_id,
+      MCP_ATTACHMENT_MAX_BYTES,
     );
     if (!blob) {
       throw new NotFoundException(
         'Attachment not found: check mailbox_id + blob_id (use the blob_id from get_thread), or the mail engine cannot serve it.',
       );
+    }
+    // EO-UP-1: the engine refused on size metadata before buffering the bytes.
+    if (blob.tooBig) {
+      const size = blob.size ?? 0;
+      return {
+        error: `attachment is ${size} bytes, over the ${MCP_ATTACHMENT_MAX_BYTES}-byte tool cap — download it via the mail UI instead`,
+        size,
+        max_bytes: MCP_ATTACHMENT_MAX_BYTES,
+      };
     }
     if (blob.data.length > MCP_ATTACHMENT_MAX_BYTES) {
       return {

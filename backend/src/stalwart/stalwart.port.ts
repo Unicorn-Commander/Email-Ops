@@ -180,9 +180,15 @@ export abstract class StalwartPort {
 
   /**
    * Download one blob (an attachment's bytes) from the engine's blob store.
-   * Returns null when not configured / unknown / the call fails.
+   * Returns null when not configured / unknown / the call fails. When `maxBytes`
+   * is set and the blob's size metadata exceeds it, returns a `tooBig` result
+   * with empty bytes (EO-UP-1: refuse before buffering).
    */
-  abstract downloadBlob(mailbox: string, blobId: string): Promise<StalwartBlobDownload | null>;
+  abstract downloadBlob(
+    mailbox: string,
+    blobId: string,
+    maxBytes?: number,
+  ): Promise<StalwartBlobDownload | null>;
 
   /**
    * Resolve one message's real threading headers (Message-ID + References) by

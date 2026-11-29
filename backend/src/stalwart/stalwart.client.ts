@@ -340,7 +340,11 @@ export class StalwartClient extends StalwartPort {
   }
 
   /** NOT SUPPORTED on Stalwart (webmail-wave attachment download) — degrade-clean null. */
-  async downloadBlob(_mailbox: string, _blobId: string): Promise<StalwartBlobDownload | null> {
+  async downloadBlob(
+    _mailbox: string,
+    _blobId: string,
+    _maxBytes?: number,
+  ): Promise<StalwartBlobDownload | null> {
     return null;
   }
 

@@ -1352,18 +1352,24 @@ export class JamesClient extends StalwartPort {
   }
 
   /** Download one blob (an attachment's bytes) via the JMAP session `downloadUrl` template. */
-  async downloadBlob(mailbox: string, blobId: string): Promise<StalwartBlobDownload | null> {
-    return this.downloadJamesPart(mailbox, blobId);
+  async downloadBlob(
+    mailbox: string,
+    blobId: string,
+    maxBytes?: number,
+  ): Promise<StalwartBlobDownload | null> {
+    return this.downloadJamesPart(mailbox, blobId, null, maxBytes);
   }
 
   private async downloadJamesPart(
     mailbox: string,
     blobId: string,
     parentBlobId: string | null = null,
+    maxBytes?: number,
   ): Promise<StalwartBlobDownload | null> {
     const part = this.jamesPartBlobId(blobId);
-    const direct = await this.fetchBlob(mailbox, blobId);
+    const direct = await this.fetchBlob(mailbox, blobId, maxBytes);
     if (direct) {
+      if (direct.tooBig) return direct;
       const extracted = part ? extractJamesMimePart(direct.data, Number(part.partId)) : null;
       return extracted
         ? { data: extracted.data, contentType: extracted.contentType ?? direct.contentType }
@@ -1373,7 +1379,8 @@ export class JamesClient extends StalwartPort {
 
     const parentIds = parentBlobId && parentBlobId !== blobId ? [parentBlobId] : [part.messageId];
     for (const candidate of parentIds) {
-      const parent = await this.fetchBlob(mailbox, candidate);
+      const parent = await this.fetchBlob(mailbox, candidate, maxBytes);
+      if (parent?.tooBig) return parent;
       const extracted = parent ? extractJamesMimePart(parent.data, Number(part.partId)) : null;
       if (parent && extracted) {
         return { data: extracted.data, contentType: extracted.contentType ?? parent.contentType };
@@ -1383,7 +1390,8 @@ export class JamesClient extends StalwartPort {
     if (!parentBlobId) {
       const resolvedParent = await this.jamesParentBlobId(mailbox, part.messageId);
       if (resolvedParent && resolvedParent !== part.messageId) {
-        const parent = await this.fetchBlob(mailbox, resolvedParent);
+        const parent = await this.fetchBlob(mailbox, resolvedParent, maxBytes);
+        if (parent?.tooBig) return parent;
         const extracted = parent ? extractJamesMimePart(parent.data, Number(part.partId)) : null;
         if (parent && extracted) {
           return { data: extracted.data, contentType: extracted.contentType ?? parent.contentType };
@@ -1393,7 +1401,11 @@ export class JamesClient extends StalwartPort {
     return null;
   }
 
-  private async fetchBlob(mailbox: string, blobId: string): Promise<StalwartBlobDownload | null> {
+  private async fetchBlob(
+    mailbox: string,
+    blobId: string,
+    maxBytes?: number,
+  ): Promise<StalwartBlobDownload | null> {
     if (!this.jmapUrl) return null;
     await this.ensureBlobTemplates();
     const accountId = await this.resolveAccountIdFor(mailbox);
@@ -1414,8 +1426,19 @@ export class JamesClient extends StalwartPort {
       this.logger.warn(`James blob download HTTP ${res.status}`);
       return null;
     }
+    // EO-UP-1: refuse an over-cap blob on the size metadata BEFORE reading the
+    // body, so a 16 MB attachment never gets buffered just to be rejected.
+    if (maxBytes !== undefined) {
+      const declared = Number(res.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        return { data: Buffer.alloc(0), contentType: null, tooBig: true, size: declared };
+      }
+    }
     try {
       const data = Buffer.from(await res.arrayBuffer());
+      if (maxBytes !== undefined && data.length > maxBytes) {
+        return { data: Buffer.alloc(0), contentType: null, tooBig: true, size: data.length };
+      }
       return { data, contentType: res.headers.get('content-type') };
     } catch (err) {
       this.logger.warn(`James blob download read error: ${(err as Error).message}`);
