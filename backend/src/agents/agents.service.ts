@@ -23,18 +23,9 @@ import {
   Prisma,
   WorkspaceRole,
 } from '@prisma/client';
-import {
-  BadRequestException,
-  ConflictException,
-  ForbiddenException,
-  Injectable,
-} from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
-import {
-  agentVisibleWhere,
-  isWorkspaceAdmin,
-  resolveMailboxScope,
-} from '../common/mailbox/mailbox-scope';
+import { agentVisibleWhere, resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { grantToCreator } from '../common/mailbox/member-grants';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
@@ -136,24 +127,6 @@ export class AgentsService {
    * a foreign mailbox. The cap (when given) is checked under a per-workspace
    * lock in the same transaction as the insert.
    */
-  /**
-   * EO-MASS-2: the autonomy dial is a send-safety control. The workspace default
-   * (L1_APPROVE_TO_SEND) stages every send for human agent-inbox approval; only
-   * L2_AUTONOMOUS_AUDIT lets an agent send externally WITHOUT that approval. A
-   * creator holding only the agent.create gate must not self-escalate to it, so
-   * any level above the default requires a workspace OWNER/ADMIN (create + patch).
-   */
-  private assertAutonomyAllowed(
-    autonomyLevel: AgentAutonomyLevel | undefined,
-    scope: MailboxProjectionScope,
-  ): void {
-    if (autonomyLevel === AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT && !isWorkspaceAdmin(scope)) {
-      throw new ForbiddenException(
-        'Only a workspace OWNER or ADMIN may set an agent autonomy level above the workspace default (L2_AUTONOMOUS_AUDIT sends without agent-inbox approval).',
-      );
-    }
-  }
-
   async createAgent(
     workspaceId: string,
     ucUid: string | null,
@@ -169,13 +142,6 @@ export class AgentsService {
           tx,
           workspaceId,
           input.mailboxAccountId,
-          await resolveMailboxScope(tx, workspaceId, ucUid),
-        );
-      }
-      // EO-MASS-2: gate an above-default autonomy level on OWNER/ADMIN.
-      if (input.autonomyLevel !== undefined) {
-        this.assertAutonomyAllowed(
-          input.autonomyLevel,
           await resolveMailboxScope(tx, workspaceId, ucUid),
         );
       }
@@ -241,21 +207,14 @@ export class AgentsService {
     patch: UpdateAgentInput,
   ): Promise<AgentView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
       const existing = await tx.agent.findFirst({
         where: {
           id,
           workspaceId,
-          ...agentVisibleWhere(scope),
+          ...agentVisibleWhere(await resolveMailboxScope(tx, workspaceId, ucUid)),
         },
       });
       if (!existing) return null;
-
-      // EO-MASS-2: raising an agent above the workspace default autonomy requires
-      // OWNER/ADMIN (lowering it stays open to the creator).
-      if (patch.autonomyLevel !== undefined) {
-        this.assertAutonomyAllowed(patch.autonomyLevel, scope);
-      }
 
       if (patch.mailboxAccountId) {
         await this.assertMailboxInWorkspace(
