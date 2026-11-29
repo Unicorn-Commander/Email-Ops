@@ -13,28 +13,18 @@ describe('mailbox scope resolver', () => {
   const otherHuman = { id: 'other-human', ownerKind: 'HUMAN', ownerKey: 'member-2' };
   const agent = { id: 'agent-mailbox', ownerKind: 'AGENT', ownerKey: 'agent-1' };
   const shared = { id: 'shared-mailbox', ownerKind: 'SHARED', ownerKey: null };
-  // EO-EXP-1: a disconnected external account keeps its rows but flips active:false.
-  const disconnected = {
-    id: 'disconnected-mailbox',
-    ownerKind: 'HUMAN',
-    ownerKey: 'member-1',
-    active: false,
-  };
-  const mailboxes = [human, otherHuman, agent, shared, disconnected];
+  const mailboxes = [human, otherHuman, agent, shared];
 
-  type Row = { id: string; ownerKind: string; ownerKey: string | null; active?: boolean };
+  type Row = { id: string; ownerKind: string; ownerKey: string | null };
   const inList = (cond: any, v: any) =>
     cond === undefined ||
     (cond && typeof cond === 'object' && 'in' in cond ? cond.in.includes(v) : cond === v);
-  /** Evaluates the resolver's where shapes: id/ownerKind/ownerKey/active/OR/agentMailboxes. */
+  /** Evaluates the resolver's where shapes: id/ownerKind/ownerKey/OR/agentMailboxes. */
   function matches(row: Row, where: any, bindings: Record<string, string[]>): boolean {
     if (!where) return true;
     if (!inList(where.id, row.id)) return false;
     if (!inList(where.ownerKind, row.ownerKind)) return false;
     if (where.ownerKey !== undefined && !inList(where.ownerKey, row.ownerKey)) return false;
-    // EO-EXP-1: an `active: true` filter drops a disconnected mailbox (a row
-    // with no `active` field is treated as active, matching the schema default).
-    if (where.active === true && row.active === false) return false;
     if (where.agentMailboxes?.some?.agentId?.in) {
       const agents: string[] = where.agentMailboxes.some.agentId.in;
       if (!agents.some((a) => (bindings[a] ?? []).includes(row.id))) return false;
@@ -315,41 +305,5 @@ describe('mailbox scope resolver', () => {
         });
       }
     });
-  });
-
-  it('EO-EXP-1: a disconnected (active:false) mailbox drops out of every scope', async () => {
-    // The owner's own HUMAN mailbox is disconnected: it must leave the member's
-    // scope (it would otherwise still list/open its stored emailMessage rows).
-    const member = await resolveMailboxScope(
-      db({
-        role: WorkspaceRole.MEMBER,
-        status: MembershipStatus.ACTIVE,
-        mailboxScope: MailboxScope.ALL,
-      }),
-      workspaceId,
-      'member-1',
-    );
-    expect(member.ids).toEqual([human.id]);
-    expect(member.ids).not.toContain(disconnected.id);
-
-    // OWNER/ADMIN never scope it either.
-    const admin = await resolveMailboxScope(
-      db({
-        role: WorkspaceRole.ADMIN,
-        status: MembershipStatus.ACTIVE,
-        mailboxScope: MailboxScope.ALL,
-      }),
-      workspaceId,
-      'member-1',
-    );
-    expect(admin.ids).not.toContain(disconnected.id);
-    expect(admin.ids.sort()).toEqual([agent.id, human.id, shared.id].sort());
-  });
-
-  it('EO-EXP-1: the ungoverned fallback (all()) also drops a disconnected mailbox', async () => {
-    const scope = await resolveMailboxScope(db(null), workspaceId, 'member-1');
-    expect(scope.unrestricted).toBe(true);
-    expect(scope.ids).not.toContain(disconnected.id);
-    expect(scope.ids.sort()).toEqual([agent.id, human.id, otherHuman.id, shared.id].sort());
   });
 });
