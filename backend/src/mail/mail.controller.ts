@@ -69,7 +69,11 @@ import { credentialIdentityOf } from '../auth/credential-identity';
 import { mapWithConcurrency } from '../common/async/concurrency';
 import { EmailService } from '../email/email.service';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
-import { composeAttachmentPolicy, validateComposeAttachments } from '../email/compose-attachments';
+import {
+  assertAttachmentContent,
+  composeAttachmentPolicy,
+  validateComposeAttachments,
+} from '../email/compose-attachments';
 import { BulkThreadAction, ComposeInput, MailFolder } from '../email/email.types';
 
 const MAIL_FOLDERS: MailFolder[] = ['inbox', 'archive', 'spam', 'trash', 'sent', 'drafts'];
@@ -736,6 +740,8 @@ export class MailController {
         ],
         composeAttachmentPolicy(),
       );
+      // EO-UP-1: the name and the multipart type are the caller's; the bytes must agree.
+      assertAttachmentContent(filename, file.mimetype || 'application/octet-stream', file.buffer);
     } catch (error) {
       throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
     }

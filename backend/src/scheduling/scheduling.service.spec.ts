@@ -633,6 +633,41 @@ describe('SchedulingService', () => {
       expect(tx.scheduledSend.create).toHaveBeenCalledTimes(1);
     });
 
+    // EO-UP-1: an inline scheduled file is judged by its bytes, not only its labels.
+    it('refuses MZ bytes inline as report.png / image/png with 400 before writing', async () => {
+      const { service, tx } = make();
+      const mz = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00]);
+      await expect(
+        schedule(service, [
+          { filename: 'report.png', content_type: 'image/png', content_base64: mz.toString('base64') },
+        ]),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Attachment report.png content does not match its declared type (image/png).',
+        ),
+      );
+      expect(tx.scheduledSend.create).not.toHaveBeenCalled();
+    });
+
+    it('schedules a real inline PNG and PDF', async () => {
+      const { service, tx } = make();
+      const out = await schedule(service, [
+        {
+          filename: 'report.png',
+          content_type: 'image/png',
+          content_base64:
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+        },
+        {
+          filename: 'brief.pdf',
+          content_type: 'application/pdf',
+          content_base64: Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n').toString('base64'),
+        },
+      ]);
+      expect(out.scheduled).toBe(true);
+      expect(tx.scheduledSend.create).toHaveBeenCalledTimes(1);
+    });
+
     it('answers a mailbox out of reach as before, without judging the attachment', async () => {
       const { service, tx } = make({
         tx: {

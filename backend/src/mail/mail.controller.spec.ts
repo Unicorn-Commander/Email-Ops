@@ -369,6 +369,53 @@ describe('MailController (webmail wave)', () => {
       });
       expect(uploadAttachment.mock.calls[0][5]).toBe(expected);
     });
+
+    // EO-UP-1: a matching name and multipart type do not make the bytes a PNG.
+    it('400s MZ bytes uploaded as report.png / image/png and stores nothing', async () => {
+      const uploadAttachment = jest.fn().mockResolvedValue({ blob_id: 'b1' });
+      const mz = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00]);
+      await expect(
+        make({ uploadAttachment }).uploadAttachment(WS, user(), 'mb-1', {
+          buffer: mz,
+          originalname: 'report.png',
+          mimetype: 'image/png',
+          size: mz.length,
+        }),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Attachment report.png content does not match its declared type (image/png).',
+        ),
+      );
+      expect(uploadAttachment).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'report.png',
+        'image/png',
+        Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+          'base64',
+        ),
+      ],
+      ['brief.pdf', 'application/pdf', Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n')],
+    ])('stores a real %s upload unchanged', async (originalname, mimetype, buffer) => {
+      const uploadAttachment = jest.fn().mockResolvedValue({ blob_id: 'b1' });
+      await make({ uploadAttachment }).uploadAttachment(WS, user(), 'mb-1', {
+        buffer,
+        originalname,
+        mimetype,
+        size: buffer.length,
+      });
+      expect(uploadAttachment).toHaveBeenCalledWith(
+        WS,
+        'kc-aaron',
+        'mb-1',
+        buffer,
+        mimetype,
+        originalname,
+      );
+    });
   });
 
   describe('POST .../compose', () => {

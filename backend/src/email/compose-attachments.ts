@@ -139,6 +139,167 @@ function allowedType(
   return !expected || expected.includes(mime);
 }
 
+/**
+ * EO-UP-1: how much of a file the content check reads. Every signature below
+ * sits at offset 0 and the text rule only needs a sample, so the check never
+ * buffers or decodes more than this, whatever the file size.
+ */
+export const ATTACHMENT_CONTENT_SNIFF_BYTES = 4096;
+
+type ContentKind = 'pdf' | 'png' | 'jpeg' | 'gif' | 'webp' | 'zip' | 'text';
+
+const CONTENT_KIND_BY_EXTENSION: Record<string, ContentKind> = {
+  pdf: 'pdf',
+  png: 'png',
+  jpg: 'jpeg',
+  jpeg: 'jpeg',
+  gif: 'gif',
+  webp: 'webp',
+  // OOXML documents are ZIP containers.
+  docx: 'zip',
+  xlsx: 'zip',
+  pptx: 'zip',
+  zip: 'zip',
+  txt: 'text',
+  csv: 'text',
+  tsv: 'text',
+  md: 'text',
+  ics: 'text',
+  vcf: 'text',
+  json: 'text',
+  log: 'text',
+};
+
+const CONTENT_KIND_BY_MIME: Record<string, ContentKind> = {
+  'application/pdf': 'pdf',
+  'image/png': 'png',
+  'image/jpeg': 'jpeg',
+  'image/jpg': 'jpeg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'application/zip': 'zip',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'zip',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'zip',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'zip',
+  'application/csv': 'text',
+  'application/json': 'text',
+};
+
+function startsWith(head: Uint8Array, signature: number[], offset = 0): boolean {
+  if (head.length < offset + signature.length) return false;
+  return signature.every((byte, i) => head[offset + i] === byte);
+}
+
+const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0));
+
+/** Executable images: refused under a deployment-added type that has no known signature. */
+function looksExecutable(head: Uint8Array): boolean {
+  return (
+    startsWith(head, ascii('MZ')) || // PE / DOS
+    startsWith(head, [0x7f, 0x45, 0x4c, 0x46]) || // ELF
+    startsWith(head, [0xfe, 0xed, 0xfa, 0xce]) || // Mach-O 32
+    startsWith(head, [0xfe, 0xed, 0xfa, 0xcf]) || // Mach-O 64
+    startsWith(head, [0xce, 0xfa, 0xed, 0xfe]) || // Mach-O 32, little endian
+    startsWith(head, [0xcf, 0xfa, 0xed, 0xfe]) || // Mach-O 64, little endian
+    startsWith(head, [0xca, 0xfe, 0xba, 0xbe]) // Mach-O universal
+  );
+}
+
+/** A control code that plain text does not carry (tab, LF, VT, FF, CR and ESC are allowed). */
+function isBinaryCode(code: number): boolean {
+  return (
+    code < 0x20 &&
+    code !== 0x09 &&
+    code !== 0x0a &&
+    code !== 0x0b &&
+    code !== 0x0c &&
+    code !== 0x0d &&
+    code !== 0x1b
+  );
+}
+
+/**
+ * Text: no NUL or other binary control code in the sample. Bytes 0x80 and up are
+ * allowed so UTF-8 and the legacy single-byte code pages spreadsheets still
+ * export both pass. A UTF-16 byte order mark switches to 16-bit code units under
+ * the same rule (the "Unicode text" export).
+ */
+function looksLikeText(head: Uint8Array): boolean {
+  const le = startsWith(head, [0xff, 0xfe]);
+  const be = startsWith(head, [0xfe, 0xff]);
+  if (le || be) {
+    for (let i = 2; i + 1 < head.length; i += 2) {
+      const unit = le ? head[i] | (head[i + 1] << 8) : (head[i] << 8) | head[i + 1];
+      if (isBinaryCode(unit)) return false;
+    }
+    return true;
+  }
+  for (const byte of head) {
+    if (isBinaryCode(byte)) return false;
+  }
+  return true;
+}
+
+function contentIs(kind: ContentKind, head: Uint8Array): boolean {
+  switch (kind) {
+    case 'pdf':
+      return startsWith(head, ascii('%PDF-'));
+    case 'png':
+      return startsWith(head, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case 'jpeg':
+      return startsWith(head, [0xff, 0xd8, 0xff]);
+    case 'gif':
+      return startsWith(head, ascii('GIF87a')) || startsWith(head, ascii('GIF89a'));
+    case 'webp':
+      return startsWith(head, ascii('RIFF')) && startsWith(head, ascii('WEBP'), 8);
+    case 'zip':
+      return startsWith(head, [0x50, 0x4b, 0x03, 0x04]);
+    case 'text':
+      return looksLikeText(head);
+  }
+}
+
+function contentKindOfMime(mime: string): ContentKind | undefined {
+  return CONTENT_KIND_BY_MIME[mime] ?? (mime.startsWith('text/') ? 'text' : undefined);
+}
+
+/**
+ * EO-UP-1: the bytes must be what the name and the MIME type say they are. The
+ * extension and the MIME type are both caller-chosen, so each one that names a
+ * known format must match the leading bytes; a type with no known signature
+ * (a deployment-added private type) still never carries an executable image.
+ * Reads at most ATTACHMENT_CONTENT_SNIFF_BYTES. Throws the same Error shape as
+ * the type refusal, so every caller answers it with the same 400.
+ */
+export function assertAttachmentContent(
+  filename: string,
+  contentType: string,
+  content: Uint8Array,
+): void {
+  const head = content.subarray(0, ATTACHMENT_CONTENT_SNIFF_BYTES);
+  const kinds = new Set<ContentKind>();
+  const byExtension = CONTENT_KIND_BY_EXTENSION[extension(filename)];
+  const byMime = contentKindOfMime(mimeType(contentType));
+  if (byExtension) kinds.add(byExtension);
+  if (byMime) kinds.add(byMime);
+  // Every known signature (and the text rule) already refuses an executable, so the
+  // executable check is only needed where no format is known; it would otherwise
+  // refuse a text file that merely begins with the letters "MZ".
+  const matches =
+    kinds.size > 0 ? [...kinds].every((kind) => contentIs(kind, head)) : !looksExecutable(head);
+  if (!matches) {
+    throw new Error(
+      `Attachment ${filename} content does not match its declared type (${mimeType(contentType)}).`,
+    );
+  }
+}
+
+/** The first ATTACHMENT_CONTENT_SNIFF_BYTES of base64 content, decoding no more than that. */
+function base64Head(contentBase64: string): Buffer {
+  const chars = Math.ceil(ATTACHMENT_CONTENT_SNIFF_BYTES / 3) * 4;
+  return Buffer.from(contentBase64.slice(0, chars), 'base64');
+}
+
 /** Normalize camel-case, snake-case, and the pre-existing blob reference form. */
 export function normalizeComposeAttachment(raw: unknown): NormalizedComposeAttachment {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -207,6 +368,13 @@ export function validateComposeAttachments(
       throw new Error(
         `Attachment ${attachment.filename} has a disallowed type (${attachment.contentType}). ` +
           `Allowed types: ${[...policy.allowedTypes].join(', ')}.`,
+      );
+    }
+    if (attachment.contentBase64) {
+      assertAttachmentContent(
+        attachment.filename,
+        attachment.contentType,
+        base64Head(attachment.contentBase64),
       );
     }
 
