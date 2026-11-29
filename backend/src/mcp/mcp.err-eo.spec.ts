@@ -1,4 +1,4 @@
-import { Logger } from '@nestjs/common';
+import { ForbiddenException, Logger } from '@nestjs/common';
 import { guardToolCall } from './mcp.service';
 
 /**
@@ -26,6 +26,22 @@ describe('ERR-EO-3 MCP tool error guard', () => {
     expect(logged).toContain('send_email');
     expect(logged).toContain('internal-host');
     expect(logged).toContain('SECRET-XYZ');
+  });
+
+  it('KIT-138-H1: a deliberate HttpException refusal reaches the caller unchanged', async () => {
+    const logger = new Logger();
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    await expect(
+      guardToolCall(logger, 'approve_inbox_item', () => {
+        throw new ForbiddenException('PERSON_SIGN_IN_REQUIRED: sign in as a person.');
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(
+      guardToolCall<string>(logger, 'approve_inbox_item', () => {
+        throw new ForbiddenException('PERSON_SIGN_IN_REQUIRED: sign in as a person.');
+      }),
+    ).rejects.toThrow('PERSON_SIGN_IN_REQUIRED: sign in as a person.');
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('truncates a long raw message to 200 chars in the log', async () => {
