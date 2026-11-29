@@ -1,4 +1,5 @@
 import { UnauthorizedException, ServiceUnavailableException } from '@nestjs/common';
+import { attachMembershipSql } from '../../test/fake-membership-sql';
 import { AuthService, __resetUserinfoCacheForTests } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { NoWorkspaceAccessException, NO_WORKSPACE_ACCESS_RESPONSE } from './no-workspace-access.exception';
@@ -71,6 +72,9 @@ describe('AuthService connector first touch', () => {
       },
       membership: { findMany: jest.fn().mockResolvedValue([]) },
     };
+    // The identity link runs in a transaction that locks the User row and
+    // reads the person's membership rows (round 2); none exist in this spec.
+    attachMembershipSql(prisma, () => ({ membership: [] }));
 
     service = new AuthService({} as any, prisma as unknown as PrismaService);
 

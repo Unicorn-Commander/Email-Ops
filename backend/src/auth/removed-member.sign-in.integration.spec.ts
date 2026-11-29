@@ -442,6 +442,301 @@ describe('a removed member cannot sign back in (EOREM-2, EOREM-6)', () => {
     }
   });
 
+  // ── round 2: one person, two membership keys (User.id and the Keycloak subject) ──
+
+  const entitledSignIn = (user: User, org: string) =>
+    provisioning.ensureEntitledWorkspace({
+      user,
+      entitlement: { orgId: org, role: 'owner', entitlements: ['email_ops_access'] },
+    });
+  const activeUnder = (ws: string, keys: string[]) =>
+    h.admin.membership.count({
+      where: { workspaceId: ws, userKey: { in: keys }, status: MembershipStatus.ACTIVE },
+    });
+  const revokedNow = (ws: string, key: string) => (tx: any) =>
+    tx.$executeRaw`
+      INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "revokedAt")
+      VALUES (${key}, ${ws}, 'VIEWER', 'REVOKED', (clock_timestamp() AT TIME ZONE 'UTC'))`;
+
+  it.each(PATHS)(
+    'a local account removed by its user id, then linked to Keycloak by %s: still removed',
+    async (path) => {
+      const org = randomUUID();
+      const ws = await h.workspace({ org });
+      const other = await h.workspace();
+      const p = person('linked', org);
+      // The account exists locally (no Keycloak subject yet) under the same email.
+      const local = await h.user('linked', { local: true, email: p.email });
+      await h.member(ws, local.id, WorkspaceRole.ADMIN);
+      await h.member(other, local.id);
+      await removal.remove(ws, local.id);
+      const removedAt = (await h.row(ws, local.id))!.revokedAt;
+      expect(removedAt).not.toBeNull();
+
+      // The first Keycloak sign-in links the row (same User, new key) and is entitled.
+      const user = await signIn[path](p);
+      expect(user).toMatchObject({ id: local.id, keycloakId: p.sub });
+
+      // No row under the new key, none ACTIVE under either, the record untouched.
+      expect(await h.row(ws, p.sub)).toBeNull();
+      expect(await activeUnder(ws, [local.id, p.sub])).toBe(0);
+      expect(await h.row(ws, local.id)).toEqual({
+        status: 'REVOKED',
+        role: 'ADMIN',
+        isDefault: false,
+        revokedAt: removedAt,
+      });
+      await expect(membership.resolveAndAuthorize(user, ws)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect((await get(`/workspaces/${ws}/members`, await session(user))).status).toBe(403);
+      // A second sign-in changes nothing.
+      clearOrgEntitlementCacheForTests();
+      __resetUserinfoCacheForTests();
+      await signIn[path](p);
+      expect(await activeUnder(ws, [local.id, p.sub])).toBe(0);
+
+      // Their other workspace: untouched, no row invented under the new key.
+      expect(await h.row(other, local.id)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+      expect(await h.row(other, p.sub)).toBeNull();
+    },
+  );
+
+  it('the link applies a removal on record under the Keycloak subject to the legacy ACTIVE row', async () => {
+    // The mirror: the control plane removed the SUBJECT before this app ever
+    // saw it, while the same person holds a membership as a local account.
+    const org = randomUUID();
+    const ws = await h.workspace({ org });
+    const p = person('mirror', org);
+    const local = await h.user('mirror', { local: true, email: p.email });
+    await h.member(ws, local.id, WorkspaceRole.ADMIN, MembershipStatus.ACTIVE, { isDefault: true });
+    await removal.remove(ws, p.sub);
+    const removedAt = (await h.row(ws, p.sub))!.revokedAt;
+    expect(await h.row(ws, local.id)).toMatchObject({ status: 'ACTIVE' });
+
+    const user = await signIn['an MCP bearer'](p);
+    expect(user).toMatchObject({ id: local.id, keycloakId: p.sub });
+    expect(await h.row(ws, local.id)).toEqual({
+      status: 'REVOKED',
+      role: 'ADMIN',
+      isDefault: false,
+      revokedAt: removedAt,
+    });
+    expect(await h.row(ws, p.sub)).toMatchObject({ status: 'REVOKED', revokedAt: removedAt });
+    await expect(membership.resolveAndAuthorize(user, ws)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+  });
+
+  it('the link carries the LATEST removal, and one with no moment as closed (no moment)', async () => {
+    const org = randomUUID();
+    const [dated, closed, mixed] = [
+      await h.workspace({ org }),
+      await h.workspace(),
+      await h.workspace(),
+    ];
+    const p = person('closed', org);
+    const local = await h.user('closed', { local: true, email: p.email });
+    const put = (ws: string, key: string, status: string, at: string | null) =>
+      h.admin.$executeRaw`
+        INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "revokedAt")
+        VALUES (${key}, ${ws}, 'MEMBER', ${status}::"MembershipStatus", ${at}::timestamp)`;
+    // Removed under both keys at different moments: the later one is the record.
+    await put(dated, local.id, 'REVOKED', '2026-03-01 10:00:00');
+    await put(dated, p.sub, 'REVOKED', '2026-01-01 10:00:00');
+    // A REVOKED row with no moment (closed) beside a paused row under the other key.
+    await put(closed, local.id, 'REVOKED', null);
+    await put(closed, p.sub, 'SUSPENDED', '2025-01-01 10:00:00');
+    // One removal with no moment and one dated: closed wins over the date.
+    await put(mixed, local.id, 'REVOKED', null);
+    await put(mixed, p.sub, 'REVOKED', '2026-01-01 10:00:00');
+
+    await signIn['an MCP bearer'](p);
+    const march = Date.UTC(2026, 2, 1, 10);
+    expect(await h.row(dated, local.id)).toMatchObject({ status: 'REVOKED', revokedAt: march });
+    expect(await h.row(dated, p.sub)).toMatchObject({ status: 'REVOKED', revokedAt: march });
+    expect(await h.row(closed, local.id)).toMatchObject({ status: 'REVOKED', revokedAt: null });
+    expect(await h.row(closed, p.sub)).toMatchObject({ status: 'REVOKED', revokedAt: null });
+    expect(await h.row(mixed, local.id)).toMatchObject({ status: 'REVOKED', revokedAt: null });
+    expect(await h.row(mixed, p.sub)).toMatchObject({ status: 'REVOKED', revokedAt: null });
+  });
+
+  it('an entitled sign-in reads EVERY key: REVOKED under the old key refuses the create under the new one', async () => {
+    const org = randomUUID();
+    const ws = await h.workspace({ org });
+    const ada = await h.user('ada'); // linked already: User.id and a Keycloak subject
+    await revokedNow(ws, ada.id)(h.admin);
+    await expect(entitledSignIn(ada, org)).resolves.toMatchObject({ workspaceId: ws });
+    expect(await h.row(ws, ada.keycloakId!)).toBeNull();
+    expect(await activeUnder(ws, [ada.id, ada.keycloakId!])).toBe(0);
+    await expect(membership.resolveAndAuthorize(ada, ws)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    // The control: the same person with no removal on record is seated.
+    const org2 = randomUUID();
+    const ws2 = await h.workspace({ org: org2 });
+    await entitledSignIn(ada, org2);
+    expect(await h.row(ws2, ada.keycloakId!)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
+  });
+
+  it('a sign-in waits for a removal of the same person that is in flight (User row), then creates nothing', async () => {
+    const org = randomUUID();
+    const ws = await h.workspace({ org });
+    const ada = await h.user('ada');
+    await h.member(ws, ada.id); // the row from before the account was linked
+    // The removal holds the User row and has not reached the membership rows
+    // yet: there is nothing else for the sign-in to wait on.
+    await whileHolding(
+      h.admin,
+      (tx) => tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${ada.id} FOR UPDATE`,
+      async (removing) => {
+        const signingIn = background(entitledSignIn(ada, org));
+        await waitUntilBlockedBy(h.admin, removing.pid);
+        await removing.release(
+          (tx) => tx.$executeRaw`
+            UPDATE "memberships"
+            SET "status" = 'REVOKED', "revokedAt" = (clock_timestamp() AT TIME ZONE 'UTC')
+            WHERE "workspaceId" = ${ws} AND "userKey" = ${ada.id}`,
+        );
+        await expect(signingIn).resolves.toMatchObject({ workspaceId: ws });
+      },
+    );
+    expect(await h.row(ws, ada.keycloakId!)).toBeNull();
+    expect(await activeUnder(ws, [ada.id, ada.keycloakId!])).toBe(0);
+  });
+
+  it('a removal and an entitled sign-in of one person overlap without a deadlock (workspace row first)', async () => {
+    const org = randomUUID();
+    const ws = await h.workspace({ org });
+    const ada = await h.user('ada');
+    // A third session holds the User row (shared). The removal stops there,
+    // already holding the workspace row; the sign-in's workspace upsert
+    // queues behind THAT, instead of taking the workspace row and then
+    // waiting for the User row while the removal waits the other way round.
+    const [removed, signedIn] = await whileHolding(
+      h.admin,
+      (tx) => tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${ada.id} FOR KEY SHARE`,
+      async (held) => {
+        const removing = background(removal.remove(ws, ada.keycloakId!));
+        await waitUntilBlockedBy(h.admin, held.pid);
+        const signingIn = background(entitledSignIn(ada, org));
+        await waitUntilBlockedBy(h.admin, held.pid, 2);
+        await held.release();
+        return Promise.allSettled([removing, signingIn]);
+      },
+    );
+    expect(removed).toMatchObject({ status: 'fulfilled' });
+    expect(signedIn).toMatchObject({ status: 'fulfilled' });
+    expect(await h.row(ws, ada.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+    expect(await activeUnder(ws, [ada.id, ada.keycloakId!])).toBe(0);
+  });
+
+  it('a removal waits for a sign-in of the same person that is in flight, then revokes what it created', async () => {
+    const ws = await h.workspace();
+    const ada = await h.user('ada');
+    // The sign-in holds the User row (shared) and creates the row under the
+    // Keycloak subject just before it commits; the removal names the user id.
+    await whileHolding(
+      h.admin,
+      (tx) => tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${ada.id} FOR KEY SHARE`,
+      async (signingIn) => {
+        const removing = background(removal.remove(ws, ada.id));
+        await waitUntilBlockedBy(h.admin, signingIn.pid);
+        await signingIn.release(
+          (tx) => tx.$executeRaw`
+            INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status")
+            VALUES (${ada.keycloakId}, ${ws}, 'OWNER', 'ACTIVE')`,
+        );
+        await expect(removing).resolves.toMatchObject({ removed: true });
+      },
+    );
+    expect(await h.row(ws, ada.keycloakId!)).toMatchObject({ status: 'REVOKED', role: 'OWNER' });
+    expect(await h.row(ws, ada.id)).toMatchObject({ status: 'REVOKED' });
+  });
+
+  it('the identity link and a removal that overlap neither deadlock nor leave an ACTIVE row', async () => {
+    const org = randomUUID();
+    const ws = await h.workspace({ org });
+    const p = person('race', org);
+    const local = await h.user('race', { local: true, email: p.email });
+    await h.member(ws, local.id);
+    // Hold the membership row: the removal stops with the User row in hand,
+    // and the link (User row first, then the membership rows) queues behind it.
+    const [removed, linked] = await whileHolding(
+      h.admin,
+      (tx) => tx.$queryRaw`
+        SELECT 1 FROM "memberships" WHERE "workspaceId" = ${ws} AND "userKey" = ${local.id}
+        FOR UPDATE`,
+      async (held) => {
+        const removing = background(removal.remove(ws, local.id));
+        await waitUntilBlockedBy(h.admin, held.pid);
+        const linking = background(signIn['an MCP bearer'](p));
+        await waitUntilBlockedBy(h.admin, held.pid, 2);
+        await held.release();
+        return Promise.allSettled([removing, linking]);
+      },
+    );
+    expect(removed).toMatchObject({ status: 'fulfilled' });
+    expect(linked).toMatchObject({ status: 'fulfilled', value: { keycloakId: p.sub } });
+    expect(await h.row(ws, local.id)).toMatchObject({ status: 'REVOKED' });
+    expect(await h.row(ws, p.sub)).toBeNull();
+    expect(await activeUnder(ws, [local.id, p.sub])).toBe(0);
+  });
+
+  it('the allow-list seed and the bootstrap admin read every key too', async () => {
+    // The seed: an operator removed as a local account, linked since.
+    const ws = await h.workspace();
+    const operator = await h.user('operator', { local: true });
+    await h.member(ws, operator.id, WorkspaceRole.OWNER);
+    await removal.remove(ws, operator.id);
+    const sub = `kc-${h.tag}-op-${randomUUID().slice(0, 8)}`;
+    const linked = await h.admin.user.update({
+      where: { id: operator.id },
+      data: { keycloakId: sub },
+    });
+    const seeding = new MembershipService(
+      prisma,
+      new ConfigService({
+        EMAIL_OPS_TENANCY_ENABLED: 'true',
+        DEFAULT_WORKSPACE_ID: ws,
+        EMAIL_OPS_BOOTSTRAP_DOMAINS: operator.email.split('@')[1],
+      }),
+    );
+    const before = process.env.EMAIL_OPS_ACCESS_LIST;
+    process.env.EMAIL_OPS_ACCESS_LIST = `${operator.email}:OWNER`;
+    __resetAccessListCacheForTests();
+    try {
+      await expect(seeding.resolveAndAuthorize(linked)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(await h.row(ws, sub)).toBeNull();
+      expect(await activeUnder(ws, [operator.id, sub])).toBe(0);
+    } finally {
+      process.env.EMAIL_OPS_ACCESS_LIST = before;
+      __resetAccessListCacheForTests();
+    }
+
+    // The bootstrap admin: removed as the local account, linked since, then a restart.
+    const email = `admin-${randomUUID().slice(0, 8)}@${h.tag}.eorem.example`;
+    const boot = randomUUID();
+    process.env.BOOTSTRAP_ADMIN_EMAIL = email;
+    process.env.BOOTSTRAP_ADMIN_PASSWORD = 'correct horse battery staple';
+    process.env.BOOTSTRAP_WORKSPACE_SLUG = `eorem-boot-${boot.slice(0, 13)}`;
+    process.env.DEFAULT_WORKSPACE_ID = boot;
+    try {
+      await auth.ensureBootstrapAdmin();
+      const admin = await h.admin.user.findUniqueOrThrow({ where: { email } });
+      expect(await h.row(boot, admin.id)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
+      await removal.remove(boot, admin.id);
+      const adminSub = `kc-${h.tag}-boot-${randomUUID().slice(0, 8)}`;
+      await h.admin.user.update({ where: { id: admin.id }, data: { keycloakId: adminSub } });
+      await auth.ensureBootstrapAdmin();
+      expect(await h.row(boot, adminSub)).toBeNull();
+      expect(await activeUnder(boot, [admin.id, adminSub])).toBe(0);
+    } finally {
+      await h.admin.workspace.deleteMany({ where: { id: boot } });
+      for (const name of ENV.slice(5)) delete process.env[name];
+    }
+  });
+
   // ── EOREM-6: the token and the session after the removal ──────────────────
 
   it('the removed member’s token and session reach nothing of that workspace, REST and MCP', async () => {

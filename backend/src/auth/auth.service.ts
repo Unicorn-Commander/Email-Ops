@@ -22,7 +22,12 @@ import {
   resolveOrgEntitlement,
 } from './org-entitlements.client';
 import { WorkspaceProvisioningService } from '../workspaces/workspace-provisioning.service';
-import { invitationIsStale } from '../common/workspace/membership-revocation';
+import {
+  carryRemovals,
+  insertActiveMembership,
+  invitationIsStale,
+  lockPersonKeys,
+} from '../common/workspace/membership-revocation';
 
 const LOCAL_PASSWORD_SCHEME = 'scrypt';
 const LOCAL_PASSWORD_KEY_LENGTH = 64;
@@ -223,16 +228,17 @@ export class AuthService implements OnModuleInit {
     // of one that is REVOKED or SUSPENDED: a removed bootstrap admin stays
     // removed until an owner invites or re-adds them.
     const userKey = user.keycloakId ?? user.id;
-    await prisma.membership.upsert({
-      where: { userKey_workspaceId: { userKey, workspaceId: config.workspaceId } },
-      update: {},
-      create: {
-        userKey,
+    const person = user;
+    await prisma.$transaction(async (tx) => {
+      // A REVOKED row under ANY key the admin is known by refuses the create.
+      const keys = await lockPersonKeys(tx, person.id, 'SHARE');
+      await insertActiveMembership(tx, {
         workspaceId: config.workspaceId,
+        userKey,
         role: 'OWNER',
-        status: 'ACTIVE',
         isDefault: true,
-      },
+        keys: [...new Set([userKey, ...keys])],
+      });
     });
     await prisma.membership.updateMany({
       where: { userKey, workspaceId: config.workspaceId, status: 'ACTIVE' },
@@ -402,6 +408,22 @@ export class AuthService implements OnModuleInit {
    *      an account-identity conflict, not a link — see below).
    *   3. neither — JIT-create, GATED by the access list.
    */
+  /**
+   * EOREM-2: the identity link gives the person a new membership key, so it
+   * runs in one transaction with the User row held exclusively (no removal,
+   * sign-in or accept of this person runs meanwhile) and applies a removal on
+   * record under either key to the rows under the other. A removed local
+   * account stays removed after it is linked: every create reads every key.
+   */
+  private linkKeycloakId(userId: string, keycloakId: string): Promise<User> {
+    return this.prisma.$transaction(async (tx) => {
+      const keys = await lockPersonKeys(tx, userId, 'EXCLUSIVE');
+      const user = await tx.user.update({ where: { id: userId }, data: { keycloakId } });
+      await carryRemovals(tx, [...keys, keycloakId]);
+      return user;
+    });
+  }
+
   async validateKeycloakUser(
     keycloakId: string,
     profile: any,
@@ -433,16 +455,10 @@ export class AuthService implements OnModuleInit {
       const byEmail = await this.prisma.user.findUnique({ where: { email } });
       if (byEmail) {
         if (!byEmail.keycloakId) {
-          user = await this.prisma.user.update({
-            where: { id: byEmail.id },
-            data: { keycloakId },
-          });
+          user = await this.linkKeycloakId(byEmail.id, keycloakId);
           this.logger.log(`Linked existing local user ${email} to Keycloak sub ${keycloakId}`);
         } else if (AuthService.allowKeycloakRebind()) {
-          user = await this.prisma.user.update({
-            where: { id: byEmail.id },
-            data: { keycloakId },
-          });
+          user = await this.linkKeycloakId(byEmail.id, keycloakId);
           this.logger.warn(
             `Rebound ${email} from Keycloak sub ${byEmail.keycloakId} to ${keycloakId} ` +
               `(EMAIL_OPS_ALLOW_KEYCLOAK_REBIND enabled — migration window; re-key memberships too)`,

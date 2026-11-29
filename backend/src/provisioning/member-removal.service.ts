@@ -13,8 +13,10 @@ import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-
 import { tenancyEnabled } from '../common/workspace/feature-flags';
 import {
   lockMemberRows,
+  lockPersonKeys,
   revokePendingInvitationsOf,
   writeRevoked,
+  writeRevokedUnderKeys,
 } from '../common/workspace/membership-revocation';
 import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
 
@@ -77,7 +79,10 @@ const NOTHING: RevocationPlan = {
  *   stops the next sign-in, an older invitation or a delayed control-plane
  *   call from bringing the person back. A subject with no row here gets a
  *   REVOKED row at the lowest role for the same reason, and removing an
- *   already REVOKED person moves the moment forward;
+ *   already REVOKED person moves the moment forward. A person may be known
+ *   by two keys (the Keycloak subject and the local User.id): the row under
+ *   EVERY key of that User is revoked, so no legacy row stays on the roster
+ *   or in the owner count;
  * - the person's mailbox and agent grants in this workspace are deleted (they
  *   used to go with the row through the foreign key cascade);
  * - every PENDING invitation of this workspace addressed to the person is
@@ -101,7 +106,8 @@ const NOTHING: RevocationPlan = {
  * `revokeAtDavis`).
  *
  * Lock order (the same as the invitation accept, so the two never deadlock):
- * invitations, then the active-owner rows, then the person's membership rows.
+ * invitations, then the workspace row, then the User row, then the
+ * active-owner rows, then the person's membership rows.
  */
 @Injectable()
 export class MemberRemovalService {
@@ -134,7 +140,7 @@ export class MemberRemovalService {
       const [keys, sessions, revokesPats, refreshTokens] = await Promise.all([
         tx.calendarDeviceKey.count({ where: this.boundKeyWhere(workspaceId, userIds, now) }),
         tx.approvalSession.count({ where: this.boundSessionWhere(workspaceId, userIds) }),
-        this.revokesUnbound(tx, workspaceId, subject),
+        this.revokesUnbound(tx, workspaceId, await this.keysOf(subject)),
         tx.user.count({ where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } } }),
       ]);
       const pats = await tx.personalAccessToken.count({
@@ -161,10 +167,6 @@ export class MemberRemovalService {
     // what refuses their next sign-in or an older invitation).
     const people = await this.people(subject);
     const userIds = people.map((user) => user.id);
-    // Every key the person is known by: the subject, User.id and keycloakId.
-    const personKeys = [
-      ...new Set([subject, ...people.flatMap((user) => [user.id, user.keycloakId ?? ''])]),
-    ].filter(Boolean);
     const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);
 
     const captured: { id: string; encrypted: string }[] = [];
@@ -174,13 +176,21 @@ export class MemberRemovalService {
       // membership), in this transaction, on every removal. A throw below
       // (last owner, a changed device key) rolls this back with the rest.
       await revokePendingInvitationsOf(tx, workspaceId, subject);
+      // The workspace row BEFORE the User row: an entitled sign-in holds it
+      // (its workspace upsert) while it waits for the User row, and the
+      // REVOKED row written below needs it (the foreign key).
+      await tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${workspaceId} FOR KEY SHARE`;
+      // The User row, exclusively: no sign-in, accept or re-add of this person
+      // and no identity link (which would give them a new key) can run until
+      // this commits. Their keys are read under that lock.
+      const personKeys = await lockPersonKeys(tx, subject, 'EXCLUSIVE');
       if (options.protectLastOwner) {
         await tx.$executeRaw`
           SELECT 1 FROM "memberships"
           WHERE "workspaceId" = ${workspaceId} AND "role"::text = 'OWNER' AND "status"::text = 'ACTIVE'
           FOR UPDATE`;
       }
-      // The person's own rows, FOR UPDATE: from here no accept, no status
+      // The person's rows under every key, FOR UPDATE: from here no status
       // change and no invitation issued BY this person can slip in before the
       // stamp below, which is therefore read after every lock is held.
       const locked = await lockMemberRows(tx, workspaceId, personKeys);
@@ -188,16 +198,16 @@ export class MemberRemovalService {
       // the first pass (for example by an issuing transaction this removal
       // just waited behind). It skips, never waits for, one an accept holds.
       await revokePendingInvitationsOf(tx, workspaceId, subject, { skipLocked: true });
-      const fresh = locked.find((row) => row.userKey === subject) ?? null;
-      const wasMember = fresh !== null && fresh.status !== MembershipStatus.REVOKED;
+      const wasMember = locked.some((row) => row.status !== MembershipStatus.REVOKED);
+      const ownerRows = locked.filter(
+        (row) => row.role === WorkspaceRole.OWNER && row.status === MembershipStatus.ACTIVE,
+      ).length;
       if (
-        fresh &&
         options.protectLastOwner &&
-        fresh.role === WorkspaceRole.OWNER &&
-        fresh.status === MembershipStatus.ACTIVE &&
+        ownerRows > 0 &&
         (await tx.membership.count({
           where: { workspaceId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
-        })) <= 1
+        })) <= ownerRows
       ) {
         throw new BadRequestException('An organization must keep at least one active owner.');
       }
@@ -228,7 +238,7 @@ export class MemberRemovalService {
       // EOREM-6: a token minted for THIS workspace always goes with the
       // membership (it must not start working again if the person is added
       // back); the person's other tokens follow the last-membership rule.
-      const revokesPats = await this.revokesUnbound(tx, workspaceId, subject);
+      const revokesPats = await this.revokesUnbound(tx, workspaceId, personKeys);
       const pats = await tx.personalAccessToken.updateMany({
         where: this.patWhere(workspaceId, userIds, revokesPats),
         data: { revokedAt },
@@ -277,11 +287,19 @@ export class MemberRemovalService {
       // EOREM-1: the row stays, REVOKED, stamped by the database clock in this
       // one statement (after the locks above). Never a delete.
       await writeRevoked(tx, workspaceId, subject, options.eventAt ?? null);
+      await writeRevokedUnderKeys(
+        tx,
+        workspaceId,
+        subject,
+        personKeys.filter((key) => key !== subject),
+      );
       // The grants hung off the row through ON DELETE CASCADE; the row no
       // longer goes, so they are deleted here. A re-added member starts with
       // no grant nobody chose.
-      await tx.mailboxGrant.deleteMany({ where: { workspaceId, memberKey: subject } });
-      await tx.agentGrant.deleteMany({ where: { workspaceId, memberKey: subject } });
+      await tx.mailboxGrant.deleteMany({
+        where: { workspaceId, memberKey: { in: personKeys } },
+      });
+      await tx.agentGrant.deleteMany({ where: { workspaceId, memberKey: { in: personKeys } } });
 
       return {
         removed: wasMember,
@@ -355,17 +373,25 @@ export class MemberRemovalService {
   private async revokesUnbound(
     tx: Prisma.TransactionClient,
     workspaceId: string,
-    subject: string,
+    personKeys: string[],
   ): Promise<boolean> {
     if (!tenancyEnabled((key) => this.config?.get<string>(key) ?? process.env[key])) return true;
     const others = await tx.membership.count({
       where: {
-        userKey: subject,
+        userKey: { in: personKeys },
         workspaceId: { not: workspaceId },
         status: MembershipStatus.ACTIVE,
       },
     });
     return others === 0;
+  }
+
+  /** Every key the person behind `subject` is known by (unlocked: for the plan). */
+  private async keysOf(subject: string): Promise<string[]> {
+    const people = await this.people(subject);
+    return [...new Set([subject, ...people.flatMap((u) => [u.id, u.keycloakId ?? ''])])].filter(
+      Boolean,
+    );
   }
 
   /** Membership.userKey is User.keycloakId, or User.id for a local account. */

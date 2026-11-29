@@ -349,7 +349,7 @@ describe('the ways back for a removed member (EOREM-3, EOREM-5, EOREM-7)', () =>
 
     it('a control-plane eventAt AHEAD of the clock holds every way back until it passes', async () => {
       const { ws, owner, ada, key } = await org();
-      const ahead = new Date(Math.floor(await h.dbNow()) + 120_000);
+      const ahead = new Date(Math.floor(await h.dbNow()) + 4_500);
       await w.removal.remove(ws, key, { eventAt: ahead });
 
       const invite = await w.workspaces.invite(ws, owner, { email: ada.email });
@@ -358,6 +358,82 @@ describe('the ways back for a removed member (EOREM-3, EOREM-5, EOREM-7)', () =>
         w.workspaces.updateMember(ws, owner, key, { status: MembershipStatus.ACTIVE }),
       ).rejects.toBeInstanceOf(ConflictException);
       expect(await h.row(ws, key)).toMatchObject({ status: 'REVOKED', revokedAt: ahead.getTime() });
+    });
+
+    it('an eventAt inside the bound holds the ways back only until it has passed', async () => {
+      const { ws, owner, key } = await org();
+      await w.removal.remove(ws, key, { eventAt: new Date(Math.floor(await h.dbNow()) + 1_500) });
+      await expect(
+        w.workspaces.updateMember(ws, owner, key, { status: MembershipStatus.ACTIVE }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      await sleep(1_700);
+      await w.workspaces.updateMember(ws, owner, key, { status: MembershipStatus.ACTIVE });
+      expect(await h.row(ws, key)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+    });
+
+    // ── round 2: one person, two membership keys ──────────────────────────
+
+    it('a removal on record under EITHER key of the person decides every way back', async () => {
+      const ws = await h.workspace();
+      const owner = await h.user('owner');
+      const ada = await h.user('ada'); // linked: User.id and a Keycloak subject
+      const [id, sub] = [ada.id, ada.keycloakId!];
+      await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+      const setRemoved = (key: string, when: 'long ago' | 'ahead') =>
+        h.admin.$executeRaw`
+          INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "revokedAt")
+          VALUES (${key}, ${ws}, 'MEMBER', 'REVOKED',
+                  CASE WHEN ${when} = 'ahead'
+                       THEN (clock_timestamp() AT TIME ZONE 'UTC') + interval '1 hour'
+                       ELSE TIMESTAMP '2020-01-01 00:00:00' END)
+          ON CONFLICT ("userKey", "workspaceId") DO UPDATE
+          SET "status" = 'REVOKED', "revokedAt" = EXCLUDED."revokedAt"`;
+      // Removed long ago under the subject; the removal that counts is under the legacy id.
+      await setRemoved(sub, 'long ago');
+      await setRemoved(id, 'ahead');
+
+      const stale = await w.workspaces.invite(ws, owner, { email: ada.email });
+      expect(await w.workspaces.listMyInvites(ada)).toEqual([]);
+      expect((await accept(ada, stale.token!)).status).toBe(403);
+      expect((await invitation(stale.id)).status).toBe('REVOKED');
+      const refused = await w.workspaces
+        .updateMember(ws, owner, sub, { status: MembershipStatus.ACTIVE })
+        .catch((error) => error);
+      expect(refused).toBeInstanceOf(ConflictException);
+      expect(codeOf(refused)).toBe('stale_membership_event');
+      expect(await h.row(ws, sub)).toMatchObject({ status: 'REVOKED' });
+      expect(await h.row(ws, id)).toMatchObject({ status: 'REVOKED' });
+
+      // Both removals in the past: the same two ways back work again.
+      await setRemoved(id, 'long ago');
+      const fresh = await w.workspaces.invite(ws, owner, { email: ada.email });
+      expect((await w.workspaces.listMyInvites(ada)).map((i) => i.id)).toEqual([fresh.id]);
+      expect((await accept(ada, fresh.token!)).status).toBe(201);
+      expect(await h.row(ws, sub)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+      await setRemoved(sub, 'long ago');
+      await w.workspaces.updateMember(ws, owner, sub, { status: MembershipStatus.ACTIVE });
+      expect(await h.row(ws, sub)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+    });
+
+    it('an accept creates no row under the new key while a newer removal stands under the old one', async () => {
+      const ws = await h.workspace();
+      const owner = await h.user('owner');
+      const ada = await h.user('ada');
+      await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+      // Only the legacy row exists, REVOKED after the invitation below was issued.
+      const invite = await w.workspaces.invite(ws, owner, { email: ada.email });
+      await h.admin.$executeRaw`
+        INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "revokedAt")
+        VALUES (${ada.id}, ${ws}, 'MEMBER', 'REVOKED', (clock_timestamp() AT TIME ZONE 'UTC'))`;
+      expect((await accept(ada, invite.token!)).status).toBe(403);
+      expect(await h.row(ws, ada.keycloakId!)).toBeNull();
+      expect((await invitation(invite.id)).status).toBe('REVOKED');
+
+      // An invitation issued after that removal is the way back, under the canonical key.
+      await sleep(5);
+      const fresh = await w.workspaces.invite(ws, owner, { email: ada.email });
+      expect((await accept(ada, fresh.token!)).status).toBe(201);
+      expect(await h.row(ws, ada.keycloakId!)).toMatchObject({ status: 'ACTIVE', role: 'MEMBER' });
     });
 
     // ── who may issue, and when the invitation counts from ────────────────

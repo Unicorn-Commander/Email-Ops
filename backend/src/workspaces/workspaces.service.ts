@@ -55,6 +55,7 @@ import {
   issueInvitation,
   LockedMemberRow,
   lockMemberRows,
+  lockPersonKeys,
   readDbNow,
   reviveAt,
   reviveByInvitation,
@@ -359,9 +360,8 @@ export class WorkspacesService {
       where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
     });
     if (!target) return null;
-    if (target.status === MembershipStatus.REVOKED && patch.status !== MembershipStatus.ACTIVE) {
-      return null;
-    }
+    const readd = patch.status === MembershipStatus.ACTIVE;
+    if (target.status === MembershipStatus.REVOKED && !readd) return null;
 
     // An admin cannot act on someone who outranks them (e.g. demote an owner).
     if (
@@ -397,6 +397,9 @@ export class WorkspacesService {
     // affecting changes serialize and can't both pass the check (the TOCTOU race).
     // The target is re-read under the lock (its role/status may have moved).
     const updated = await this.prisma.$transaction(async (tx) => {
+      // A re-add is a revive: hold the person's User row (a removal holds it
+      // exclusively) and read every key they are known by under it.
+      const personKeys = readd ? await lockPersonKeys(tx, targetUserKey, 'SHARE') : [];
       await this.lockActiveOwners(tx, workspaceId);
       const fresh = await tx.membership.findUnique({
         where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
@@ -422,6 +425,7 @@ export class WorkspacesService {
           workspaceId,
           userKey: targetUserKey,
           decidedAt: decidedAt!,
+          keys: personKeys,
           role: patch.role,
           mailboxScope: patch.mailboxScope,
         });
@@ -714,10 +718,10 @@ export class WorkspacesService {
       select: { userKey: true, workspaceId: true, status: true, revokedAt: true },
     });
     const live = unexpired.filter((i) => {
-      // The canonical row decides alone, exactly as the accept judges it.
+      // A removal on record under ANY of the caller's keys decides, exactly as
+      // the accept judges it.
       const rows = mine.filter((m) => m.workspaceId === i.workspaceId);
-      const deciding = keys.map((key) => rows.find((m) => m.userKey === key)).find(Boolean);
-      return !invitationIsStale(deciding, i.createdAt);
+      return !rows.some((row) => invitationIsStale(row, i.createdAt));
     });
     if (live.length === 0) return [];
 
@@ -772,59 +776,93 @@ export class WorkspacesService {
         throw new ForbiddenException('This organization is not active.');
       }
       const userKey = MembershipService.membershipKey(user);
-      const keys = this.callerKeys(user);
-      // The person's own rows, locked AFTER the invitation: the removal takes
-      // the same two in the same order, so the two never deadlock, and a
-      // removal that got here first is committed before this read.
+      // The person's User row (shared; a removal holds it exclusively), then
+      // their membership rows under EVERY key, both locked AFTER the
+      // invitation: the removal takes the same locks in the same order, so
+      // the two never deadlock, and a removal that got here first is
+      // committed before this read.
+      const keys = [
+        ...new Set([...this.callerKeys(user), ...(await lockPersonKeys(tx, user.id, 'SHARE'))]),
+      ];
+      const rows = await lockMemberRows(tx, invite.workspaceId, keys);
       // Same tiebreak as callerMembership: the canonical row decides alone, so
       // a SUSPENDED keycloakId row refuses even beside a stale ACTIVE legacy row.
-      let existing = this.decidingRow(await lockMemberRows(tx, invite.workspaceId, keys), keys);
-      const prior = await tx.membership.count({
-        where: { userKey: { in: keys }, status: MembershipStatus.ACTIVE },
-      });
-      if (!existing) {
-        const created = await insertActiveMembership(tx, {
-          workspaceId: invite.workspaceId,
-          userKey,
-          role: invite.role,
-          isDefault: prior === 0,
-        });
-        // Not created: a removal (or a sign-in) wrote this person's row while
-        // the insert waited. Read what it wrote and judge that row instead.
-        if (!created) {
-          existing = this.decidingRow(await lockMemberRows(tx, invite.workspaceId, keys), keys);
-          if (!existing) {
-            throw conflict('membership_status_changed', 'Membership changed just now. Try again.');
-          }
-        }
-      }
+      const existing = this.decidingRow(rows, keys);
       // An outstanding invite is never a suspension override.
       if (existing?.status === MembershipStatus.SUSPENDED) {
         throw new ForbiddenException(
           'Membership is suspended or revoked; contact the organization owner.',
         );
       }
-      if (existing?.status === MembershipStatus.REVOKED) {
-        const revived = await reviveByInvitation(tx, {
+      const prior = await tx.membership.count({
+        where: { userKey: { in: keys }, status: MembershipStatus.ACTIVE },
+      });
+      const own = rows.find((row) => row.userKey === userKey) ?? null;
+      const removed = rows.some((row) => row.status === MembershipStatus.REVOKED);
+      // The membership this accept leaves ACTIVE lives under the canonical key.
+      let mineKey = existing?.userKey ?? userKey;
+      let stale = false;
+      if (own?.status === MembershipStatus.REVOKED) {
+        // The way back: one conditional UPDATE. A removal under ANY key of the
+        // person that is not older than the invitation refuses it.
+        mineKey = userKey;
+        stale = !(await reviveByInvitation(tx, {
           invitationId: invite.id,
-          userKey: existing.userKey,
+          userKey,
+          keys,
           makeDefault: prior === 0,
+        }));
+      } else if (!own && (removed || !existing)) {
+        // No row under the canonical key: create it, in one statement that
+        // refuses when a removal under any key stands against the invitation.
+        mineKey = userKey;
+        const created = await insertActiveMembership(tx, {
+          workspaceId: invite.workspaceId,
+          userKey,
+          role: invite.role,
+          isDefault: prior === 0,
+          keys,
+          invitationId: invite.id,
         });
-        if (!revived) {
-          // Issued before the removal (or the removal's moment is unknown).
-          await tx.invitation.update({
-            where: { id: invite.id },
-            data: { status: InvitationStatus.REVOKED },
-          });
-          return { stale: true as const };
+        if (!created) {
+          // A removal stands against it, or someone wrote this person's row
+          // while the insert waited. Read what is there and judge that.
+          const now = await lockMemberRows(tx, invite.workspaceId, keys);
+          const mineNow = now.find((row) => row.userKey === userKey);
+          if (mineNow?.status === MembershipStatus.SUSPENDED) {
+            throw new ForbiddenException(
+              'Membership is suspended or revoked; contact the organization owner.',
+            );
+          }
+          if (mineNow?.status === MembershipStatus.REVOKED) {
+            stale = !(await reviveByInvitation(tx, {
+              invitationId: invite.id,
+              userKey,
+              keys,
+              makeDefault: prior === 0,
+            }));
+          } else if (!mineNow) {
+            if (!now.some((row) => row.status === MembershipStatus.REVOKED)) {
+              throw conflict(
+                'membership_status_changed',
+                'Membership changed just now. Try again.',
+              );
+            }
+            stale = true;
+          }
         }
+      }
+      if (stale) {
+        // Issued before the removal (or the removal's moment is unknown).
+        await tx.invitation.update({
+          where: { id: invite.id },
+          data: { status: InvitationStatus.REVOKED },
+        });
+        return { stale: true as const };
       }
       const mine = await tx.membership.findUniqueOrThrow({
         where: {
-          userKey_workspaceId: {
-            userKey: existing?.userKey ?? userKey,
-            workspaceId: invite.workspaceId,
-          },
+          userKey_workspaceId: { userKey: mineKey, workspaceId: invite.workspaceId },
         },
       });
       await tx.invitation.update({

@@ -10,6 +10,11 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
 import { roleRank } from '../common/workspace/role-rank';
+import {
+  insertActiveMembership,
+  lockMemberRows,
+  lockPersonKeys,
+} from '../common/workspace/membership-revocation';
 import { storedSnapshotOf } from '../connected-accounts/entitlement-resolver';
 
 export interface EntitledWorkspaceEntitlement {
@@ -76,6 +81,7 @@ export class WorkspaceProvisioningService {
             baseSlug,
             displayName,
             userKey,
+            userId: request.user.id,
             desiredRole,
             entitlements: request.entitlement.entitlements,
           }),
@@ -97,6 +103,7 @@ export class WorkspaceProvisioningService {
       userKey: string;
       desiredRole: WorkspaceRole;
       entitlements?: string[];
+      userId: string;
     },
   ): Promise<EnsureEntitledWorkspaceResult> {
     const mapped = await tx.workspace.findUnique({
@@ -131,6 +138,14 @@ export class WorkspaceProvisioningService {
     });
     const workspaceId = workspace.id;
 
+    // EOREM-2: the person's User row (shared; a removal holds it exclusively)
+    // and then their rows under EVERY key they are known by. A local account
+    // that was removed under its User.id and linked to Keycloak afterwards
+    // signs in under a NEW key: the REVOKED row under the old one still wins.
+    const keys = [
+      ...new Set([fields.userKey, ...(await lockPersonKeys(tx, fields.userId, 'SHARE'))]),
+    ];
+    const locked = await lockMemberRows(tx, workspaceId, keys);
     const existingMembership = await tx.membership.findUnique({
       where: {
         userKey_workspaceId: {
@@ -139,6 +154,9 @@ export class WorkspaceProvisioningService {
         },
       },
     });
+    const removedUnder = locked.find(
+      (row) => row.userKey !== fields.userKey && row.status === MembershipStatus.REVOKED,
+    );
 
     let membership: Membership;
     if (existingMembership) {
@@ -179,18 +197,25 @@ export class WorkspaceProvisioningService {
         where: { userKey: fields.userKey, status: MembershipStatus.ACTIVE },
         select: { workspaceId: true },
       });
-      // A removal racing this first sign-in either sees this row and revokes
-      // it, or wrote its REVOKED row first: then this create fails on the
-      // primary key, the caller replays, and the branch above leaves it alone.
-      membership = await tx.membership.create({
-        data: {
-          userKey: fields.userKey,
-          workspaceId,
-          role: fields.desiredRole,
-          status: MembershipStatus.ACTIVE,
-          isDefault: !hasAnyMembership,
+      // One statement: it creates the row unless a REVOKED row stands under
+      // any of the person's keys, or a row appeared under this key meanwhile.
+      const created = await insertActiveMembership(tx, {
+        workspaceId,
+        userKey: fields.userKey,
+        role: fields.desiredRole,
+        isDefault: !hasAnyMembership,
+        keys,
+      });
+      const after = await tx.membership.findUnique({
+        where: {
+          userKey_workspaceId: {
+            userKey: created ? fields.userKey : (removedUnder?.userKey ?? fields.userKey),
+            workspaceId,
+          },
         },
       });
+      if (!after) throw new Error('Entitled workspace membership could not be read back');
+      membership = after;
     }
 
     this.logger.log(

@@ -2,6 +2,7 @@ import { MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
+import { attachMembershipSql } from '../../test/fake-membership-sql';
 import { WorkspaceProvisioningService } from './workspace-provisioning.service';
 
 function makePrisma(seed: { workspaces?: any[]; memberships?: any[] } = {}) {
@@ -76,6 +77,14 @@ function makePrisma(seed: { workspaces?: any[]; memberships?: any[] } = {}) {
       }),
     },
   };
+  // The raw statements of membership-revocation.ts (the User-row lock, the
+  // member-row lock, the one-statement create), read by shape over the Map.
+  attachMembershipSql(
+    tx,
+    () => ({ membership: [...memberships.values()] }),
+    (tables) =>
+      tables.membership.forEach((row) => memberships.set(`${row.userKey}:${row.workspaceId}`, row)),
+  );
   const prisma = {
     $transaction: jest.fn(async (callback: (client: any) => unknown) => callback(tx)),
   } as unknown as PrismaService;
@@ -129,8 +138,24 @@ describe('WorkspaceProvisioningService.ensureEntitledWorkspace', () => {
     expect(workspaces.get(orgId)?.displayName).toBe('Lantern Harbor Advisory');
     expect(memberships.size).toBe(1);
     expect(createdWorkspaceIds).toEqual([orgId]);
-    expect(tx.membership.create).toHaveBeenCalledTimes(1);
+    // One create statement over the two sign-ins (it is a raw INSERT now).
+    expect((tx as any).$executeRaw).toHaveBeenCalledTimes(1);
+    expect(tx.membership.create).not.toHaveBeenCalled();
     expect(tx.membership.update).not.toHaveBeenCalled();
+  });
+
+  // Contract C7: a create that cannot read the removal record fails closed.
+  it('creates nothing when the person’s rows cannot be read (fails closed)', async () => {
+    const { prisma, tx, memberships } = makePrisma();
+    (tx as any).$queryRaw.mockRejectedValue(new Error('connection lost'));
+    await expect(
+      new WorkspaceProvisioningService(prisma).ensureEntitledWorkspace({
+        user: user('fixture-owner', 'fixture-owner-sub'),
+        entitlement: { orgId, orgName: 'Lantern Harbor Advisory', role: 'owner' },
+      }),
+    ).rejects.toThrow('connection lost');
+    expect(memberships.size).toBe(0);
+    expect((tx as any).$executeRaw).not.toHaveBeenCalled();
   });
 
   it('maps an entitled org to an existing workspace without creating another one', async () => {

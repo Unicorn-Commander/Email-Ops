@@ -16,9 +16,23 @@ import { MailboxScope, MembershipStatus, Prisma, WorkspaceRole } from '@prisma/c
  *  - a REVOKED row whose `revokedAt` is NULL is CLOSED: no moment is later
  *    than an unknown one. Removing the person again stamps it.
  *
+ * A person is ONE User row that may be known by two membership keys (the
+ * Keycloak subject, and the local User.id from before the account was linked).
+ * A removal stamps the row under EVERY key of that User, and every create or
+ * revive reads every key: a REVOKED row under any of them wins. The User row
+ * is the lock that makes this safe: a removal and the identity link (the
+ * UPDATE that sets `keycloakId`, which gives the person a new key) hold it
+ * exclusively, a create or revive holds it shared, so none of them can slip
+ * between the others. The link also applies a removal on record under one
+ * key to the person's rows under the other (`carryRemovals`).
+ *
  * Lock order, the same in every transaction that touches these rows:
- * invitations, then the workspace row, then the active-owner rows, then the
- * person's membership rows.
+ * invitations, then the workspace row, then the User row, then the
+ * active-owner rows, then the person's membership rows. The workspace row
+ * comes before the User row because an entitled sign-in holds it (its
+ * workspace upsert) while it waits for the User row, and writing a membership
+ * row needs it (the foreign key): a removal that took the User row first and
+ * the workspace row second would deadlock with that sign-in.
  */
 
 type RawClient = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
@@ -52,6 +66,51 @@ export function invitationIsStale(
 ): boolean {
   if (!row || row.status !== MembershipStatus.REVOKED) return false;
   return row.revokedAt === null || row.revokedAt.getTime() >= issuedAt.getTime();
+}
+
+/**
+ * Lock the User row(s) behind a membership key (a Keycloak subject or a local
+ * User.id) and return every key that person is known by, as it is NOW.
+ * 'EXCLUSIVE' for the removal and the identity link (FOR UPDATE: nobody else
+ * may create, revive or re-key meanwhile); 'SHARE' for a create or a revive
+ * (FOR KEY SHARE: it blocks those two and nothing else, so an ordinary update
+ * of the User row, a token refresh for example, never waits on a sign-in and
+ * two sign-ins of one person never deadlock). `key` itself is always in the
+ * result: a subject this app has never seen has no User row.
+ */
+export async function lockPersonKeys(
+  tx: RawClient,
+  key: string,
+  mode: 'EXCLUSIVE' | 'SHARE',
+): Promise<string[]> {
+  const strength = mode === 'EXCLUSIVE' ? Prisma.sql`FOR UPDATE` : Prisma.sql`FOR KEY SHARE`;
+  const users = await tx.$queryRaw<{ id: string; keycloakId: string | null }[]>(Prisma.sql`
+    SELECT "id", "keycloakId" FROM "users"
+    WHERE "keycloakId" = ${key} OR "id" = ${key}
+    ORDER BY "id"
+    ${strength}`);
+  return [...new Set([key, ...users.flatMap((u) => [u.id, u.keycloakId ?? ''])])].filter(Boolean);
+}
+
+/**
+ * True (in SQL) when the person has a REVOKED row in the workspace, under ANY
+ * of their keys, that `moment` is not later than. With no `moment`: any REVOKED
+ * row at all. The complement of `revivableBefore`, over every key: this is
+ * what makes a REVOKED row under one key win over a create or a revive under
+ * another.
+ */
+export function removedUnderAnyKey(
+  workspaceId: Prisma.Sql,
+  keys: string[],
+  moment: Prisma.Sql | null,
+): Prisma.Sql {
+  const unlessOlder = moment
+    ? Prisma.sql`AND NOT (o."revokedAt" IS NOT NULL AND o."revokedAt" < ${moment})`
+    : Prisma.empty;
+  return Prisma.sql`EXISTS (
+      SELECT 1 FROM "memberships" AS o
+      WHERE o."workspaceId" = ${workspaceId} AND o."userKey" IN (${Prisma.join(keys)})
+        AND o."status" = 'REVOKED' ${unlessOlder})`;
 }
 
 export interface LockedMemberRow {
@@ -117,6 +176,62 @@ export async function writeRevoked(
 }
 
 /**
+ * The same removal for the person's OTHER keys (see the file header), run
+ * right after `writeRevoked` wrote the row under `subject`: the rows that
+ * exist under them become REVOKED at the SAME moment (one removal, one
+ * moment; a later one already on a row is kept). No row is created under a
+ * key that has none: the row under the subject is what refuses a later create
+ * under any key.
+ */
+export async function writeRevokedUnderKeys(
+  tx: RawClient,
+  workspaceId: string,
+  subject: string,
+  otherKeys: string[],
+): Promise<number> {
+  if (otherKeys.length === 0) return 0;
+  return tx.$executeRaw(Prisma.sql`
+    UPDATE "memberships" AS m
+    SET "status" = 'REVOKED',
+        "isDefault" = false,
+        "revokedAt" = GREATEST(m."revokedAt", s."revokedAt")
+    FROM "memberships" AS s
+    WHERE s."workspaceId" = ${workspaceId} AND s."userKey" = ${subject}
+      AND m."workspaceId" = ${workspaceId} AND m."userKey" IN (${Prisma.join(otherKeys)})`);
+}
+
+/**
+ * The identity link gives a person a new membership key. Called inside the
+ * link's transaction, with the User row held exclusively: in every workspace
+ * where the person has a REVOKED row under any of `keys`, every row they have
+ * there becomes REVOKED at that removal's moment (the latest one; unknown
+ * stays unknown, which is closed). The moment is carried, not moved to now:
+ * an invitation issued after the removal still brings the person back.
+ *
+ * It only UPDATES rows. No row is written under a key that has none: every
+ * create reads every key (`removedUnderAnyKey`), and an INSERT here would need
+ * the workspace row after the User row, against the lock order above.
+ */
+export async function carryRemovals(tx: RawClient, keys: string[]): Promise<void> {
+  const all = [...new Set(keys)].filter(Boolean);
+  if (all.length < 2) return;
+  await tx.$queryRaw(Prisma.sql`
+    SELECT 1 FROM "memberships" WHERE "userKey" IN (${Prisma.join(all)})
+    ORDER BY "workspaceId", "userKey" FOR UPDATE`);
+  await tx.$executeRaw(Prisma.sql`
+    UPDATE "memberships" AS m
+    SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = removed."at"
+    FROM (
+      SELECT r."workspaceId",
+             CASE WHEN bool_or(r."revokedAt" IS NULL) THEN NULL ELSE max(r."revokedAt") END AS "at"
+      FROM "memberships" AS r
+      WHERE r."userKey" IN (${Prisma.join(all)}) AND r."status" = 'REVOKED'
+      GROUP BY r."workspaceId"
+    ) AS removed
+    WHERE m."workspaceId" = removed."workspaceId" AND m."userKey" IN (${Prisma.join(all)})`);
+}
+
+/**
  * Revoke a row only while it still has the status the caller recorded (the
  * operator prune). Same stamp rule as `writeRevoked`. True when it changed.
  */
@@ -141,11 +256,12 @@ export async function writeRevokedIfStatus(
  * is column to column inside the UPDATE (the invitation's `createdAt` against
  * the row's `revokedAt`, both written by the database clock), and the member
  * takes the INVITATION's role. False: the row is not REVOKED any more, or the
- * invitation is older than the removal (or the moment is unknown).
+ * invitation is older than the removal (or the moment is unknown), under this
+ * key or under any other key of the person (`keys`).
  */
 export async function reviveByInvitation(
   tx: RawClient,
-  args: { invitationId: string; userKey: string; makeDefault: boolean },
+  args: { invitationId: string; userKey: string; keys: string[]; makeDefault: boolean },
 ): Promise<boolean> {
   const changed = await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
@@ -153,7 +269,8 @@ export async function reviveByInvitation(
     FROM "invitations" AS i
     WHERE i."id" = ${args.invitationId} AND i."status" = 'PENDING'
       AND m."workspaceId" = i."workspaceId" AND m."userKey" = ${args.userKey}
-      AND ${revivableBefore(Prisma.sql`i."createdAt"`)}`);
+      AND ${revivableBefore(Prisma.sql`i."createdAt"`)}
+      AND NOT ${removedUnderAnyKey(Prisma.sql`i."workspaceId"`, args.keys, Prisma.sql`i."createdAt"`)}`);
   return changed === 1;
 }
 
@@ -175,7 +292,7 @@ export async function readDbNow(tx: RawClient): Promise<string> {
 /**
  * Way back (b) and the operator's undo: a deliberate re-add decided at
  * `decidedAt` (from `readDbNow`). A removal stamped at or after that moment
- * wins, including a control plane `eventAt` up to five minutes ahead. The
+ * wins, including a control plane `eventAt` a few seconds ahead. The
  * moment is cut to the column's precision so the compare cannot be opened by
  * sub-millisecond rounding. `status` is ACTIVE for the members API; the prune
  * undo may restore SUSPENDED.
@@ -186,6 +303,8 @@ export async function reviveAt(
     workspaceId: string;
     userKey: string;
     decidedAt: string;
+    /** Every key of the person: a newer removal under another key refuses too. */
+    keys?: string[];
     status?: MembershipStatus;
     role?: WorkspaceRole;
     mailboxScope?: MailboxScope;
@@ -205,7 +324,12 @@ export async function reviveAt(
     UPDATE "memberships" AS m
     SET ${Prisma.join(sets, ', ')}
     WHERE m."workspaceId" = ${args.workspaceId} AND m."userKey" = ${args.userKey}
-      AND ${revivableBefore(Prisma.sql`${args.decidedAt}::timestamp(3)`)}`);
+      AND ${revivableBefore(Prisma.sql`${args.decidedAt}::timestamp(3)`)}
+      AND NOT ${removedUnderAnyKey(
+        Prisma.sql`${args.workspaceId}`,
+        args.keys?.length ? args.keys : [args.userKey],
+        Prisma.sql`${args.decidedAt}::timestamp(3)`,
+      )}`);
   return changed === 1;
 }
 
@@ -247,19 +371,33 @@ export async function revokePendingInvitationsOf(
 }
 
 /**
- * Create the membership an accepted invitation grants, unless a row already
- * exists. ON CONFLICT DO NOTHING, not a caught unique violation: PostgreSQL
- * aborts the transaction on the violation, and the caller still has to read
- * the row a concurrent removal (or sign-in) wrote first. True when it inserted.
+ * Create an ACTIVE membership unless a row already exists under that key, or
+ * the person has a REVOKED row under ANY of their keys that stands against it:
+ * for a sign-in any REVOKED row does; for an accepted invitation (pass its id)
+ * one that is not older than the invitation. One statement. ON CONFLICT DO
+ * NOTHING, not a caught unique violation: PostgreSQL aborts the transaction on
+ * the violation, and the caller still has to read the row a concurrent removal
+ * (or sign-in) wrote first. True when it inserted.
  */
 export async function insertActiveMembership(
   tx: RawClient,
-  args: { workspaceId: string; userKey: string; role: WorkspaceRole; isDefault: boolean },
+  args: {
+    workspaceId: string;
+    userKey: string;
+    role: WorkspaceRole;
+    isDefault: boolean;
+    keys: string[];
+    invitationId?: string;
+  },
 ): Promise<boolean> {
+  const moment = args.invitationId
+    ? Prisma.sql`(SELECT i."createdAt" FROM "invitations" AS i WHERE i."id" = ${args.invitationId})`
+    : null;
   const inserted = await tx.$executeRaw(Prisma.sql`
     INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt")
-    VALUES (${args.userKey}, ${args.workspaceId}, ${args.role}::"WorkspaceRole", 'ACTIVE',
-            ${args.isDefault}, ${DB_NOW})
+    SELECT ${args.userKey}, ${args.workspaceId}, ${args.role}::"WorkspaceRole",
+           'ACTIVE'::"MembershipStatus", ${args.isDefault}::boolean, ${DB_NOW}
+    WHERE NOT ${removedUnderAnyKey(Prisma.sql`${args.workspaceId}`, args.keys, moment)}
     ON CONFLICT ("userKey", "workspaceId") DO NOTHING`);
   return inserted === 1;
 }

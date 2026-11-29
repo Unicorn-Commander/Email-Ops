@@ -184,8 +184,8 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       const third = (await h.row(here, key))!.revokedAt!;
       expect(third).toBeGreaterThan(second);
 
-      // An eventAt AHEAD of the clock is kept as given (the later of the two)...
-      const ahead = new Date(Math.floor(await h.dbNow()) + 120_000);
+      // An eventAt AHEAD of the clock (inside the five seconds) is kept as given...
+      const ahead = new Date(Math.floor(await h.dbNow()) + 4_000);
       await removal.remove(here, key, { eventAt: ahead });
       expect((await h.row(here, key))!.revokedAt).toBe(ahead.getTime());
       // ...and a plain removal after it does not pull the moment back to now.
@@ -321,6 +321,106 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       expect(await invitationStatus(other)).toBe('PENDING');
       expect(await invitationStatus(stranger)).toBe('PENDING');
       expect(await invitationStatus(accepted)).toBe('ACCEPTED');
+    });
+
+    // Round 2: one person, two membership keys.
+    it('removes the person under EVERY key they are known by, whichever key names them', async () => {
+      const here = await h.workspace();
+      const other = await h.workspace();
+      const ada = await h.user('ada');
+      const [id, sub] = [ada.id, ada.keycloakId!];
+      // A linked account that still has the row from before it was linked.
+      await h.member(here, id, WorkspaceRole.OWNER);
+      await h.member(here, sub, WorkspaceRole.MEMBER);
+      await h.member(other, id);
+      const desk = await sharedMailbox(here);
+      await h.admin.mailboxGrant.createMany({
+        data: [id, sub].map((memberKey) => ({
+          workspaceId: here,
+          memberKey,
+          mailboxAccountId: desk,
+        })),
+      });
+
+      // The legacy row is the ONLY owner: it counts, so the removal is refused whole.
+      await expect(removal.remove(here, sub, { protectLastOwner: true })).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(await h.row(here, id)).toMatchObject({ status: 'ACTIVE' });
+      expect(await h.row(here, sub)).toMatchObject({ status: 'ACTIVE' });
+
+      const owner = await h.user('owner');
+      await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+      await expect(removal.remove(here, sub, { protectLastOwner: true })).resolves.toMatchObject({
+        removed: true,
+      });
+      const removedAt = (await h.row(here, sub))!.revokedAt;
+      expect(removedAt).not.toBeNull();
+      expect(await h.row(here, id)).toEqual({
+        status: 'REVOKED',
+        role: 'OWNER',
+        isDefault: false,
+        revokedAt: removedAt,
+      });
+      // Off the roster and out of the owner count, with no grant left under either key.
+      const workspaces = new WorkspacesService(
+        prisma,
+        new MembershipService(prisma, config),
+        removal,
+      );
+      expect((await workspaces.listMembers(here, owner)).map((m) => m.user_key)).toEqual([
+        owner.keycloakId,
+      ]);
+      expect(
+        await h.admin.membership.count({
+          where: { workspaceId: here, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
+        }),
+      ).toBe(1);
+      expect(await h.admin.mailboxGrant.count({ where: { workspaceId: here } })).toBe(0);
+      // Their other workspace is untouched.
+      expect(await h.row(other, id)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+
+      // Named by the user id instead: the row under the Keycloak subject goes too.
+      const second = await h.workspace();
+      await h.member(second, id);
+      await h.member(second, sub, WorkspaceRole.ADMIN);
+      await removal.remove(second, id);
+      expect(await h.row(second, id)).toMatchObject({ status: 'REVOKED' });
+      expect(await h.row(second, sub)).toMatchObject({ status: 'REVOKED', role: 'ADMIN' });
+      // And no row is invented under a key that had none.
+      const third = await h.workspace();
+      await h.member(third, sub);
+      await removal.remove(third, sub);
+      expect(await h.row(third, id)).toBeNull();
+    });
+
+    it('revoking an invitation and removing its invitee overlap without a deadlock', async () => {
+      const here = await h.workspace();
+      const owner = await h.user('owner');
+      const ada = await h.user('ada');
+      await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(here, ada.keycloakId!);
+      const invite = await pendingInvitation(here, ada.email.toLowerCase());
+      const workspaces = new WorkspacesService(
+        prisma,
+        new MembershipService(prisma, config),
+        removal,
+      );
+      // Both want the invitation row first; neither holds anything the other needs.
+      const settled = await whileHolding(
+        h.admin,
+        (tx) => tx.$queryRaw`SELECT 1 FROM "invitations" WHERE "id" = ${invite} FOR UPDATE`,
+        async (held) => {
+          const revoking = background(workspaces.revokeInvite(here, owner, invite));
+          const removing = background(removal.remove(here, ada.keycloakId!));
+          await waitUntilBlockedBy(h.admin, held.pid, 2);
+          await held.release();
+          return Promise.allSettled([revoking, removing]);
+        },
+      );
+      expect(settled).toMatchObject([{ status: 'fulfilled' }, { status: 'fulfilled' }]);
+      expect(await invitationStatus(invite)).toBe('REVOKED');
+      expect(await h.row(here, ada.keycloakId!)).toMatchObject({ status: 'REVOKED' });
     });
 
     it('finds the invitations of a local account removed by its user id', async () => {
