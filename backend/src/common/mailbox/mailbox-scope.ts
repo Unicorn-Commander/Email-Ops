@@ -133,7 +133,9 @@ export async function resolveMailboxScope(
   const all = async () => {
     const rows =
       (await db.mailboxAccount?.findMany?.({
-        where: { workspaceId },
+        // EO-EXP-1: a disconnected mailbox (active:false, creds wiped) must drop
+        // out of scope so its stored emailMessage rows are no longer readable.
+        where: { workspaceId, active: true },
         select: { id: true },
       })) ?? [];
     return rows.map((row) => row.id);
@@ -174,6 +176,9 @@ export async function resolveMailboxScope(
     (await db.mailboxAccount?.findMany?.({
       where: {
         workspaceId,
+        // EO-EXP-1: never scope a disconnected (active:false) mailbox, whatever
+        // the role — its emailMessage rows must stop listing/opening.
+        active: true,
         OR: [
           { ownerKind: 'HUMAN', ownerKey: { in: [...keys] } },
           ...(adminRole ? [{ ownerKind: { in: ['SHARED', 'AGENT'] } }] : []),
