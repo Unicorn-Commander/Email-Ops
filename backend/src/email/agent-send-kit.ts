@@ -109,7 +109,9 @@ const MAX_RULE_QUANTIFIERS = 4;
  * event loop, so only a linear-safe subset is accepted: literals, `.`, classes,
  * \d \w \s (and negations), \p{..}, and a bounded {m,n} / {n} / ? quantifier
  * (n <= 200) on a single atom, plus (EO-ABUSE-2a) one group of 2..32 plain
- * literal alternatives. No other groups, alternation, anchors, lookarounds,
+ * literal alternatives, plus (EO-ABUSE-2 F9) one thousands-number repeat group
+ * (L[class]{n})* or (L[class]{n}){0,k} (k <= 8) — its * is that bounded repeat,
+ * NOT an unbounded one. No other groups, alternation, anchors, lookarounds,
  * backreferences, unbounded * or +, and no quantifier on a quantifier.
  */
 export interface RuleAtom {
@@ -340,7 +342,7 @@ function sortedRules(
     }
     if (!isSafePlaceholderRule(rule)) {
       throw new Error(
-        `placeholder_rules.${name} must be literals, character classes, \\d \\w \\s, bounded {m,n} (n <= 200) quantifiers, or one group of 2-32 plain literals separated by | ((a|b)) only.`,
+        `placeholder_rules.${name} must be literals, character classes, \\d \\w \\s, bounded {m,n} (n <= 200) quantifiers, one group of 2-32 plain literals separated by | ((a|b)), or one thousands-number repeat group such as (,[0-9]{3})* or (,[0-9]{3}){0,8} (a literal then a class of n chars, repeated 0..8) only.`,
       );
     }
     try {
