@@ -8,6 +8,7 @@ import { PatService } from '../auth/pat.service';
 import { CalendarBridgeClient } from '../calendar/calendar-bridge.client';
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
+import { WorkspaceProvisioningService as EntitledSignIn } from '../workspaces/workspace-provisioning.service';
 import { WorkspacesService } from '../workspaces/workspaces.service';
 import {
   APP_CLOCK_BEHIND_MS,
@@ -659,6 +660,120 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       expect((await h.row(here, ada.keycloakId!))!.revokedAt!).toBeGreaterThanOrEqual(
         Math.floor(again) - 1,
       );
+    });
+  });
+
+  // Contract C8: the operator runbook's own SQL, read from the file and run as
+  // written (its :parameters bound to literals of this test's workspace).
+  describe('the operator runbook (docs/ops/customer-data-export-and-deletion.md)', () => {
+    const runbook = readFileSync(
+      join(__dirname, '../../../docs/ops/customer-data-export-and-deletion.md'),
+      'utf8',
+    );
+    /** One whole statement of the runbook: from the line that starts it to its `;`. */
+    const statement = (start: RegExp) => {
+      const lines = runbook.split('\n');
+      const from = lines.findIndex((line) => start.test(line));
+      if (from < 0) throw new Error(`runbook statement not found: ${start}`);
+      const to = lines.findIndex((line, i) => i >= from && line.trimEnd().endsWith(';'));
+      const sql = lines.slice(from, to + 1).join('\n');
+      // This database is shared with the suites running beside this one: a
+      // statement that is not fenced to one workspace is never run here.
+      const fenced = /^INSERT /.test(sql)
+        ? /SELECT k, :w, /.test(sql)
+        : /WHERE (m\.)?"workspaceId" = :w AND /.test(sql);
+      if (to < 0 || !fenced) {
+        throw new Error(`runbook statement is not fenced to :w, not running it: ${sql}`);
+      }
+      return sql;
+    };
+    const quote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+    const list = (values: string[]) => `ARRAY[${values.map(quote).join(', ')}]::text[]`;
+    const run = (sql: string, params: Record<string, string>) =>
+      h.admin.$executeRawUnsafe(
+        sql.replace(/(?<!:):([a-z_]+)/g, (_all, name: string) => {
+          if (!(name in params)) throw new Error(`runbook parameter :${name} has no value here`);
+          return params[name];
+        }),
+      );
+
+    it('no statement deletes or revokes a membership without the rule', () => {
+      const revoke = statement(/^UPDATE "memberships" SET "status" = 'REVOKED'/);
+      const remove = statement(/^DELETE FROM "memberships"/);
+      const sql = runbook.replace(/^--.*$/gm, '');
+      expect(sql.match(/UPDATE "memberships"/g)).toHaveLength(1);
+      expect(sql.match(/DELETE FROM "memberships"/g)).toHaveLength(1);
+      expect(revoke).toContain(
+        `"revokedAt" = GREATEST("revokedAt", (clock_timestamp() AT TIME ZONE 'UTC'))`,
+      );
+      expect(revoke).toContain('"isDefault" = false');
+      expect(revoke).toContain('"userKey" = ANY(:revoke_member_keys)');
+      expect(remove).toContain(':erase_entire_org = true OR EXISTS');
+    });
+
+    it('its revocation leaves a stamped REVOKED row under every key, and a sign-in cannot undo it', async () => {
+      const org = randomUUID();
+      const here = await h.workspace({ org });
+      const ada = await h.user('ada');
+      const [id, sub] = [ada.id, ada.keycloakId!];
+      await h.member(here, id, WorkspaceRole.ADMIN, MembershipStatus.ACTIVE, { isDefault: true });
+      const params = { w: quote(here), revoke_member_keys: list([id, sub]) };
+      const before = await h.dbNow();
+      await run(statement(/^UPDATE "memberships" SET "status" = 'REVOKED'/), params);
+      await run(statement(/^INSERT INTO "memberships" \("userKey"/), params);
+      const after = await h.dbNow();
+
+      for (const key of [id, sub]) {
+        const row = (await h.row(here, key))!;
+        expect(row).toMatchObject({ status: 'REVOKED', isDefault: false });
+        expect(row.revokedAt!).toBeGreaterThanOrEqual(Math.floor(before) - 1);
+        expect(row.revokedAt!).toBeLessThanOrEqual(Math.ceil(after) + 1);
+      }
+      expect(await h.row(here, id)).toMatchObject({ role: 'ADMIN' });
+      expect(await h.row(here, sub)).toMatchObject({ role: 'VIEWER' });
+
+      const prisma = await h.runtime('UTC');
+      await new EntitledSignIn(prisma).ensureEntitledWorkspace({
+        user: ada,
+        entitlement: { orgId: org, role: 'owner', entitlements: ['email_ops_access'] },
+      });
+      expect(
+        await h.admin.membership.count({
+          where: { workspaceId: here, status: MembershipStatus.ACTIVE },
+        }),
+      ).toBe(0);
+    });
+
+    it('its delete keeps the row while the workspace and the user both stay', async () => {
+      const here = await h.workspace();
+      const other = await h.workspace();
+      const [stays, goes, elsewhere] = [
+        await h.user('stays'),
+        await h.user('goes'),
+        await h.user('elsewhere'),
+      ];
+      for (const person of [stays, goes, elsewhere]) {
+        await h.member(here, person.keycloakId!, WorkspaceRole.MEMBER, MembershipStatus.REVOKED);
+      }
+      await h.member(other, elsewhere.id);
+      const keys = [stays, goes, elsewhere].map((person) => person.keycloakId!);
+      const remove = statement(/^DELETE FROM "memberships"/);
+      const params = {
+        w: quote(here),
+        delete_ids_memberships: list(keys),
+        erase_entire_org: 'false',
+        // `goes` leaves altogether; `elsewhere` is approved too but is still a
+        // member of another workspace, so their user row will stay.
+        delete_ids_users: list([goes.id, elsewhere.id]),
+      };
+      expect(await run(remove, params)).toBe(1);
+      expect(await h.row(here, stays.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+      expect(await h.row(here, elsewhere.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+      expect(await h.row(here, goes.keycloakId!)).toBeNull();
+
+      // The workspace itself goes: every approved row is deleted.
+      expect(await run(remove, { ...params, erase_entire_org: 'true' })).toBe(2);
+      expect(await h.admin.membership.count({ where: { workspaceId: here } })).toBe(0);
     });
   });
 

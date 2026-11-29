@@ -403,8 +403,15 @@ manifest. Never use the org-wide templates for a person request unchanged.
 UPDATE "workspaces" SET "status" = 'deleting', "agentsPaused" = true WHERE "id" = :w;
 -- WRITE: run only inside a transaction after the export ran
 -- Membership @ backend/prisma/schema.prisma:487, 6ad9f00. ORG: all target member keys.
-UPDATE "memberships" SET "status" = 'REVOKED'
+-- A removal is a REVOKED row stamped with the DATABASE clock ("revokedAt", UTC):
+-- the stamp is what refuses an older invitation or re-add. A REVOKED row with no
+-- stamp is closed to every way back until it is stamped. :revoke_member_keys must
+-- hold EVERY key of each person, "users"."id" AND "users"."keycloakId" (a linked
+-- account may have a row under each); a person with no row yet gets one.
+UPDATE "memberships" SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = GREATEST("revokedAt", (clock_timestamp() AT TIME ZONE 'UTC'))
 WHERE "workspaceId" = :w AND "userKey" = ANY(:revoke_member_keys);
+-- WRITE: run only inside a transaction after the export ran
+INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt") SELECT k, :w, 'VIEWER', 'REVOKED', false, (clock_timestamp() AT TIME ZONE 'UTC'), (clock_timestamp() AT TIME ZONE 'UTC') FROM unnest(:revoke_member_keys) AS k ON CONFLICT ("userKey", "workspaceId") DO NOTHING;
 -- WRITE: run only inside a transaction after the export ran
 -- Invitation @ backend/prisma/schema.prisma:510, 6ad9f00.
 UPDATE "invitations" SET "status" = 'REVOKED'
@@ -687,9 +694,15 @@ DELETE FROM "invitations" WHERE "workspaceId" = :w AND "id" = ANY(:delete_ids_in
 SELECT count(*) = 0 AS approved_rows_removed FROM "invitations" WHERE "workspaceId" = :w AND "id" = ANY(:delete_ids_invitations);
 
 -- Membership: backend/prisma/schema.prisma:487 @ 6ad9f00.
+-- A membership row is DELETED only when the workspace itself goes
+-- (:erase_entire_org) or the person's "users" row goes (it is in
+-- :delete_ids_users and the person has no membership in another workspace).
+-- When the workspace AND the user both stay, the REVOKED row is the removal on
+-- record: deleting it lets the person's next entitled sign-in seat them again.
+-- Such a row is kept, REVOKED and stamped (the revocation template above).
 -- WRITE: run only inside a transaction after the export ran
-DELETE FROM "memberships" WHERE "workspaceId" = :w AND "userKey" = ANY(:delete_ids_memberships);
-SELECT count(*) = 0 AS approved_rows_removed FROM "memberships" WHERE "workspaceId" = :w AND "userKey" = ANY(:delete_ids_memberships);
+DELETE FROM "memberships" m WHERE m."workspaceId" = :w AND m."userKey" = ANY(:delete_ids_memberships) AND (:erase_entire_org = true OR EXISTS (SELECT 1 FROM "users" u WHERE (u."id" = m."userKey" OR u."keycloakId" = m."userKey") AND u."id" = ANY(:delete_ids_users) AND NOT EXISTS (SELECT 1 FROM "memberships" o WHERE o."workspaceId" <> :w AND (o."userKey" = u."id" OR o."userKey" = u."keycloakId"))));
+SELECT count(*) = 0 AS no_live_membership_left FROM "memberships" WHERE "workspaceId" = :w AND "userKey" = ANY(:delete_ids_memberships) AND ("status" <> 'REVOKED' OR "revokedAt" IS NULL);
 
 -- EmailMessage: backend/prisma/schema.prisma:842 @ 6ad9f00.
 -- WRITE: run only inside a transaction after the export ran
