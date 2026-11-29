@@ -1,9 +1,11 @@
 import { randomUUID } from 'crypto';
 import { UnauthorizedException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { User } from '@prisma/client';
 import { __resetAccessListCacheForTests } from './access-list';
 import { AuthService } from './auth.service';
 import { NoWorkspaceAccessException } from './no-workspace-access.exception';
+import { MembershipService } from '../common/workspace/membership.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 
@@ -113,18 +115,87 @@ describe('AuthService.validateKeycloakUser — identity resolution (integration)
     expect(await prisma.user.findUnique({ where: { keycloakId: sub } })).toBeNull();
   });
 
-  it('keeps the stored email of a linked row when the new claim is not verified', async () => {
-    const e = email('sync');
-    const sub = 'kc-i-sync-' + seq;
-    await prisma.user.create({ data: { id: randomUUID(), email: e, username: e, keycloakId: sub } });
+  // EO-AUTH-1: a linked person's stored email drives access-list seeding and
+  // invitation acceptance. Only a boolean true verification may replace it; the
+  // browser strategy forwards whatever the provider sent, including nothing.
+  describe('linked identity refresh: email sync needs email_verified === true', () => {
+    const operatorDomain = 'itest.test';
+    let membership: MembershipService;
+    let bootstrapId: string;
 
-    const resolved = await service.validateKeycloakUser(sub, {
-      email: 'owner-to-be@itest.test',
-      email_verified: false,
+    beforeAll(async () => {
+      bootstrapId = randomUUID();
+      await prisma.workspace.create({
+        data: { id: bootstrapId, slug: `itest-boot-${bootstrapId}`, displayName: 'itest bootstrap' },
+      });
+      membership = new MembershipService(
+        prisma,
+        new ConfigService({
+          EMAIL_OPS_TENANCY_ENABLED: 'true',
+          DEFAULT_WORKSPACE_ID: bootstrapId,
+          EMAIL_OPS_BOOTSTRAP_DOMAINS: operatorDomain,
+        }),
+      );
     });
-    expect(resolved.email).toBe(e);
-    const reread = await prisma.user.findUnique({ where: { keycloakId: sub } });
-    expect(reread?.email).toBe(e);
+
+    afterAll(async () => {
+      await prisma.workspace.deleteMany({ where: { id: bootstrapId } });
+      delete process.env.EMAIL_OPS_ACCESS_LIST;
+      __resetAccessListCacheForTests();
+    });
+
+    // The new address is an allow-listed OWNER on the operator domain with no
+    // membership: exactly what turns an email overwrite into an OWNER seat.
+    async function linkedRowAndOwnerAddress(tag: string) {
+      const e = `${tag}-${(seq += 1)}@elsewhere.example`;
+      const sub = `kc-i-${tag}-${seq}`;
+      const row = await prisma.user.create({
+        data: { id: randomUUID(), email: e, username: e, keycloakId: sub },
+      });
+      const ownerAddress = email(`${tag}-owner`);
+      process.env.EMAIL_OPS_ACCESS_LIST = `${ownerAddress}:OWNER`;
+      __resetAccessListCacheForTests();
+      return { row, sub, ownerAddress };
+    }
+
+    afterEach(async () => {
+      await prisma.user.deleteMany({ where: { email: { endsWith: '@elsewhere.example' } } });
+    });
+
+    it.each([
+      ['absent', undefined],
+      ['null', null],
+      ['the string "true"', 'true'],
+      ['false', false],
+    ])('keeps the stored email and seeds nothing when email_verified is %s', async (_l, verified) => {
+      const { row, sub, ownerAddress } = await linkedRowAndOwnerAddress('sync');
+      const profile: Record<string, unknown> = { email: ownerAddress };
+      if (verified !== undefined) profile.email_verified = verified;
+
+      const resolved = await service.validateKeycloakUser(sub, profile);
+      expect(resolved.id).toBe(row.id);
+      expect(resolved.email).toBe(row.email);
+      expect((await prisma.user.findUnique({ where: { id: row.id } }))?.email).toBe(row.email);
+
+      await membership.ensureSeededMembership(resolved);
+      expect(await prisma.membership.findMany({ where: { userKey: sub } })).toEqual([]);
+    });
+
+    it('a verified changed email is stored, and only then reaches seeding', async () => {
+      const { row, sub, ownerAddress } = await linkedRowAndOwnerAddress('syncok');
+
+      const resolved = await service.validateKeycloakUser(sub, {
+        email: ownerAddress,
+        email_verified: true,
+      });
+      expect(resolved.id).toBe(row.id);
+      expect(resolved.email).toBe(ownerAddress);
+
+      // The fixture is live: the same address, verified, does get the OWNER seat.
+      await membership.ensureSeededMembership(resolved);
+      const seats = await prisma.membership.findMany({ where: { userKey: sub } });
+      expect(seats.map((m) => [m.workspaceId, m.role])).toEqual([[bootstrapId, 'OWNER']]);
+    });
   });
 
   it('re-login resolves by keycloakId FIRST and refreshes the verified email claim', async () => {

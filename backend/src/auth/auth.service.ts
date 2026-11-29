@@ -635,9 +635,10 @@ export class AuthService implements OnModuleInit {
     const conflictingUserIds = new Set<string>();
     const conflictingFields = new Set<'email' | 'username'>();
     // EO-AUTH-1: the stored email decides access-list seeding and invitation
-    // acceptance, so a claim the provider marks as not verified never replaces it.
-    const emailUsable = profile?.email_verified === undefined || profile.email_verified === true;
-    const email = emailUsable ? trimmedClaim(profile?.email) : null;
+    // acceptance, so only a claim the provider marked verified (boolean true) may
+    // replace it. Absent, null, false or the string "true" keep the stored email:
+    // the browser strategy forwards the claim as the provider sent it.
+    const email = profile?.email_verified === true ? trimmedClaim(profile?.email) : null;
     const username = trimmedClaim(profile?.preferred_username || profile?.username);
 
     if (email && normalizedEmail(email) !== normalizedEmail(user.email)) {

@@ -247,6 +247,7 @@ describe('AuthService.validateKeycloakUser identity sync', () => {
 
     const resolved = await service.validateKeycloakUser('kc-human-1', {
       email: '  New.Address@Example.Test  ',
+      email_verified: true,
       preferred_username: 'new-handle',
     });
 
@@ -275,6 +276,7 @@ describe('AuthService.validateKeycloakUser identity sync', () => {
 
     await service.validateKeycloakUser('kc-human-1', {
       email: ' OLD.ADDRESS@example.test ',
+      email_verified: true,
       preferred_username: 'old-handle',
     });
 
@@ -294,6 +296,7 @@ describe('AuthService.validateKeycloakUser identity sync', () => {
 
     const resolved = await service.validateKeycloakUser('kc-human-1', {
       email: ' New.Address@Example.Test ',
+      email_verified: true,
       preferred_username: 'new-handle',
     });
 
@@ -317,6 +320,33 @@ describe('AuthService.validateKeycloakUser identity sync', () => {
     expect(String(warn.mock.calls[0][0])).not.toContain('new-handle');
   });
 
+  // EO-AUTH-1: only a boolean true verification lets a changed email claim replace
+  // the stored one; the username still refreshes, and the user still signs in.
+  it.each([
+    ['absent', undefined],
+    ['null', null],
+    ['the string "true"', 'true'],
+    ['false', false],
+  ])('keeps the stored email when email_verified is %s', async (_label, verified) => {
+    const { service, prisma } = makeService();
+    const profile: Record<string, unknown> = {
+      email: 'new.address@example.test',
+      preferred_username: 'new-handle',
+    };
+    if (verified !== undefined) profile.email_verified = verified;
+
+    const resolved = await service.validateKeycloakUser('kc-human-1', profile);
+
+    expect(resolved).toMatchObject({
+      id: 'human-user-1',
+      email: 'old.address@example.test',
+      username: 'new-handle',
+    });
+    const update = (prisma.user.update as jest.Mock).mock.calls[0][0];
+    expect(update.data).not.toHaveProperty('email');
+    expect(update.data.username).toBe('new-handle');
+  });
+
   it('returns the synchronized values through the verified bearer path', async () => {
     const { service } = makeService();
 
@@ -333,6 +363,21 @@ describe('AuthService.validateKeycloakUser identity sync', () => {
       email: 'fresh.address@example.test',
       username: 'fresh-handle',
     });
+  });
+
+  it('keeps the stored email through the bearer path when the token omits email_verified', async () => {
+    const { service, prisma } = makeService();
+
+    const resolved = await service.validateJwtPayload({
+      iss: 'https://auth.example.test/realms/uchub',
+      sub: 'kc-human-1',
+      email: 'fresh.address@example.test',
+      preferred_username: 'fresh-handle',
+    });
+
+    expect(resolved).toMatchObject({ email: 'old.address@example.test', username: 'fresh-handle' });
+    const update = (prisma.user.update as jest.Mock).mock.calls[0][0];
+    expect(update.data).not.toHaveProperty('email');
   });
 });
 
