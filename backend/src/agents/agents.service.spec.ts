@@ -1,5 +1,11 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
-import { AgentAutonomyLevel, AgentInboxState, Prisma } from '@prisma/client';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  AgentAutonomyLevel,
+  AgentInboxState,
+  MembershipStatus,
+  Prisma,
+  WorkspaceRole,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AgentsService } from './agents.service';
 
@@ -53,6 +59,12 @@ describe('AgentsService', () => {
         delete: jest.fn(),
       },
       agentActionEvent: { create: jest.fn() },
+      membership: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+      agentGrant: { upsert: jest.fn().mockResolvedValue({}) },
+      mailboxGrant: { upsert: jest.fn().mockResolvedValue({}) },
       mailboxAccount: {
         findFirst: jest.fn(),
         findMany: jest.fn().mockResolvedValue([]),
@@ -154,6 +166,75 @@ describe('AgentsService', () => {
       svc.createAgent(WS, UID, { key: 'k', displayName: 'K', mailboxAccountId: 'mb-foreign' }),
     ).rejects.toBeInstanceOf(BadRequestException);
     expect(tx.agent.create).not.toHaveBeenCalled();
+  });
+
+  // EO-MASS-2: L2_AUTONOMOUS_AUDIT sends without agent-inbox approval, so only a
+  // workspace OWNER/ADMIN may set it (create + patch). A non-admin creator holding
+  // only the agent.create gate must not self-escalate.
+  function asAdmin(tx: ReturnType<typeof makeTx>, role: WorkspaceRole) {
+    tx.membership.findUnique.mockResolvedValue({
+      userKey: UID,
+      role,
+      status: MembershipStatus.ACTIVE,
+      mailboxScope: 'ALL',
+    });
+  }
+
+  it('EO-MASS-2: a non-admin cannot create an L2_AUTONOMOUS_AUDIT agent (never inserts)', async () => {
+    const tx = makeTx(); // membership null → ungoverned (not admin)
+    const svc = makeService(tx);
+    await expect(
+      svc.createAgent(WS, UID, {
+        key: 'loose-cannon',
+        displayName: 'Loose',
+        autonomyLevel: AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(tx.agent.create).not.toHaveBeenCalled();
+  });
+
+  it('EO-MASS-2: an OWNER may create an L2_AUTONOMOUS_AUDIT agent', async () => {
+    const tx = makeTx();
+    asAdmin(tx, WorkspaceRole.OWNER);
+    tx.agent.create.mockResolvedValue(
+      agentRow({ autonomyLevel: AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT }),
+    );
+    tx.agent.findFirstOrThrow.mockResolvedValue(
+      agentRow({ autonomyLevel: AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT }),
+    );
+    const svc = makeService(tx);
+    const view = await svc.createAgent(WS, UID, {
+      key: 'ops',
+      displayName: 'Ops',
+      autonomyLevel: AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT,
+    });
+    expect(tx.agent.create).toHaveBeenCalled();
+    expect(view.autonomy_level).toBe(AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT);
+  });
+
+  it('EO-MASS-2: a non-admin cannot raise an agent to L2 via updateAgent', async () => {
+    const tx = makeTx();
+    tx.agent.findFirst.mockResolvedValue(agentRow());
+    const svc = makeService(tx);
+    await expect(
+      svc.updateAgent(WS, UID, 'agent-1', {
+        autonomyLevel: AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(tx.agent.update).not.toHaveBeenCalled();
+  });
+
+  it('EO-MASS-2: a non-admin may still LOWER an agent to L0 (only raising is gated)', async () => {
+    const tx = makeTx();
+    tx.agent.findFirst.mockResolvedValue(
+      agentRow({ autonomyLevel: AgentAutonomyLevel.L2_AUTONOMOUS_AUDIT }),
+    );
+    tx.agent.update.mockResolvedValue(
+      agentRow({ autonomyLevel: AgentAutonomyLevel.L0_DRAFT_ONLY }),
+    );
+    const svc = makeService(tx);
+    await svc.updateAgent(WS, UID, 'agent-1', { autonomyLevel: AgentAutonomyLevel.L0_DRAFT_ONLY });
+    expect(tx.agent.update).toHaveBeenCalled();
   });
 
   it('updateAgent returns null when the agent is not in the workspace', async () => {
