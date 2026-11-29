@@ -321,7 +321,13 @@ describe('SchedulingService', () => {
       },
     };
     const prisma = {
-      systemClient,
+      // EOREM-6: the fire path reads the creator's membership rows. None here
+      // by default (a creator with no row is not judged), unless a test says so.
+      systemClient: {
+        user: { findMany: jest.fn().mockResolvedValue([]) },
+        membership: { findMany: jest.fn().mockResolvedValue([]) },
+        ...systemClient,
+      },
       withWorkspace: jest.fn(
         (_workspaceId: string, _ucUid: string | null, fn: (t: unknown) => unknown) => fn(tx),
       ),
@@ -673,6 +679,43 @@ describe('SchedulingService', () => {
       }),
     );
   });
+
+  it.each([
+    ['REVOKED', [{ status: 'REVOKED' }], false],
+    ['SUSPENDED', [{ status: 'SUSPENDED' }], false],
+    ['REVOKED under one key and ACTIVE under the other', [{ status: 'REVOKED' }, { status: 'ACTIVE' }], true],
+    ['no membership row at all', [], true],
+  ])(
+    'EOREM-6: a due send whose creator is %s (cancelled unless one row is ACTIVE or there is none)',
+    async (_label, rows, sends) => {
+      const row = scheduled();
+      const systemClient = {
+        scheduledSend: {
+          findMany: jest.fn().mockResolvedValue([row]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        mailboxAccount: { findFirst: jest.fn().mockResolvedValue({ id: 'mb-1' }) },
+        user: { findMany: jest.fn().mockResolvedValue([{ id: 'local-1', keycloakId: UC }]) },
+        membership: { findMany: jest.fn().mockResolvedValue(rows) },
+      };
+      const { service, email } = make({ systemClient });
+
+      await expect(
+        service.fireDueScheduledSends(new Date('2026-07-18T10:00:00.000Z')),
+      ).resolves.toBe(sends ? 1 : 0);
+
+      // Every key of the creator is read, in the send's own workspace.
+      expect(systemClient.membership.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { workspaceId: WS, userKey: { in: expect.arrayContaining([UC, 'local-1']) } },
+        }),
+      );
+      expect(email.composeEmail).toHaveBeenCalledTimes(sends ? 1 : 0);
+      const last = systemClient.scheduledSend.updateMany.mock.calls.at(-1)![0];
+      expect(last.data.state).toBe(sends ? 'SENT' : 'CANCELLED');
+      expect(last.where).toEqual({ id: row.id, state: 'CLAIMED' });
+    },
+  );
 
   const later = new Date('2030-07-18T10:00:00.000Z');
   const dueAt = new Date('2026-07-18T10:00:00.000Z');

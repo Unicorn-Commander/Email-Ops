@@ -65,6 +65,7 @@ const INTEGRATION_SPECS = [
   'provisioning/removed-member.removal.integration.spec.ts',
   'auth/removed-member.sign-in.integration.spec.ts',
   'workspaces/removed-member.ways-back.integration.spec.ts',
+  'scheduling/removed-member.scheduled-send.integration.spec.ts',
 ];
 
 const base = {
