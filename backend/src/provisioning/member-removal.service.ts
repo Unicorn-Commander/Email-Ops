@@ -12,6 +12,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-bridge.client';
 import { tenancyEnabled } from '../common/workspace/feature-flags';
 import {
+  eventAtIsTooFarAhead,
   lockMemberRows,
   lockPersonKeys,
   revokePendingInvitationsOf,
@@ -165,6 +166,11 @@ export class MemberRemovalService {
     // app has never seen: the person's credentials in this workspace are
     // revoked either way, and the REVOKED row is written either way (it is
     // what refuses their next sign-in or an older invitation).
+    // An `eventAt` more than five seconds ahead of the DATABASE clock is
+    // refused whole, before anything is revoked anywhere (Davis included).
+    if (options.eventAt && (await eventAtIsTooFarAhead(this.prisma, options.eventAt))) {
+      throw new BadRequestException('eventAt is more than 5 seconds in the future.');
+    }
     const people = await this.people(subject);
     const userIds = people.map((user) => user.id);
     const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);

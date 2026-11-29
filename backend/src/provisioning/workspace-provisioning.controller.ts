@@ -304,7 +304,7 @@ export class WorkspaceProvisioningController {
     description:
       'Removed, or was not a member. The person stays REVOKED here; a repeat moves that moment forward.',
   })
-  @ApiResponse({ status: 400, description: 'eventAt is malformed or more than 5 minutes ahead.' })
+  @ApiResponse({ status: 400, description: 'eventAt is malformed or more than 5 seconds ahead.' })
   @ApiResponse({ status: 404, description: 'Unknown workspace.' })
   @ApiResponse({ status: 502, description: 'Davis could not confirm a device-key revoke.' })
   async removeMember(

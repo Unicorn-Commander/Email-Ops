@@ -1334,8 +1334,8 @@ describe('provisioning routes with the flag ON', () => {
     });
     expect(old.status).toBe(204);
     expect(stamp('sub-ada')).toBeGreaterThanOrEqual(current);
-    // One ahead of the clock (within five minutes) is kept as given.
-    const ahead = new Date(Date.now() + 2 * 60_000).toISOString();
+    // One ahead of the clock (within five seconds: clock skew) is kept as given.
+    const ahead = new Date(Date.now() + 3_000).toISOString();
     expect(
       (await started.call('DELETE', `/${WS_A}/members/sub-ada`, { eventAt: ahead })).status,
     ).toBe(204);
@@ -1359,7 +1359,8 @@ describe('provisioning routes with the flag ON', () => {
     ['an impossible day', '2026-02-31T00:00:00Z'],
     ['an impossible offset', '2026-11-28T10:00:00+99:99'],
     ['an empty string', ''],
-    ['more than five minutes ahead', new Date(Date.now() + 6 * 60_000).toISOString()],
+    ['more than five seconds ahead', new Date(Date.now() + 8_000).toISOString()],
+    ['minutes ahead', new Date(Date.now() + 2 * 60_000).toISOString()],
   ])('DELETE member: eventAt as %s is a 400 and removes nobody', async (_label, eventAt) => {
     const before = started.w.db.snapshot();
     const res = await started.call('DELETE', `/${WS_A}/members/sub-ada`, { eventAt });

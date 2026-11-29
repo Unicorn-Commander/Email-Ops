@@ -9,11 +9,13 @@ import { BadRequestException } from '@nestjs/common';
 const EVENT_AT_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
-/** A decision may be stamped at most this far ahead of this node's clock. */
-export const EVENT_AT_MAX_AHEAD_MS = 5 * 60_000;
-
-/** Parse a REQUIRED `eventAt`. Throws 400 when missing, malformed or too far ahead. */
-export function parseEventAt(raw: unknown, now: number = Date.now()): Date {
+/**
+ * Parse a REQUIRED `eventAt`: the format only. Throws 400 when missing or
+ * malformed. How far ahead it may be (five seconds) is NOT judged here: this
+ * node's clock is not the clock the moment is compared with. The removal asks
+ * the DATABASE clock (`assertEventAtNotAhead` in membership-revocation.ts).
+ */
+export function parseEventAt(raw: unknown): Date {
   const invalid = () =>
     new BadRequestException(
       'eventAt must be an ISO 8601 date-time with a zone, for example 2026-11-28T15:04:05.000Z.',
@@ -43,11 +45,7 @@ export function parseEventAt(raw: unknown, now: number = Date.now()): Date {
   if (wall.getUTCFullYear() !== y || wall.getUTCMonth() !== mo - 1 || wall.getUTCDate() !== d) {
     throw invalid();
   }
-  const at = new Date(wall.getTime() - offset * 60_000);
-  if (at.getTime() > now + EVENT_AT_MAX_AHEAD_MS) {
-    throw new BadRequestException('eventAt is more than 5 minutes in the future.');
-  }
-  return at;
+  return new Date(wall.getTime() - offset * 60_000);
 }
 
 /**
@@ -56,11 +54,11 @@ export function parseEventAt(raw: unknown, now: number = Date.now()): Date {
  * app does not know are dropped, not refused: a field the control plane adds
  * later must never turn a REMOVAL into a 400 and leave the person in.
  */
-export function parseOptionalEventAt(body: unknown, now: number = Date.now()): Date | null {
+export function parseOptionalEventAt(body: unknown): Date | null {
   if (body === undefined || body === null) return null;
   if (typeof body !== 'object' || Array.isArray(body)) {
     throw new BadRequestException('The request body must be a JSON object.');
   }
   const raw = (body as Record<string, unknown>).eventAt;
-  return raw === undefined || raw === null ? null : parseEventAt(raw, now);
+  return raw === undefined || raw === null ? null : parseEventAt(raw);
 }

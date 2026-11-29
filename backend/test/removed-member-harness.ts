@@ -272,8 +272,13 @@ export async function waitUntilBlockedBy(
  */
 export const APP_CLOCK_BEHIND_MS = 365 * 24 * 60 * 60 * 1000;
 export function appClockOneYearBehind(): void {
+  appClockShiftedBy(-APP_CLOCK_BEHIND_MS);
+}
+
+/** The same for any offset: a positive `ms` is an app node whose clock runs FAST. */
+export function appClockShiftedBy(ms: number): void {
   jest.useFakeTimers({
-    now: Date.now() - APP_CLOCK_BEHIND_MS,
+    now: Date.now() + ms,
     doNotFake: [
       'hrtime',
       'nextTick',

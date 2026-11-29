@@ -113,6 +113,21 @@ export function removedUnderAnyKey(
         AND o."status" = 'REVOKED' ${unlessOlder})`;
 }
 
+/**
+ * A control plane `eventAt` may be at most five SECONDS ahead: clock skew and
+ * nothing more. Measured against the DATABASE clock, in SQL, because the
+ * moment it is compared with later (`revokedAt`) and the control plane's own
+ * stamp are database clocks: an app node that runs a minute fast must not let
+ * an event half a minute ahead through. Time only moves forward, so an
+ * `eventAt` that passes here is still inside the bound when the row is
+ * written; the check therefore runs first, before anything is revoked.
+ */
+export async function eventAtIsTooFarAhead(tx: RawClient, eventAt: Date): Promise<boolean> {
+  const [row] = await tx.$queryRaw<{ ahead: boolean }[]>(Prisma.sql`
+    SELECT (${eventAt.toISOString()}::timestamptz > clock_timestamp() + interval '5 seconds') AS "ahead"`);
+  return row?.ahead !== false;
+}
+
 export interface LockedMemberRow {
   userKey: string;
   role: WorkspaceRole;

@@ -12,6 +12,7 @@ import { WorkspacesService } from '../workspaces/workspaces.service';
 import {
   APP_CLOCK_BEHIND_MS,
   appClockOneYearBehind,
+  appClockShiftedBy,
   background,
   Harness,
   openHarness,
@@ -20,6 +21,8 @@ import {
   ZONES,
 } from '../../test/removed-member-harness';
 import { MemberRemovalService } from './member-removal.service';
+import { WorkspaceProvisioningController } from './workspace-provisioning.controller';
+import { WorkspaceProvisioningService } from './workspace-provisioning.service';
 
 /**
  * EOREM-1, EOREM-4, EOREM-6 on a real PostgreSQL, as the runtime role, under
@@ -323,6 +326,45 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       expect(await invitationStatus(accepted)).toBe('ACCEPTED');
     });
 
+    // Round 2: the bound on eventAt is five SECONDS (clock skew, nothing more).
+    it('an event stamped minutes ahead is refused whole, before and after a plain removal', async () => {
+      const here = await h.workspace({ org: randomUUID() });
+      const ada = await h.user('ada');
+      const key = ada.keycloakId!;
+      await h.member(here, key);
+      // The control plane's own route, with the real services behind it.
+      const controller = new WorkspaceProvisioningController(
+        new WorkspaceProvisioningService(prisma),
+        removal,
+      );
+      const early = () => ({ eventAt: new Date(Date.now() + 2 * 60_000).toISOString() });
+
+      // Sent first: 400, and nobody is removed (no moment minutes ahead is ever stored).
+      await expect(controller.removeMember(here, key, early())).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(await h.row(here, key)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+
+      // A removal without eventAt (the app's own screen, or a control plane that sends none)...
+      await removal.remove(here, key);
+      const removedAt = (await h.row(here, key))!.revokedAt!;
+      // ...and the early event delivered after it: refused again, the record is untouched.
+      await expect(controller.removeMember(here, key, early())).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(await h.row(here, key)).toEqual({
+        status: 'REVOKED',
+        role: 'MEMBER',
+        isDefault: false,
+        revokedAt: removedAt,
+      });
+
+      // Inside the bound the event is taken as given: the later of it and the clock.
+      const near = new Date(Math.floor(await h.dbNow()) + 3_000);
+      await controller.removeMember(here, key, { eventAt: near.toISOString() });
+      expect((await h.row(here, key))!.revokedAt).toBe(near.getTime());
+    });
+
     // Round 2: one person, two membership keys.
     it('removes the person under EVERY key they are known by, whichever key names them', async () => {
       const here = await h.workspace();
@@ -536,6 +578,56 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
 
   // The application clock is a year behind the database's. A moment written by
   // `new Date()` would be a year old; one written by the database is now.
+  // Round 2: the five-second bound on eventAt is measured by the DATABASE clock.
+  describe.each([
+    ['a minute FAST', 60_000],
+    ['a minute slow', -60_000],
+    ['a year behind', -APP_CLOCK_BEHIND_MS],
+  ])('eventAt with the app clock %s', (_label, shift) => {
+    let prisma: PrismaService;
+    let removal: MemberRemovalService;
+    let controller: WorkspaceProvisioningController;
+
+    beforeAll(async () => {
+      prisma = await h.runtime('UTC');
+      removal = new MemberRemovalService(prisma, bridge, config);
+      controller = new WorkspaceProvisioningController(
+        new WorkspaceProvisioningService(prisma),
+        removal,
+      );
+    });
+    beforeEach(() => appClockShiftedBy(shift));
+    afterEach(() => jest.useRealTimers());
+
+    it('the answer is the same as with a true clock: 30 s ahead of the database is 400, 3 s is taken', async () => {
+      const here = await h.workspace({ org: randomUUID() });
+      const ada = await h.user('ada');
+      const key = ada.keycloakId!;
+      await h.member(here, key);
+      const fromDb = async (ms: number) => new Date(Math.floor(await h.dbNow()) + ms);
+
+      // Thirty seconds ahead of the DATABASE clock: refused, nobody removed.
+      // (A node a minute fast would see it as thirty seconds in the PAST.)
+      const tooEarly = await fromDb(30_000);
+      await expect(
+        controller.removeMember(here, key, { eventAt: tooEarly.toISOString() }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await expect(removal.remove(here, key, { eventAt: tooEarly })).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(await h.row(here, key)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
+
+      // Three seconds ahead of the DATABASE clock: taken as given.
+      // (A node a minute slow, or a year behind, would see it far in the future.)
+      const near = await fromDb(3_000);
+      await controller.removeMember(here, key, { eventAt: near.toISOString() });
+      expect(await h.row(here, key)).toMatchObject({
+        status: 'REVOKED',
+        revokedAt: near.getTime(),
+      });
+    });
+  });
+
   describe('with the app clock a year behind the database clock', () => {
     let prisma: PrismaService;
     let removal: MemberRemovalService;
