@@ -5075,12 +5075,16 @@ export class EmailService {
     try {
       result = await this.callEngine(prep.mailbox, prep.req);
     } catch (error) {
+      // ERR-EO-2: the approver-facing reason is a fixed category; the raw upstream
+      // engine message (which can echo internal detail) goes to the log, truncated.
+      const raw = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`approval send engine threw: ${raw.slice(0, 200)}`);
       result = {
         accepted: false,
         providerMessageId: null,
         threadId: null,
         lane: null,
-        reason: error instanceof Error ? error.message : 'approval_failed',
+        reason: 'engine_send_failed',
         unknownOutcome: true,
       };
     }

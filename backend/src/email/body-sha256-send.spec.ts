@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import {
   AgentInboxKind,
   AgentInboxState,
@@ -174,5 +174,26 @@ describe('staged body hash at send', () => {
     const { service, send } = harness(item);
     await service.approveAgentInboxItem(WS, UID, item.id, { note: null, trustRecipients: false });
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('ERR-EO-2: an engine throw stores a fixed reason, never the raw upstream message', async () => {
+    const { item, service, send } = harness();
+    send.mockRejectedValue(new Error('connect ECONNREFUSED db-01.internal:5432 SECRET-TOKEN-abc'));
+    const stamp = jest.spyOn(service as any, 'stampSendResult').mockResolvedValue(item.message);
+    const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+
+    await expect(
+      service.approveAgentInboxItem(WS, UID, 'item-1', { note: null, trustRecipients: false }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // The persisted send result carries the fixed category, not the raw message.
+    const stamped = stamp.mock.calls.map((c) => c[2]).find((r: any) => r && 'reason' in r) as any;
+    expect(stamped.reason).toBe('engine_send_failed');
+    expect(JSON.stringify(stamped)).not.toContain('db-01.internal');
+    expect(JSON.stringify(stamped)).not.toContain('SECRET-TOKEN-abc');
+    // The raw detail went to the log (truncated), never to the stored reason.
+    const logged = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(logged).toContain('engine threw');
+    expect(logged).toContain('db-01.internal');
   });
 });

@@ -50,6 +50,23 @@ describe('StalwartClient', () => {
       expect(r.lane).toBeNull();
       expect(fetchSpy).not.toHaveBeenCalled();
     });
+
+    it('ERR-EO-1: the unconfigured reason never names env vars (detail goes to the log)', async () => {
+      const warn = jest.spyOn((client as any).logger, 'warn').mockImplementation(() => undefined);
+      const r = await client.send(
+        'desk@x.test',
+        { fromAddress: 'desk@x.test', toAddress: 'jane@acme.test', subject: 's', body: 'b' },
+        true,
+      );
+      expect(r.accepted).toBe(false);
+      // The approver-facing reason is a fixed category with no env-var names.
+      expect(r.reason).toBe('mail engine not configured — nothing was sent');
+      expect(r.reason).not.toMatch(/STALWART|POSTMARK|_TOKEN|env/i);
+      // The operational detail (env-var names) is logged, never returned.
+      const logged = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(logged).toContain('STALWART_*');
+      expect(logged).toContain('POSTMARK_SERVER_TOKEN');
+    });
   });
 
   describe('webmail-wave additions: NOT SUPPORTED on the legacy engine (degrade-clean, never throw)', () => {
