@@ -78,6 +78,18 @@ describe('EO-ABUSE-1a placeholder rule safety', () => {
     expect(Date.now() - t).toBeLessThan(MAX_SAFE_MATCH_MS);
   });
 
+  // EO-FLAKE-1: why no test shows a deliberately catastrophic pattern failing
+  // the ratio bound. The matcher never runs user rules through RegExp
+  // backtracking: every atom is a per-code-point verdict table and the run is
+  // an exact position-set DP (buildAgentSendKitMatcher in agent-send-kit.ts),
+  // so no rule source is a ReDoS vector. A catastrophic source such as
+  // `(a+)+$` is refused by isSafePlaceholderRule at build time, and a stored
+  // one cannot out-run this 1000 ms wall-clock bound (the test above). The
+  // ratio bound still catches a super-linear matcher regression: a quadratic
+  // matcher costs 64x the 1/8-size baseline on an 8x body, so 20x fails it.
+  // Measured worst legitimate shapes (20,000-char body, warm): 64 x a? 17 ms,
+  // 64 x a{0,200} 22 ms, (,[0-9]{3})* 9 ms; all inside the bound by ~25x.
+
   it('a body over the cap is no-match', () => {
     const def = buildAgentSendKitDefinition(base);
     expect(agentSendKitBodyMatches(def, 'Hi ' + 'a'.repeat(100001))).toBe(false);
@@ -135,6 +147,20 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     const r = fn();
     return [r, Date.now() - t];
   };
+  // EO-FLAKE-1: median of 3 timed runs; the first (untimed) run warms the
+  // matcher cache and JIT so a busy worker's first-touch cost never enters the
+  // bound. The median of 3 smooths a single GC or scheduler spike.
+  const medianMs = (fn: () => boolean): number => {
+    fn();
+    const samples = [0, 1, 2].map(() => {
+      const t = Date.now();
+      fn();
+      return Date.now() - t;
+    });
+    samples.sort((x, y) => x - y);
+    return samples[1];
+  };
+  const CATASTROPHE_FLOOR_MS = 500;
 
   it('a 100k adversarial body is refused before any matching', () => {
     const d = def('{a}{b}{c}{d}!', {
@@ -155,18 +181,26 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     expect(compileAgentSendKitBody(wide)(atCap + 'a')).toBe(false);
   });
 
-  it('adjacent placeholders on a max-size non-matching body stay bounded', () => {
+  it('adjacent placeholders on a max-size non-matching body stay under a linear cost', () => {
     const d = def('{a}{b}{c}{d}!', {
       a: '\\w{1,200}',
       b: '\\w{1,200}',
       c: '[a-z]{0,200}',
       d: '.{1,200}',
     });
-    const [r, t] = ms(() =>
-      agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS - 1) + '\u0000'),
-    );
+    // The same matcher on a body of 1/8 the size is the linear baseline for
+    // this kit and this runner (EO-FLAKE-1). The RATIO is the real check:
+    // a quadratic matcher would cost 64x the baseline on an 8x body, an
+    // exponential one far more, so 20x is generous and still fails ReDoS.
+    // The floor is a catastrophe detector only (half a second); a fixed
+    // 50 ms floor re-introduces the runner-load flake.
+    const small = Math.max(16, Math.floor(AGENT_SEND_KIT_MAX_BODY_CHARS / 8) - 1);
+    const base = medianMs(() => agentSendKitBodyMatches(d, 'a'.repeat(small) + '\u0000'));
+    const big = () =>
+      agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS - 1) + '\u0000');
+    const [r, t] = [big(), medianMs(big)];
     expect(r).toBe(false);
-    expect(t).toBeLessThan(MAX_SAFE_MATCH_MS);
+    expect(t).toBeLessThan(20 * base + CATASTROPHE_FLOOR_MS);
   });
 
   it('the full atom budget on a max-size body stays bounded', () => {

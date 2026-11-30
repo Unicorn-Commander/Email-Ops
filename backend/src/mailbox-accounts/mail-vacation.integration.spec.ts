@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { BadGatewayException, NotImplementedException } from '@nestjs/common';
+import { BadGatewayException, NotFoundException, NotImplementedException } from '@nestjs/common';
 import { MailboxOwnerKind, MembershipStatus, WorkspaceRole } from '@prisma/client';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { PrismaService } from '../prisma/prisma.service';
@@ -191,5 +191,55 @@ describe('MailVacationService engine sync honesty (integration)', () => {
   it('a capable mailbox with no row still reads as null (never configured)', async () => {
     const service = new MailVacationService(prisma, engine());
     await expect(service.get(workspaceId, userKey, hosted)).resolves.toBeNull();
+  });
+
+  // EO-ISO-FU-1a: prove the workspaceId predicate in assertMailbox (mail-
+  // vacation.service.ts:174-175, the `findFirst({ where: { id: mailboxId,
+  // workspaceId } })`) is the ONLY thing that can 404 a foreign mailbox. The
+  // mailbox is a SHARED mailbox in a foreign workspace, and the id-scope is
+  // stubbed out (assertMailboxVisible resolves) so that WITHOUT the workspaceId
+  // predicate the lookup would load the foreign mailbox by id and the
+  // (stubbed) fence would let it through: GET would resolve and upsert would
+  // write a row. WITH the predicate, the lookup returns null and assertMailbox
+  // 404s before assertMailboxVisible runs. Red on removal of the predicate.
+  it('get/upsert 404 on a foreign mailbox the id-scope would allow (workspace predicate proven)', async () => {
+    const foreignWorkspace = randomUUID();
+    await prisma.workspace.create({
+      data: { id: foreignWorkspace, slug: `vac-xws-${foreignWorkspace.slice(0, 8)}`, displayName: 'Vac XWS' },
+    });
+    // A SHARED mailbox in the foreign workspace. Stubbed id-scope: visible to
+    // everyone, so the workspaceId predicate is the only fence left.
+    const foreign = await prisma.mailboxAccount.create({
+      data: { workspaceId: foreignWorkspace, emailAddress: 'xws@example.com', provider: 'stalwart', ownerKind: MailboxOwnerKind.SHARED },
+    });
+    const scopeModule = await import('../common/mailbox/mailbox-scope');
+    const assertSpy = jest
+      .spyOn(scopeModule, 'assertMailboxVisible')
+      .mockResolvedValue(undefined);
+    try {
+      const service = new MailVacationService(prisma, engine());
+      // GET under the owner's OWN workspace: with the workspaceId predicate
+      // the lookup 404s before the (stubbed) fence can run; without it, the
+      // foreign mailbox would load and the GET would resolve.
+      await expect(
+        service.get(workspaceId, userKey, foreign.id),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      // upsert likewise 404s and writes no row; without the predicate it
+      // would insert mailVacationSetting for the foreign mailbox.
+      await expect(
+        service.upsert(workspaceId, userKey, foreign.id, input()),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(
+        await prisma.mailVacationSetting.findFirst({ where: { mailboxAccountId: foreign.id } }),
+      ).toBeNull();
+      // The fence was never consulted: the 404 is the predicate's, not the
+      // id-scope's. (If the lookup had loaded the mailbox, assertMailboxVisible
+      // would have run and the spy would show it.)
+      expect(assertSpy).not.toHaveBeenCalled();
+    } finally {
+      assertSpy.mockRestore();
+      await prisma.mailboxAccount.delete({ where: { id: foreign.id } });
+      await prisma.workspace.delete({ where: { id: foreignWorkspace } });
+    }
   });
 });
