@@ -27,6 +27,10 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
   const uidB = `st-user-b-${tag}`;
   const campaignKey = `xt-campaign-${tag}`;
   const mailboxAddrB = 'shared@st-b.test';
+  // A holds a mailbox with the SAME address as B's: if the fence were mailbox
+  // visibility alone (no workspace predicate), A's scope would include this
+  // address and the cross-tenant attempts below would succeed. The 404s prove
+  // the workspaceId predicate, not mere mailbox invisibility.
 
   let prisma: PrismaService;
   let service: StandingApprovalsService;
@@ -64,8 +68,12 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
         { userKey: uidB, workspaceId: B, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
       ],
     });
-    await prisma.mailboxAccount.create({
-      data: { workspaceId: B, emailAddress: mailboxAddrB },
+    // B's campaign mailbox + A's SAME-ADDRESS mailbox (see mailboxAddrB note).
+    await prisma.mailboxAccount.createMany({
+      data: [
+        { workspaceId: B, emailAddress: mailboxAddrB },
+        { workspaceId: A, emailAddress: mailboxAddrB },
+      ],
     });
     service = new StandingApprovalsService(prisma, {} as never, {} as never);
   });
@@ -79,6 +87,15 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
     await prisma.membership.deleteMany({ where: { workspaceId: { in: [A, B] } } });
     await prisma.workspace.deleteMany({ where: { id: { in: [A, B] } } });
     await prisma.$disconnect();
+  });
+
+  // Order-independence: a failed assertion must not leave B's approvals
+  // behind and cascade into the next test (the campaign key is shared).
+  // Per-test cleanup runs after EVERY test, pass or fail.
+  afterEach(async () => {
+    if (!prisma) return;
+    await prisma.standingApprovalUse.deleteMany({ where: { workspaceId: B } });
+    await prisma.standingApproval.deleteMany({ where: { workspaceId: B } });
   });
 
   const seedBPending = async (overrides: {
@@ -129,7 +146,6 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
       approvedAt: null,
       revokedAt: null,
     });
-    await prisma.standingApproval.deleteMany({ where: { workspaceId: B } });
   });
 
   it('workspace A cannot revoke a workspace B approved standing approval; row stays approved', async () => {
@@ -145,14 +161,12 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
       approvedAt: expect.any(Date),
       revokedAt: null,
     });
-    await prisma.standingApproval.deleteMany({ where: { workspaceId: B } });
   });
 
   it('workspace A cannot list workspace B standing approvals', async () => {
     await seedBPending();
     const rows = await service.list(A, human(uidA));
     expect(rows.map((r: { campaignKey: string }) => r.campaignKey)).not.toContain(campaignKey);
-    await prisma.standingApproval.deleteMany({ where: { workspaceId: B } });
   });
 
   it('workspace A cannot request a standing approval against a workspace B mailbox', async () => {
