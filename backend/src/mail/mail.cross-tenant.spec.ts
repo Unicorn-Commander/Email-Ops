@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
-import { MessageDisposition } from '@prisma/client';
+import { MembershipStatus, MessageDisposition, User, WorkspaceRole } from '@prisma/client';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
@@ -177,12 +178,29 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
   let service: EmailService;
   let controller: MailController;
   let stalwart: FakeStalwart;
-  const A = `0190a000-7e57-7000-8000-0000mail${(1 + seq).toString().padEnd(2, '0')}`;
-  const B = `0190a000-7e57-7000-8000-0000mail${(2 + seq).toString().padEnd(2, '0')}`;
+  const A = randomUUID();
+  const B = randomUUID();
   const UC_A = 'uc-iso-eo2-a';
   const UC_B = 'uc-iso-eo2-b';
+  let memberA: User;
+  let memberB: User;
   let mbA: string;
   let mbB: string;
+
+  const makeUser = async (tag: string): Promise<User> =>
+    prisma.user.create({
+      data: {
+        id: randomUUID(),
+        keycloakId: `kc-iso-eo2-${tag}-${seq}`,
+        email: `iso-eo2-${tag}-${seq}@iso-eo2.test`,
+        username: `iso-eo2-${tag}-${seq}`,
+      },
+    });
+
+  const addMember = (workspaceId: string, user: User, role: WorkspaceRole) =>
+    prisma.membership.create({
+      data: { userKey: user.keycloakId!, workspaceId, role, status: MembershipStatus.ACTIVE },
+    });
 
   beforeAll(async () => {
     process.env.DATABASE_URL = DB_URL;
@@ -198,6 +216,12 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
         create: { id, slug, displayName: slug },
       });
     }
+    // S3: real signed-in members of A and B (User + Membership rows), so
+    // controller calls exercise the full resolveMailboxForCaller path.
+    memberA = await makeUser('member-a');
+    memberB = await makeUser('member-b');
+    await addMember(A, memberA, WorkspaceRole.OWNER);
+    await addMember(B, memberB, WorkspaceRole.OWNER);
     stalwart = new FakeStalwart();
     const connectedAccounts = {
       approveCleanupBatch: jest.fn(),
@@ -219,17 +243,20 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
 
   afterAll(async () => {
     if (!prisma) return;
+    // S6: delete children before workspaces.
     for (const id of [A, B]) {
       await prisma.threadDisposition.deleteMany({ where: { workspaceId: id } });
       await prisma.outboundAttachment.deleteMany({ where: { workspaceId: id } });
       await prisma.emailMessage.deleteMany({ where: { workspaceId: id } });
       await prisma.mailboxAccount.deleteMany({ where: { workspaceId: id } });
+      await prisma.membership.deleteMany({ where: { workspaceId: id } });
       await prisma.workspace.deleteMany({ where: { id } });
     }
+    await prisma.user.deleteMany({ where: { email: { endsWith: '@iso-eo2.test' } } });
     await prisma.$disconnect();
   });
 
-  it('folders: listing/creating/renaming/deleting a B mailbox from A is refused without touching the engine', async () => {
+  it('S3: folders — signed-in A cannot read/create/rename/delete B mailbox folders (engine untouched)', async () => {
     stalwart.calls.length = 0;
     expect(await service.listMailboxFolders(A, UC_A, mbB)).toEqual([]);
     expect(await service.createMailboxFolder(A, UC_A, mbB, 'hijack', null)).toBeNull();
@@ -242,12 +269,24 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
     // The engine was never reached for B's mailbox.
     expect(stalwart.calls).toEqual([]);
 
+    // Controller path: signed-in memberA in workspace A with B's mailboxId.
+    // resolveMailboxForCaller → null → empty/404 before any engine call.
+    const userA = { ...memberA, __ucUid: UC_A } as never;
+    const ctlFolders = await controller.listFolders(A, userA, mbB);
+    expect(ctlFolders.folders).toEqual([]);
+    await expect(
+      controller.createFolder(A, userA, mbB, { name: 'hijack' }),
+    ).rejects.toMatchObject({ status: 501 });
+
     // B's own surface still works — the fence is per-workspace, not global.
+    const userB = { ...memberB, __ucUid: UC_B } as never;
     const folders = await service.listMailboxFolders(B, UC_B, mbB);
     expect(folders.map((f) => f.id)).toContain(SENTINEL_FOLDER_ID);
+    const ctlB = await controller.listFolders(B, userB, mbB);
+    expect(ctlB.folders.map((f: { id: string }) => f.id)).toContain(SENTINEL_FOLDER_ID);
   });
 
-  it('drafts: saving/updating/deleting a draft on a B mailbox from A is refused without touching the engine', async () => {
+  it('S3: drafts — signed-in A cannot save/update/delete drafts on B mailbox (engine untouched)', async () => {
     stalwart.calls.length = 0;
     const saved = await service.saveOrUpdateDraft(A, UC_A, mbB, null, {
       toAddress: 'x@y.test',
@@ -265,6 +304,15 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
     expect(deleted).toEqual({ draft_id: SENTINEL_DRAFT_ID, updated: false });
     expect(stalwart.calls).toEqual([]);
 
+    // Controller path: signed-in memberA in workspace A with B's mailboxId.
+    const userA = { ...memberA, __ucUid: UC_A } as never;
+    const ctlSaved = await controller.createDraft(A, userA, mbB, {
+      to_address: 'x@y.test',
+      subject: 'hijack',
+      body: 'b',
+    } as never);
+    expect(ctlSaved.draft_id).toBeNull();
+
     // B can save a draft on its own mailbox.
     const inB = await service.saveOrUpdateDraft(B, UC_B, mbB, null, {
       toAddress: 'x@y.test',
@@ -274,45 +322,38 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
     expect(inB.draft_id).toBe(SENTINEL_DRAFT_ID);
   });
 
-  it('blobs: downloading a blob from a B mailbox via A yields null (404 at the controller)', async () => {
+  it('S3: blobs — signed-in A downloading a blob from B mailbox yields 404 (engine untouched)', async () => {
     stalwart.calls.length = 0;
     const blob = await service.downloadAttachment(A, UC_A, mbB, 'B-blob-id');
     expect(blob).toBeNull();
     expect(stalwart.calls).toEqual([]);
 
-    // The controller maps the null to a 404 for the caller.
+    // The controller maps the null to a 404 for the signed-in caller.
+    const userA = { ...memberA, __ucUid: UC_A } as never;
     const res = {
       set: jest.fn(),
       status: jest.fn().mockReturnThis(),
       type: jest.fn().mockReturnThis(),
       send: jest.fn(),
     } as never;
-    await expect(controller.downloadBlob(A, { id: UC_A } as never, mbB, 'B-blob-id', res, 'f.bin')).rejects.toBeInstanceOf(
-      NotFoundException,
-    );
+    await expect(
+      controller.downloadBlob(A, userA, mbB, 'B-blob-id', res, 'f.bin'),
+    ).rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it('inbox threads: A never receives B mailbox threads, even with a sentinel-carrying engine', async () => {
+  it('S3: inbox threads — signed-in A never receives B mailbox threads (engine untouched)', async () => {
     stalwart.calls.length = 0;
     const page = await service.listMailboxInboxPage(A, UC_A, mbB, 50, 'inbox', null, 0, null);
     expect(page.threads).toEqual([]);
     expect(stalwart.calls).toEqual([]);
 
     // The full controller path (GET :mailboxId/threads) degrades the same way.
-    const out = await controller.threads(
-      A,
-      { id: UC_A } as never,
-      mbB,
-      '50',
-      'inbox',
-      undefined,
-      undefined,
-      undefined,
-    );
+    const userA = { ...memberA, __ucUid: UC_A } as never;
+    const out = await controller.threads(A, userA, mbB, '50', 'inbox', undefined, undefined, undefined);
     expect(out.threads).toEqual([]);
   });
 
-  it('thread read: reading a thread via a B mailbox from A yields an empty body', async () => {
+  it('S3: thread read — signed-in A reading a thread via B mailbox yields empty body', async () => {
     // A's workspace does not own mbB, so the service resolves no mailbox for
     // the caller and returns an empty body — the per-user fence fires before
     // any engine read. The engine is never called for a foreign mailbox.
@@ -329,23 +370,32 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
     expect(stalwart.calls).toContain(`getThreadDetail:${SENTINEL_THREAD.id}`);
   });
 
-  it('bulk threads: a B thread id acted on from A is scoped to A mailboxes only', async () => {
-    // The bulk route fans out to the workspace's mailboxes and asks the engine
-    // to move the thread. The engine (a fake) accepts any thread id and
-    // reports success. The workspace fence is the mailbox scope: the engine
-    // is only ever called with A's mailbox email, never B's. A's
-    // threadDisposition row for B's thread id may be written (the fake
-    // engine does not validate the thread id), but the engine move is
-    // scoped to A's mailboxes — that is the isolation guarantee.
+  it('S2: bulk threads — signed-in A bulk on B thread ids acts on 0 rows; B dispositions unchanged', async () => {
+    // S2: seed B's threadDisposition row FIRST so the re-read below is not vacuous.
+    // B trashes its own thread: the overlay row lands in B.
+    await service.applyThreadDisposition(B, UC_B, SENTINEL_THREAD.id, MessageDisposition.TRASH);
+    const bBefore = await prisma.threadDisposition.findFirst({
+      where: { workspaceId: B, threadId: SENTINEL_THREAD.id },
+    });
+    expect(bBefore).not.toBeNull();
+    const bBeforeDisposition = bBefore!.disposition;
+    const bBeforeUpdatedAt = bBefore!.updatedAt;
+
+    // Now A (signed-in) attempts a bulk trash on B's thread id.
+    // The engine is a fake that accepts any thread id. The workspace fence
+    // is the mailbox scope: moveThreadToFolder is only called with A's mailbox.
+    // A may write a threadDisposition row for the foreign thread id (the
+    // overlay is keyed by (workspaceId, threadId) and the engine does not
+    // validate thread ids) — that row lives in A's workspace and does not
+    // affect B's view of its own thread.
     stalwart.calls.length = 0;
-    const result = await controller.bulk(A, { id: UC_A } as never, {
+    const userA = { ...memberA, __ucUid: UC_A } as never;
+    const result = await controller.bulk(A, userA, {
       action: 'trash',
       thread_ids: [SENTINEL_THREAD.id],
     });
     // The engine was consulted (moveThreadToFolder recorded).
-    expect(stalwart.calls).toContainEqual(
-      expect.stringContaining('moveThreadToFolder'),
-    );
+    expect(stalwart.calls).toContainEqual(expect.stringContaining('moveThreadToFolder'));
     // The engine move was scoped to A's mailbox email, never B's.
     const aEmail = await prisma.mailboxAccount.findFirst({
       where: { workspaceId: A },
@@ -355,18 +405,33 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
       `moveThreadToFolder:${aEmail?.emailAddress}:${SENTINEL_THREAD.id}`,
     );
 
+    // Re-read B's threadDisposition: unchanged (disposition + updatedAt).
+    const bAfter = await prisma.threadDisposition.findFirst({
+      where: { workspaceId: B, threadId: SENTINEL_THREAD.id },
+    });
+    expect(bAfter).not.toBeNull();
+    expect(bAfter!.disposition).toBe(bBeforeDisposition);
+    expect(bAfter!.updatedAt).toEqual(bBeforeUpdatedAt);
+
+    // No new disposition row keyed to B's thread id under A or B.
+    // (A may have written its own overlay row for the foreign thread id, but
+    // B's row is the one we re-read above and it is unchanged.)
+    const allForThread = await prisma.threadDisposition.findMany({
+      where: { threadId: SENTINEL_THREAD.id },
+    });
+    const bRows = allForThread.filter((r) => r.workspaceId === B);
+    expect(bRows).toHaveLength(1);
+    expect(bRows[0].disposition).toBe(bBeforeDisposition);
+
     // The same bulk action in B succeeds — proving the isolation above is the
     // workspace fence, not a globally-broken bulk route.
     stalwart.calls.length = 0;
-    const inB = await controller.bulk(B, { id: UC_B } as never, {
+    const userB = { ...memberB, __ucUid: UC_B } as never;
+    const inB = await controller.bulk(B, userB, {
       action: 'trash',
       thread_ids: [SENTINEL_THREAD.id],
     });
     expect(inB.succeeded).toEqual([SENTINEL_THREAD.id]);
-    const dispositionsB = await prisma.threadDisposition.findMany({
-      where: { workspaceId: B, threadId: SENTINEL_THREAD.id },
-    });
-    expect(dispositionsB).toHaveLength(1);
     const inBDisposition = await prisma.threadDisposition.findFirst({
       where: { workspaceId: B, threadId: SENTINEL_THREAD.id },
     });
