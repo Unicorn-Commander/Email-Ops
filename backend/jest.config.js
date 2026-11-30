@@ -60,12 +60,18 @@ const INTEGRATION_SPECS = [
   'notify/stale-approval-sweep.claims.integration.spec.ts',
   // EO-VIS-1: mailbox visibility by grant, personas on the runtime role.
   'common/mailbox/mailbox-grants.integration.spec.ts',
-  // Cross-tenant isolation locks (signed-in member of A acting on B's objects).
-  'email/send-kit.cross-tenant.spec.ts',
-  'approvals/standing-approvals.cross-tenant.spec.ts',
-  'mailbox-accounts/mailbox-accounts.cross-tenant.spec.ts',
-  'provisioning/provisioning.cross-tenant.spec.ts',
-  'agent-controls/agent-controls.cross-tenant.spec.ts',
+  // ISO-EO-1/2/3/4/9: signed-in cross-workspace isolation locks (both construct
+  // a real PrismaService against two workspaces).
+  'calendar/calendar.cross-tenant.spec.ts',
+  'mail/mail.cross-tenant.spec.ts',
+  'agents/agents.cross-tenant.spec.ts',
+  'unsubscribe/suppressions.cross-tenant.spec.ts',
+  // EOREM-1..7: a removed member stays removed. Real PostgreSQL, runtime role,
+  // three session time zones (every fence is SQL: a predicate, a lock, a clock).
+  'provisioning/removed-member.removal.integration.spec.ts',
+  'auth/removed-member.sign-in.integration.spec.ts',
+  'workspaces/removed-member.ways-back.integration.spec.ts',
+  'scheduling/removed-member.scheduled-send.integration.spec.ts',
 ];
 
 const base = {
