@@ -22,7 +22,9 @@ function binaryResponse(data: Buffer, contentType: string, ok = true, status = 2
   return {
     ok,
     status,
-    headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? contentType : null) },
+    headers: {
+      get: (name: string) => (name.toLowerCase() === 'content-type' ? contentType : null),
+    },
     arrayBuffer: async () => data,
   } as unknown as Response;
 }
@@ -237,19 +239,25 @@ describe('JamesClient', () => {
       expect(sessionCalls(fetchSpy)).toHaveLength(2);
     });
 
-    it('the JMAP send fallback (no Postmark) runs under the FROM mailbox\'s delegated account', async () => {
+    it("the JMAP send fallback (no Postmark) runs under the FROM mailbox's delegated account", async () => {
       const fetchSpy = jest.fn().mockImplementation(async (url: string, init: RequestInit) => {
         if (String(url).endsWith('/session')) return jsonResponse(SESSION);
         const body = JSON.parse(init.body as string);
         if (body.methodCalls.some((c: any[]) => c[0] === 'Identity/get')) {
           return jsonResponse({
             methodResponses: [
-              ['Identity/get', { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] }, '0'],
+              [
+                'Identity/get',
+                { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] },
+                '0',
+              ],
             ],
           });
         }
         if (body.methodCalls.some((c: any[]) => c[0] === 'Mailbox/query')) {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -279,7 +287,10 @@ describe('JamesClient', () => {
       // The outbound Email/set MUST carry mailboxIds (RFC 8621 — James rejects a
       // create with none); this is the regression guard for the send-lane fix.
       const emailSet = JSON.parse(
-        fetchSpy.mock.calls.find(([, i]: any) => i?.body && JSON.parse(i.body).methodCalls.some((c: any[]) => c[0] === 'Email/set'))[1].body,
+        fetchSpy.mock.calls.find(
+          ([, i]: any) =>
+            i?.body && JSON.parse(i.body).methodCalls.some((c: any[]) => c[0] === 'Email/set'),
+        )[1].body,
       ).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
       expect(emailSet.create.outbound.mailboxIds).toEqual({ 'mbx-sent-1': true });
       expect(emailSet.create.outbound.replyTo).toEqual([{ email: 'sender@outside.test' }]);
@@ -293,12 +304,18 @@ describe('JamesClient', () => {
         if (body.methodCalls.some((c: any[]) => c[0] === 'Identity/get')) {
           return jsonResponse({
             methodResponses: [
-              ['Identity/get', { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] }, '0'],
+              [
+                'Identity/get',
+                { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] },
+                '0',
+              ],
             ],
           });
         }
         if (body.methodCalls.some((c: any[]) => c[0] === 'Mailbox/query')) {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -327,7 +344,10 @@ describe('JamesClient', () => {
         );
         expect(r).toMatchObject({ accepted: true, lane: 'james', providerMessageId: 'em-2' });
         const emailSet = JSON.parse(
-          fetchSpy.mock.calls.find(([, i]: any) => i?.body && JSON.parse(i.body).methodCalls.some((c: any[]) => c[0] === 'Email/set'))[1].body,
+          fetchSpy.mock.calls.find(
+            ([, i]: any) =>
+              i?.body && JSON.parse(i.body).methodCalls.some((c: any[]) => c[0] === 'Email/set'),
+          )[1].body,
         ).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
         const outbound = emailSet.create.outbound;
         expect(outbound.messageId).toEqual(['stable-123@example.com']);
@@ -335,7 +355,6 @@ describe('JamesClient', () => {
         expect(outbound['header:X-UC-Agent-Autoreply:asText']).toBe('1');
       }
     });
-
   });
 
   describe('webmail-wave additions', () => {
@@ -351,7 +370,9 @@ describe('JamesClient', () => {
         const body = JSON.parse((init as RequestInit).body as string);
         const methods = body.methodCalls.map((c: any[]) => c[0]);
         if (methods.length === 1 && methods[0] === 'Mailbox/query') {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-archive-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-archive-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -397,18 +418,22 @@ describe('JamesClient', () => {
 
       // The role resolved is 'archive' (the folder->role map), and the Email/query
       // filter combines the text search with inMailbox (search-v2 builder) — real filtering.
-      const roleCall = JSON.parse(fetchSpy.mock.calls.find(([, init]: any) => {
-        if (!init?.body) return false;
-        const b = JSON.parse(init.body);
-        return b.methodCalls.some((c: any[]) => c[0] === 'Mailbox/query');
-      })[1].body).methodCalls.find((c: any[]) => c[0] === 'Mailbox/query')[1];
+      const roleCall = JSON.parse(
+        fetchSpy.mock.calls.find(([, init]: any) => {
+          if (!init?.body) return false;
+          const b = JSON.parse(init.body);
+          return b.methodCalls.some((c: any[]) => c[0] === 'Mailbox/query');
+        })[1].body,
+      ).methodCalls.find((c: any[]) => c[0] === 'Mailbox/query')[1];
       expect(roleCall.filter).toEqual({ role: 'archive' });
 
-      const queryCall = JSON.parse(fetchSpy.mock.calls.find(([, init]: any) => {
-        if (!init?.body) return false;
-        const b = JSON.parse(init.body);
-        return b.methodCalls.some((c: any[]) => c[0] === 'Email/query');
-      })[1].body).methodCalls.find((c: any[]) => c[0] === 'Email/query')[1];
+      const queryCall = JSON.parse(
+        fetchSpy.mock.calls.find(([, init]: any) => {
+          if (!init?.body) return false;
+          const b = JSON.parse(init.body);
+          return b.methodCalls.some((c: any[]) => c[0] === 'Email/query');
+        })[1].body,
+      ).methodCalls.find((c: any[]) => c[0] === 'Email/query')[1];
       expect(queryCall.filter).toEqual({
         operator: 'AND',
         conditions: [{ text: 'invoice' }, { inMailbox: 'mbx-archive-1' }],
@@ -423,7 +448,9 @@ describe('JamesClient', () => {
         const body = JSON.parse((init as RequestInit).body as string);
         const methods = body.methodCalls.map((c: any[]) => c[0]);
         if (methods.length === 1 && methods[0] === 'Mailbox/query') {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']],
+          });
         }
         if (methods.length === 1 && methods[0] === 'Email/get') {
           return jsonResponse({
@@ -433,8 +460,16 @@ describe('JamesClient', () => {
                 {
                   list: [
                     { id: 'sent-1', threadId: 'thread-sent', mailboxIds: { 'mbx-sent-1': true } },
-                    { id: 'mixed-inbox-1', threadId: 'thread-mixed', mailboxIds: { 'mbx-inbox-1': true } },
-                    { id: 'mixed-sent-1', threadId: 'thread-mixed', mailboxIds: { 'mbx-sent-1': true } },
+                    {
+                      id: 'mixed-inbox-1',
+                      threadId: 'thread-mixed',
+                      mailboxIds: { 'mbx-inbox-1': true },
+                    },
+                    {
+                      id: 'mixed-sent-1',
+                      threadId: 'thread-mixed',
+                      mailboxIds: { 'mbx-sent-1': true },
+                    },
                   ],
                 },
                 '0',
@@ -497,16 +532,30 @@ describe('JamesClient', () => {
     it('pollInbound baselines on the first poll (captures cursor, returns no backlog)', async () => {
       const fetchSpy = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
         if (String(url).endsWith('/session')) return jsonResponse(SESSION);
-        const methods = JSON.parse((init as RequestInit).body as string).methodCalls.map((c: any[]) => c[0]);
+        const methods = JSON.parse((init as RequestInit).body as string).methodCalls.map(
+          (c: any[]) => c[0],
+        );
         if (methods.length === 1 && methods[0] === 'Mailbox/query') {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
             ['Email/query', { ids: ['e1'], total: 1 }, '0'],
             [
               'Email/get',
-              { list: [{ id: 'e1', threadId: 'th-1', subject: 'Hello', from: [{ email: 'a@acme.test' }], receivedAt: '2026-02-01T00:00:00Z' }] },
+              {
+                list: [
+                  {
+                    id: 'e1',
+                    threadId: 'th-1',
+                    subject: 'Hello',
+                    from: [{ email: 'a@acme.test' }],
+                    receivedAt: '2026-02-01T00:00:00Z',
+                  },
+                ],
+              },
               '1',
             ],
           ],
@@ -521,9 +570,13 @@ describe('JamesClient', () => {
     it('pollInbound baselines an EMPTY inbox to a non-null cursor (so the first arrival is classified)', async () => {
       const fetchSpy = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
         if (String(url).endsWith('/session')) return jsonResponse(SESSION);
-        const methods = JSON.parse((init as RequestInit).body as string).methodCalls.map((c: any[]) => c[0]);
+        const methods = JSON.parse((init as RequestInit).body as string).methodCalls.map(
+          (c: any[]) => c[0],
+        );
         if (methods.length === 1 && methods[0] === 'Mailbox/query') {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -542,9 +595,13 @@ describe('JamesClient', () => {
     it('pollInbound returns only messages newer than the cursor, oldest-first', async () => {
       const fetchSpy = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
         if (String(url).endsWith('/session')) return jsonResponse(SESSION);
-        const methods = JSON.parse((init as RequestInit).body as string).methodCalls.map((c: any[]) => c[0]);
+        const methods = JSON.parse((init as RequestInit).body as string).methodCalls.map(
+          (c: any[]) => c[0],
+        );
         if (methods.length === 1 && methods[0] === 'Mailbox/query') {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -553,9 +610,31 @@ describe('JamesClient', () => {
               'Email/get',
               {
                 list: [
-                  { id: 'e3', threadId: 'th-3', subject: 'C', from: [{ email: 'c@x.test' }], receivedAt: '2026-02-03T00:00:00Z' },
-                  { id: 'e2', threadId: 'th-2', subject: 'B', from: [{ email: 'b@x.test' }], to: [{ email: 'sales@unicorncommander.ai' }, { email: 'ops+lists@unicorncommander.ai' }], receivedAt: '2026-02-02T00:00:00Z' },
-                  { id: 'e1', threadId: 'th-1', subject: 'A', from: [{ email: 'a@x.test' }], receivedAt: '2026-02-01T00:00:00Z' },
+                  {
+                    id: 'e3',
+                    threadId: 'th-3',
+                    subject: 'C',
+                    from: [{ email: 'c@x.test' }],
+                    receivedAt: '2026-02-03T00:00:00Z',
+                  },
+                  {
+                    id: 'e2',
+                    threadId: 'th-2',
+                    subject: 'B',
+                    from: [{ email: 'b@x.test' }],
+                    to: [
+                      { email: 'sales@unicorncommander.ai' },
+                      { email: 'ops+lists@unicorncommander.ai' },
+                    ],
+                    receivedAt: '2026-02-02T00:00:00Z',
+                  },
+                  {
+                    id: 'e1',
+                    threadId: 'th-1',
+                    subject: 'A',
+                    from: [{ email: 'a@x.test' }],
+                    receivedAt: '2026-02-01T00:00:00Z',
+                  },
                 ],
               },
               '1',
@@ -604,7 +683,9 @@ describe('JamesClient', () => {
           (c: any[]) => c[0],
         );
         if (methods.length === 1 && methods[0] === 'Mailbox/query') {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -660,7 +741,9 @@ describe('JamesClient', () => {
         const body = JSON.parse((init as RequestInit).body as string);
         const methods = body.methodCalls.map((c: any[]) => c[0]);
         if (methods.includes('Thread/get') && !methods.includes('Email/get')) {
-          return jsonResponse({ methodResponses: [['Thread/get', { list: [{ id: 'th-1', emailIds: ['em-1'] }] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Thread/get', { list: [{ id: 'th-1', emailIds: ['em-1'] }] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -690,7 +773,13 @@ describe('JamesClient', () => {
                     'header:List-Unsubscribe-Post:asText': 'List-Unsubscribe=One-Click',
                     'header:X-Email-Ops-Forwarded-From:asText': '<source@outside.test>',
                     attachments: [
-                      { blobId: 'blob-1', name: 'f.pdf', type: 'application/pdf', size: 123, cid: null },
+                      {
+                        blobId: 'blob-1',
+                        name: 'f.pdf',
+                        type: 'application/pdf',
+                        size: 123,
+                        cid: null,
+                      },
                     ],
                   },
                 ],
@@ -719,7 +808,9 @@ describe('JamesClient', () => {
         },
         isUnread: false,
         cc: [{ address: 'c@x.test', name: null }],
-        attachments: [{ blobId: 'blob-1', name: 'f.pdf', type: 'application/pdf', size: 123, cid: null }],
+        attachments: [
+          { blobId: 'blob-1', name: 'f.pdf', type: 'application/pdf', size: 123, cid: null },
+        ],
       });
       const emailGet = fetchSpy.mock.calls
         .filter(([, init]) => Boolean((init as RequestInit | undefined)?.body))
@@ -765,7 +856,9 @@ describe('JamesClient', () => {
         return jsonResponse({ methodResponses: [] });
       });
       global.fetch = fetchSpy as any;
-      const client = new JamesClient(makeConfig({ JAMES_JMAP_URL: 'https://james.example.net/jmap/' }));
+      const client = new JamesClient(
+        makeConfig({ JAMES_JMAP_URL: 'https://james.example.net/jmap/' }),
+      );
 
       const [detail] = await client.getThreadDetail('mailbox-555@example.com', DSN_MESSAGE_ID);
       expect(detail.attachments).toEqual(DSN_EMAIL.attachments);
@@ -783,7 +876,8 @@ describe('JamesClient', () => {
       expect(status?.data.toString()).toContain('Diagnostic-Code: smtp; 550 5.1.1');
       expect(original?.data.toString()).toContain('Subject: Example delivery attempt');
       expect(
-        fetchSpy.mock.calls.filter(([requestUrl]) => String(requestUrl).includes('/download/')).length,
+        fetchSpy.mock.calls.filter(([requestUrl]) => String(requestUrl).includes('/download/'))
+          .length,
       ).toBeGreaterThanOrEqual(6);
     });
 
@@ -814,12 +908,85 @@ describe('JamesClient', () => {
         return jsonResponse({ methodResponses: [] });
       });
       global.fetch = fetchSpy as any;
-      const client = new JamesClient(makeConfig({ JAMES_JMAP_URL: 'https://james.example.net/jmap/' }));
+      const client = new JamesClient(
+        makeConfig({ JAMES_JMAP_URL: 'https://james.example.net/jmap/' }),
+      );
       const res = await client.downloadBlob('mailbox-555@example.com', 'blob-16m', CAP);
       expect(res?.tooBig).toBe(true);
       expect(res?.size).toBe(CAP + 1);
       expect(res?.data.length).toBe(0);
       expect(buffered).toBe(false);
+    });
+
+    it('KIT-138-H1: caps the EXTRACTED part, not the raw MIME parent: small part on a large parent downloads', async () => {
+      const CAP = 15 * 1024 * 1024;
+      const BIG_MESSAGE_ID = 'msg-big-555';
+      const BIG_RAW_BLOB_ID = 'raw-big-555';
+      const BOUNDARY = '----=_Part_big_555';
+      const pdfPart = Buffer.concat([
+        Buffer.from('%PDF-1.4 small fictional pdf\n'),
+        Buffer.alloc(1024, 0x25),
+      ]);
+      const videoPart = Buffer.alloc(16 * 1024 * 1024, 0x41); // 16 MB over the cap
+      const bigRaw = [
+        'From: sender-big@example.com',
+        'To: mailbox-555@example.com',
+        'Subject: Big parent',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/mixed;',
+        ` boundary="${BOUNDARY}"`,
+        '',
+        `--${BOUNDARY}`,
+        'Content-Type: application/pdf',
+        'Content-Transfer-Encoding: 7bit',
+        '',
+        pdfPart.toString('binary'),
+        `--${BOUNDARY}`,
+        'Content-Type: video/mp4',
+        'Content-Transfer-Encoding: 7bit',
+        '',
+        videoPart.toString('binary'),
+        `--${BOUNDARY}--`,
+        '',
+      ].join('\r\n');
+      const fetchSpy = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+        const textUrl = String(url);
+        if (textUrl.endsWith('/session')) return jsonResponse(DSN_SESSION);
+        if (textUrl.includes('/download/')) {
+          if (textUrl.includes(`/${BIG_RAW_BLOB_ID}/`)) {
+            return binaryResponse(Buffer.from(bigRaw, 'binary'), 'message/rfc822');
+          }
+          return binaryResponse(Buffer.alloc(0), 'application/octet-stream', false, 404);
+        }
+        const calls = JSON.parse(init!.body as string).methodCalls as any[];
+        if (calls.some((call) => call[0] === 'Email/get')) {
+          return jsonResponse({
+            methodResponses: [
+              ['Email/get', { list: [{ id: BIG_MESSAGE_ID, blobId: BIG_RAW_BLOB_ID }] }, '0'],
+            ],
+          });
+        }
+        return jsonResponse({ methodResponses: [] });
+      });
+      global.fetch = fetchSpy as any;
+      const client = new JamesClient(
+        makeConfig({ JAMES_JMAP_URL: 'https://james.example.net/jmap/' }),
+      );
+
+      const small = await client.downloadBlob(
+        'mailbox-555@example.com',
+        `${BIG_MESSAGE_ID}_2`,
+        CAP,
+      );
+      expect(small?.tooBig).toBeUndefined();
+      expect(small?.data.length).toBeGreaterThanOrEqual(pdfPart.length);
+      expect(small?.data.length).toBeLessThan(2048);
+      expect(small?.data.subarray(0, 10).toString()).toBe('%PDF-1.4 s');
+
+      const big = await client.downloadBlob('mailbox-555@example.com', `${BIG_MESSAGE_ID}_3`, CAP);
+      expect(big?.tooBig).toBe(true);
+      expect(big?.size ?? 0).toBeGreaterThanOrEqual(videoPart.length);
+      expect(big?.data.length).toBe(0);
     });
 
     it('setThreadRead patches $seen on every message in the thread (two-step: resolve ids, then Email/set)', async () => {
@@ -828,9 +995,15 @@ describe('JamesClient', () => {
         const body = JSON.parse((init as RequestInit).body as string);
         const methods = body.methodCalls.map((c: any[]) => c[0]);
         if (methods.includes('Thread/get')) {
-          return jsonResponse({ methodResponses: [['Thread/get', { list: [{ id: 'th-1', emailIds: ['em-1', 'em-2'] }] }, '0']] });
+          return jsonResponse({
+            methodResponses: [
+              ['Thread/get', { list: [{ id: 'th-1', emailIds: ['em-1', 'em-2'] }] }, '0'],
+            ],
+          });
         }
-        return jsonResponse({ methodResponses: [['Email/set', { updated: { 'em-1': null, 'em-2': null } }, '0']] });
+        return jsonResponse({
+          methodResponses: [['Email/set', { updated: { 'em-1': null, 'em-2': null } }, '0']],
+        });
       });
       global.fetch = fetchSpy as any;
       const client = new JamesClient(makeConfig(CONFIGURED));
@@ -838,11 +1011,13 @@ describe('JamesClient', () => {
       const ok = await client.setThreadRead('sales@unicorncommander.ai', 'th-1', true);
       expect(ok).toBe(true);
 
-      const setCall = JSON.parse(fetchSpy.mock.calls.find(([, init]: any) => {
-        if (!init?.body) return false;
-        const b = JSON.parse(init.body);
-        return b.methodCalls.some((c: any[]) => c[0] === 'Email/set');
-      })[1].body).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
+      const setCall = JSON.parse(
+        fetchSpy.mock.calls.find(([, init]: any) => {
+          if (!init?.body) return false;
+          const b = JSON.parse(init.body);
+          return b.methodCalls.some((c: any[]) => c[0] === 'Email/set');
+        })[1].body,
+      ).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
       expect(setCall.update).toEqual({
         'em-1': { 'keywords/$seen': true },
         'em-2': { 'keywords/$seen': true },
@@ -853,7 +1028,9 @@ describe('JamesClient', () => {
     it('setThreadRead degrades to false when the thread has no messages', async () => {
       const fetchSpy = jest.fn().mockImplementation(async (url: string) => {
         if (String(url).endsWith('/session')) return jsonResponse(SESSION);
-        return jsonResponse({ methodResponses: [['Thread/get', { list: [{ id: 'th-1', emailIds: [] }] }, '0']] });
+        return jsonResponse({
+          methodResponses: [['Thread/get', { list: [{ id: 'th-1', emailIds: [] }] }, '0']],
+        });
       });
       global.fetch = fetchSpy as any;
       const client = new JamesClient(makeConfig(CONFIGURED));
@@ -866,18 +1043,27 @@ describe('JamesClient', () => {
         const body = JSON.parse((init as RequestInit).body as string);
         const methods = body.methodCalls.map((c: any[]) => c[0]);
         if (methods.length === 1 && methods[0] === 'Mailbox/query') {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
             ['Mailbox/query', { ids: ['mbx-inbox-1'] }, '0'],
-            ['Mailbox/get', { list: [{ id: 'mbx-inbox-1', role: 'inbox', unreadEmails: 5, totalEmails: 42 }] }, '1'],
+            [
+              'Mailbox/get',
+              { list: [{ id: 'mbx-inbox-1', role: 'inbox', unreadEmails: 5, totalEmails: 42 }] },
+              '1',
+            ],
           ],
         });
       });
       global.fetch = fetchSpy as any;
       const client = new JamesClient(makeConfig(CONFIGURED));
-      expect(await client.getMailboxCounts('hq@unicorncommander.ai')).toEqual({ inboxUnread: 5, inboxTotal: 42 });
+      expect(await client.getMailboxCounts('hq@unicorncommander.ai')).toEqual({
+        inboxUnread: 5,
+        inboxTotal: 42,
+      });
     });
 
     it('getMailboxCounts degrades to null when there is no inbox Mailbox', async () => {
@@ -911,8 +1097,12 @@ describe('JamesClient', () => {
       expect(result?.data.toString()).toBe('hello');
       expect(result?.contentType).toBe('application/pdf');
 
-      const downloadCall = fetchSpy.mock.calls.find(([u]: any) => String(u).startsWith('https://james.example.test/download/'));
-      expect(downloadCall[0]).toBe('https://james.example.test/download/acct-sales/blob-1/attachment?accept=application%2Foctet-stream');
+      const downloadCall = fetchSpy.mock.calls.find(([u]: any) =>
+        String(u).startsWith('https://james.example.test/download/'),
+      );
+      expect(downloadCall[0]).toBe(
+        'https://james.example.test/download/acct-sales/blob-1/attachment?accept=application%2Foctet-stream',
+      );
     });
 
     it('downloadBlob degrades to null when the engine has no downloadUrl template', async () => {
@@ -931,17 +1121,29 @@ describe('JamesClient', () => {
         if (String(url).startsWith('https://james.example.test/upload/')) {
           expect((init as RequestInit).method).toBe('POST');
           expect((init as RequestInit).headers).toMatchObject({ 'Content-Type': 'text/plain' });
-          return jsonResponse({ accountId: 'acct-sales', blobId: 'blob-new', type: 'text/plain', size: 11 });
+          return jsonResponse({
+            accountId: 'acct-sales',
+            blobId: 'blob-new',
+            type: 'text/plain',
+            size: 11,
+          });
         }
         return jsonResponse({ methodResponses: [] });
       });
       global.fetch = fetchSpy as any;
       const client = new JamesClient(makeConfig(CONFIGURED));
 
-      const result = await client.uploadBlob('sales@unicorncommander.ai', Buffer.from('hello world'), 'text/plain', 'f.txt');
+      const result = await client.uploadBlob(
+        'sales@unicorncommander.ai',
+        Buffer.from('hello world'),
+        'text/plain',
+        'f.txt',
+      );
       expect(result).toEqual({ blobId: 'blob-new', type: 'text/plain', size: 11 });
 
-      const uploadCall = fetchSpy.mock.calls.find(([u]: any) => String(u).startsWith('https://james.example.test/upload/'));
+      const uploadCall = fetchSpy.mock.calls.find(([u]: any) =>
+        String(u).startsWith('https://james.example.test/upload/'),
+      );
       expect(uploadCall[0]).toBe('https://james.example.test/upload/acct-sales');
     });
 
@@ -950,7 +1152,13 @@ describe('JamesClient', () => {
         if (String(url).endsWith('/session')) return jsonResponse(SESSION);
         return jsonResponse({
           methodResponses: [
-            ['Email/get', { list: [{ id: 'em-orig', messageId: ['orig@x.test'], references: ['root@x.test'] }] }, '0'],
+            [
+              'Email/get',
+              {
+                list: [{ id: 'em-orig', messageId: ['orig@x.test'], references: ['root@x.test'] }],
+              },
+              '0',
+            ],
           ],
         });
       });
@@ -980,11 +1188,19 @@ describe('JamesClient', () => {
         const body = JSON.parse((init as RequestInit).body as string);
         if (body.methodCalls.some((c: any[]) => c[0] === 'Identity/get')) {
           return jsonResponse({
-            methodResponses: [['Identity/get', { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] }, '0']],
+            methodResponses: [
+              [
+                'Identity/get',
+                { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] },
+                '0',
+              ],
+            ],
           });
         }
         if (body.methodCalls.some((c: any[]) => c[0] === 'Mailbox/query')) {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -1010,11 +1226,13 @@ describe('JamesClient', () => {
       expect(r).toMatchObject({ accepted: true, lane: 'james', providerMessageId: 'em-att-1' });
 
       // The Email/set create carried the attachment reference (the JMAP convenience property).
-      const emailSetCall = JSON.parse(fetchSpy.mock.calls.find(([, i]: any) => {
-        if (!i?.body) return false;
-        const b = JSON.parse(i.body);
-        return b.methodCalls.some((c: any[]) => c[0] === 'Email/set');
-      })[1].body).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
+      const emailSetCall = JSON.parse(
+        fetchSpy.mock.calls.find(([, i]: any) => {
+          if (!i?.body) return false;
+          const b = JSON.parse(i.body);
+          return b.methodCalls.some((c: any[]) => c[0] === 'Email/set');
+        })[1].body,
+      ).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
       expect(emailSetCall.create.outbound.attachments).toEqual([
         { blobId: 'blob-1', type: 'application/pdf', name: 'f.pdf' },
       ]);
@@ -1117,15 +1335,27 @@ describe('JamesClient', () => {
         const body = JSON.parse((init as RequestInit).body as string);
         if (body.methodCalls.some((c: any[]) => c[0] === 'Identity/get')) {
           return jsonResponse({
-            methodResponses: [['Identity/get', { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] }, '0']],
+            methodResponses: [
+              [
+                'Identity/get',
+                { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] },
+                '0',
+              ],
+            ],
           });
         }
         if (body.methodCalls.some((c: any[]) => c[0] === 'Mailbox/query')) {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
-            ['Email/set', { created: { outbound: { id: 'em-cold-1', threadId: 'th-cold-1' } } }, '0'],
+            [
+              'Email/set',
+              { created: { outbound: { id: 'em-cold-1', threadId: 'th-cold-1' } } },
+              '0',
+            ],
             ['EmailSubmission/set', { created: { sub: { id: 'sub-1' } } }, '1'],
           ],
         });
@@ -1134,7 +1364,12 @@ describe('JamesClient', () => {
       const client = new JamesClient(makeConfig(CONFIGURED_WITH_POSTMARK));
       const r = await client.send(
         'sales@unicorncommander.ai',
-        { fromAddress: 'sales@unicorncommander.ai', toAddress: 'jane@acme.test', subject: 's', body: 'b' },
+        {
+          fromAddress: 'sales@unicorncommander.ai',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+        },
         false,
       );
       expect(r).toMatchObject({ accepted: true, lane: 'james', providerMessageId: 'em-cold-1' });
@@ -1147,7 +1382,12 @@ describe('JamesClient', () => {
       const client = new JamesClient(makeConfig({ POSTMARK_SERVER_TOKEN: 'pm-token' }));
       const r = await client.send(
         'sales@unicorncommander.ai',
-        { fromAddress: 'sales@unicorncommander.ai', toAddress: 'jane@acme.test', subject: 's', body: 'b' },
+        {
+          fromAddress: 'sales@unicorncommander.ai',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+        },
         false,
       );
       expect(r.accepted).toBe(false);
@@ -1158,16 +1398,20 @@ describe('JamesClient', () => {
     it('toAddresses fans out to multiple recipients on BOTH the Postmark and JMAP send lanes', async () => {
       // Postmark lane: To is comma-joined.
       let postmarkBody: any = null;
-      const postmarkFetch = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
-        if (String(url).endsWith('/session')) return jsonResponse(SESSION);
-        if (String(url).includes('postmarkapp.com')) {
-          postmarkBody = JSON.parse((init as RequestInit).body as string);
-          return jsonResponse({ MessageID: 'pm-multi' });
-        }
-        throw new Error('unexpected JMAP call on the Postmark lane');
-      });
+      const postmarkFetch = jest
+        .fn()
+        .mockImplementation(async (url: string, init?: RequestInit) => {
+          if (String(url).endsWith('/session')) return jsonResponse(SESSION);
+          if (String(url).includes('postmarkapp.com')) {
+            postmarkBody = JSON.parse((init as RequestInit).body as string);
+            return jsonResponse({ MessageID: 'pm-multi' });
+          }
+          throw new Error('unexpected JMAP call on the Postmark lane');
+        });
       global.fetch = postmarkFetch as any;
-      const postmarkClient = new JamesClient(makeConfig({ ...CONFIGURED, POSTMARK_SERVER_TOKEN: 'pm-token' }));
+      const postmarkClient = new JamesClient(
+        makeConfig({ ...CONFIGURED, POSTMARK_SERVER_TOKEN: 'pm-token' }),
+      );
       await postmarkClient.send(
         'sales@unicorncommander.ai',
         {
@@ -1187,11 +1431,19 @@ describe('JamesClient', () => {
         const body = JSON.parse((init as RequestInit).body as string);
         if (body.methodCalls.some((c: any[]) => c[0] === 'Identity/get')) {
           return jsonResponse({
-            methodResponses: [['Identity/get', { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] }, '0']],
+            methodResponses: [
+              [
+                'Identity/get',
+                { list: [{ id: 'ident-1', email: 'sales@unicorncommander.ai' }] },
+                '0',
+              ],
+            ],
           });
         }
         if (body.methodCalls.some((c: any[]) => c[0] === 'Mailbox/query')) {
-          return jsonResponse({ methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']] });
+          return jsonResponse({
+            methodResponses: [['Mailbox/query', { ids: ['mbx-sent-1'] }, '0']],
+          });
         }
         return jsonResponse({
           methodResponses: [
@@ -1213,12 +1465,17 @@ describe('JamesClient', () => {
         },
         false,
       );
-      const emailSetCall = JSON.parse(jmapFetch.mock.calls.find(([, i]: any) => {
-        if (!i?.body) return false;
-        const b = JSON.parse(i.body);
-        return b.methodCalls.some((c: any[]) => c[0] === 'Email/set');
-      })[1].body).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
-      expect(emailSetCall.create.outbound.to).toEqual([{ email: 'a@acme.test' }, { email: 'b@acme.test' }]);
+      const emailSetCall = JSON.parse(
+        jmapFetch.mock.calls.find(([, i]: any) => {
+          if (!i?.body) return false;
+          const b = JSON.parse(i.body);
+          return b.methodCalls.some((c: any[]) => c[0] === 'Email/set');
+        })[1].body,
+      ).methodCalls.find((c: any[]) => c[0] === 'Email/set')[1];
+      expect(emailSetCall.create.outbound.to).toEqual([
+        { email: 'a@acme.test' },
+        { email: 'b@acme.test' },
+      ]);
     });
   });
 });

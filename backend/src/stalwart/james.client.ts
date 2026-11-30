@@ -71,6 +71,15 @@ import {
   InboundPollResult,
 } from './stalwart.types';
 
+/**
+ * KIT-138-H1: for a James part blob id (`<messageId>_<partId>`) the caller's
+ * size cap applies to the DECODED extracted part, not the raw MIME parent (a
+ * 2 MB PDF on a message that also carries a 14 MB video must still download).
+ * The parent fetch keeps a separate, larger transport cap: this multiple of
+ * the caller cap bounds the raw MIME we are willing to buffer.
+ */
+const JAMES_PARENT_FETCH_CAP_FACTOR = 4;
+
 /** The client mail folder → the JMAP Mailbox `role` it lives under on James. */
 const FOLDER_ROLE: Record<StalwartFolderQuery['folder'], string> = {
   inbox: 'inbox',
@@ -1367,34 +1376,44 @@ export class JamesClient extends StalwartPort {
     maxBytes?: number,
   ): Promise<StalwartBlobDownload | null> {
     const part = this.jamesPartBlobId(blobId);
-    const direct = await this.fetchBlob(mailbox, blobId, maxBytes);
+    // KIT-138-H1: a part blob id is served by fetching the raw MIME parent, so
+    // the caller cap must NOT be applied to that raw fetch (it would refuse a
+    // small part on a large parent). The parent fetch uses the larger transport
+    // cap; the caller cap is applied to the DECODED extracted part below.
+    const parentMaxBytes =
+      part && maxBytes !== undefined ? maxBytes * JAMES_PARENT_FETCH_CAP_FACTOR : maxBytes;
+    const withCap = (data: Buffer, contentType: string | null): StalwartBlobDownload =>
+      maxBytes !== undefined && data.length > maxBytes
+        ? { data: Buffer.alloc(0), contentType: null, tooBig: true, size: data.length }
+        : { data, contentType };
+    const direct = await this.fetchBlob(mailbox, blobId, parentMaxBytes);
     if (direct) {
       if (direct.tooBig) return direct;
       const extracted = part ? extractJamesMimePart(direct.data, Number(part.partId)) : null;
       return extracted
-        ? { data: extracted.data, contentType: extracted.contentType ?? direct.contentType }
-        : direct;
+        ? withCap(extracted.data, extracted.contentType ?? direct.contentType)
+        : withCap(direct.data, direct.contentType);
     }
     if (!part) return null;
 
     const parentIds = parentBlobId && parentBlobId !== blobId ? [parentBlobId] : [part.messageId];
     for (const candidate of parentIds) {
-      const parent = await this.fetchBlob(mailbox, candidate, maxBytes);
+      const parent = await this.fetchBlob(mailbox, candidate, parentMaxBytes);
       if (parent?.tooBig) return parent;
       const extracted = parent ? extractJamesMimePart(parent.data, Number(part.partId)) : null;
       if (parent && extracted) {
-        return { data: extracted.data, contentType: extracted.contentType ?? parent.contentType };
+        return withCap(extracted.data, extracted.contentType ?? parent.contentType);
       }
     }
 
     if (!parentBlobId) {
       const resolvedParent = await this.jamesParentBlobId(mailbox, part.messageId);
       if (resolvedParent && resolvedParent !== part.messageId) {
-        const parent = await this.fetchBlob(mailbox, resolvedParent, maxBytes);
+        const parent = await this.fetchBlob(mailbox, resolvedParent, parentMaxBytes);
         if (parent?.tooBig) return parent;
         const extracted = parent ? extractJamesMimePart(parent.data, Number(part.partId)) : null;
         if (parent && extracted) {
-          return { data: extracted.data, contentType: extracted.contentType ?? parent.contentType };
+          return withCap(extracted.data, extracted.contentType ?? parent.contentType);
         }
       }
     }
