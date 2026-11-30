@@ -117,6 +117,11 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
   const uidA = `sk-user-a-${tag}`;
   const uidB = `sk-user-b-${tag}`;
   const kitId = `xt-kit-${randomUUID()}`;
+  // A holds a mailbox with the SAME address as B's: if the fence were mailbox
+  // visibility alone (no workspace predicate), A's scope would include this
+  // address and the foreign-kit lookups below would 200. The 404s prove the
+  // workspaceId predicate, not mere mailbox invisibility.
+  const sharedAddr = 'shared@sk-b.test';
 
   let prisma: PrismaService;
   let service: EmailService;
@@ -125,7 +130,7 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
     bodyTemplate: 'Hello {first_name},\nA cross-tenant probe.',
     subjects: ['Cross-tenant probe'],
     recipients: ['probe@sk.test'],
-    fromAddress: 'shared@sk-b.test',
+    fromAddress: sharedAddr,
     capPerDay: 1,
   });
   const templateSha256 = agentSendKitTemplateSha256(kitDefinition);
@@ -152,8 +157,12 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
         { userKey: uidB, workspaceId: B, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
       ],
     });
-    await prisma.mailboxAccount.create({
-      data: { workspaceId: B, emailAddress: 'shared@sk-b.test' },
+    // B's kit mailbox + A's SAME-ADDRESS mailbox (see sharedAddr note).
+    await prisma.mailboxAccount.createMany({
+      data: [
+        { workspaceId: B, emailAddress: sharedAddr },
+        { workspaceId: A, emailAddress: sharedAddr },
+      ],
     });
     service = new EmailService(prisma, new FakeStalwart(), {} as never, {} as never);
   });
@@ -166,6 +175,15 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
     await prisma.membership.deleteMany({ where: { workspaceId: { in: [A, B] } } });
     await prisma.workspace.deleteMany({ where: { id: { in: [A, B] } } });
     await prisma.$disconnect();
+  });
+
+  // Order-independence: a failed assertion must not leave B's kit behind and
+  // cascade into the next test's seed (kitId is shared). Per-test cleanup runs
+  // after EVERY test, pass or fail.
+  afterEach(async () => {
+    if (!prisma) return;
+    await prisma.agentInboxItem.deleteMany({ where: { workspaceId: B } });
+    await prisma.agentSendKit.deleteMany({ where: { workspaceId: B } });
   });
 
   const seedBKit = async (state: AgentSendKitState) => {
@@ -186,7 +204,7 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
         subjects: kitDefinition.subjects,
         recipients: kitDefinition.recipients,
         recipientHashes: kitDefinition.recipientHashes,
-        fromAddress: 'shared@sk-b.test',
+        fromAddress: sharedAddr,
         capPerDay: 1,
         expiresAt: laterExpiry(),
       },
@@ -214,8 +232,6 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
       workspaceId: B,
       state: AgentSendKitState.APPROVED,
     });
-    await prisma.agentInboxItem.deleteMany({ where: { workspaceId: B } });
-    await prisma.agentSendKit.deleteMany({ where: { workspaceId: B } });
   });
 
   it('workspace A cannot re-propose workspace B send kit; no new row, row unchanged', async () => {
@@ -230,7 +246,6 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
       state: AgentSendKitState.PROPOSED,
       supersededByKitId: null,
     });
-    await prisma.agentSendKit.deleteMany({ where: { workspaceId: B } });
   });
 
   it('workspace A cannot return workspace B send kit to its agent', async () => {
@@ -246,8 +261,6 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
       returnNote: null,
       returnedBy: null,
     });
-    await prisma.agentInboxItem.deleteMany({ where: { workspaceId: B } });
-    await prisma.agentSendKit.deleteMany({ where: { workspaceId: B } });
   });
 
   it('workspace A listing/lookup never shows workspace B send kits (visibility fence)', async () => {
@@ -255,7 +268,5 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
     const kits = await service.listSendKits(A, uidA);
     expect(kits.map((k) => k.id)).not.toContain(kitId);
     expect(await service.getSendKit(A, uidA, kitId)).toBeNull();
-    await prisma.agentInboxItem.deleteMany({ where: { workspaceId: B } });
-    await prisma.agentSendKit.deleteMany({ where: { workspaceId: B } });
   });
 });
