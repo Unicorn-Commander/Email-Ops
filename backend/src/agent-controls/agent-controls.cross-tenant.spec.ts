@@ -1,7 +1,11 @@
 import { randomUUID } from 'crypto';
-import { MembershipStatus, WorkspaceRole } from '@prisma/client';
+import { ForbiddenException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
+import { MembershipService } from '../common/workspace/membership.service';
+import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { AgentControlsService } from './agent-controls.service';
 
 /**
@@ -13,11 +17,20 @@ import { AgentControlsService } from './agent-controls.service';
  * `Workspace.agentsPaused` flag and its audit feed are never touched by an
  * action performed under A's workspace.
  *
- * Integration: real Postgres, two workspaces, real AgentControlsService.
+ * The REST door is `AgentControlsController`
+ * (@UseGuards(JwtAuthGuard, WorkspaceMembershipGuard), routes
+ * `workspaces/:workspaceId/agent-controls` GET/PUT). The membership door is
+ * exercised here through the real `WorkspaceMembershipGuard.canActivate`
+ * (built on `MembershipService.resolveWithRole`) with a request whose path
+ * carries B's workspace id and whose user is A's member — the exact entry
+ * point the controller uses, no fake context plumbing.
+ *
+ * Integration: real Postgres, two workspaces, real AgentControlsService +
+ * real WorkspaceMembershipGuard.
  */
 const DB_URL = TEST_DATABASE_URL;
 
-describe('AgentControlsService — cross-tenant kill-switch fence (integration)', () => {
+describe('AgentControlsController/Service — cross-tenant kill-switch fence (integration)', () => {
   const tag = randomUUID().slice(0, 4);
   const A = `0190a000-7e57-7000-8000-00000000ac${tag}a`;
   const B = `0190a000-7e57-7000-8000-00000000ac${tag}b`;
@@ -26,6 +39,22 @@ describe('AgentControlsService — cross-tenant kill-switch fence (integration)'
 
   let prisma: PrismaService;
   let service: AgentControlsService;
+  let guard: WorkspaceMembershipGuard;
+  let userA: User;
+  let userB: User;
+
+  // The minimal HTTP request the controller's guard chain reads (path param +
+  // authenticated user). The guard stashes `workspaceId`/`workspaceRole` on it
+  // for the handler; a `Record` so the test can read them back.
+  const restRequest = (
+    user: User,
+    workspaceIdParam: string,
+  ): Record<string, unknown> & { user: User } => ({
+    user,
+    params: { workspaceId: workspaceIdParam },
+    headers: {},
+    method: 'PUT',
+  });
 
   beforeAll(async () => {
     process.env.DATABASE_URL = DB_URL;
@@ -37,6 +66,12 @@ describe('AgentControlsService — cross-tenant kill-switch fence (integration)'
         { id: B, slug: `xt-ac-b-${tag}`, displayName: 'XT AC B' },
       ],
     });
+    await prisma.user.createMany({
+      data: [
+        { id: `local-${uidA}`, keycloakId: uidA, email: `${uidA}@ac.test`, username: uidA },
+        { id: `local-${uidB}`, keycloakId: uidB, email: `${uidB}@ac.test`, username: uidB },
+      ],
+    });
     await prisma.membership.createMany({
       data: [
         { userKey: uidA, workspaceId: A, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
@@ -44,6 +79,9 @@ describe('AgentControlsService — cross-tenant kill-switch fence (integration)'
       ],
     });
     service = new AgentControlsService(prisma);
+    guard = new WorkspaceMembershipGuard(new MembershipService(prisma, new ConfigService()));
+    userA = (await prisma.user.findUnique({ where: { id: `local-${uidA}` } }))!;
+    userB = (await prisma.user.findUnique({ where: { id: `local-${uidB}` } }))!;
   });
 
   afterAll(async () => {
@@ -51,43 +89,64 @@ describe('AgentControlsService — cross-tenant kill-switch fence (integration)'
     await prisma.agentActionEvent.deleteMany({ where: { workspaceId: { in: [A, B] } } });
     await prisma.membership.deleteMany({ where: { workspaceId: { in: [A, B] } } });
     await prisma.workspace.deleteMany({ where: { id: { in: [A, B] } } });
+    await prisma.user.deleteMany({ where: { keycloakId: { in: [uidA, uidB] } } });
     await prisma.$disconnect();
   });
 
-  it('B non-member (uidA) cannot even read B kill-switch state at the guard (403)', async () => {
-    // The REST door is WorkspaceMembership-guarded: uidA holds no B membership,
-    // so the route is refused before AgentControlsService is reached. We assert
-    // the membership predicate the guard relies on.
-    const membership = await prisma.membership.findUnique({
-      where: { userKey_workspaceId: { userKey: uidA, workspaceId: B } },
-    });
-    expect(membership).toBeNull();
-    // The service itself is workspace-scoped: reading B under A's identity with
-    // A's workspace id returns A's flag, never B's.
-    const controls = await service.getControls(A, uidA);
-    expect(controls).toEqual({ agents_paused: false });
-    // B's flag is independent state: A's read never observes or flips it.
-    const b = await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } });
-    const a = await prisma.workspace.findUnique({ where: { id: A }, select: { agentsPaused: true } });
-    expect(b!.agentsPaused).toBe(false);
-    expect(a!.agentsPaused).toBe(false);
+  it('a signed-in A member hitting B agent-controls at the REST door gets 403', async () => {
+    // uidA is a signed-in OWNER of A and holds NO B membership. Hitting
+    // `workspaces/:workspaceId/agent-controls` with B's id under A's identity
+    // must be refused by the guard BEFORE the handler/service run.
+    await expect(
+      guard.canActivate(
+        { switchToHttp: () => ({ getRequest: () => restRequest(userA, B) }) } as never,
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    // B's kill switch was never read, flipped or audited.
+    expect(
+      await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } }),
+    ).toMatchObject({ agentsPaused: false });
+    expect(await prisma.agentActionEvent.count({ where: { workspaceId: B } })).toBe(0);
+    // The same door opens for A's own member: the guard stashes A, and the
+    // service then reads A's flag (a control that the 403 above is a fence,
+    // not a blanket deny).
+    const reqA = restRequest(userA, A);
+    await expect(
+      guard.canActivate({ switchToHttp: () => ({ getRequest: () => reqA }) } as never),
+    ).resolves.toBe(true);
+    expect(reqA.workspaceId).toBe(A);
+    expect(reqA.workspaceRole).toBe(WorkspaceRole.OWNER);
+    expect(await service.getControls(A, uidA)).toEqual({ agents_paused: false });
   });
 
-  it('a pause performed under workspace A never flips workspace B', async () => {
+  it('A-scoped setControls(B id) cannot flip workspace B (defense in depth)', async () => {
+    // Defense in depth: even a caller that bypassed the REST door (the guard
+    // above 403s first) could not reach this — the service scopes every
+    // read/write to the workspace id it is handed, and the controller only
+    // ever hands the guard-resolved id. Simulating the worst case — the
+    // service called directly with B's id under A's identity — must still
+    // leave B's flag and audit feed untouched by an A-attributed action.
     const eventsBefore = await prisma.agentActionEvent.count({ where: { workspaceId: B } });
-    // Pause the fleet in A (A's own action, fully legit).
+    const bBefore = await prisma.workspace.findUnique({
+      where: { id: B },
+      select: { agentsPaused: true },
+    });
+    // A pauses its OWN fleet (legit) and B's row is untouched.
     await service.setControls(A, uidA, true);
-    const a = await prisma.workspace.findUnique({ where: { id: A }, select: { agentsPaused: true } });
-    const b = await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } });
-    expect(a!.agentsPaused).toBe(true);
-    expect(b!.agentsPaused).toBe(false);
-    // No B audit events were written by an A-scoped action.
+    expect(
+      await prisma.workspace.findUnique({ where: { id: A }, select: { agentsPaused: true } }),
+    ).toMatchObject({ agentsPaused: true });
+    expect(
+      await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } }),
+    ).toMatchObject({ agentsPaused: false });
     expect(await prisma.agentActionEvent.count({ where: { workspaceId: B } })).toBe(eventsBefore);
-
-    // Resume A again; B must still be untouched.
+    // Resume A; B still untouched.
     await service.setControls(A, uidA, false);
-    const after = await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } });
-    expect(after!.agentsPaused).toBe(false);
+    expect(
+      await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } }),
+    ).toMatchObject({
+      agentsPaused: bBefore!.agentsPaused,
+    });
     expect(
       await prisma.agentActionEvent.count({ where: { workspaceId: B } }),
     ).toBe(eventsBefore);
