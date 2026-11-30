@@ -1,4 +1,5 @@
 import { PrismaService } from '../prisma/prisma.service';
+import { randomUUID } from 'crypto';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { MembershipService } from '../common/workspace/membership.service';
 import { ConfigService } from '@nestjs/config';
@@ -33,8 +34,8 @@ describe('AgentsService — signed-in cross-workspace isolation (ISO-EO-4, integ
   let prisma: PrismaService;
   let svc: AgentsService;
   let controller: AgentsController;
-  const A = `0190a000-7e57-7000-8000-0000agen${(1 + seq).toString().padEnd(2, '0')}`;
-  const B = `0190a000-7e57-7000-8000-0000agen${(2 + seq).toString().padEnd(2, '0')}`;
+  const A = randomUUID();
+  const B = randomUUID();
   const UC_A = 'uc-iso-eo4-a';
   const UC_B = 'uc-iso-eo4-b';
   let agentAId: string;
@@ -98,11 +99,13 @@ describe('AgentsService — signed-in cross-workspace isolation (ISO-EO-4, integ
 
   afterAll(async () => {
     if (!prisma) return;
+    // S6: delete children before workspaces.
     for (const id of [A, B]) {
       await prisma.agentMailbox.deleteMany({ where: { workspaceId: id } });
       await prisma.agentActionEvent.deleteMany({ where: { workspaceId: id } });
       await prisma.agent.deleteMany({ where: { workspaceId: id } });
       await prisma.mailboxAccount.deleteMany({ where: { workspaceId: id } });
+      await prisma.membership.deleteMany({ where: { workspaceId: id } });
       await prisma.workspace.deleteMany({ where: { id } });
     }
     await prisma.user.deleteMany({ where: { email: { endsWith: '@iso-eo4.test' } } });
