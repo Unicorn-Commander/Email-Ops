@@ -1,5 +1,13 @@
+import { buildAgentSendKitDefinition } from '../email/agent-send-kit';
 import { placeholderRulesSchema } from './mcp.service';
 import { MCP_MANIFEST_CATALOG } from './mcp-manifest.catalog';
+
+const base = {
+  subjects: ['s'],
+  recipients: ['a@example.com'],
+  fromAddress: 'o@example.org',
+  capPerDay: 1,
+};
 
 // EO-ABUSE-2 F2: an MCP-shaped placeholder_rules input honours the group allowance.
 describe('MCP placeholder_rules edge schema', () => {
@@ -37,5 +45,15 @@ describe('MCP placeholder_rules edge schema', () => {
     const text = JSON.stringify(MCP_MANIFEST_CATALOG);
     expect(text).toContain('ONE group of 2-32 plain literals');
     expect(text).not.toMatch(/"additionalProperties":\{"type":"string","maxLength":64\}/);
+  });
+
+  it('EO-ABUSE-3: the refusal text names the thousands-number repeat group', () => {
+    expect(() =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: 'Hi {x}',
+        placeholderRules: { x: 'a+'.repeat(1) },
+      }),
+    ).toThrow(/thousands-number repeat group/);
   });
 });

@@ -115,4 +115,46 @@ describe('EmailService bulk agent-inbox approval', () => {
     expect(tx.agentActionEvent.create).toHaveBeenCalledTimes(2);
     expect(tx.emailMessage.update).toHaveBeenCalledTimes(2);
   });
+
+  it('ERR-EO-4 (KIT-138-H1): a bulk approve per-item reason is a fixed category, never the raw engine message', async () => {
+    const row = { ...pendingItem('item-x'), kind: AgentInboxKind.NOTICE, message: null };
+    const tx: any = {
+      user: undefined,
+      membership: undefined,
+      mailboxAccount: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+      agentSendKit: { findMany: jest.fn().mockResolvedValue([]) },
+      emailMessage: { count: jest.fn().mockResolvedValue(0) },
+      agentInboxItem: { findMany: jest.fn().mockResolvedValue([row]) },
+    };
+    const prisma = {
+      withWorkspace: jest.fn(
+        (_workspace: string, _uid: string | null, fn: (value: unknown) => unknown) => fn(tx),
+      ),
+    } as any;
+    const service = new EmailService(prisma, {} as never, {} as never, {} as never);
+    jest
+      .spyOn(service, 'approveAgentInboxItem')
+      .mockRejectedValue(
+        new Error(
+          'connect to JAMES_JMAP_URL=https://james.internal.example.test failed POSTMARK_SERVER_TOKEN=pm-secret-999',
+        ),
+      );
+
+    const result = await service.bulkApproveAgentInboxItems(
+      'workspace-test',
+      'human-reviewer',
+      ['item-x'],
+      null,
+      false,
+      false,
+    );
+
+    expect(result.items[0].status).toBe('refused');
+    expect(result.items[0].reason).toBe('approval_failed');
+    expect(result.items[0].reason).not.toContain('JAMES_JMAP_URL');
+    expect(result.items[0].reason).not.toContain('POSTMARK_SERVER_TOKEN');
+  });
 });

@@ -248,6 +248,21 @@ describe('EO-ABUSE-2 F9 repeated literal+class group (thousands-separated number
     expect(Date.now() - t).toBeLessThan(200);
   });
 
+  it('EO-ABUSE-3: pins the repeat-group atom cost (k*(n+1)=32 per use): 12 build, 13 refused', () => {
+    // (,[0-9]{3})* is k=8 iterations x (n=3 class passes + 1 literal pass) = 32
+    // atoms per use. The cost line (agent-send-kit.ts walkShape 'rep' branch)
+    // MUST stay k*(n+1): if it became `+= 1`, 13 uses (416 real atoms) would
+    // build under the 400 cap and this test fails.
+    const build = (uses: number) =>
+      buildAgentSendKitDefinition({
+        ...base,
+        bodyTemplate: Array.from({ length: uses }, () => '{x}').join(' '),
+        placeholderRules: { x: '(,[0-9]{3})*' },
+      });
+    expect(() => build(12)).not.toThrow();
+    expect(() => build(13)).toThrow(/more than 400 placeholder rule atoms/);
+  });
+
   it('F4 M11: twelve 32-alternative uses build; thirteen are refused (a group costs one atom per alternative)', () => {
     const alts = Array.from({ length: 32 }, (_, i) => `m${String(i).padStart(2, '0')}`);
     const rule = `(${alts.join('|')})`;

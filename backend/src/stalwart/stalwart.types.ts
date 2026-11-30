@@ -150,6 +150,13 @@ export interface StalwartMailboxCounts {
 export interface StalwartBlobDownload {
   data: Buffer;
   contentType: string | null;
+  /**
+   * EO-UP-1: set when a `maxBytes` cap was passed and the blob's size metadata
+   * (Content-Length) already exceeded it — `data` is then empty and the bytes
+   * were never buffered. `size` carries the reported byte length.
+   */
+  tooBig?: boolean;
+  size?: number;
 }
 
 /** The result of uploading a blob (an attachment) to the engine's blob store. */

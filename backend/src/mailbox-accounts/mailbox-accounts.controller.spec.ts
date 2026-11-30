@@ -46,6 +46,18 @@ describe('MailboxAccountsController (device connection)', () => {
     );
   }
 
+  it('serves mobileconfig with nosniff and a sandbox CSP', async () => {
+    const xml = '<plist></plist>';
+    const buildOwnAppleMobileconfig = jest.fn().mockResolvedValue({ filename: 'mail.mobileconfig', xml });
+    const res = { set: jest.fn(), send: jest.fn() } as any;
+    await make({ buildOwnAppleMobileconfig }).mobileconfig(WS, user(), 'mb-1', res);
+    expect(res.set).toHaveBeenCalledWith(expect.objectContaining({
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
+    }));
+    expect(res.send).toHaveBeenCalledWith(xml);
+  });
+
   it('GET connection delegates with the caller ucUid and returns settings', async () => {
     const getOwnConnectionSettings = jest.fn().mockResolvedValue({
       email: 'aaron@example.test',
