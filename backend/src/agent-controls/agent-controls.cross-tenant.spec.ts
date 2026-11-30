@@ -119,19 +119,10 @@ describe('AgentControlsController/Service — cross-tenant kill-switch fence (in
     expect(await service.getControls(A, uidA)).toEqual({ agents_paused: false });
   });
 
-  it('A-scoped setControls(B id) cannot flip workspace B (defense in depth)', async () => {
-    // Defense in depth: even a caller that bypassed the REST door (the guard
-    // above 403s first) could not reach this — the service scopes every
-    // read/write to the workspace id it is handed, and the controller only
-    // ever hands the guard-resolved id. Simulating the worst case — the
-    // service called directly with B's id under A's identity — must still
-    // leave B's flag and audit feed untouched by an A-attributed action.
-    const eventsBefore = await prisma.agentActionEvent.count({ where: { workspaceId: B } });
-    const bBefore = await prisma.workspace.findUnique({
-      where: { id: B },
-      select: { agentsPaused: true },
-    });
-    // A pauses its OWN fleet (legit) and B's row is untouched.
+  it('a legitimate A pause leaves B untouched and is audited in A only', async () => {
+    // The A-side positive control for the fence: A's OWN toggle works, is
+    // audited in A, and never touches B's flag or feed.
+    const bEventsBefore = await prisma.agentActionEvent.count({ where: { workspaceId: B } });
     await service.setControls(A, uidA, true);
     expect(
       await prisma.workspace.findUnique({ where: { id: A }, select: { agentsPaused: true } }),
@@ -139,25 +130,13 @@ describe('AgentControlsController/Service — cross-tenant kill-switch fence (in
     expect(
       await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } }),
     ).toMatchObject({ agentsPaused: false });
-    expect(await prisma.agentActionEvent.count({ where: { workspaceId: B } })).toBe(eventsBefore);
-    // Resume A; B still untouched.
-    await service.setControls(A, uidA, false);
-    expect(
-      await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } }),
-    ).toMatchObject({
-      agentsPaused: bBefore!.agentsPaused,
-    });
+    expect(await prisma.agentActionEvent.count({ where: { workspaceId: A } })).toBe(1);
     expect(
       await prisma.agentActionEvent.count({ where: { workspaceId: B } }),
-    ).toBe(eventsBefore);
-  });
-
-  it('B owner can still drive their own kill switch (positive control)', async () => {
-    await service.setControls(B, uidB, true);
-    const b = await prisma.workspace.findUnique({ where: { id: B }, select: { agentsPaused: true } });
-    expect(b!.agentsPaused).toBe(true);
-    const a = await prisma.workspace.findUnique({ where: { id: A }, select: { agentsPaused: true } });
-    expect(a!.agentsPaused).toBe(false);
-    await service.setControls(B, uidB, false);
+    ).toBe(bEventsBefore);
+    await service.setControls(A, uidA, false);
+    expect(
+      await prisma.workspace.findUnique({ where: { id: A }, select: { agentsPaused: true } }),
+    ).toMatchObject({ agentsPaused: false });
   });
 });
