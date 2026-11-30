@@ -1,40 +1,46 @@
 import { AuthService } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { attachMembershipSql } from '../../test/fake-membership-sql';
 
 const EMAIL = 'admin@selfhost.example.test';
 const PASSWORD = 'correct horse battery staple';
 
-function makePrisma() {
+function makePrisma(memberships: any[] = []) {
   let user: any = null;
-  const prisma = {
-    user: {
-      findUnique: jest.fn(async () => user),
-      create: jest.fn(async ({ data }: any) => {
-        user = {
-          id: 'local-admin-id',
-          email: data.email,
-          username: data.username,
-          firstName: data.firstName,
-          lastName: data.lastName,
-          keycloakId: data.keycloakId,
-          passwordHash: data.passwordHash,
-          isActive: data.isActive,
-        };
-        return user;
-      }),
-      update: jest.fn(async ({ data }: any) => {
-        user = { ...user, ...data };
-        return user;
-      }),
+  const prisma = attachMembershipSql(
+    {
+      user: {
+        findUnique: jest.fn(async () => user),
+        create: jest.fn(async ({ data }: any) => {
+          user = {
+            id: 'local-admin-id',
+            email: data.email,
+            username: data.username,
+            firstName: data.firstName,
+            lastName: data.lastName,
+            keycloakId: data.keycloakId,
+            passwordHash: data.passwordHash,
+            isActive: data.isActive,
+          };
+          return user;
+        }),
+        update: jest.fn(async ({ data }: any) => {
+          user = { ...user, ...data };
+          return user;
+        }),
+      },
+      workspace: {
+        upsert: jest.fn(async ({ create }: any) => create),
+      },
+      membership: {
+        updateMany: jest.fn(async () => ({ count: 1 })),
+      },
+      // The OWNER row is created by one raw statement under the admin's
+      // User-row lock (round 2: it reads every key the admin is known by).
     },
-    workspace: {
-      upsert: jest.fn(async ({ create }: any) => create),
-    },
-    membership: {
-      upsert: jest.fn(async ({ create }: any) => create),
-    },
-  } as unknown as PrismaService;
-  return { prisma, user: () => user };
+    () => ({ membership: memberships, user: user ? [user] : [] }),
+  ) as unknown as PrismaService;
+  return { prisma, user: () => user, memberships };
 }
 
 describe('AuthService local bootstrap admin', () => {
@@ -60,7 +66,7 @@ describe('AuthService local bootstrap admin', () => {
   });
 
   it('creates an OWNER membership and issues the existing local JWT shape', async () => {
-    const { prisma } = makePrisma();
+    const { prisma, memberships } = makePrisma();
     const jwt = { sign: jest.fn().mockReturnValue('local-session') } as any;
     const service = new AuthService(jwt, prisma);
 
@@ -70,18 +76,58 @@ describe('AuthService local bootstrap admin', () => {
     expect((prisma as any).workspace.upsert).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: '0190a000-7e57-7000-8000-00000000e001' } }),
     );
-    expect((prisma as any).membership.upsert).toHaveBeenCalledWith(
+    expect(memberships).toEqual([
       expect.objectContaining({
-        create: expect.objectContaining({
-          userKey: 'local-admin-id',
-          role: 'OWNER',
-          status: 'ACTIVE',
-        }),
+        userKey: 'local-admin-id',
+        workspaceId: '0190a000-7e57-7000-8000-00000000e001',
+        role: 'OWNER',
+        status: 'ACTIVE',
+        isDefault: true,
       }),
-    );
+    ]);
     expect(jwt.sign).toHaveBeenCalledWith(
       expect.objectContaining({ sub: 'local-admin-id', email: EMAIL, role: 'MEMBER' }),
     );
+  });
+
+  // EOREM-2: the bootstrap sign-in creates the row only when there is none and
+  // never writes a status over an existing one (the old upsert set ACTIVE on
+  // every boot and every local sign-in, which reinstated a removed admin).
+  it('never lifts a REVOKED or SUSPENDED membership of the bootstrap admin', async () => {
+    const WS = '0190a000-7e57-7000-8000-00000000e001';
+    for (const status of ['REVOKED', 'SUSPENDED']) {
+      // The row is there already, under the admin's key: the create writes nothing.
+      const existing = { userKey: 'local-admin-id', workspaceId: WS, role: 'OWNER', status };
+      const seeded = makePrisma([existing]);
+      await new AuthService({ sign: jest.fn() } as any, seeded.prisma).localLogin(EMAIL, PASSWORD);
+      expect(seeded.memberships).toEqual([existing]);
+      expect(existing.status).toBe(status);
+    }
+    // Round 2: REVOKED under the admin's OTHER key (removed as the local
+    // account, linked to Keycloak since) refuses the create at boot as well.
+    const other = { userKey: 'local-admin-id', workspaceId: WS, role: 'OWNER', status: 'REVOKED' };
+    const linked = makePrisma([other]);
+    const boot = new AuthService({ sign: jest.fn() } as any, linked.prisma);
+    await boot.localLogin(EMAIL, PASSWORD);
+    linked.user().keycloakId = 'keycloak-sub';
+    await boot.ensureBootstrapAdmin();
+    expect(linked.memberships).toEqual([other]);
+
+    const { prisma } = makePrisma();
+    const jwt = { sign: jest.fn().mockReturnValue('local-session') } as any;
+    await new AuthService(jwt, prisma).localLogin(EMAIL, PASSWORD);
+    const calls = (prisma as any).membership.updateMany.mock.calls;
+    expect(calls.length).toBeGreaterThan(0);
+    for (const [args] of calls) {
+      // OWNER is re-asserted only on a row that is ACTIVE right now.
+      expect(args.where).toEqual({
+        userKey: 'local-admin-id',
+        workspaceId: '0190a000-7e57-7000-8000-00000000e001',
+        status: 'ACTIVE',
+      });
+      expect(args.data).toEqual({ role: 'OWNER', isDefault: true });
+      expect(args.data).not.toHaveProperty('status');
+    }
   });
 
   it('rejects a wrong password without issuing a token', async () => {

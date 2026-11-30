@@ -2,6 +2,7 @@ import { MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
+import { attachMembershipSql } from '../../test/fake-membership-sql';
 import { WorkspaceProvisioningService } from './workspace-provisioning.service';
 
 function makePrisma(seed: { workspaces?: any[]; memberships?: any[] } = {}) {
@@ -42,7 +43,13 @@ function makePrisma(seed: { workspaces?: any[]; memberships?: any[] } = {}) {
         return memberships.get(`${key.userKey}:${key.workspaceId}`) ?? null;
       }),
       findFirst: jest.fn(async ({ where }: any) => {
-        return [...memberships.values()].find((row) => row.userKey === where.userKey) ?? null;
+        return (
+          [...memberships.values()].find(
+            (row) =>
+              row.userKey === where.userKey &&
+              (where.status === undefined || row.status === where.status),
+          ) ?? null
+        );
       }),
       create: jest.fn(async ({ data }: any) => {
         const row = {
@@ -58,8 +65,26 @@ function makePrisma(seed: { workspaces?: any[]; memberships?: any[] } = {}) {
         Object.assign(row, data);
         return row;
       }),
+      // The role raise is a conditional write (EOREM-2): it carries its own
+      // status filter, so a REVOKED row is never matched.
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        const row = memberships.get(`${where.userKey}:${where.workspaceId}`);
+        if (!row || (where.status?.not !== undefined && row.status === where.status.not)) {
+          return { count: 0 };
+        }
+        Object.assign(row, data);
+        return { count: 1 };
+      }),
     },
   };
+  // The raw statements of membership-revocation.ts (the User-row lock, the
+  // member-row lock, the one-statement create), read by shape over the Map.
+  attachMembershipSql(
+    tx,
+    () => ({ membership: [...memberships.values()] }),
+    (tables) =>
+      tables.membership.forEach((row) => memberships.set(`${row.userKey}:${row.workspaceId}`, row)),
+  );
   const prisma = {
     $transaction: jest.fn(async (callback: (client: any) => unknown) => callback(tx)),
   } as unknown as PrismaService;
@@ -113,8 +138,24 @@ describe('WorkspaceProvisioningService.ensureEntitledWorkspace', () => {
     expect(workspaces.get(orgId)?.displayName).toBe('Lantern Harbor Advisory');
     expect(memberships.size).toBe(1);
     expect(createdWorkspaceIds).toEqual([orgId]);
-    expect(tx.membership.create).toHaveBeenCalledTimes(1);
+    // One create statement over the two sign-ins (it is a raw INSERT now).
+    expect((tx as any).$executeRaw).toHaveBeenCalledTimes(1);
+    expect(tx.membership.create).not.toHaveBeenCalled();
     expect(tx.membership.update).not.toHaveBeenCalled();
+  });
+
+  // Contract C7: a create that cannot read the removal record fails closed.
+  it('creates nothing when the person’s rows cannot be read (fails closed)', async () => {
+    const { prisma, tx, memberships } = makePrisma();
+    (tx as any).$queryRaw.mockRejectedValue(new Error('connection lost'));
+    await expect(
+      new WorkspaceProvisioningService(prisma).ensureEntitledWorkspace({
+        user: user('fixture-owner', 'fixture-owner-sub'),
+        entitlement: { orgId, orgName: 'Lantern Harbor Advisory', role: 'owner' },
+      }),
+    ).rejects.toThrow('connection lost');
+    expect(memberships.size).toBe(0);
+    expect((tx as any).$executeRaw).not.toHaveBeenCalled();
   });
 
   it('maps an entitled org to an existing workspace without creating another one', async () => {
@@ -238,17 +279,78 @@ describe('WorkspaceProvisioningService.ensureEntitledWorkspace', () => {
       });
     });
 
-    it('returns a REVOKED membership to ACTIVE on a positive control-plane answer', async () => {
-      const { prisma, memberships } = existing(MembershipStatus.REVOKED);
-      const service = new WorkspaceProvisioningService(prisma);
+    // EOREM-2. This used to read "returns a REVOKED membership to ACTIVE on a
+    // positive control-plane answer": that was the hole. A removal leaves a
+    // REVOKED row, and the person's next entitled sign-in brought them back.
+    it('leaves a REVOKED membership REVOKED, whatever the control plane answers', async () => {
+      for (const entitledRole of ['member', 'owner']) {
+        const { prisma, tx, memberships } = existing(MembershipStatus.REVOKED);
+        const before = { ...memberships.get(`fixture-member-sub:${orgId}`) };
+        const service = new WorkspaceProvisioningService(prisma);
 
-      const result = await service.ensureEntitledWorkspace({
+        const result = await service.ensureEntitledWorkspace({
+          user: member,
+          entitlement: { orgId, role: entitledRole },
+        });
+
+        expect(result.membership.status).toBe(MembershipStatus.REVOKED);
+        // Not one field of the row moved: no status, no role raise.
+        expect(memberships.get(`fixture-member-sub:${orgId}`)).toEqual(before);
+        expect(tx.membership.update).not.toHaveBeenCalled();
+        expect(tx.membership.create).not.toHaveBeenCalled();
+
+        const requestTime = new MembershipService(
+          { membership: tx.membership } as unknown as PrismaService,
+          new ConfigService({ EMAIL_OPS_TENANCY_ENABLED: 'true' }),
+        );
+        await expect(requestTime.isActiveMember(member, orgId)).resolves.toBe(false);
+      }
+    });
+
+    it('a removal that commits between the read and the role write still wins', async () => {
+      const { prisma, tx, memberships } = existing(MembershipStatus.ACTIVE);
+      // The row is read ACTIVE, then a removal commits before the write.
+      tx.membership.findUnique.mockImplementationOnce(async ({ where }: any) => {
+        const key = where.userKey_workspaceId;
+        const row = memberships.get(`${key.userKey}:${key.workspaceId}`);
+        const seen = { ...row };
+        row.status = MembershipStatus.REVOKED;
+        return seen;
+      });
+      await new WorkspaceProvisioningService(prisma).ensureEntitledWorkspace({
+        user: member,
+        entitlement: { orgId, role: 'owner' },
+      });
+      expect(memberships.get(`fixture-member-sub:${orgId}`)).toMatchObject({
+        role: WorkspaceRole.MEMBER,
+        status: MembershipStatus.REVOKED,
+      });
+    });
+
+    it('a REVOKED row in another workspace does not cost the default flag', async () => {
+      const { prisma, memberships } = makePrisma({
+        workspaces: [{ id: 'gone-workspace', slug: 'gone', displayName: 'Gone' }],
+        memberships: [
+          {
+            userKey: 'fixture-member-sub',
+            workspaceId: 'gone-workspace',
+            role: WorkspaceRole.VIEWER,
+            status: MembershipStatus.REVOKED,
+            isDefault: false,
+          },
+        ],
+      });
+      await new WorkspaceProvisioningService(prisma).ensureEntitledWorkspace({
         user: member,
         entitlement: { orgId, role: 'member' },
       });
-
-      expect(result.membership.status).toBe(MembershipStatus.ACTIVE);
-      expect(memberships.get(`fixture-member-sub:${orgId}`)?.status).toBe(MembershipStatus.ACTIVE);
+      expect(memberships.get(`fixture-member-sub:${orgId}`)).toMatchObject({
+        status: MembershipStatus.ACTIVE,
+        isDefault: true,
+      });
+      expect(memberships.get('fixture-member-sub:gone-workspace')?.status).toBe(
+        MembershipStatus.REVOKED,
+      );
     });
 
     it('never moves a role down, whatever the status', async () => {

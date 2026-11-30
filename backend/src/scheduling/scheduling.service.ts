@@ -10,6 +10,7 @@ import {
   AgentActionKind,
   EmailMessageStatus,
   MailboxAccount,
+  MembershipStatus,
   Prisma,
   ScheduledSend,
   ScheduledSendState,
@@ -617,6 +618,16 @@ export class SchedulingService {
           await this.markScheduledSend(row, ScheduledSendState.FAILED);
           continue;
         }
+        // EOREM-6: a person who was removed from (or paused in) the workspace
+        // after scheduling this sends nothing from it. Cancelled, not failed:
+        // nothing went wrong, the sender is no longer a member.
+        if (await this.creatorNoLongerMember(row)) {
+          this.logger.warn(
+            `scheduled send cancelled row=${row.id}: its creator is no longer an active member of the workspace`,
+          );
+          await this.markScheduledSend(row, ScheduledSendState.CANCELLED);
+          continue;
+        }
         const result = await this.email.composeEmail(row.workspaceId, row.createdBy, compose);
         // A hold (pending_approval / draft) is not delivery. Only a real send
         // marks the row SENT; anything else is terminal so a claimed row is
@@ -973,6 +984,32 @@ export class SchedulingService {
         });
       }
     });
+  }
+
+  /**
+   * True when the person who scheduled the send has a membership row in the
+   * workspace (under any key they are known by) and none of them is ACTIVE.
+   * A creator with no row at all (an agent key, a system source, a workspace
+   * that never used memberships) is not judged here: compose applies the
+   * agent's own grant and the mailbox scope as before.
+   */
+  private async creatorNoLongerMember(
+    row: Pick<ScheduledSend, 'workspaceId' | 'createdBy'>,
+  ): Promise<boolean> {
+    if (!row.createdBy) return false;
+    const system = this.prisma.systemClient;
+    const people = await system.user.findMany({
+      where: { OR: [{ keycloakId: row.createdBy }, { id: row.createdBy }] },
+      select: { id: true, keycloakId: true },
+    });
+    const keys = [
+      ...new Set([row.createdBy, ...people.flatMap((u) => [u.id, u.keycloakId ?? ''])]),
+    ].filter(Boolean);
+    const rows = await system.membership.findMany({
+      where: { workspaceId: row.workspaceId, userKey: { in: keys } },
+      select: { status: true },
+    });
+    return rows.length > 0 && !rows.some((r) => r.status === MembershipStatus.ACTIVE);
   }
 
   private async markScheduledSend(

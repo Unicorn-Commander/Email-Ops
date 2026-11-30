@@ -5,6 +5,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { resolveUserAccess } from '../../auth/access-list';
 import { tenancyEnabled } from './feature-flags';
 import { DEFAULT_WORKSPACE_FALLBACK } from './workspace.util';
+import { insertActiveMembership, lockPersonKeys } from './membership-revocation';
 
 /** The one cross-app actor whose principal is declared at first verified use (AUD-EO-5). */
 export const CUSTOMER_OPS_FEDERATION_ACTOR = 'customer-ops';
@@ -280,17 +281,21 @@ export class MembershipService implements OnModuleInit {
     }
 
     const role = MembershipService.suiteRoleForAccess(access.role);
-    await this.prisma.membership.upsert({
-      where: { userKey_workspaceId: { userKey, workspaceId } },
-      update: {},
-      create: {
-        userKey,
+    // EOREM-2: one statement under the person's User row lock. It creates the
+    // row unless a removal is on record under ANY key the person is known by
+    // (the Keycloak subject and the local User.id): a REVOKED row left under
+    // the old key of a linked account is not seeded around.
+    const seeded = await this.prisma.$transaction(async (tx) => {
+      const keys = await lockPersonKeys(tx, user.id, 'SHARE');
+      return insertActiveMembership(tx, {
         workspaceId,
+        userKey,
         role,
-        status: MembershipStatus.ACTIVE,
         isDefault: true,
-      },
+        keys: [...new Set([userKey, ...keys])],
+      });
     });
+    if (!seeded) return;
     this.logger.log(
       `Seeded ${role} membership for ${user.email} in workspace ${workspaceId} (allow-list)`,
     );

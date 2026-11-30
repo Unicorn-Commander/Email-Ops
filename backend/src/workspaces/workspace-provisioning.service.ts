@@ -10,6 +10,11 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { MembershipService } from '../common/workspace/membership.service';
 import { roleRank } from '../common/workspace/role-rank';
+import {
+  insertActiveMembership,
+  lockMemberRows,
+  lockPersonKeys,
+} from '../common/workspace/membership-revocation';
 import { storedSnapshotOf } from '../connected-accounts/entitlement-resolver';
 
 export interface EntitledWorkspaceEntitlement {
@@ -38,7 +43,9 @@ export interface EnsureEntitledWorkspaceResult {
  * canonical target; when no mapping exists, the historical org-id workspace is
  * created and stamped so subsequent logins resolve to it. This service only
  * writes that workspace and the caller's membership; it never renames an
- * existing mirror or changes memberships in another workspace.
+ * existing mirror or changes memberships in another workspace. It creates the
+ * caller's membership only when NO row exists for them in that workspace, and
+ * never changes the status of one that does (EOREM-2).
  */
 @Injectable()
 export class WorkspaceProvisioningService {
@@ -74,6 +81,7 @@ export class WorkspaceProvisioningService {
             baseSlug,
             displayName,
             userKey,
+            userId: request.user.id,
             desiredRole,
             entitlements: request.entitlement.entitlements,
           }),
@@ -95,6 +103,7 @@ export class WorkspaceProvisioningService {
       userKey: string;
       desiredRole: WorkspaceRole;
       entitlements?: string[];
+      userId: string;
     },
   ): Promise<EnsureEntitledWorkspaceResult> {
     const mapped = await tx.workspace.findUnique({
@@ -129,6 +138,14 @@ export class WorkspaceProvisioningService {
     });
     const workspaceId = workspace.id;
 
+    // EOREM-2: the person's User row (shared; a removal holds it exclusively)
+    // and then their rows under EVERY key they are known by. A local account
+    // that was removed under its User.id and linked to Keycloak afterwards
+    // signs in under a NEW key: the REVOKED row under the old one still wins.
+    const keys = [
+      ...new Set([fields.userKey, ...(await lockPersonKeys(tx, fields.userId, 'SHARE'))]),
+    ];
+    const locked = await lockMemberRows(tx, workspaceId, keys);
     const existingMembership = await tx.membership.findUnique({
       where: {
         userKey_workspaceId: {
@@ -137,47 +154,68 @@ export class WorkspaceProvisioningService {
         },
       },
     });
+    const removedUnder = locked.find(
+      (row) => row.userKey !== fields.userKey && row.status === MembershipStatus.REVOKED,
+    );
 
     let membership: Membership;
     if (existingMembership) {
+      // EOREM-2: sign-in never brings a membership back. A REVOKED row is a
+      // removal on record and a SUSPENDED one an owner's pause; neither status
+      // is written here, however fresh the entitlement answer is. The ways
+      // back are deliberate acts (an invitation issued after the removal, or
+      // an admin re-add), and the request-time check answers this person 403
+      // for this workspace until one of them happens.
+      //
+      // The role still follows the entitlement upward for a member who is
+      // ACTIVE or paused (never downward). A REVOKED row is left exactly as
+      // the removal wrote it: the WHERE below excludes it, so a removal that
+      // commits between the read above and this write also wins.
       const role =
         roleRank(existingMembership.role) >= roleRank(fields.desiredRole)
           ? existingMembership.role
           : fields.desiredRole;
-      const update: Prisma.MembershipUpdateInput = {};
-      if (role !== existingMembership.role) update.role = role;
-      // A SUSPENDED (paused) membership stays suspended until an owner changes
-      // it: sign-in never changes it. A REVOKED membership may return to ACTIVE
-      // here only because this function runs on the control plane's fresh
-      // entitlement answer listing the person for this organization again.
-      if (existingMembership.status === MembershipStatus.REVOKED) {
-        update.status = MembershipStatus.ACTIVE;
+      membership = existingMembership;
+      if (
+        role !== existingMembership.role &&
+        existingMembership.status !== MembershipStatus.REVOKED
+      ) {
+        const raised = await tx.membership.updateMany({
+          where: {
+            userKey: fields.userKey,
+            workspaceId,
+            status: { not: MembershipStatus.REVOKED },
+          },
+          data: { role },
+        });
+        if (raised.count === 1) membership = { ...existingMembership, role };
       }
-      membership = Object.keys(update).length
-        ? await tx.membership.update({
-            where: {
-              userKey_workspaceId: {
-                userKey: fields.userKey,
-                workspaceId,
-              },
-            },
-            data: update,
-          })
-        : existingMembership;
     } else {
+      // A REVOKED row elsewhere is not a membership: it must not cost the
+      // person the default flag on their first real workspace.
       const hasAnyMembership = await tx.membership.findFirst({
-        where: { userKey: fields.userKey },
+        where: { userKey: fields.userKey, status: MembershipStatus.ACTIVE },
         select: { workspaceId: true },
       });
-      membership = await tx.membership.create({
-        data: {
-          userKey: fields.userKey,
-          workspaceId,
-          role: fields.desiredRole,
-          status: MembershipStatus.ACTIVE,
-          isDefault: !hasAnyMembership,
+      // One statement: it creates the row unless a REVOKED row stands under
+      // any of the person's keys, or a row appeared under this key meanwhile.
+      const created = await insertActiveMembership(tx, {
+        workspaceId,
+        userKey: fields.userKey,
+        role: fields.desiredRole,
+        isDefault: !hasAnyMembership,
+        keys,
+      });
+      const after = await tx.membership.findUnique({
+        where: {
+          userKey_workspaceId: {
+            userKey: created ? fields.userKey : (removedUnder?.userKey ?? fields.userKey),
+            workspaceId,
+          },
         },
       });
+      if (!after) throw new Error('Entitled workspace membership could not be read back');
+      membership = after;
     }
 
     this.logger.log(
