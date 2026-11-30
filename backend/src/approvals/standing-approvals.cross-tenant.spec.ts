@@ -193,4 +193,51 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
     ).rejects.toBeInstanceOf(NotFoundException);
     expect(await prisma.standingApproval.count({ where: { workspaceId: B } })).toBe(countBefore);
   });
+
+  // EO-ISO-FU-1b: prove the workspaceId predicate in loadVisible
+  // (standing-approvals.service.ts:229/232) is what produces the 404, not the
+  // mailbox id-scope that ALSO 404s a foreign id. The fixture already gives A a
+  // mailbox with the SAME ADDRESS as B's (mailboxAddrB, see beforeAll note): an
+  // OWNER sees every SHARED mailbox of their own workspace, so if loadVisible
+  // matched B's row by id WITHOUT the workspaceId predicate, A would load it and
+  // then pass the mailbox fence (A's own same-address mailbox is in A's scope).
+  // With the predicate, the row lookup returns null and loadVisible 404s before
+  // the mailbox fence ever runs. Red on removal of the workspaceId predicate
+  // (the approve/revoke attempts would no longer be not-found).
+  it('loadVisible 404s on a B approval whose mailbox A can see by id (workspace predicate proven)', async () => {
+    // B's campaign mailbox (in B) and B's pending approval pointing at it.
+    const mailboxB = await prisma.mailboxAccount.findFirst({
+      where: { workspaceId: B, emailAddress: mailboxAddrB },
+    });
+    await seedBPending();
+    const row = await prisma.standingApproval.findFirst({
+      where: { workspaceId: B, campaignKey },
+    });
+    expect(row).toBeTruthy();
+    // A has a mailbox with the SAME ADDRESS as B's. An OWNER of A sees every
+    // SHARED mailbox in A (including this same-address one) via
+    // resolveMailboxScope. So the mailbox fence would PASS if it ever ran for
+    // A against a mailbox with this address. The only thing that can 404 is the
+    // workspaceId predicate in loadVisible's row lookup.
+    const mailboxA = await prisma.mailboxAccount.findFirst({
+      where: { workspaceId: A, emailAddress: mailboxAddrB },
+    });
+    expect(mailboxA).toBeTruthy();
+    // A cannot approve B's pending approval: loadVisible 404s on the workspaceId
+    // predicate (the row is in B, not A) BEFORE the mailbox fence can run.
+    const binding = standingBinding(row!);
+    await expect(
+      service.approve(A, human(uidA), row!.id, binding.definitionSha256),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    // The B row is field-identical: a fence-less approve would have stamped
+    // approvedAt/approvedBy. This proves the 404 is the workspaceId predicate,
+    // not the mailbox id-scope (which would have let A through to the stamp).
+    const after = await prisma.standingApproval.findUnique({ where: { id: row!.id } });
+    expect(after!.workspaceId).toBe(B);
+    expect(after!.approvedAt).toBeNull();
+    expect(after!.approvedBy).toBeNull();
+    expect(after!.revokedAt).toBeNull();
+    expect(after!.revokedBy).toBeNull();
+    expect(after!.capPerDay).toBe(row!.capPerDay);
+  });
 });
