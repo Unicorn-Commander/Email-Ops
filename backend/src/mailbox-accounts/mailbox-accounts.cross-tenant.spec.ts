@@ -156,6 +156,22 @@ describe('mailbox auxiliary surfaces — cross-tenant fence (integration)', () =
       isDefault: true,
     });
     signatureB = sig.id;
+    // A KNOWN vacation row on B: the cross-tenant write probe compares the
+    // row's fields before/after (a count check alone cannot prove the stored
+    // settings were not clobbered by an out-of-scope upsert).
+    await prisma.mailVacationSetting.create({
+      data: {
+        workspaceId: B,
+        mailboxAccountId: mailboxB,
+        enabled: true,
+        subject: 'B OOO',
+        bodyHtml: '<p>B is away</p>',
+        bodyText: 'B is away',
+        startsAt: null,
+        endsAt: null,
+        syncError: null,
+      },
+    });
     await prisma.mailContact.create({
       data: { workspaceId: B, mailboxAccountId: mailboxB, email: 'client@ma-b.test', displayName: 'Client B' },
     });
@@ -212,24 +228,54 @@ describe('mailbox auxiliary surfaces — cross-tenant fence (integration)', () =
     });
 
     it('workspace A cannot write vacation settings on a workspace B mailbox', async () => {
-      const countBefore = await prisma.mailVacationSetting.count({
+      const before = await prisma.mailVacationSetting.findFirst({
         where: { workspaceId: B, mailboxAccountId: mailboxB },
       });
+      expect(before).not.toBeNull();
       await expect(
         vacation.upsert(A, uidA, mailboxB, {
           enabled: false,
-          subject: 'OOO',
-          bodyHtml: '<p>O</p>',
-          bodyText: 'O',
+          subject: 'A OOO attempt',
+          bodyHtml: '<p>A attempt</p>',
+          bodyText: 'A attempt',
           startsAt: null,
           endsAt: null,
         }),
       ).rejects.toBeInstanceOf(NotFoundException);
+      // The seeded B row is still there and every field is unchanged: an
+      // out-of-scope upsert was refused before it could touch B's settings.
+      const after = await prisma.mailVacationSetting.findFirst({
+        where: { workspaceId: B, mailboxAccountId: mailboxB },
+      });
+      expect(after).not.toBeNull();
+      expect(after!.id).toBe(before!.id);
+      expect({
+        workspaceId: after!.workspaceId,
+        mailboxAccountId: after!.mailboxAccountId,
+        enabled: after!.enabled,
+        subject: after!.subject,
+        bodyHtml: after!.bodyHtml,
+        bodyText: after!.bodyText,
+        startsAt: after!.startsAt,
+        endsAt: after!.endsAt,
+        syncError: after!.syncError,
+      }).toEqual({
+        workspaceId: B,
+        mailboxAccountId: mailboxB,
+        enabled: true,
+        subject: 'B OOO',
+        bodyHtml: '<p>B is away</p>',
+        bodyText: 'B is away',
+        startsAt: null,
+        endsAt: null,
+        syncError: null,
+      });
+      // No new row landed for B's mailbox either.
       expect(
         await prisma.mailVacationSetting.count({
           where: { workspaceId: B, mailboxAccountId: mailboxB },
         }),
-      ).toBe(countBefore);
+      ).toBe(1);
     });
   });
 
