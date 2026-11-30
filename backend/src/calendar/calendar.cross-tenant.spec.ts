@@ -1,6 +1,7 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MembershipStatus, User, WorkspaceRole } from '@prisma/client';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { MembershipService } from '../common/workspace/membership.service';
@@ -40,8 +41,8 @@ function fresh(tag: string): string {
 describe('Calendar device keys — signed-in cross-workspace isolation (ISO-EO-1, integration)', () => {
   let prisma: PrismaService;
   let membership: MembershipService;
-  const A = `0190a000-7e57-7000-8000-000000iso${(1 + seq).toString().padEnd(2, '0')}`;
-  const B = `0190a000-7e57-7000-8000-000000iso${(2 + seq).toString().padEnd(2, '0')}`;
+  const A = randomUUID();
+  const B = randomUUID();
   let userA: User;
   let userB: User;
   let devices: CalendarDevicesService;
@@ -134,7 +135,11 @@ describe('Calendar device keys — signed-in cross-workspace isolation (ISO-EO-1
 
   afterAll(async () => {
     if (!prisma) return;
+    // S6: delete children before workspaces.
     for (const id of [A, B]) {
+      await prisma.calendarDeviceKey.deleteMany({ where: { workspaceId: id } });
+      await prisma.mailboxAccount.deleteMany({ where: { workspaceId: id } });
+      await prisma.membership.deleteMany({ where: { workspaceId: id } });
       await prisma.workspace.deleteMany({ where: { id } });
     }
     await prisma.user.deleteMany({ where: { email: { endsWith: '@iso-ctest.test' } } });
@@ -196,11 +201,32 @@ describe('Calendar device keys — signed-in cross-workspace isolation (ISO-EO-1
     expect(rows.some((r) => r.mailboxId === mbB)).toBe(false);
   });
 
-  it('the full legacy controller path (list/create/revoke) is fenced the same way from A', async () => {
+  it('S4: controller revoke of B real device row → 404, B row unchanged; list with B mailboxId empty', async () => {
     const request = { user: userA } as never;
+
+    // Seed B's real device row (the fixture created in test 2 is scoped to B).
+    const rowB = await prisma.calendarDeviceKey.findFirst({ where: { workspaceId: B } });
+    expect(rowB).not.toBeNull();
+    const bLabel = rowB!.label;
+
+    // A attempts to revoke B's real device row through the controller.
+    // loadVisibleKey resolves { id, workspaceId: A } → null → 404.
     await expect(
-      controller.revoke(A, userA, request, '00000000-0000-4000-8000-000000000000'),
+      controller.revoke(A, userA, request, rowB!.id),
     ).rejects.toBeInstanceOf(NotFoundException);
+
+    // B's row is untouched: revokedAt is still null, label unchanged.
+    const stillB = await prisma.calendarDeviceKey.findFirst({ where: { id: rowB!.id } });
+    expect(stillB!.revokedAt).toBeNull();
+    expect(stillB!.label).toBe(bLabel);
+
+    // A listing devices with mailboxId = B's mailbox → 404 (mailbox not in A).
+    await expect(devices.list(A, userA.keycloakId, mbB)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+
+    // A cannot create against B's mailbox (bridge never called).
+    fakeBridge.calls.length = 0;
     await expect(
       controller.create(A, userA, request, { mailboxId: mbB, label: 'hijack' }),
     ).rejects.toBeInstanceOf(NotFoundException);
