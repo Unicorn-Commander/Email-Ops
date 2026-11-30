@@ -26,7 +26,13 @@ export function agentAvatarSrc(
   avatarUrl?: string | null,
 ): string {
   const own = avatarUrl?.trim();
-  if (own) return own;
+  if (own && !/\s|\\/.test(own)) {
+    if (own.startsWith('/') && !own.startsWith('//')) return own;
+    try {
+      const url = new URL(own);
+      if (url.protocol === 'https:' && !url.username && !url.password) return own;
+    } catch { /* use the local placeholder */ }
+  }
   const key = agentKey?.trim().toLowerCase();
   return key ? `/agent-avatars/${encodeURIComponent(key)}.svg` : DEFAULT_SRC;
 }

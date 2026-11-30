@@ -213,6 +213,27 @@ describe('MailController (webmail wave)', () => {
   });
 
   describe('GET .../blobs/:blobId', () => {
+    it.each([
+      ['CR', 'bad\rname.txt'],
+      ['LF', 'bad\nname.txt'],
+      ['NUL', 'bad\u0000name.txt'],
+      ['an unpaired surrogate', 'bad\ud800name.txt'],
+      ['a repeated ?name=', ['a.txt', 'b.txt']],
+      ['an object ?name[x]=', { x: 'a.txt' }],
+    ])('400s on a name with %s before fetching the blob', async (_label, name) => {
+      const downloadAttachment = jest.fn();
+      await expect(
+        make({ downloadAttachment }).downloadBlob(
+          WS,
+          user(),
+          'mb-1',
+          'blob-1',
+          fakeRes(),
+          name as string,
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(downloadAttachment).not.toHaveBeenCalled();
+    });
     function fakeRes() {
       return { set: jest.fn(), send: jest.fn() } as any;
     }
@@ -317,6 +338,83 @@ describe('MailController (webmail wave)', () => {
       });
       expect(uploadAttachment).toHaveBeenCalledWith(WS, 'kc-aaron', 'mb-1', expect.any(Buffer), 'text/plain', 'f.txt');
       expect(out).toEqual({ blob_id: 'b1', name: 'f.txt', type: 'text/plain', size: 1 });
+    });
+
+    it('sanitizes CR/LF and quotes before storing an uploaded filename', async () => {
+      const uploadAttachment = jest.fn().mockResolvedValue({ blob_id: 'b1' });
+      await make({ uploadAttachment }).uploadAttachment(WS, user(), 'mb-1', {
+        buffer: Buffer.from('x'),
+        originalname: 'report\r\n"q3".txt',
+        mimetype: 'text/plain',
+        size: 1,
+      });
+      const storedName = uploadAttachment.mock.calls[0][5];
+      expect(storedName).toBe('report___q3_.txt');
+      expect(storedName).not.toMatch(/[\r\n"]/);
+    });
+
+    it.each([
+      ['../../etc/q3.txt', 'q3.txt'],
+      ['C:\\Users\\me\\q3.txt', 'q3.txt'],
+      ['q3\u0000.txt', 'q3_.txt'],
+      ['  q3.txt  ', 'q3.txt'],
+      ['Bericht über.txt', 'Bericht über.txt'],
+    ])('stores %j as %j', async (originalname, expected) => {
+      const uploadAttachment = jest.fn().mockResolvedValue({ blob_id: 'b1' });
+      await make({ uploadAttachment }).uploadAttachment(WS, user(), 'mb-1', {
+        buffer: Buffer.from('x'),
+        originalname,
+        mimetype: 'text/plain',
+        size: 1,
+      });
+      expect(uploadAttachment.mock.calls[0][5]).toBe(expected);
+    });
+
+    // EO-UP-1: a matching name and multipart type do not make the bytes a PNG.
+    it('400s MZ bytes uploaded as report.png / image/png and stores nothing', async () => {
+      const uploadAttachment = jest.fn().mockResolvedValue({ blob_id: 'b1' });
+      const mz = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00]);
+      await expect(
+        make({ uploadAttachment }).uploadAttachment(WS, user(), 'mb-1', {
+          buffer: mz,
+          originalname: 'report.png',
+          mimetype: 'image/png',
+          size: mz.length,
+        }),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Attachment report.png content does not match its declared type (image/png).',
+        ),
+      );
+      expect(uploadAttachment).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'report.png',
+        'image/png',
+        Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+          'base64',
+        ),
+      ],
+      ['brief.pdf', 'application/pdf', Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n')],
+    ])('stores a real %s upload unchanged', async (originalname, mimetype, buffer) => {
+      const uploadAttachment = jest.fn().mockResolvedValue({ blob_id: 'b1' });
+      await make({ uploadAttachment }).uploadAttachment(WS, user(), 'mb-1', {
+        buffer,
+        originalname,
+        mimetype,
+        size: buffer.length,
+      });
+      expect(uploadAttachment).toHaveBeenCalledWith(
+        WS,
+        'kc-aaron',
+        'mb-1',
+        buffer,
+        mimetype,
+        originalname,
+      );
     });
   });
 

@@ -69,10 +69,23 @@ import { credentialIdentityOf } from '../auth/credential-identity';
 import { mapWithConcurrency } from '../common/async/concurrency';
 import { EmailService } from '../email/email.service';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
-import { composeAttachmentPolicy, validateComposeAttachments } from '../email/compose-attachments';
+import {
+  assertAttachmentContent,
+  composeAttachmentPolicy,
+  validateComposeAttachments,
+} from '../email/compose-attachments';
 import { BulkThreadAction, ComposeInput, MailFolder } from '../email/email.types';
 
 const MAIL_FOLDERS: MailFolder[] = ['inbox', 'archive', 'spam', 'trash', 'sent', 'drafts'];
+function safeFilename(value: string): string {
+  return (
+    value
+      .split(/[\\/]/)
+      .pop()!
+      .replace(/[\x00-\x1f\x7f"\\]/g, '_')
+      .trim() || 'attachment'
+  );
+}
 function normalizeFolder(raw?: string): MailFolder {
   const f = (raw ?? '').toLowerCase() as MailFolder;
   return MAIL_FOLDERS.includes(f) ? f : 'inbox';
@@ -650,6 +663,16 @@ export class MailController {
     @Query('name') name?: string,
     @Query('type') _ignoredType?: string,
   ) {
+    if (name !== undefined && (typeof name !== 'string' || /[\x00-\x1f\x7f]/.test(name))) {
+      throw new BadRequestException('Invalid attachment filename.');
+    }
+    const safeName = safeFilename(name || 'attachment');
+    let encodedName: string;
+    try {
+      encodedName = encodeURIComponent(safeName);
+    } catch {
+      throw new BadRequestException('Invalid attachment filename.');
+    }
     const blob = await this.email.downloadAttachment(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
@@ -669,11 +692,10 @@ export class MailController {
     const stored = (blob.contentType ?? '').split(';')[0].trim().toLowerCase();
     const contentType = SAFE_BLOB_TYPES.has(stored) ? stored : 'application/octet-stream';
     // RFC 5987 filename* so any unicode name survives; a plain fallback too.
-    const safeName = (name && name.trim()) || 'attachment';
     const asciiName = safeName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, "'");
     res.set({
       'Content-Type': contentType,
-      'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+      'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
       'Content-Length': String(blob.data.length),
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "sandbox; default-src 'none'",
@@ -705,18 +727,21 @@ export class MailController {
     @UploadedFile() file?: { buffer: Buffer; originalname: string; mimetype: string; size: number },
   ) {
     if (!file?.buffer) throw new BadRequestException('Multipart field `file` is required.');
+    const filename = safeFilename(file.originalname || 'attachment');
     try {
       validateComposeAttachments(
         [
           {
             blob_id: 'upload-validation',
-            filename: file.originalname || 'attachment',
+            filename,
             content_type: file.mimetype || 'application/octet-stream',
             size: file.buffer.length,
           },
         ],
         composeAttachmentPolicy(),
       );
+      // EO-UP-1: the name and the multipart type are the caller's; the bytes must agree.
+      assertAttachmentContent(filename, file.mimetype || 'application/octet-stream', file.buffer);
     } catch (error) {
       throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
     }
@@ -726,7 +751,7 @@ export class MailController {
       mailboxId,
       file.buffer,
       file.mimetype || 'application/octet-stream',
-      file.originalname || 'attachment',
+      filename,
     );
     if (!result) {
       throw new NotImplementedException(

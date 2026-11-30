@@ -1,4 +1,10 @@
-import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import {
   AgentInboxState,
   AgentActionKind,
@@ -22,6 +28,7 @@ import {
   sendCapDeferralMs,
 } from '../email/workspace-send-cap';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
+import { validateComposeAttachments } from '../email/compose-attachments';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
@@ -372,6 +379,11 @@ export class SchedulingService {
     );
     if ((payload.attachments?.length ?? 0) > 5 || attachmentBytes > 10 * 1024 * 1024)
       return { scheduled: false, item: null };
+    try {
+      validateComposeAttachments(payload.attachments);
+    } catch (error) {
+      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
+    }
 
     const row = await this.prisma.withWorkspace(input.workspaceId, ucUid, (tx) => {
       // EO-COST-2e: a workspace that stacks PENDING scheduled sends past the cap

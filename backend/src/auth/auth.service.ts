@@ -423,16 +423,28 @@ export class AuthService implements OnModuleInit {
     //    EMAIL_OPS_ALLOW_KEYCLOAK_REBIND (default OFF = fail closed), for a
     //    Keycloak realm migration where users keep their email but get a new sub
     //    — and even then the operator must also re-key memberships.
+    //    EO-AUTH-1: only an email the identity provider VERIFIED may link or
+    //    rebind a row. The lookup itself is not gated, so an unverified claim on
+    //    an already-linked email is still refused as an identity conflict. An
+    //    unverified claim on an unlinked row falls through to the gates below,
+    //    which refuse it exactly like an email nobody has ever used.
     if (!user && email) {
+      const emailVerified = profile?.email_verified === true;
       const byEmail = await this.prisma.user.findUnique({ where: { email } });
       if (byEmail) {
         if (!byEmail.keycloakId) {
-          user = await this.prisma.user.update({
-            where: { id: byEmail.id },
-            data: { keycloakId },
-          });
-          this.logger.log(`Linked existing local user ${email} to Keycloak sub ${keycloakId}`);
-        } else if (AuthService.allowKeycloakRebind()) {
+          if (emailVerified) {
+            user = await this.prisma.user.update({
+              where: { id: byEmail.id },
+              data: { keycloakId },
+            });
+            this.logger.log(`Linked existing local user ${email} to Keycloak sub ${keycloakId}`);
+          } else {
+            this.logger.warn(
+              `Not linking ${email} to Keycloak sub ${keycloakId}: email not verified`,
+            );
+          }
+        } else if (emailVerified && AuthService.allowKeycloakRebind()) {
           user = await this.prisma.user.update({
             where: { id: byEmail.id },
             data: { keycloakId },
@@ -573,7 +585,7 @@ export class AuthService implements OnModuleInit {
       // EMAIL_OPS_ACCESS_LIST must not JIT a human User row without a verified
       // human email. (Reachable only with a non-empty email: the no-email
       // denial above keeps the main-line byte-for-byte.)
-      if (!profile?.email_verified) {
+      if (profile?.email_verified !== true) {
         this.logger.warn(`Refusing JIT without a verified human email for ${email}`);
         throw new UnauthorizedException(
           'You are not authorized for Email-Ops. Contact your administrator.',
@@ -622,7 +634,11 @@ export class AuthService implements OnModuleInit {
     const data: { email?: string; username?: string } = {};
     const conflictingUserIds = new Set<string>();
     const conflictingFields = new Set<'email' | 'username'>();
-    const email = trimmedClaim(profile?.email);
+    // EO-AUTH-1: the stored email decides access-list seeding and invitation
+    // acceptance, so only a claim the provider marked verified (boolean true) may
+    // replace it. Absent, null, false or the string "true" keep the stored email:
+    // the browser strategy forwards the claim as the provider sent it.
+    const email = profile?.email_verified === true ? trimmedClaim(profile?.email) : null;
     const username = trimmedClaim(profile?.preferred_username || profile?.username);
 
     if (email && normalizedEmail(email) !== normalizedEmail(user.email)) {
