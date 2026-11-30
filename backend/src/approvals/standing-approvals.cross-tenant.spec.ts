@@ -1,0 +1,175 @@
+import { randomUUID } from 'crypto';
+import { NotFoundException } from '@nestjs/common';
+import { User, MembershipStatus, WorkspaceRole } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { TEST_DATABASE_URL } from '../../test/test-db';
+import { StandingApprovalsService } from './standing-approvals.service';
+import { standingBinding, standingTemplateSha256, standingTemplate, DAY_MS } from './standing-approval';
+import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
+
+/**
+ * ISO-EO-6: standing-approval review (approve/revoke) and request are fenced to
+ * the caller's OWN workspace + visible mailboxes. A signed-in human member of
+ * workspace A must not be able to approve, revoke, list, or even request against
+ * a standing approval / mailbox that lives in workspace B: the row lookup is
+ * workspace-scoped (404) and the mailbox fence rejects foreign ids, so B's rows
+ * are never mutated (no approval, no revocation, no new pending request).
+ *
+ * Integration: real Postgres, two workspaces, real services.
+ */
+const DB_URL = TEST_DATABASE_URL;
+
+describe('StandingApprovalsService — cross-tenant fence (integration)', () => {
+  const tag = randomUUID().slice(0, 4);
+  const A = `0190a000-7e57-7000-8000-00000000st${tag}a`;
+  const B = `0190a000-7e57-7000-8000-00000000st${tag}b`;
+  const uidA = `st-user-a-${tag}`;
+  const uidB = `st-user-b-${tag}`;
+  const campaignKey = `xt-campaign-${tag}`;
+  const mailboxAddrB = 'shared@st-b.test';
+
+  let prisma: PrismaService;
+  let service: StandingApprovalsService;
+
+  const definition = standingTemplate({
+    bodyTemplate: 'Hello {first_name},\nA cross-tenant standing probe.',
+    subjects: ['Cross-tenant standing probe'],
+  });
+  const templateSha256 = standingTemplateSha256(definition);
+  const expiresAt = new Date(Date.now() + 10 * DAY_MS);
+
+  const human = (uid: string): User =>
+    ({
+      id: `local-${uid}`,
+      keycloakId: uid,
+      email: `${uid}@st.test`,
+      username: uid,
+      isActive: true,
+      __humanSession: true,
+    }) as unknown as WithWorkspaceClaim as User;
+
+  beforeAll(async () => {
+    process.env.DATABASE_URL = DB_URL;
+    prisma = new PrismaService();
+    await prisma.$connect();
+    await prisma.workspace.createMany({
+      data: [
+        { id: A, slug: `xt-st-a-${tag}`, displayName: 'XT ST A' },
+        { id: B, slug: `xt-st-b-${tag}`, displayName: 'XT ST B' },
+      ],
+    });
+    await prisma.membership.createMany({
+      data: [
+        { userKey: uidA, workspaceId: A, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
+        { userKey: uidB, workspaceId: B, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
+      ],
+    });
+    await prisma.mailboxAccount.create({
+      data: { workspaceId: B, emailAddress: mailboxAddrB },
+    });
+    service = new StandingApprovalsService(prisma, {} as never, {} as never);
+  });
+
+  afterAll(async () => {
+    if (!prisma) return;
+    await prisma.standingApprovalUse.deleteMany({ where: { workspaceId: { in: [A, B] } } });
+    await prisma.standingApproval.deleteMany({ where: { workspaceId: { in: [A, B] } } });
+    await prisma.approvalLink.deleteMany({ where: { workspaceId: { in: [A, B] } } });
+    await prisma.mailboxAccount.deleteMany({ where: { workspaceId: { in: [A, B] } } });
+    await prisma.membership.deleteMany({ where: { workspaceId: { in: [A, B] } } });
+    await prisma.workspace.deleteMany({ where: { id: { in: [A, B] } } });
+    await prisma.$disconnect();
+  });
+
+  const seedBPending = async (overrides: {
+    approvedAt?: Date;
+    approvedBy?: string;
+    revokedAt?: Date;
+    revokedBy?: string;
+  } = {}) => {
+    const mailbox = await prisma.mailboxAccount.findFirst({
+      where: { workspaceId: B, emailAddress: mailboxAddrB },
+    });
+    await prisma.standingApproval.create({
+      data: {
+        id: randomUUID(),
+        workspaceId: B,
+        campaignKey,
+        mailboxId: mailbox!.id,
+        fromAddress: mailboxAddrB,
+        templateSha256,
+        bodyTemplate: definition.bodyTemplate,
+        placeholderRules: definition.placeholderRules as never,
+        optionalLines: definition.optionalLines as never,
+        subjects: definition.subjects,
+        recipientRules: { blockedDomains: [], allowedDomains: [] } as never,
+        capPerDay: 5,
+        expiresAt,
+        createdBy: uidB,
+        approvedAt: overrides.approvedAt ?? null,
+        approvedBy: overrides.approvedBy ?? null,
+        revokedAt: overrides.revokedAt ?? null,
+        revokedBy: overrides.revokedBy ?? null,
+      },
+    });
+  };
+
+  it('workspace A cannot approve workspace B pending standing approval; row stays pending', async () => {
+    await seedBPending();
+    const row = await prisma.standingApproval.findFirst({
+      where: { workspaceId: B, campaignKey },
+    });
+    expect(row).toBeTruthy();
+    const binding = standingBinding(row!);
+    await expect(
+      service.approve(A, human(uidA), row!.id, binding.definitionSha256),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(await prisma.standingApproval.findUnique({ where: { id: row!.id } })).toMatchObject({
+      workspaceId: B,
+      approvedAt: null,
+      revokedAt: null,
+    });
+    await prisma.standingApproval.deleteMany({ where: { workspaceId: B } });
+  });
+
+  it('workspace A cannot revoke a workspace B approved standing approval; row stays approved', async () => {
+    await seedBPending({ approvedAt: new Date(), approvedBy: uidB });
+    const row = await prisma.standingApproval.findFirst({
+      where: { workspaceId: B, campaignKey },
+    });
+    await expect(service.revoke(A, human(uidA), row!.id)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(await prisma.standingApproval.findUnique({ where: { id: row!.id } })).toMatchObject({
+      workspaceId: B,
+      approvedAt: expect.any(Date),
+      revokedAt: null,
+    });
+    await prisma.standingApproval.deleteMany({ where: { workspaceId: B } });
+  });
+
+  it('workspace A cannot list workspace B standing approvals', async () => {
+    await seedBPending();
+    const rows = await service.list(A, human(uidA));
+    expect(rows.map((r: { campaignKey: string }) => r.campaignKey)).not.toContain(campaignKey);
+    await prisma.standingApproval.deleteMany({ where: { workspaceId: B } });
+  });
+
+  it('workspace A cannot request a standing approval against a workspace B mailbox', async () => {
+    const mailbox = await prisma.mailboxAccount.findFirst({
+      where: { workspaceId: B, emailAddress: mailboxAddrB },
+    });
+    const countBefore = await prisma.standingApproval.count({ where: { workspaceId: B } });
+    await expect(
+      service.request(A, human(uidA), {
+        campaign_key: campaignKey,
+        mailbox_id: mailbox!.id,
+        body_template: definition.bodyTemplate,
+        subject: definition.subjects[0],
+        cap_per_day: 5,
+        expires_at: expiresAt.toISOString(),
+      }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(await prisma.standingApproval.count({ where: { workspaceId: B } })).toBe(countBefore);
+  });
+});

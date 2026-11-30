@@ -60,6 +60,12 @@ const INTEGRATION_SPECS = [
   'notify/stale-approval-sweep.claims.integration.spec.ts',
   // EO-VIS-1: mailbox visibility by grant, personas on the runtime role.
   'common/mailbox/mailbox-grants.integration.spec.ts',
+  // Cross-tenant isolation locks (signed-in member of A acting on B's objects).
+  'email/send-kit.cross-tenant.spec.ts',
+  'approvals/standing-approvals.cross-tenant.spec.ts',
+  'mailbox-accounts/mailbox-accounts.cross-tenant.spec.ts',
+  'provisioning/provisioning.cross-tenant.spec.ts',
+  'agent-controls/agent-controls.cross-tenant.spec.ts',
 ];
 
 const base = {
