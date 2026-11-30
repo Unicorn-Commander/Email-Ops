@@ -20,6 +20,18 @@ import {
 } from './sms.types';
 
 /**
+ * EO-LOG-1: a phone number is personal data and never belongs in a log line.
+ * Keep only the last 4 digits so an unmatched inbound SMS is still traceable to
+ * a line without exposing the full subscriber number.
+ */
+export function maskPhoneNumber(phone: string | null | undefined): string {
+  if (!phone) return '(none)';
+  const digits = phone.replace(/\D/g, '');
+  if (digits.length <= 4) return `****${digits}`;
+  return `****${digits.slice(-4)}`;
+}
+
+/**
  * SmsService — the SMS channel SoR + send path, reusing Email-Ops' governance
  * verbatim. An SMS send flows through the EXACT same controls as an email:
  *
@@ -372,7 +384,7 @@ export class SmsService {
     });
     if (!account) {
       this.logger.warn(
-        `recordInboundSms: no SMS account for toPhoneNumber=${input.toPhoneNumber} — ACKing as unmatched (not ours)`,
+        `recordInboundSms: no SMS account for toPhoneNumber=${maskPhoneNumber(input.toPhoneNumber)} — ACKing as unmatched (not ours)`,
       );
       return { outcome: 'unmatched', workspaceId: null, smsMessageId: null };
     }

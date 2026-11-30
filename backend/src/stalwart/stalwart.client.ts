@@ -340,7 +340,11 @@ export class StalwartClient extends StalwartPort {
   }
 
   /** NOT SUPPORTED on Stalwart (webmail-wave attachment download) — degrade-clean null. */
-  async downloadBlob(_mailbox: string, _blobId: string): Promise<StalwartBlobDownload | null> {
+  async downloadBlob(
+    _mailbox: string,
+    _blobId: string,
+    _maxBytes?: number,
+  ): Promise<StalwartBlobDownload | null> {
     return null;
   }
 
@@ -411,13 +415,17 @@ export class StalwartClient extends StalwartPort {
     if (this.jmapUrl) {
       return this.sendViaStalwart(mailbox, request);
     }
-    // Nothing configured — degrade clean.
+    // Nothing configured — degrade clean. ERR-EO-1: the approver-facing reason is
+    // a fixed category; the env-var names (operational detail) go to the log only.
+    this.logger.warn(
+      'mail engine not configured: STALWART_* + POSTMARK_SERVER_TOKEN unset — nothing was sent',
+    );
     return {
       accepted: false,
       providerMessageId: null,
       threadId: request.inReplyToThreadId ?? null,
       lane: null,
-      reason: 'mail engine not configured (STALWART_* + POSTMARK_SERVER_TOKEN unset)',
+      reason: 'mail engine not configured — nothing was sent',
     };
   }
 

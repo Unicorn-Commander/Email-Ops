@@ -16,7 +16,7 @@
  * cleanly.
  */
 
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { HttpException, Injectable, Logger, Optional } from '@nestjs/common';
 import { User } from '@prisma/client';
 import { z } from 'zod';
 import { StandingApprovalsService } from '../approvals/standing-approvals.service';
@@ -193,7 +193,9 @@ export class McpService {
     ) =>
       server.registerTool(name, config, (...args: any[]) => {
         enforceMcpToolScope(identity, name);
-        return handler(...args);
+        // ERR-EO-3: a handler error must never echo a raw upstream message to a
+        // PAT holder; the MCP SDK returns err.message, so throw a fixed category.
+        return guardToolCall(this.logger, name, () => handler(...args));
       });
 
     const tools = new EmailOpsTools(
@@ -1906,6 +1908,34 @@ export class McpService {
  * text content block (the fallback the client parses if structuredContent is
  * absent), so the EmailOpsPort seam maps either way.
  */
+/**
+ * ERR-EO-3: run one MCP tool handler, never leaking a raw upstream error to the
+ * caller. The MCP SDK returns `err.message` to PAT holders, so any UNEXPECTED
+ * thrown detail (internal hosts, driver text) is logged (truncated) and replaced
+ * with a fixed category before it reaches the transport.
+ *
+ * KIT-138-H1: deliberate refusals are HttpException subclasses (Forbidden /
+ * BadRequest / NotFound / Unauthorized / Conflict) whose text tells the agent
+ * what to do next (e.g. PERSON_SIGN_IN_REQUIRED, gate.reason). Those pass
+ * through unchanged; only non-HttpException errors become `tool_execution_failed`.
+ */
+export async function guardToolCall<T>(
+  logger: Logger,
+  tool: string,
+  run: () => T | Promise<T>,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof HttpException) {
+      throw err;
+    }
+    const raw = err instanceof Error ? err.message : String(err);
+    logger.warn(`MCP tool ${tool} failed: ${raw.slice(0, 200)}`);
+    throw new Error('tool_execution_failed');
+  }
+}
+
 function wrap(payload: unknown) {
   return {
     structuredContent: payload as Record<string, unknown>,
