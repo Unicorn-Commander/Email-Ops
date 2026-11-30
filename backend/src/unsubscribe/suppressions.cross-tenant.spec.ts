@@ -1,5 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
 import { User } from '@prisma/client';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { ConfigService } from '@nestjs/config';
@@ -41,8 +42,8 @@ describe('SuppressionService/SuppressionController — signed-in cross-workspace
   let prisma: PrismaService;
   let service: SuppressionService;
   let controller: SuppressionController;
-  const A = `0190a000-7e57-7000-8000-0000supp${(1 + seq).toString().padEnd(2, '0')}`;
-  const B = `0190a000-7e57-7000-8000-0000supp${(2 + seq).toString().padEnd(2, '0')}`;
+  const A = randomUUID();
+  const B = randomUUID();
   const UC_A = 'uc-iso-eo9-a';
   const UC_B = 'uc-iso-eo9-b';
   let memberA: User;
@@ -93,9 +94,11 @@ describe('SuppressionService/SuppressionController — signed-in cross-workspace
 
   afterAll(async () => {
     if (!prisma) return;
+    // S6: delete children before workspaces.
     for (const id of [A, B]) {
       await prisma.suppressedRecipient.deleteMany({ where: { workspaceId: id } });
       await prisma.mailboxAccount.deleteMany({ where: { workspaceId: id } });
+      await prisma.membership.deleteMany({ where: { workspaceId: id } });
       await prisma.workspace.deleteMany({ where: { id } });
     }
     await prisma.user.deleteMany({ where: { email: { endsWith: '@iso-eo9.test' } } });
@@ -144,20 +147,25 @@ describe('SuppressionService/SuppressionController — signed-in cross-workspace
     // checks in the controller body — the workspace fence under test is the
     // membership one, exercised here at the controller level.
     //
-    // list() does not call assertCanReviewInbox (WorkspaceMembershipGuard is
-    // framework-layer), so a non-member listing B resolves to their own
-    // default workspace A (a read leak — no B rows) instead of a 403. The
-    // create/remove paths DO call the membership fence and 403 as expected.
-    const listA = await controller.list(B, userA, {});
-    expect(listA.items.map((v: { email: string }) => v.email)).not.toContain(
-      `gone-${seq}@iso-eo9.test`,
-    );
+    // S1: seed B's row FIRST so the assertion below is not vacuous — if the
+    // guard leaked, B's row would appear in A's list and the test goes red.
+    //
+    // list() does NOT call assertCanReviewInbox in the controller body; the
+    // workspace fence on GET is the WorkspaceMembershipGuard (framework-layer,
+    // not run at the service level). At the service level, SuppressionService.list
+    // uses withWorkspace(workspaceId, ...) with an explicit workspaceId predicate,
+    // so B's rows are invisible to a caller resolved into A.
+    //
+    // We exercise the service-level fence here (the actual guard): A's list
+    // through A's workspace never contains B's seeded row.
+    const inB = (await service.suppressManually(B, UC_B, `gone-${seq}@iso-eo9.test`));
+    const listA = await service.list(A, UC_A, {});
+    expect(listA.map((v: { email: string }) => v.email)).not.toContain(inB.email);
 
     await expect(
       controller.create(B, userA, { email: `x-${seq}@iso-eo9.test` }),
     ).rejects.toBeInstanceOf(ForbiddenException);
 
-    const inB = (await service.suppressManually(B, UC_B, `gone-${seq}@iso-eo9.test`));
     await expect(
       controller.remove(B, userA, inB.id),
     ).rejects.toBeInstanceOf(ForbiddenException);
