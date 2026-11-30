@@ -22,6 +22,12 @@ import {
   resolveOrgEntitlement,
 } from './org-entitlements.client';
 import { WorkspaceProvisioningService } from '../workspaces/workspace-provisioning.service';
+import {
+  carryRemovals,
+  insertActiveMembership,
+  invitationIsStale,
+  lockPersonKeys,
+} from '../common/workspace/membership-revocation';
 
 const LOCAL_PASSWORD_SCHEME = 'scrypt';
 const LOCAL_PASSWORD_KEY_LENGTH = 64;
@@ -216,21 +222,27 @@ export class AuthService implements OnModuleInit {
       },
     });
 
-    await prisma.membership.upsert({
-      where: {
-        userKey_workspaceId: {
-          userKey: user.keycloakId ?? user.id,
-          workspaceId: config.workspaceId,
-        },
-      },
-      update: { role: 'OWNER', status: 'ACTIVE', isDefault: true },
-      create: {
-        userKey: user.keycloakId ?? user.id,
+    // EOREM-2: this runs at boot and on every local sign-in, so it follows the
+    // sign-in rule. It creates the OWNER row only when the admin has none,
+    // re-asserts OWNER on a row that is ACTIVE, and never changes the status
+    // of one that is REVOKED or SUSPENDED: a removed bootstrap admin stays
+    // removed until an owner invites or re-adds them.
+    const userKey = user.keycloakId ?? user.id;
+    const person = user;
+    await prisma.$transaction(async (tx) => {
+      // A REVOKED row under ANY key the admin is known by refuses the create.
+      const keys = await lockPersonKeys(tx, person.id, 'SHARE');
+      await insertActiveMembership(tx, {
         workspaceId: config.workspaceId,
+        userKey,
         role: 'OWNER',
-        status: 'ACTIVE',
         isDefault: true,
-      },
+        keys: [...new Set([userKey, ...keys])],
+      });
+    });
+    await prisma.membership.updateMany({
+      where: { userKey, workspaceId: config.workspaceId, status: 'ACTIVE' },
+      data: { role: 'OWNER', isDefault: true },
     });
 
     this.logger.log('Local bootstrap admin and OWNER workspace membership are ready');
@@ -396,6 +408,22 @@ export class AuthService implements OnModuleInit {
    *      an account-identity conflict, not a link — see below).
    *   3. neither — JIT-create, GATED by the access list.
    */
+  /**
+   * EOREM-2: the identity link gives the person a new membership key, so it
+   * runs in one transaction with the User row held exclusively (no removal,
+   * sign-in or accept of this person runs meanwhile) and applies a removal on
+   * record under either key to the rows under the other. A removed local
+   * account stays removed after it is linked: every create reads every key.
+   */
+  private linkKeycloakId(userId: string, keycloakId: string): Promise<User> {
+    return this.prisma.$transaction(async (tx) => {
+      const keys = await lockPersonKeys(tx, userId, 'EXCLUSIVE');
+      const user = await tx.user.update({ where: { id: userId }, data: { keycloakId } });
+      await carryRemovals(tx, [...keys, keycloakId]);
+      return user;
+    });
+  }
+
   async validateKeycloakUser(
     keycloakId: string,
     profile: any,
@@ -423,20 +451,26 @@ export class AuthService implements OnModuleInit {
     //    EMAIL_OPS_ALLOW_KEYCLOAK_REBIND (default OFF = fail closed), for a
     //    Keycloak realm migration where users keep their email but get a new sub
     //    — and even then the operator must also re-key memberships.
+    //    EO-AUTH-1: only an email the identity provider VERIFIED may link or
+    //    rebind a row. The lookup itself is not gated, so an unverified claim on
+    //    an already-linked email is still refused as an identity conflict. An
+    //    unverified claim on an unlinked row falls through to the gates below,
+    //    which refuse it exactly like an email nobody has ever used.
     if (!user && email) {
+      const emailVerified = profile?.email_verified === true;
       const byEmail = await this.prisma.user.findUnique({ where: { email } });
       if (byEmail) {
         if (!byEmail.keycloakId) {
-          user = await this.prisma.user.update({
-            where: { id: byEmail.id },
-            data: { keycloakId },
-          });
-          this.logger.log(`Linked existing local user ${email} to Keycloak sub ${keycloakId}`);
-        } else if (AuthService.allowKeycloakRebind()) {
-          user = await this.prisma.user.update({
-            where: { id: byEmail.id },
-            data: { keycloakId },
-          });
+          if (emailVerified) {
+            user = await this.linkKeycloakId(byEmail.id, keycloakId);
+            this.logger.log(`Linked existing local user ${email} to Keycloak sub ${keycloakId}`);
+          } else {
+            this.logger.warn(
+              `Not linking ${email} to Keycloak sub ${keycloakId}: email not verified`,
+            );
+          }
+        } else if (emailVerified && AuthService.allowKeycloakRebind()) {
+          user = await this.linkKeycloakId(byEmail.id, keycloakId);
           this.logger.warn(
             `Rebound ${email} from Keycloak sub ${byEmail.keycloakId} to ${keycloakId} ` +
               `(EMAIL_OPS_ALLOW_KEYCLOAK_REBIND enabled — migration window; re-key memberships too)`,
@@ -549,15 +583,7 @@ export class AuthService implements OnModuleInit {
         profile?.email_verified === true &&
         typeof email === 'string' &&
         !!email.trim() &&
-        !!(await this.prisma.invitation.findFirst({
-          where: {
-            email: email.trim().toLowerCase(),
-            status: InvitationStatus.PENDING,
-            workspace: { status: 'active' },
-            expiresAt: { gt: new Date() },
-          },
-          select: { id: true },
-        }));
+        (await this.hasLiveInvitation(email, keycloakId));
       if (!access.allowed && !invited) {
         this.logger.warn(`Rejected SSO JIT for ${email || '(no email)'} — ${access.reason}`);
         if (typeof email === 'string' && email.trim()) {
@@ -573,7 +599,7 @@ export class AuthService implements OnModuleInit {
       // EMAIL_OPS_ACCESS_LIST must not JIT a human User row without a verified
       // human email. (Reachable only with a non-empty email: the no-email
       // denial above keeps the main-line byte-for-byte.)
-      if (!profile?.email_verified) {
+      if (profile?.email_verified !== true) {
         this.logger.warn(`Refusing JIT without a verified human email for ${email}`);
         throw new UnauthorizedException(
           'You are not authorized for Email-Ops. Contact your administrator.',
@@ -610,6 +636,35 @@ export class AuthService implements OnModuleInit {
   }
 
   /**
+   * EOREM-3: does a PENDING invitation admit this identity? An invitation
+   * into a workspace the subject was removed from counts only when it was
+   * created AFTER the removal (the rule the accept enforces in SQL); one
+   * issued before it is dead and admits nobody. Every pending invitation is
+   * checked: a dead one never hides a live one into another workspace.
+   */
+  private async hasLiveInvitation(email: string, keycloakId: string): Promise<boolean> {
+    const where = {
+      email: email.trim().toLowerCase(),
+      status: InvitationStatus.PENDING,
+      workspace: { status: 'active' },
+      expiresAt: { gt: new Date() },
+    };
+    // The common case (no invitation at all) stays the one query it was.
+    const any = await this.prisma.invitation.findFirst({ where, select: { id: true } });
+    if (!any) return false;
+    const pending = await this.prisma.invitation.findMany({
+      where,
+      select: { workspaceId: true, createdAt: true },
+    });
+    const rows = await this.prisma.membership.findMany({
+      where: { userKey: keycloakId, workspaceId: { in: pending.map((i) => i.workspaceId) } },
+      select: { workspaceId: true, status: true, revokedAt: true },
+    });
+    const byWorkspace = new Map(rows.map((row) => [row.workspaceId, row]));
+    return pending.some((i) => !invitationIsStale(byWorkspace.get(i.workspaceId), i.createdAt));
+  }
+
+  /**
    * Prepare the email/username refresh for the existing login write. Identity
    * remains keyed by `keycloakId`; these claims never participate in resolving
    * the user. Unique email/username rows are checked before adding each field so
@@ -622,7 +677,11 @@ export class AuthService implements OnModuleInit {
     const data: { email?: string; username?: string } = {};
     const conflictingUserIds = new Set<string>();
     const conflictingFields = new Set<'email' | 'username'>();
-    const email = trimmedClaim(profile?.email);
+    // EO-AUTH-1: the stored email decides access-list seeding and invitation
+    // acceptance, so only a claim the provider marked verified (boolean true) may
+    // replace it. Absent, null, false or the string "true" keep the stored email:
+    // the browser strategy forwards the claim as the provider sent it.
+    const email = profile?.email_verified === true ? trimmedClaim(profile?.email) : null;
     const username = trimmedClaim(profile?.preferred_username || profile?.username);
 
     if (email && normalizedEmail(email) !== normalizedEmail(user.email)) {

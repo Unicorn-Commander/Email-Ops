@@ -5,6 +5,7 @@ import {
   pruneForeignBootstrapMemberships,
   revertBootstrapPrune,
 } from './bootstrap-membership-prune';
+import { runMembershipSql } from '../../../test/fake-membership-sql';
 
 /**
  * AUD-EO-1 one-time cleanup: customers seeded into the bootstrap workspace
@@ -39,6 +40,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         role: WorkspaceRole.OWNER,
         status: MembershipStatus.ACTIVE,
         isDefault: true,
+        revokedAt: null as Date | null,
       },
       {
         userKey: 'kc-founder',
@@ -46,6 +48,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         role: WorkspaceRole.OWNER,
         status: MembershipStatus.ACTIVE,
         isDefault: true,
+        revokedAt: null as Date | null,
       },
       {
         userKey: 'kc-a',
@@ -53,6 +56,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         role: WorkspaceRole.OWNER,
         status: MembershipStatus.ACTIVE,
         isDefault: true,
+        revokedAt: null as Date | null,
       },
       {
         userKey: 'kc-b',
@@ -60,6 +64,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         role: WorkspaceRole.OWNER,
         status: MembershipStatus.SUSPENDED as MembershipStatus,
         isDefault: false,
+        revokedAt: null as Date | null,
       },
       {
         userKey: 'kc-invited',
@@ -67,6 +72,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         role: WorkspaceRole.MEMBER,
         status: MembershipStatus.ACTIVE,
         isDefault: false,
+        revokedAt: null as Date | null,
       },
       {
         userKey: 'federation:customer-ops',
@@ -74,6 +80,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         role: WorkspaceRole.MEMBER,
         status: MembershipStatus.ACTIVE,
         isDefault: false,
+        revokedAt: null as Date | null,
       },
       {
         userKey: 'kc-a',
@@ -81,6 +88,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         role: WorkspaceRole.OWNER,
         status: MembershipStatus.ACTIVE,
         isDefault: false,
+        revokedAt: null as Date | null,
       },
     ];
     const users = [
@@ -100,21 +108,15 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
             .filter((m) => m.workspaceId === where.workspaceId && m.status !== where.status.not)
             .map((m) => ({ ...m })),
         ),
-        updateMany: jest.fn(async ({ where, data }: any) => {
-          let count = 0;
-          for (const m of memberships) {
-            if (
-              m.workspaceId === where.workspaceId &&
-              m.userKey === where.userKey &&
-              m.status === where.status
-            ) {
-              Object.assign(m, data);
-              count += 1;
-            }
-          }
-          return { count };
-        }),
       },
+      // EOREM-1: the prune writes REVOKED (and the revert lifts it) through the
+      // raw statements of membership-revocation.ts, read here by their shape.
+      $executeRaw: jest.fn(async (first: any, ...rest: any[]) =>
+        runMembershipSql({ membership: memberships }, first, rest),
+      ),
+      $queryRaw: jest.fn(async (first: any, ...rest: any[]) =>
+        runMembershipSql({ membership: memberships }, first, rest),
+      ),
       user: {
         findMany: jest.fn(async ({ where }: any) => {
           const keys = new Set<string>(
@@ -146,7 +148,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
     });
     expect(result.revoke.map((r) => r.userKey).sort()).toEqual(['kc-a', 'kc-b']);
     expect(result.applied).toBe(false);
-    expect(prisma.membership.updateMany).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
     expect(memberships.find((m) => m.userKey === 'kc-a')!.status).toBe(MembershipStatus.ACTIVE);
     expect(result.revoke.map((r) => [r.userKey, r.priorStatus, r.priorIsDefault]).sort()).toEqual([
       ['kc-a', MembershipStatus.ACTIVE, true],
@@ -205,7 +207,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         writeRevertRecord: () => undefined,
       }),
     ).rejects.toThrow(/refusing to prune/);
-    expect(prisma.membership.updateMany).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
   });
 
   it('apply then revert restores ACTIVE/SUSPENDED and isDefault exactly', async () => {
@@ -218,17 +220,46 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
       bootstrapDomains: 'operator.example.com',
       apply: true,
       writeRevertRecord: (r) => {
-        updatesBeforeRecord = prisma.membership.updateMany.mock.calls.length;
+        updatesBeforeRecord = prisma.$executeRaw.mock.calls.length;
         // Round-trip through JSON, as the CLI's file does.
         record = JSON.parse(JSON.stringify(r));
       },
     });
     expect(updatesBeforeRecord).toBe(0);
     expect(memberships.find((m) => m.userKey === 'kc-b')!.status).toBe(MembershipStatus.REVOKED);
+    // EOREM-1: every write of REVOKED carries its moment.
+    for (const key of ['kc-a', 'kc-b']) {
+      const row = memberships.find((m) => m.userKey === key && m.workspaceId === BOOT)!;
+      expect(row.revokedAt).toBeInstanceOf(Date);
+    }
 
+    // The undo decides "now"; make sure that is after the prune's stamps.
+    await new Promise((resolve) => setTimeout(resolve, 5));
     const out = await revertBootstrapPrune(prisma as any, record);
     expect(out.restored.sort()).toEqual(['kc-a', 'kc-b']);
-    expect(memberships).toEqual(before);
+    // Status, isDefault and a cleared moment: exactly the rows as they were.
+    expect(JSON.parse(JSON.stringify(memberships))).toEqual(before);
+  });
+
+  it('revert skips a row whose removal moment is unknown or not in the past', async () => {
+    const { prisma, memberships } = fake();
+    let record: BootstrapPruneRevertRecord | undefined;
+    await pruneForeignBootstrapMemberships(prisma as any, {
+      bootstrapWorkspaceId: BOOT,
+      bootstrapDomains: 'operator.example.com',
+      apply: true,
+      writeRevertRecord: (r) => {
+        record = JSON.parse(JSON.stringify(r));
+      },
+    });
+    const row = (key: string) =>
+      memberships.find((m) => m.userKey === key && m.workspaceId === BOOT)!;
+    row('kc-a').revokedAt = null; // a REVOKED row with no moment is closed
+    row('kc-b').revokedAt = new Date(Date.now() + 60_000); // stamped ahead of this undo
+    const out = await revertBootstrapPrune(prisma as any, record);
+    expect(out).toEqual({ restored: [], skipped: ['kc-a', 'kc-b'] });
+    expect(row('kc-a').status).toBe(MembershipStatus.REVOKED);
+    expect(row('kc-b').status).toBe(MembershipStatus.REVOKED);
   });
 
   it('apply without a revert record writer changes nothing', async () => {
@@ -240,7 +271,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         apply: true,
       }),
     ).rejects.toThrow(/revert record/);
-    expect(prisma.membership.updateMany).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
   });
 
   it('a failed revert record write aborts before any update', async () => {
@@ -255,7 +286,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         },
       }),
     ).rejects.toThrow(/disk full/);
-    expect(prisma.membership.updateMany).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
   });
 
   it('revert refuses a malformed record and restores nothing', async () => {
@@ -267,6 +298,6 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         rows: [{ userKey: 'kc-a', priorStatus: 'OWNER', priorIsDefault: true }],
       }),
     ).rejects.toThrow(/malformed/);
-    expect(prisma.membership.updateMany).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
   });
 });

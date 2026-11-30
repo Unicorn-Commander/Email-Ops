@@ -22,9 +22,8 @@
  *      account. The allow-list is a membership-SEEDING convenience, NOT "the
  *      tenant" — Membership is what gates workspace access.
  *
- * If the env var is unset, falls back to a minimal hard-coded map (Aaron +
- * Shafen as OWNER) so a misconfigured deploy doesn't lock everyone out — but
- * the resolved source is surfaced in the boot log so it's obvious.
+ * If the env var is unset, production denies JIT provisioning. Development
+ * retains the legacy owner map for local convenience.
  */
 
 import { WorkspaceRole } from '@prisma/client';
@@ -88,8 +87,11 @@ function getRules(): { rules: AccessRule[]; source: string } {
     // an empty prod access-list must let nobody in, not silently re-admit owners).
     cachedRules = [];
     cachedSource = 'explicit-empty EMAIL_OPS_ACCESS_LIST (deny-all)';
+  } else if (process.env.NODE_ENV === 'production') {
+    cachedRules = [];
+    cachedSource = 'unset EMAIL_OPS_ACCESS_LIST in production (deny-all)';
   } else {
-    // Truly UNSET (dev convenience only) → legacy fallback, loudly surfaced.
+    // Truly UNSET in development → legacy fallback, loudly surfaced.
     cachedRules = LEGACY_FALLBACK;
     cachedSource = 'legacy fallback (EMAIL_OPS_ACCESS_LIST not set)';
   }
