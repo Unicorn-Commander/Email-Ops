@@ -72,6 +72,12 @@ const INTEGRATION_SPECS = [
   'auth/removed-member.sign-in.integration.spec.ts',
   'workspaces/removed-member.ways-back.integration.spec.ts',
   'scheduling/removed-member.scheduled-send.integration.spec.ts',
+  // Cross-tenant isolation locks (signed-in member of A acting on B's objects).
+  'email/send-kit.cross-tenant.spec.ts',
+  'approvals/standing-approvals.cross-tenant.spec.ts',
+  'mailbox-accounts/mailbox-accounts.cross-tenant.spec.ts',
+  'provisioning/provisioning.cross-tenant.spec.ts',
+  'agent-controls/agent-controls.cross-tenant.spec.ts',
 ];
 
 const base = {
