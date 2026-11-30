@@ -42,6 +42,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
   NotFoundException,
@@ -455,11 +456,7 @@ export interface AgentSendKitListView {
 }
 
 export type BulkApproveAgentInboxItemStatus =
-  | 'scheduled'
-  | 'approved'
-  | 'already_approved'
-  | 'already_rejected'
-  | 'refused';
+  'scheduled' | 'approved' | 'already_approved' | 'already_rejected' | 'refused';
 
 export interface BulkApproveAgentInboxItemResult {
   item_id: string;
@@ -4328,15 +4325,25 @@ export class EmailService {
         });
       } catch (error) {
         const response = (error as { response?: unknown }).response;
-        const reason =
+        // ERR-EO-4 (KIT-138-H1): a deliberate refusal (structured reason or an
+        // HttpException message) passes through; an UNEXPECTED error's raw
+        // message (which can echo internal hosts/env names) is logged
+        // truncated and replaced with the fixed category.
+        let reason: string;
+        if (
           response &&
           typeof response === 'object' &&
           !Array.isArray(response) &&
           typeof (response as Record<string, unknown>).reason === 'string'
-            ? ((response as Record<string, unknown>).reason as string)
-            : error instanceof Error
-              ? error.message
-              : 'approval_failed';
+        ) {
+          reason = (response as Record<string, unknown>).reason as string;
+        } else if (error instanceof HttpException) {
+          reason = error.message;
+        } else {
+          const raw = error instanceof Error ? error.message : String(error);
+          this.logger.warn(`bulk approve item ${id} failed: ${raw.slice(0, 200)}`);
+          reason = 'approval_failed';
+        }
         resultById.set(id, { item_id: id, status: 'refused', reason });
       }
     }
@@ -6190,8 +6197,7 @@ export class EmailService {
       if (!message || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
       const attachment = raw as Record<string, unknown>;
       const filename = [attachment.name, attachment.filename].find((v) => typeof v === 'string') as
-        | string
-        | undefined;
+        string | undefined;
       const contentType = [attachment.type, attachment.content_type, attachment.contentType].find(
         (v) => typeof v === 'string',
       ) as string | undefined;
@@ -7435,8 +7441,7 @@ export class EmailService {
       send_failure_reason: msg?.sendFailureReason ?? null,
       kind: it.kind ?? 'EMAIL',
       approval_tier: (it.approvalTier ?? AgentInboxApprovalTier.MAILBOX_OWNER).toLowerCase() as
-        | 'owner_admin'
-        | 'mailbox_owner',
+        'owner_admin' | 'mailbox_owner',
       approval_reason: it.approvalReason ?? null,
       state: it.state.toLowerCase(),
       drafted_by: it.draftedBy ?? null,

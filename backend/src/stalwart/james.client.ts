@@ -1533,12 +1533,20 @@ export class JamesClient extends StalwartPort {
     transactional: boolean,
   ): Promise<StalwartSendResult> {
     const hasAttachments = (request.attachments?.length ?? 0) > 0;
-    const notConfigured: StalwartSendResult = {
-      accepted: false,
-      providerMessageId: null,
-      threadId: request.inReplyToThreadId ?? null,
-      lane: null,
-      reason: 'mail engine not configured (JAMES_JMAP_URL + POSTMARK_SERVER_TOKEN unset)',
+    // ERR-EO-1 (KIT-138-H1): the approver-facing reason is a fixed category —
+    // env-var names never reach the client; the operational detail goes to the
+    // log only (same contract as StalwartClient).
+    const notConfigured = (): StalwartSendResult => {
+      this.logger.warn(
+        'send: mail engine not configured — JAMES_JMAP_URL + POSTMARK_SERVER_TOKEN unset; nothing was sent',
+      );
+      return {
+        accepted: false,
+        providerMessageId: null,
+        threadId: request.inReplyToThreadId ?? null,
+        lane: null,
+        reason: 'mail engine not configured — nothing was sent',
+      };
     };
     // An attachment-bearing send needs the JMAP blob store regardless of lane
     // (see the file banner): the Postmark API cannot reference James blobs.
@@ -1558,10 +1566,10 @@ export class JamesClient extends StalwartPort {
           providerMessageId: null,
           threadId: request.inReplyToThreadId ?? null,
           lane: null,
-          reason: 'attachments require the JMAP lane, but JAMES_JMAP_URL is not configured',
+          reason: 'attachments require the JMAP lane, which is not configured',
         };
       }
-      return notConfigured;
+      return notConfigured();
     }
     // A NON-transactional send (a postmark_lane=false mailbox — the sovereign
     // outreach lane) must NEVER touch Postmark: bulk/cold mail on Postmark
@@ -1581,10 +1589,10 @@ export class JamesClient extends StalwartPort {
           providerMessageId: null,
           threadId: request.inReplyToThreadId ?? null,
           lane: null,
-          reason: 'james lane required (postmark_lane=false) but JAMES_JMAP_URL is not configured',
+          reason: 'james lane required (postmark_lane=false) but the JMAP lane is not configured',
         };
       }
-      return notConfigured;
+      return notConfigured();
     }
     // Transactional, no attachments: prefer the high-rep Postmark lane.
     if (this.postmarkConfigured) {
@@ -1593,7 +1601,7 @@ export class JamesClient extends StalwartPort {
     if (this.jmapUrl) {
       return this.sendViaJames(request);
     }
-    return notConfigured;
+    return notConfigured();
   }
 
   /** Ensure a Message-ID-shaped value is wrapped in angle brackets for a mail header. */

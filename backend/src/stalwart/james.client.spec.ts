@@ -1258,6 +1258,55 @@ describe('JamesClient', () => {
       expect(r.reason).toMatch(/attachments require the JMAP lane/i);
     });
 
+    it('ERR-EO-1 (KIT-138-H1): JamesClient refuse reasons never name env vars; detail goes to the log', async () => {
+      const dormant = new JamesClient(makeConfig({}));
+      const warn = jest.spyOn((dormant as any).logger, 'warn').mockImplementation(() => undefined);
+      const nothing = await dormant.send(
+        'hq@unicorncommander.ai',
+        {
+          fromAddress: 'hq@unicorncommander.ai',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+        },
+        true,
+      );
+      expect(nothing.reason).toBe('mail engine not configured — nothing was sent');
+      expect(nothing.reason).not.toContain('JAMES_JMAP_URL');
+      expect(nothing.reason).not.toContain('POSTMARK_SERVER_TOKEN');
+      expect(warn.mock.calls.map((c) => String(c[0])).join('\n')).toContain('JAMES_JMAP_URL');
+
+      const postmarkOnly = new JamesClient(makeConfig({ POSTMARK_SERVER_TOKEN: 'pm-token' }));
+      const att = await postmarkOnly.send(
+        'hq@unicorncommander.ai',
+        {
+          fromAddress: 'hq@unicorncommander.ai',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+          attachments: [{ blobId: 'blob-1', name: 'f.pdf', type: 'application/pdf' }],
+        },
+        false,
+      );
+      expect(att.accepted).toBe(false);
+      expect(att.reason).not.toContain('JAMES_JMAP_URL');
+      expect(att.reason).not.toContain('POSTMARK_SERVER_TOKEN');
+
+      const lane = await postmarkOnly.send(
+        'hq@unicorncommander.ai',
+        {
+          fromAddress: 'hq@unicorncommander.ai',
+          toAddress: 'jane@acme.test',
+          subject: 's',
+          body: 'b',
+        },
+        false,
+      );
+      expect(lane.accepted).toBe(false);
+      expect(lane.reason).not.toContain('JAMES_JMAP_URL');
+      expect(lane.reason).not.toContain('POSTMARK_SERVER_TOKEN');
+    });
+
     it('a plain TRANSACTIONAL send (no attachments) prefers Postmark when configured, carrying cc/bcc/in-reply-to/references', async () => {
       const CONFIGURED_WITH_POSTMARK = { ...CONFIGURED, POSTMARK_SERVER_TOKEN: 'pm-token' };
       let postmarkBody: any = null;
