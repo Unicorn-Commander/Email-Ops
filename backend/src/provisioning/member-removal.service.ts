@@ -11,6 +11,14 @@ import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-bridge.client';
 import { tenancyEnabled } from '../common/workspace/feature-flags';
+import {
+  eventAtIsTooFarAhead,
+  lockMemberRows,
+  lockPersonKeys,
+  revokePendingInvitationsOf,
+  writeRevoked,
+  writeRevokedUnderKeys,
+} from '../common/workspace/membership-revocation';
 import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
 
 /** What one removal revokes, by credential kind. Counts only, never secrets. */
@@ -22,17 +30,20 @@ export interface RevocationPlan {
   /** Remembered approval sessions of this person in this workspace (bound). */
   approval_sessions: number;
   /**
-   * Personal access tokens (not bound to one workspace). Revoked only when no
-   * other active membership remains, or when this app does not enforce
-   * membership; otherwise the membership check refuses them here at request time.
+   * Personal access tokens. A token bound to THIS workspace is always revoked.
+   * Every other token of the person (a legacy token bound to none, or one bound
+   * elsewhere) is revoked only when no other active membership remains, or
+   * when this app does not enforce membership.
    */
   personal_access_tokens: number;
 }
 
 export interface MemberRemovalResult {
   /**
-   * False when the subject had no membership row here. Their credentials in
-   * this workspace are still revoked when the person exists; `revoked` counts them.
+   * True when a live (ACTIVE or SUSPENDED) membership was revoked. False when
+   * the subject had no row here or was already REVOKED: the row is written or
+   * re-stamped all the same, and the person's credentials in this workspace
+   * are still revoked; `revoked` counts them.
    */
   removed: boolean;
   revoked: RevocationPlan & { revocation_pending: number };
@@ -44,6 +55,12 @@ export interface MemberRemovalOptions {
    * this; the control plane owns membership and is not second-guessed.
    */
   protectLastOwner?: boolean;
+  /**
+   * When the control plane decided the removal. The row is stamped with the
+   * LATER of this and the database clock: never earlier than now, so a late
+   * or replayed DELETE cannot move the fence back.
+   */
+  eventAt?: Date | null;
 }
 
 const NOTHING: RevocationPlan = {
@@ -58,23 +75,40 @@ const NOTHING: RevocationPlan = {
  * DELETE /provisioning/workspaces/:id/members/:subject and the app's own
  * DELETE /workspaces/:id/members/:userKey call `remove`, so the rule is the same:
  *
+ * - the membership row is KEPT and becomes REVOKED, stamped with the moment
+ *   from the database clock (EOREM-1). It is never deleted: the row is what
+ *   stops the next sign-in, an older invitation or a delayed control-plane
+ *   call from bringing the person back. A subject with no row here gets a
+ *   REVOKED row at the lowest role for the same reason, and removing an
+ *   already REVOKED person moves the moment forward. A person may be known
+ *   by two keys (the Keycloak subject and the local User.id): the row under
+ *   EVERY key of that User is revoked, so no legacy row stays on the roster
+ *   or in the owner count;
+ * - the person's mailbox and agent grants in this workspace are deleted (they
+ *   used to go with the row through the foreign key cascade);
+ * - every PENDING invitation of this workspace addressed to the person is
+ *   revoked in the same transaction, the email compared lowercase (EOREM-4);
  * - credentials bound to this workspace (calendar device keys the person
- *   created here, approval sessions the person remembered here) are revoked
- *   with the membership;
- * - credentials not bound to one workspace (personal access tokens) are revoked
- *   only with the person's last active membership, or always when tenancy is
- *   off (this app then does not enforce membership at request time);
+ *   created here, approval sessions the person remembered here, personal
+ *   access tokens minted for this workspace) are revoked with the membership;
+ * - the person's other personal access tokens are revoked only with their
+ *   last active membership, or always when tenancy is off (this app then does
+ *   not enforce membership at request time);
  * - the per-user Keycloak refresh token is cleared on every removal, ending
  *   calendar/broker access from every workspace until the next sign-in;
  * - revocation is a `revokedAt` stamp, so a credential never comes back when
  *   the person is added again.
  *
  * Device keys live at Davis, so Davis confirms each revoke before the single
- * database transaction stamps the rows and deletes the membership. If Davis
+ * database transaction stamps the rows and revokes the membership. If Davis
  * cannot confirm one, this database is unchanged but keys revoked earlier in
  * the same attempt stay revoked at Davis: the removal did not finish, and a
  * retry completes it (a second revoke of the same key is confirmed, see
  * `revokeAtDavis`).
+ *
+ * Lock order (the same as the invitation accept, so the two never deadlock):
+ * invitations, then the workspace row, then the User row, then the
+ * active-owner rows, then the person's membership rows.
  */
 @Injectable()
 export class MemberRemovalService {
@@ -92,27 +126,27 @@ export class MemberRemovalService {
 
   /**
    * What `remove` would revoke now. Read-only: shown before a removal is
-   * confirmed. `member` says whether a membership row exists here; the counts
-   * are the same with or without one (see `remove`).
+   * confirmed. `member` says whether a live (not REVOKED) membership exists
+   * here; the counts are the same with or without one (see `remove`).
    */
   async plan(workspaceId: string, subject: string): Promise<RevocationPlan & { member: boolean }> {
     const membership = await this.prisma.membership.findUnique({
       where: { userKey_workspaceId: { userKey: subject, workspaceId } },
     });
-    const member = membership !== null;
-    const userIds = await this.userIds(subject);
+    const member = membership !== null && membership.status !== MembershipStatus.REVOKED;
+    const userIds = (await this.people(subject)).map((user) => user.id);
     if (userIds.length === 0) return { member, ...NOTHING };
     return this.prisma.withWorkspace(workspaceId, null, async (tx) => {
       const now = new Date();
       const [keys, sessions, revokesPats, refreshTokens] = await Promise.all([
         tx.calendarDeviceKey.count({ where: this.boundKeyWhere(workspaceId, userIds, now) }),
         tx.approvalSession.count({ where: this.boundSessionWhere(workspaceId, userIds) }),
-        this.revokesUnbound(tx, workspaceId, subject),
+        this.revokesUnbound(tx, workspaceId, await this.keysOf(subject)),
         tx.user.count({ where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } } }),
       ]);
-      const pats = revokesPats
-        ? await tx.personalAccessToken.count({ where: this.patWhere(userIds) })
-        : 0;
+      const pats = await tx.personalAccessToken.count({
+        where: this.patWhere(workspaceId, userIds, revokesPats),
+      });
       return {
         member,
         calendar_device_keys: keys,
@@ -128,36 +162,58 @@ export class MemberRemovalService {
     subject: string,
     options: MemberRemovalOptions = {},
   ): Promise<MemberRemovalResult> {
-    // No early return without a membership row: the row may be absent because
-    // this node does not enforce membership, or because an earlier attempt
-    // deleted it and then failed. The person's credentials in this workspace
-    // are revoked either way; only the delete and the last-owner check need it.
-    const userIds = await this.userIds(subject);
+    // No early return without a membership row, and none for a subject this
+    // app has never seen: the person's credentials in this workspace are
+    // revoked either way, and the REVOKED row is written either way (it is
+    // what refuses their next sign-in or an older invitation).
+    // An `eventAt` more than five seconds ahead of the DATABASE clock is
+    // refused whole, before anything is revoked anywhere (Davis included).
+    if (options.eventAt && (await eventAtIsTooFarAhead(this.prisma, options.eventAt))) {
+      throw new BadRequestException('eventAt is more than 5 seconds in the future.');
+    }
+    const people = await this.people(subject);
+    const userIds = people.map((user) => user.id);
     const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);
 
     const captured: { id: string; encrypted: string }[] = [];
     const pendingClears: string[] = [];
     const result = await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+      // EOREM-4: invitations FIRST (the accept locks its invitation, then the
+      // membership), in this transaction, on every removal. A throw below
+      // (last owner, a changed device key) rolls this back with the rest.
+      await revokePendingInvitationsOf(tx, workspaceId, subject);
+      // The workspace row BEFORE the User row: an entitled sign-in holds it
+      // (its workspace upsert) while it waits for the User row, and the
+      // REVOKED row written below needs it (the foreign key).
+      await tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${workspaceId} FOR KEY SHARE`;
+      // The User row, exclusively: no sign-in, accept or re-add of this person
+      // and no identity link (which would give them a new key) can run until
+      // this commits. Their keys are read under that lock.
+      const personKeys = await lockPersonKeys(tx, subject, 'EXCLUSIVE');
       if (options.protectLastOwner) {
         await tx.$executeRaw`
           SELECT 1 FROM "memberships"
           WHERE "workspaceId" = ${workspaceId} AND "role"::text = 'OWNER' AND "status"::text = 'ACTIVE'
           FOR UPDATE`;
       }
-      const fresh = await tx.membership.findUnique({
-        where: { userKey_workspaceId: { userKey: subject, workspaceId } },
-      });
-      if (!fresh && userIds.length === 0) {
-        return { removed: false, revoked: { ...NOTHING, revocation_pending: 0 } };
-      }
+      // The person's rows under every key, FOR UPDATE: from here no status
+      // change and no invitation issued BY this person can slip in before the
+      // stamp below, which is therefore read after every lock is held.
+      const locked = await lockMemberRows(tx, workspaceId, personKeys);
+      // Second pass, now that the rows are held: an invitation committed since
+      // the first pass (for example by an issuing transaction this removal
+      // just waited behind). It skips, never waits for, one an accept holds.
+      await revokePendingInvitationsOf(tx, workspaceId, subject, { skipLocked: true });
+      const wasMember = locked.some((row) => row.status !== MembershipStatus.REVOKED);
+      const ownerRows = locked.filter(
+        (row) => row.role === WorkspaceRole.OWNER && row.status === MembershipStatus.ACTIVE,
+      ).length;
       if (
-        fresh &&
         options.protectLastOwner &&
-        fresh.role === WorkspaceRole.OWNER &&
-        fresh.status === MembershipStatus.ACTIVE &&
+        ownerRows > 0 &&
         (await tx.membership.count({
           where: { workspaceId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
-        })) <= 1
+        })) <= ownerRows
       ) {
         throw new BadRequestException('An organization must keep at least one active owner.');
       }
@@ -185,13 +241,14 @@ export class MemberRemovalService {
         data: { revokedAt },
       });
 
-      const revokesPats = await this.revokesUnbound(tx, workspaceId, subject);
-      const pats = revokesPats
-        ? await tx.personalAccessToken.updateMany({
-            where: this.patWhere(userIds),
-            data: { revokedAt },
-          })
-        : { count: 0 };
+      // EOREM-6: a token minted for THIS workspace always goes with the
+      // membership (it must not start working again if the person is added
+      // back); the person's other tokens follow the last-membership rule.
+      const revokesPats = await this.revokesUnbound(tx, workspaceId, personKeys);
+      const pats = await tx.personalAccessToken.updateMany({
+        where: this.patWhere(workspaceId, userIds, revokesPats),
+        data: { revokedAt },
+      });
 
       const users = await tx.user.findMany({
         where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } },
@@ -233,14 +290,25 @@ export class MemberRemovalService {
         }
       }
 
-      if (fresh) {
-        await tx.membership.delete({
-          where: { userKey_workspaceId: { userKey: subject, workspaceId } },
-        });
-      }
+      // EOREM-1: the row stays, REVOKED, stamped by the database clock in this
+      // one statement (after the locks above). Never a delete.
+      await writeRevoked(tx, workspaceId, subject, options.eventAt ?? null);
+      await writeRevokedUnderKeys(
+        tx,
+        workspaceId,
+        subject,
+        personKeys.filter((key) => key !== subject),
+      );
+      // The grants hung off the row through ON DELETE CASCADE; the row no
+      // longer goes, so they are deleted here. A re-added member starts with
+      // no grant nobody chose.
+      await tx.mailboxGrant.deleteMany({
+        where: { workspaceId, memberKey: { in: personKeys } },
+      });
+      await tx.agentGrant.deleteMany({ where: { workspaceId, memberKey: { in: personKeys } } });
 
       return {
-        removed: fresh !== null,
+        removed: wasMember,
         revoked: {
           calendar_device_keys: keys.count,
           approval_sessions: sessions.count,
@@ -311,12 +379,12 @@ export class MemberRemovalService {
   private async revokesUnbound(
     tx: Prisma.TransactionClient,
     workspaceId: string,
-    subject: string,
+    personKeys: string[],
   ): Promise<boolean> {
     if (!tenancyEnabled((key) => this.config?.get<string>(key) ?? process.env[key])) return true;
     const others = await tx.membership.count({
       where: {
-        userKey: subject,
+        userKey: { in: personKeys },
         workspaceId: { not: workspaceId },
         status: MembershipStatus.ACTIVE,
       },
@@ -324,13 +392,20 @@ export class MemberRemovalService {
     return others === 0;
   }
 
+  /** Every key the person behind `subject` is known by (unlocked: for the plan). */
+  private async keysOf(subject: string): Promise<string[]> {
+    const people = await this.people(subject);
+    return [...new Set([subject, ...people.flatMap((u) => [u.id, u.keycloakId ?? ''])])].filter(
+      Boolean,
+    );
+  }
+
   /** Membership.userKey is User.keycloakId, or User.id for a local account. */
-  private async userIds(subject: string): Promise<string[]> {
-    const users = await this.prisma.user.findMany({
+  private async people(subject: string): Promise<{ id: string; keycloakId: string | null }[]> {
+    return this.prisma.user.findMany({
       where: { OR: [{ keycloakId: subject }, { id: subject }] },
-      select: { id: true },
+      select: { id: true, keycloakId: true },
     });
-    return users.map((user) => user.id);
   }
 
   private boundKeyWhere(
@@ -348,7 +423,12 @@ export class MemberRemovalService {
     return { workspaceId, userId: { in: userIds }, revokedAt: null };
   }
 
-  private patWhere(userIds: string[]): Prisma.PersonalAccessTokenWhereInput {
-    return { userId: { in: userIds }, revokedAt: null };
+  /** `every`: all the person's live tokens; otherwise only those bound here. */
+  private patWhere(
+    workspaceId: string,
+    userIds: string[],
+    every: boolean,
+  ): Prisma.PersonalAccessTokenWhereInput {
+    return { userId: { in: userIds }, revokedAt: null, ...(every ? {} : { workspaceId }) };
   }
 }

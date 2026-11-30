@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { MailboxOwnerKind } from '@prisma/client';
+import { MailboxOwnerKind, MembershipStatus } from '@prisma/client';
 import { WorkspaceTxClient } from '../../prisma/prisma.service';
 
 /**
@@ -31,9 +31,13 @@ export async function memberKeyFor(
   for (const userKey of ordered) {
     const row = await tx.membership.findUnique({
       where: { userKey_workspaceId: { userKey, workspaceId } },
-      select: { userKey: true },
+      select: { userKey: true, status: true },
     });
-    if (row) return row.userKey;
+    // EOREM-7: a REVOKED row is a removal on record, not a member. It decides
+    // alone (no fall through to a legacy row), and nothing is granted to it:
+    // the row stays after a removal, so a grant written here would wait for
+    // the person and come back with them.
+    if (row) return row.status === MembershipStatus.REVOKED ? null : row.userKey;
   }
   return null;
 }

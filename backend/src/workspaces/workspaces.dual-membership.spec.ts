@@ -65,9 +65,27 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
       },
     );
     const invitationUpdate = jest.fn();
-    const membershipCreate = jest.fn();
+    const membershipInsert = jest.fn();
+    // The accept and the invite now read the person's rows in ONE locked
+    // statement (EOREM-3). Hostile here too: the rows come back with the
+    // legacy row FIRST, so only the canonical-first pick in the service can
+    // choose the keycloakId row.
+    const lockedRows = jest.fn(async (first: any) => {
+      if (Array.isArray(first) || !/FROM "memberships"/.test(first.sql)) return [];
+      const wanted = first.values as unknown[];
+      return rows
+        .filter((row) => wanted.includes(row.userKey))
+        .reverse()
+        .map((row) => ({ ...row, revokedAt: null, isDefault: false }));
+    });
     const tx = {
-      $queryRaw: jest.fn().mockResolvedValue([]),
+      $queryRaw: lockedRows,
+      $executeRaw: jest.fn(async (first: any) => {
+        if (!Array.isArray(first) && /INSERT INTO "memberships"/.test(first.sql))
+          membershipInsert();
+        return 1;
+      }),
+      user: { findUnique: jest.fn().mockResolvedValue(invitee) },
       invitation: {
         findUnique: jest.fn().mockResolvedValue({
           id: 'inv-1',
@@ -77,6 +95,7 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
           status: 'PENDING',
           expiresAt: null,
         }),
+        findFirst: jest.fn().mockResolvedValue(null),
         update: invitationUpdate,
       },
       workspace: {
@@ -87,7 +106,10 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
       membership: {
         findFirst: hostileFindFirst,
         count: jest.fn().mockResolvedValue(1),
-        create: membershipCreate,
+        findUniqueOrThrow: jest.fn(
+          async ({ where }: { where: { userKey_workspaceId: { userKey: string } } }) =>
+            rows.find((row) => row.userKey === where.userKey_workspaceId.userKey),
+        ),
       },
     };
     const prisma = {
@@ -96,7 +118,7 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
       $transaction: jest.fn(async (fn: (client: typeof tx) => unknown) => fn(tx)),
     };
     const service = new WorkspacesService(prisma as never, {} as never);
-    return { service, invitationUpdate, membershipCreate };
+    return { service, invitationUpdate, membershipCreate: membershipInsert };
   }
 
   const invitee = { id: 'legacy-invitee-id', keycloakId: 'kc-invitee', email: 'grace@example.com' };
@@ -121,7 +143,7 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
     );
     await expect(
       service.invite(WS, user as never, { email: invitee.email } as never),
-    ).rejects.toThrow(/suspended\/revoked/);
+    ).rejects.toThrow(/suspended membership/);
   });
 
   it('acceptInvite: a SUSPENDED keycloakId row refuses beside an ACTIVE legacy row', async () => {

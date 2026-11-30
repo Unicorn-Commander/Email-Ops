@@ -8,6 +8,7 @@ import {
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { PrismaService } from '../prisma/prisma.service';
 import { WorkspaceProvisioningService } from '../workspaces/workspace-provisioning.service';
+import { attachMembershipSql } from '../../test/fake-membership-sql';
 
 function makeStore() {
   let user: any = null;
@@ -58,6 +59,14 @@ function makeStore() {
       }),
     },
   };
+  // The raw statements of membership-revocation.ts (the User-row lock, the
+  // member-row lock, the one-statement create), read by shape over the Map.
+  attachMembershipSql(
+    tx,
+    () => ({ membership: [...memberships.values()] }),
+    (tables) =>
+      tables.membership.forEach((row) => memberships.set(`${row.userKey}:${row.workspaceId}`, row)),
+  );
   const prisma = {
     user: {
       findUnique: jest.fn(async ({ where }: any) => {

@@ -1,9 +1,16 @@
-import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import {
   AgentInboxState,
   AgentActionKind,
   EmailMessageStatus,
   MailboxAccount,
+  MembershipStatus,
   Prisma,
   ScheduledSend,
   ScheduledSendState,
@@ -22,6 +29,7 @@ import {
   sendCapDeferralMs,
 } from '../email/workspace-send-cap';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
+import { validateComposeAttachments } from '../email/compose-attachments';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
@@ -372,6 +380,11 @@ export class SchedulingService {
     );
     if ((payload.attachments?.length ?? 0) > 5 || attachmentBytes > 10 * 1024 * 1024)
       return { scheduled: false, item: null };
+    try {
+      validateComposeAttachments(payload.attachments);
+    } catch (error) {
+      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
+    }
 
     const row = await this.prisma.withWorkspace(input.workspaceId, ucUid, (tx) => {
       // EO-COST-2e: a workspace that stacks PENDING scheduled sends past the cap
@@ -603,6 +616,16 @@ export class SchedulingService {
         const compose = this.replayInput(row, payload);
         if (!compose) {
           await this.markScheduledSend(row, ScheduledSendState.FAILED);
+          continue;
+        }
+        // EOREM-6: a person who was removed from (or paused in) the workspace
+        // after scheduling this sends nothing from it. Cancelled, not failed:
+        // nothing went wrong, the sender is no longer a member.
+        if (await this.creatorNoLongerMember(row)) {
+          this.logger.warn(
+            `scheduled send cancelled row=${row.id}: its creator is no longer an active member of the workspace`,
+          );
+          await this.markScheduledSend(row, ScheduledSendState.CANCELLED);
           continue;
         }
         const result = await this.email.composeEmail(row.workspaceId, row.createdBy, compose);
@@ -961,6 +984,32 @@ export class SchedulingService {
         });
       }
     });
+  }
+
+  /**
+   * True when the person who scheduled the send has a membership row in the
+   * workspace (under any key they are known by) and none of them is ACTIVE.
+   * A creator with no row at all (an agent key, a system source, a workspace
+   * that never used memberships) is not judged here: compose applies the
+   * agent's own grant and the mailbox scope as before.
+   */
+  private async creatorNoLongerMember(
+    row: Pick<ScheduledSend, 'workspaceId' | 'createdBy'>,
+  ): Promise<boolean> {
+    if (!row.createdBy) return false;
+    const system = this.prisma.systemClient;
+    const people = await system.user.findMany({
+      where: { OR: [{ keycloakId: row.createdBy }, { id: row.createdBy }] },
+      select: { id: true, keycloakId: true },
+    });
+    const keys = [
+      ...new Set([row.createdBy, ...people.flatMap((u) => [u.id, u.keycloakId ?? ''])]),
+    ].filter(Boolean);
+    const rows = await system.membership.findMany({
+      where: { workspaceId: row.workspaceId, userKey: { in: keys } },
+      select: { status: true },
+    });
+    return rows.length > 0 && !rows.some((r) => r.status === MembershipStatus.ACTIVE);
   }
 
   private async markScheduledSend(

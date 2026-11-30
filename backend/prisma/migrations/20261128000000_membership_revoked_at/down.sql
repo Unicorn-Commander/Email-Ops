@@ -1,0 +1,13 @@
+-- Reverts 20261128000000_membership_revoked_at (run by hand in a maintenance
+-- window; Prisma does not apply down.sql).
+--
+-- The previous backend runs unchanged WITH the column in place (it ignores
+-- it), so rolling the application back does not need this file. Dropping the
+-- column throws away every removal moment: after it no REVOKED row can be told
+-- from one revoked a year ago, and rolling forward again backfills them all to
+-- that day. Use it only to abandon the feature.
+--
+-- REVOKED rows written by this release stay REVOKED either way. The previous
+-- backend returns such a row to ACTIVE at the person's next entitled sign-in
+-- and deletes the row on removal (see the CHANGELOG release note).
+ALTER TABLE "memberships" DROP COLUMN IF EXISTS "revokedAt";

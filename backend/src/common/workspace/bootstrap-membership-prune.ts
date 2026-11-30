@@ -1,5 +1,6 @@
 import { InvitationStatus, MembershipStatus, PrismaClient } from '@prisma/client';
 import { resolveUserAccess } from '../../auth/access-list';
+import { readDbNow, reviveAt, writeRevokedIfStatus } from './membership-revocation';
 
 /**
  * AUD-EO-1 one-time cleanup: before the seed was limited to the operator's
@@ -53,7 +54,10 @@ export interface BootstrapPruneResult {
   applied: boolean;
 }
 
-type PruneClient = Pick<PrismaClient, 'membership' | 'user' | 'invitation'>;
+type PruneClient = Pick<
+  PrismaClient,
+  'membership' | 'user' | 'invitation' | '$executeRaw' | '$queryRaw'
+>;
 
 export function parseBootstrapDomains(raw: string | undefined): Set<string> {
   return new Set(
@@ -163,11 +167,10 @@ export async function pruneForeignBootstrapMemberships(
       })),
     });
     for (const r of result.revoke) {
-      // Only a row still in the recorded state changes, so the record stays exact.
-      await prisma.membership.updateMany({
-        where: { workspaceId, userKey: r.userKey, status: r.priorStatus },
-        data: { status: MembershipStatus.REVOKED, isDefault: false },
-      });
+      // Only a row still in the recorded state changes, so the record stays
+      // exact. EOREM-1: REVOKED is stamped by the database clock in the same
+      // statement, like every other write of it.
+      await writeRevokedIfStatus(prisma, workspaceId, r.userKey, r.priorStatus);
     }
     result.applied = true;
   }
@@ -205,24 +208,31 @@ function parseRevertRecord(raw: unknown): BootstrapPruneRevertRecord {
  * Restore exactly the rows a prune revoked, from its revert record. A row is
  * restored only if it is still REVOKED (a later deliberate change is left
  * alone and reported as skipped).
+ *
+ * EOREM-3: this is a REVOKED to ACTIVE (or SUSPENDED) write, so it carries the
+ * one revive predicate, decided at the moment the undo starts: a row revoked
+ * at an unknown moment, or stamped ahead of that moment, is skipped. Note the
+ * limit: a removal no longer deletes the row, so a person who was removed
+ * again AFTER the prune is still REVOKED and is restored too. Check the
+ * record against the roster before an undo long after the prune.
  */
 export async function revertBootstrapPrune(
-  prisma: Pick<PrismaClient, 'membership'>,
+  prisma: Pick<PrismaClient, '$executeRaw' | '$queryRaw'>,
   rawRecord: unknown,
 ): Promise<{ restored: string[]; skipped: string[] }> {
   const record = parseRevertRecord(rawRecord);
+  const decidedAt = await readDbNow(prisma);
   const restored: string[] = [];
   const skipped: string[] = [];
   for (const row of record.rows) {
-    const { count } = await prisma.membership.updateMany({
-      where: {
-        workspaceId: record.workspaceId,
-        userKey: row.userKey,
-        status: MembershipStatus.REVOKED,
-      },
-      data: { status: row.priorStatus, isDefault: row.priorIsDefault },
+    const revived = await reviveAt(prisma, {
+      workspaceId: record.workspaceId,
+      userKey: row.userKey,
+      decidedAt,
+      status: row.priorStatus,
+      isDefault: row.priorIsDefault,
     });
-    (count > 0 ? restored : skipped).push(row.userKey);
+    (revived ? restored : skipped).push(row.userKey);
   }
   return { restored, skipped };
 }

@@ -1,7 +1,11 @@
 import { randomUUID } from 'crypto';
 import { UnauthorizedException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { User } from '@prisma/client';
+import { __resetAccessListCacheForTests } from './access-list';
 import { AuthService } from './auth.service';
+import { NoWorkspaceAccessException } from './no-workspace-access.exception';
+import { MembershipService } from '../common/workspace/membership.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 
@@ -55,12 +59,143 @@ describe('AuthService.validateKeycloakUser — identity resolution (integration)
     });
     const sub = 'kc-i-link-' + seq;
 
-    const resolved = await service.validateKeycloakUser(sub, { email: e });
+    const resolved = await service.validateKeycloakUser(sub, { email: e, email_verified: true });
     expect(resolved.id).toBe(row.id);
     expect(resolved.keycloakId).toBe(sub);
 
     const reread = await prisma.user.findUnique({ where: { id: row.id } });
     expect(reread?.keycloakId).toBe(sub); // persisted
+  });
+
+  // EO-AUTH-1: an unlinked row (a local admin, a pre-provisioned user) belongs to
+  // whoever PROVED the address, not to the first sub that claims it.
+  it.each([
+    ['false', false],
+    ['absent', undefined],
+    ['the string "true"', 'true'],
+  ])('never links an UNLINKED row when email_verified is %s', async (_label, verified) => {
+    const e = email('unverified');
+    const row = await prisma.user.create({
+      data: { id: randomUUID(), email: e, username: e, keycloakId: null },
+    });
+    const sub = 'kc-i-unverified-' + seq;
+
+    // Same answer as an email with no row at all: no oracle for the local row.
+    await expect(
+      service.validateKeycloakUser(sub, { email: e, email_verified: verified }),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    await expect(
+      service.validateKeycloakUser(sub, { email: email('norow'), email_verified: verified }),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+
+    const reread = await prisma.user.findUnique({ where: { id: row.id } });
+    expect(reread).toEqual(row); // untouched
+    expect(await prisma.user.findUnique({ where: { keycloakId: sub } })).toBeNull();
+  });
+
+  it('never links an UNLINKED access-listed row to an unverified claim', async () => {
+    const e = email('listed');
+    const row = await prisma.user.create({
+      data: { id: randomUUID(), email: e, username: e, keycloakId: null },
+    });
+    const sub = 'kc-i-listed-' + seq;
+    process.env.EMAIL_OPS_ACCESS_LIST = `${e}:OWNER`;
+    __resetAccessListCacheForTests();
+    try {
+      for (const verified of [false, undefined, 'true']) {
+        await expect(
+          service.validateKeycloakUser(sub, { email: e, email_verified: verified }),
+        ).rejects.toBeInstanceOf(UnauthorizedException);
+      }
+    } finally {
+      delete process.env.EMAIL_OPS_ACCESS_LIST;
+      __resetAccessListCacheForTests();
+    }
+    expect(await prisma.user.findUnique({ where: { id: row.id } })).toEqual(row);
+    expect(await prisma.user.findUnique({ where: { keycloakId: sub } })).toBeNull();
+  });
+
+  // EO-AUTH-1: a linked person's stored email drives access-list seeding and
+  // invitation acceptance. Only a boolean true verification may replace it; the
+  // browser strategy forwards whatever the provider sent, including nothing.
+  describe('linked identity refresh: email sync needs email_verified === true', () => {
+    const operatorDomain = 'itest.test';
+    let membership: MembershipService;
+    let bootstrapId: string;
+
+    beforeAll(async () => {
+      bootstrapId = randomUUID();
+      await prisma.workspace.create({
+        data: { id: bootstrapId, slug: `itest-boot-${bootstrapId}`, displayName: 'itest bootstrap' },
+      });
+      membership = new MembershipService(
+        prisma,
+        new ConfigService({
+          EMAIL_OPS_TENANCY_ENABLED: 'true',
+          DEFAULT_WORKSPACE_ID: bootstrapId,
+          EMAIL_OPS_BOOTSTRAP_DOMAINS: operatorDomain,
+        }),
+      );
+    });
+
+    afterAll(async () => {
+      await prisma.workspace.deleteMany({ where: { id: bootstrapId } });
+      delete process.env.EMAIL_OPS_ACCESS_LIST;
+      __resetAccessListCacheForTests();
+    });
+
+    // The new address is an allow-listed OWNER on the operator domain with no
+    // membership: exactly what turns an email overwrite into an OWNER seat.
+    async function linkedRowAndOwnerAddress(tag: string) {
+      const e = `${tag}-${(seq += 1)}@elsewhere.example`;
+      const sub = `kc-i-${tag}-${seq}`;
+      const row = await prisma.user.create({
+        data: { id: randomUUID(), email: e, username: e, keycloakId: sub },
+      });
+      const ownerAddress = email(`${tag}-owner`);
+      process.env.EMAIL_OPS_ACCESS_LIST = `${ownerAddress}:OWNER`;
+      __resetAccessListCacheForTests();
+      return { row, sub, ownerAddress };
+    }
+
+    afterEach(async () => {
+      await prisma.user.deleteMany({ where: { email: { endsWith: '@elsewhere.example' } } });
+    });
+
+    it.each([
+      ['absent', undefined],
+      ['null', null],
+      ['the string "true"', 'true'],
+      ['false', false],
+    ])('keeps the stored email and seeds nothing when email_verified is %s', async (_l, verified) => {
+      const { row, sub, ownerAddress } = await linkedRowAndOwnerAddress('sync');
+      const profile: Record<string, unknown> = { email: ownerAddress };
+      if (verified !== undefined) profile.email_verified = verified;
+
+      const resolved = await service.validateKeycloakUser(sub, profile);
+      expect(resolved.id).toBe(row.id);
+      expect(resolved.email).toBe(row.email);
+      expect((await prisma.user.findUnique({ where: { id: row.id } }))?.email).toBe(row.email);
+
+      await membership.ensureSeededMembership(resolved);
+      expect(await prisma.membership.findMany({ where: { userKey: sub } })).toEqual([]);
+    });
+
+    it('a verified changed email is stored, and only then reaches seeding', async () => {
+      const { row, sub, ownerAddress } = await linkedRowAndOwnerAddress('syncok');
+
+      const resolved = await service.validateKeycloakUser(sub, {
+        email: ownerAddress,
+        email_verified: true,
+      });
+      expect(resolved.id).toBe(row.id);
+      expect(resolved.email).toBe(ownerAddress);
+
+      // The fixture is live: the same address, verified, does get the OWNER seat.
+      await membership.ensureSeededMembership(resolved);
+      const seats = await prisma.membership.findMany({ where: { userKey: sub } });
+      expect(seats.map((m) => [m.workspaceId, m.role])).toEqual([[bootstrapId, 'OWNER']]);
+    });
   });
 
   it('re-login resolves by keycloakId FIRST and refreshes the verified email claim', async () => {
@@ -93,8 +228,14 @@ describe('AuthService.validateKeycloakUser — identity resolution (integration)
       service.validateKeycloakUser('kc-i-attacker-' + seq, { email: e }),
     ).rejects.toBeInstanceOf(UnauthorizedException);
 
+    // A verified claim is refused the same way: the row is somebody else's.
+    await expect(
+      service.validateKeycloakUser('kc-i-attacker-' + seq, { email: e, email_verified: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
     const reread = await prisma.user.findUnique({ where: { id: row.id } });
     expect(reread?.keycloakId).toBe(originalSub); // unchanged — no silent rebind
+    expect(reread).toEqual(row);
   });
 
   it('allows the rebind ONLY when EMAIL_OPS_ALLOW_KEYCLOAK_REBIND is set (migration window)', async () => {
@@ -107,7 +248,18 @@ describe('AuthService.validateKeycloakUser — identity resolution (integration)
 
     process.env.EMAIL_OPS_ALLOW_KEYCLOAK_REBIND = 'true';
     try {
-      const resolved = await service.validateKeycloakUser(newSub, { email: e });
+      // EO-AUTH-1: even in the window an unverified email rebinds nothing.
+      for (const verified of [false, undefined, 'true']) {
+        await expect(
+          service.validateKeycloakUser(newSub, { email: e, email_verified: verified }),
+        ).rejects.toBeInstanceOf(UnauthorizedException);
+      }
+      expect(await prisma.user.findUnique({ where: { id: row.id } })).toEqual(row);
+
+      const resolved = await service.validateKeycloakUser(newSub, {
+        email: e,
+        email_verified: true,
+      });
       expect(resolved.id).toBe(row.id);
       expect(resolved.keycloakId).toBe(newSub);
     } finally {

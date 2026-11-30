@@ -5,6 +5,7 @@ import { MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { MembershipService } from './membership.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { __resetAccessListCacheForTests } from '../../auth/access-list';
+import { attachMembershipSql } from '../../../test/fake-membership-sql';
 
 const BOOTSTRAP = '0190a000-7e57-7000-8000-00000000e001';
 
@@ -159,20 +160,61 @@ describe('MembershipService', () => {
         status: MembershipStatus.ACTIVE,
         isDefault: true,
       };
-      const prisma = {
-        membership: {
-          findFirst: jest.fn().mockResolvedValue(null), // no existing membership -> seed
-          upsert: jest.fn().mockResolvedValue(created),
-          findMany: jest.fn().mockResolvedValue([created]),
+      // The seed is one raw statement under the person's User-row lock (round
+      // 2: it reads every key the person is known by), so the fake keeps rows.
+      const rows: any[] = [];
+      const prisma = attachMembershipSql(
+        {
+          membership: {
+            findFirst: jest.fn().mockResolvedValue(null), // no existing membership -> seed
+            findMany: jest.fn().mockResolvedValue([created]),
+          },
+          workspace: { findUnique: jest.fn().mockResolvedValue({ id: BOOTSTRAP }) },
         },
-        workspace: { findUnique: jest.fn().mockResolvedValue({ id: BOOTSTRAP }) },
-      };
+        () => ({ membership: rows, user: [aaron] }),
+      );
       const svc = make(ON, prisma);
       await expect(svc.resolveAndAuthorize(aaron, null)).resolves.toBe(BOOTSTRAP);
-      expect(prisma.membership.upsert).toHaveBeenCalledTimes(1);
-      const arg = prisma.membership.upsert.mock.calls[0][0];
-      expect(arg.create.role).toBe(WorkspaceRole.OWNER); // access-list OWNER -> OWNER
-      expect(arg.create.userKey).toBe('kc-aaron-sub'); // keyed by keycloakId/sub
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        workspaceId: BOOTSTRAP,
+        role: WorkspaceRole.OWNER, // access-list OWNER -> OWNER
+        userKey: 'kc-aaron-sub', // keyed by keycloakId/sub
+        status: MembershipStatus.ACTIVE,
+        isDefault: true,
+      });
+    });
+
+    it('does not seed around a REVOKED row under the OTHER key of a linked account', async () => {
+      // Removed as the local account (row keyed by User.id), linked since.
+      const rows: any[] = [
+        {
+          userKey: aaron.id,
+          workspaceId: BOOTSTRAP,
+          role: WorkspaceRole.OWNER,
+          status: MembershipStatus.REVOKED,
+          revokedAt: new Date(),
+        },
+      ];
+      const inKeys = (where: any) => (row: any) =>
+        (where.userKey?.in ?? [where.userKey]).includes(row.userKey);
+      const prisma = attachMembershipSql(
+        {
+          membership: {
+            findFirst: jest.fn(async ({ where }: any) => rows.find(inKeys(where)) ?? null),
+            findMany: jest.fn(async ({ where }: any) =>
+              rows.filter((r) => inKeys(where)(r) && r.status === MembershipStatus.ACTIVE),
+            ),
+          },
+          workspace: { findUnique: jest.fn().mockResolvedValue({ id: BOOTSTRAP }) },
+        },
+        () => ({ membership: rows, user: [aaron] }),
+      );
+      await expect(make(ON, prisma).resolveAndAuthorize(aaron, null)).rejects.toThrow(
+        ForbiddenException,
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe(MembershipStatus.REVOKED);
     });
 
     it('403s when the requested workspace is not one the user belongs to', async () => {
@@ -223,22 +265,26 @@ describe('MembershipService', () => {
 
     function fakePrisma() {
       const rows: any[] = [];
-      return {
-        rows,
-        membership: {
-          findFirst: jest.fn(
-            async ({ where }: any) => rows.find((r) => r.userKey === where.userKey) ?? null,
-          ),
-          findMany: jest.fn(async ({ where }: any) =>
-            rows.filter((r) => r.userKey === where.userKey && r.status === MembershipStatus.ACTIVE),
-          ),
-          upsert: jest.fn(async ({ create }: any) => {
-            rows.push(create);
-            return create;
-          }),
+      // The seed reads every key of the person and creates the row with one
+      // raw statement (round 2); the fake applies it to `rows`.
+      const keysOf = (where: any): string[] => where.userKey?.in ?? [where.userKey];
+      return attachMembershipSql(
+        {
+          rows,
+          membership: {
+            findFirst: jest.fn(
+              async ({ where }: any) => rows.find((r) => keysOf(where).includes(r.userKey)) ?? null,
+            ),
+            findMany: jest.fn(async ({ where }: any) =>
+              rows.filter(
+                (r) => keysOf(where).includes(r.userKey) && r.status === MembershipStatus.ACTIVE,
+              ),
+            ),
+          },
+          workspace: { findUnique: jest.fn().mockResolvedValue({ id: BOOTSTRAP }) },
         },
-        workspace: { findUnique: jest.fn().mockResolvedValue({ id: BOOTSTRAP }) },
-      };
+        () => ({ membership: rows }),
+      );
     }
 
     beforeEach(() => {
@@ -266,7 +312,7 @@ describe('MembershipService', () => {
         await expect(svc.resolveAndAuthorize(custA, null)).rejects.toThrow(ForbiddenException);
         await expect(svc.resolveAndAuthorize(custB, null)).rejects.toThrow(ForbiddenException);
 
-        expect(prisma.membership.upsert).not.toHaveBeenCalled();
+        expect(prisma.$executeRaw).not.toHaveBeenCalled();
         const wsA = prisma.rows.filter((r) => r.userKey === 'kc-a').map((r) => r.workspaceId);
         const wsB = prisma.rows.filter((r) => r.userKey === 'kc-b').map((r) => r.workspaceId);
         expect(wsA.filter((w) => wsB.includes(w))).toEqual([]);

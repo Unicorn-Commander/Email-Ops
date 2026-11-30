@@ -494,6 +494,11 @@ model Membership {
   mailboxScope MailboxScope     @default(ALL)
   isDefault   Boolean          @default(false)
   createdAt   DateTime         @default(now())
+  // EOREM-1: the moment a REVOKED row was revoked, from the DATABASE clock (UTC).
+  // Removal keeps the row (never deletes it) so nothing issued before this
+  // moment can bring the person back. NULL on every other status; a REVOKED row
+  // with NULL here is closed to every way back (see membership-revocation.ts).
+  revokedAt   DateTime?
   workspace   Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   mailboxGrants MailboxGrant[]
   agentGrants   AgentGrant[]
@@ -1860,8 +1865,10 @@ model Space {
 // SHARED/AGENT mailboxes granted here, and the AGENT mailboxes + agent-inbox
 // drafts of the agents granted in AgentGrant. A grant on a HUMAN mailbox never
 // widens anything (the resolver ignores it). OWNER/ADMIN manage grants; their
-// role alone reads nothing. A grant is keyed to the Membership row, so removing
-// the member removes the grants. RLS ENABLE + FORCE on workspaceId.
+// role alone reads nothing. A grant is keyed to the Membership row. Removal
+// keeps that row as REVOKED (EOREM-1), so the cascade no longer fires on a
+// removal: MemberRemovalService deletes the member's grants in the same
+// transaction. RLS ENABLE + FORCE on workspaceId.
 model MailboxGrant {
   id               String   @id @default(uuid())
   workspaceId      String

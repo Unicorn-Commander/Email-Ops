@@ -6,6 +6,7 @@
  *   PATCH  workspaces/:workspaceId                     (RenameOrgDto)  — rename org        [ADMIN+]
  *   GET    workspaces/:workspaceId/members                            — roster            [member]
  *   PATCH  workspaces/:workspaceId/members/:userKey    (UpdateMemberDto) — role/status    [ADMIN+]
+ *          status `revoked` is the removal; `active` on a removed member is the re-add (409 if stale)
  *   GET    workspaces/:workspaceId/members/:userKey/grants              : mailbox/agent grants [ADMIN+]
  *   PUT    workspaces/:workspaceId/members/:userKey/grants (GrantsDto)  : replace grants   [ADMIN+]
  *   DELETE workspaces/:workspaceId/members/:userKey                   — remove / leave    [ADMIN+ | self]
@@ -223,6 +224,12 @@ export class WorkspacesController {
   @ApiResponse({ status: 400, description: 'Would leave the org without an active owner.' })
   @ApiResponse({ status: 403, description: 'Insufficient role for this change.' })
   @ApiResponse({ status: 404, description: 'No such member in this organization.' })
+  @ApiResponse({
+    status: 409,
+    description:
+      'The member changed meanwhile (code membership_status_changed), or a re-add is not later ' +
+      'than the removal on record (code stale_membership_event).',
+  })
   async updateMember(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
