@@ -141,11 +141,15 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
     await expect(
       service.approve(A, human(uidA), row!.id, binding.definitionSha256),
     ).rejects.toBeInstanceOf(NotFoundException);
-    expect(await prisma.standingApproval.findUnique({ where: { id: row!.id } })).toMatchObject({
-      workspaceId: B,
-      approvedAt: null,
-      revokedAt: null,
-    });
+    // The B row is field-identical: a fence-less approve would have stamped
+    // approvedAt/approvedBy (red on break).
+    const after = await prisma.standingApproval.findUnique({ where: { id: row!.id } });
+    expect(after!.workspaceId).toBe(B);
+    expect(after!.approvedAt).toBeNull();
+    expect(after!.approvedBy).toBeNull();
+    expect(after!.revokedAt).toBeNull();
+    expect(after!.revokedBy).toBeNull();
+    expect(after!.capPerDay).toBe(row!.capPerDay);
   });
 
   it('workspace A cannot revoke a workspace B approved standing approval; row stays approved', async () => {
@@ -156,11 +160,14 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
     await expect(service.revoke(A, human(uidA), row!.id)).rejects.toBeInstanceOf(
       NotFoundException,
     );
-    expect(await prisma.standingApproval.findUnique({ where: { id: row!.id } })).toMatchObject({
-      workspaceId: B,
-      approvedAt: expect.any(Date),
-      revokedAt: null,
-    });
+    // The B row is field-identical: a fence-less revoke would have stamped
+    // revokedAt/revokedBy (red on break).
+    const after = await prisma.standingApproval.findUnique({ where: { id: row!.id } });
+    expect(after!.workspaceId).toBe(B);
+    expect(after!.approvedAt).toBeInstanceOf(Date);
+    expect(after!.approvedBy).toBe(uidB);
+    expect(after!.revokedAt).toBeNull();
+    expect(after!.revokedBy).toBeNull();
   });
 
   it('workspace A cannot list workspace B standing approvals', async () => {

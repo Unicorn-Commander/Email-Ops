@@ -225,42 +225,55 @@ describe('EmailService — send-kit cross-tenant fence (integration)', () => {
 
   it('workspace A cannot extend workspace B send kit; B row stays APPROVED', async () => {
     await seedBKit(AgentSendKitState.APPROVED);
+    const bBefore = await prisma.agentSendKit.findUnique({ where: { kitId } });
     await expect(
       service.extendSendKit(A, uidA, { kitId, expiresAt: laterExpiry(), templateSha256 }),
     ).rejects.toBeInstanceOf(NotFoundException);
-    expect(await prisma.agentSendKit.findUnique({ where: { kitId } })).toMatchObject({
-      workspaceId: B,
-      state: AgentSendKitState.APPROVED,
-    });
+    // The B row is byte-identical (id + state + expiry), not just state-matched.
+    const bAfter = await prisma.agentSendKit.findUnique({ where: { kitId } });
+    expect(bAfter!.kitId).toBe(kitId);
+    expect(bAfter!.workspaceId).toBe(B);
+    expect(bAfter!.state).toBe(AgentSendKitState.APPROVED);
+    expect(bAfter!.expiresAt.getTime()).toBe(bBefore!.expiresAt!.getTime());
   });
 
   it('workspace A cannot re-propose workspace B send kit; no new row, row unchanged', async () => {
     await seedBKit(AgentSendKitState.PROPOSED);
     const newKitId = `${kitId}-reproposed`;
+    const bBefore = await prisma.agentSendKit.findUnique({ where: { kitId } });
     await expect(
       service.reproposeSendKit(A, uidA, { kitId, expiresAt: laterExpiry(), newKitId }),
     ).rejects.toBeInstanceOf(NotFoundException);
     expect(await prisma.agentSendKit.findUnique({ where: { kitId: newKitId } })).toBeNull();
-    expect(await prisma.agentSendKit.findUnique({ where: { kitId } })).toMatchObject({
-      workspaceId: B,
-      state: AgentSendKitState.PROPOSED,
-      supersededByKitId: null,
-    });
+    // The B row is byte-identical: a fence-less re-propose would have
+    // SUPERSEDED it and linked supersededByKitId (red on break).
+    const bAfter = await prisma.agentSendKit.findUnique({ where: { kitId } });
+    expect(bAfter!.kitId).toBe(kitId);
+    expect(bAfter!.workspaceId).toBe(B);
+    expect(bAfter!.state).toBe(AgentSendKitState.PROPOSED);
+    expect(bAfter!.supersededByKitId).toBeNull();
   });
 
   it('workspace A cannot return workspace B send kit to its agent', async () => {
     await seedBKit(AgentSendKitState.APPROVED);
+    const bBefore = await prisma.agentSendKit.findUnique({ where: { kitId } });
     const noticesBefore = await prisma.agentInboxItem.count({ where: { workspaceId: B } });
     await expect(
       service.returnSendKitToAgent(A, uidA, { kitId, note: 'try again' }),
     ).rejects.toBeInstanceOf(NotFoundException);
+    // No new notice landed in B's inbox…
     expect(await prisma.agentInboxItem.count({ where: { workspaceId: B } })).toBe(noticesBefore);
-    expect(await prisma.agentSendKit.findUnique({ where: { kitId } })).toMatchObject({
-      workspaceId: B,
-      state: AgentSendKitState.APPROVED,
-      returnNote: null,
-      returnedBy: null,
-    });
+    // …and the B kit row is field-identical: a fence-less return would have
+    // flipped state to RETURNED and stamped returnNote/returnedBy (red on
+    // break).
+    const bAfter = await prisma.agentSendKit.findUnique({ where: { kitId } });
+    expect(bAfter!.kitId).toBe(kitId);
+    expect(bAfter!.workspaceId).toBe(B);
+    expect(bAfter!.state).toBe(AgentSendKitState.APPROVED);
+    expect(bAfter!.returnNote).toBeNull();
+    expect(bAfter!.returnedBy).toBeNull();
+    expect(bAfter!.returnedAt).toBeNull();
+    expect(bAfter!.expiresAt.getTime()).toBe(bBefore!.expiresAt!.getTime());
   });
 
   it('workspace A listing/lookup never shows workspace B send kits (visibility fence)', async () => {
