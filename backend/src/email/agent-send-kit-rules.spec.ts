@@ -155,18 +155,29 @@ describe('EO-ABUSE-1-F1 round 3: bounded linear matcher', () => {
     expect(compileAgentSendKitBody(wide)(atCap + 'a')).toBe(false);
   });
 
-  it('adjacent placeholders on a max-size non-matching body stay bounded', () => {
+  it('adjacent placeholders on a max-size non-matching body stay under a linear cost', () => {
     const d = def('{a}{b}{c}{d}!', {
       a: '\\w{1,200}',
       b: '\\w{1,200}',
       c: '[a-z]{0,200}',
       d: '.{1,200}',
     });
+    // The same matcher on a body of 1/8 the size is the linear baseline for
+    // this kit and this runner. A max-size body may cost at most 8x the
+    // baseline times a generous factor (EO-FLAKE-1). A fixed wall-clock
+    // bound fails on a loaded runner; the ratio keeps the no-super-linear-
+    // blowup guarantee without depending on how busy the worker is.
+    const small = Math.max(16, Math.floor(AGENT_SEND_KIT_MAX_BODY_CHARS / 8) - 1);
+    const [, base] = ms(() => agentSendKitBodyMatches(d, 'a'.repeat(small) + '\u0000'));
     const [r, t] = ms(() =>
       agentSendKitBodyMatches(d, 'a'.repeat(AGENT_SEND_KIT_MAX_BODY_CHARS - 1) + '\u0000'),
     );
     expect(r).toBe(false);
-    expect(t).toBeLessThan(MAX_SAFE_MATCH_MS);
+    // The bound is the larger of a small absolute floor (catches a matcher
+    // that blows up even on small input) and 20x the 1/8-size baseline
+    // (catches super-linear blowup: a quadratic matcher costs 64x the
+    // baseline on an 8x body, an exponential one far more).
+    expect(t).toBeLessThan(Math.max(50, 20 * base));
   });
 
   it('the full atom budget on a max-size body stays bounded', () => {
