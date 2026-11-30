@@ -194,50 +194,54 @@ describe('StandingApprovalsService — cross-tenant fence (integration)', () => 
     expect(await prisma.standingApproval.count({ where: { workspaceId: B } })).toBe(countBefore);
   });
 
-  // EO-ISO-FU-1b: prove the workspaceId predicate in loadVisible
-  // (standing-approvals.service.ts:229/232) is what produces the 404, not the
-  // mailbox id-scope that ALSO 404s a foreign id. The fixture already gives A a
-  // mailbox with the SAME ADDRESS as B's (mailboxAddrB, see beforeAll note): an
-  // OWNER sees every SHARED mailbox of their own workspace, so if loadVisible
-  // matched B's row by id WITHOUT the workspaceId predicate, A would load it and
-  // then pass the mailbox fence (A's own same-address mailbox is in A's scope).
-  // With the predicate, the row lookup returns null and loadVisible 404s before
-  // the mailbox fence ever runs. Red on removal of the workspaceId predicate
-  // (the approve/revoke attempts would no longer be not-found).
-  it('loadVisible 404s on a B approval whose mailbox A can see by id (workspace predicate proven)', async () => {
-    // B's campaign mailbox (in B) and B's pending approval pointing at it.
-    const mailboxB = await prisma.mailboxAccount.findFirst({
-      where: { workspaceId: B, emailAddress: mailboxAddrB },
-    });
+  // EO-ISO-FU-1a: prove the workspaceId predicate in loadVisible
+  // (standing-approvals.service.ts:229/232, the `findFirst({ where: { id,
+  // workspaceId } })` row lookup) is the ONLY thing that can 404 a B approval.
+  // The id-scope is stubbed out (assertMailboxVisible resolves, so even B's
+  // mailbox is "visible" to A), so WITHOUT the workspaceId predicate A would
+  // load B's row and the (stubbed) fence would let it through: approve would
+  // not 404. WITH the predicate, the lookup returns null and loadVisible 404s
+  // before the fence runs. Red on removal of the predicate (approve no longer
+  // rejects with NotFoundException: it reaches approveInTx's pending gate and
+  // throws ConflictException, or stamps approvedAt if the definition sha256
+  // binds; the row is never 404'd by scope).
+  it('loadVisible 404s on a B approval the id-scope would allow (workspace predicate proven)', async () => {
+    // B's pending approval pointing at B's campaign mailbox.
     await seedBPending();
     const row = await prisma.standingApproval.findFirst({
       where: { workspaceId: B, campaignKey },
     });
     expect(row).toBeTruthy();
-    // A has a mailbox with the SAME ADDRESS as B's. An OWNER of A sees every
-    // SHARED mailbox in A (including this same-address one) via
-    // resolveMailboxScope. So the mailbox fence would PASS if it ever ran for
-    // A against a mailbox with this address. The only thing that can 404 is the
-    // workspaceId predicate in loadVisible's row lookup.
-    const mailboxA = await prisma.mailboxAccount.findFirst({
-      where: { workspaceId: A, emailAddress: mailboxAddrB },
-    });
-    expect(mailboxA).toBeTruthy();
-    // A cannot approve B's pending approval: loadVisible 404s on the workspaceId
-    // predicate (the row is in B, not A) BEFORE the mailbox fence can run.
-    const binding = standingBinding(row!);
-    await expect(
-      service.approve(A, human(uidA), row!.id, binding.definitionSha256),
-    ).rejects.toBeInstanceOf(NotFoundException);
-    // The B row is field-identical: a fence-less approve would have stamped
-    // approvedAt/approvedBy. This proves the 404 is the workspaceId predicate,
-    // not the mailbox id-scope (which would have let A through to the stamp).
-    const after = await prisma.standingApproval.findUnique({ where: { id: row!.id } });
-    expect(after!.workspaceId).toBe(B);
-    expect(after!.approvedAt).toBeNull();
-    expect(after!.approvedBy).toBeNull();
-    expect(after!.revokedAt).toBeNull();
-    expect(after!.revokedBy).toBeNull();
-    expect(after!.capPerDay).toBe(row!.capPerDay);
+    // Stub the id-scope: every mailbox is visible to A. The ONLY fence left
+    // that can 404 is the workspaceId predicate in loadVisible's row lookup.
+    const scopeModule = await import('../common/mailbox/mailbox-scope');
+    const assertSpy = jest
+      .spyOn(scopeModule, 'assertMailboxVisible')
+      .mockResolvedValue(undefined);
+    try {
+      // A cannot approve B's pending approval: loadVisible 404s on the
+      // workspaceId predicate (the row is in B, not A) BEFORE the (stubbed)
+      // fence runs.
+      const binding = standingBinding(row!);
+      await expect(
+        service.approve(A, human(uidA), row!.id, binding.definitionSha256),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      // The B row is field-identical: without the predicate A would reach the
+      // approve path (red run: ConflictException from the pending gate, no
+      // 404), never a 404 from scope.
+      const after = await prisma.standingApproval.findUnique({ where: { id: row!.id } });
+      expect(after!.workspaceId).toBe(B);
+      expect(after!.approvedAt).toBeNull();
+      expect(after!.approvedBy).toBeNull();
+      expect(after!.revokedAt).toBeNull();
+      expect(after!.revokedBy).toBeNull();
+      expect(after!.capPerDay).toBe(row!.capPerDay);
+      // The fence was never consulted: the 404 is the predicate's, not the
+      // id-scope's. (If the lookup had loaded B's row, assertMailboxVisible
+      // would have run and the spy would show it.)
+      expect(assertSpy).not.toHaveBeenCalled();
+    } finally {
+      assertSpy.mockRestore();
+    }
   });
 });
