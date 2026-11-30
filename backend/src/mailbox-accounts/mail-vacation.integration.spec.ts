@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { BadGatewayException, NotImplementedException } from '@nestjs/common';
+import { BadGatewayException, NotFoundException, NotImplementedException } from '@nestjs/common';
 import { MailboxOwnerKind, MembershipStatus, WorkspaceRole } from '@prisma/client';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { PrismaService } from '../prisma/prisma.service';
@@ -191,5 +191,45 @@ describe('MailVacationService engine sync honesty (integration)', () => {
   it('a capable mailbox with no row still reads as null (never configured)', async () => {
     const service = new MailVacationService(prisma, engine());
     await expect(service.get(workspaceId, userKey, hosted)).resolves.toBeNull();
+  });
+
+  // EO-ISO-FU-1a: prove the workspaceId predicate in assertMailbox (mail-
+  // vacation.service.ts:174-175, the `findFirst({ where: { id: mailboxId,
+  // workspaceId } })`) is what produces the 404 for a foreign mailbox, not the
+  // mailbox id-scope that ALSO 404s a foreign id. The owner uses these SHARED
+  // mailboxes by grant (EO-VIS-1), so if assertMailbox matched a foreign mailbox
+  // by id WITHOUT the workspaceId predicate, the owner would load it and then
+  // pass the mailbox fence (the foreign mailbox would be treated as visible).
+  // With the predicate, the lookup returns null and assertMailbox 404s before
+  // assertMailboxVisible runs. Red on removal of the workspaceId predicate.
+  it('get/upsert 404 on a foreign mailbox the owner could see by id (workspace predicate proven)', async () => {
+    const foreignWorkspace = randomUUID();
+    await prisma.workspace.create({
+      data: { id: foreignWorkspace, slug: `vac-xws-${foreignWorkspace.slice(0, 8)}`, displayName: 'Vac XWS' },
+    });
+    // A SHARED mailbox in the foreign workspace, same address shape as the
+    // owner's own. The owner (this workspaceId) has NO membership in
+    // foreignWorkspace and NO grant to this mailbox, so it is invisible to them
+    // by scope. But if assertMailbox matched by id without workspaceId, the
+    // owner would load it and the fence would run on it.
+    const foreign = await prisma.mailboxAccount.create({
+      data: { workspaceId: foreignWorkspace, emailAddress: 'xws@example.com', provider: 'stalwart', ownerKind: MailboxOwnerKind.SHARED },
+    });
+    const service = new MailVacationService(prisma, engine());
+    // GET against the foreign mailbox id, under the owner's OWN workspace:
+    // assertMailbox 404s on the workspaceId predicate (the mailbox is in
+    // foreignWorkspace, not workspaceId) before assertMailboxVisible can run.
+    await expect(
+      service.get(workspaceId, userKey, foreign.id),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    // upsert likewise 404s (no row is written for the foreign mailbox).
+    await expect(
+      service.upsert(workspaceId, userKey, foreign.id, input()),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(
+      await prisma.mailVacationSetting.findFirst({ where: { mailboxAccountId: foreign.id } }),
+    ).toBeNull();
+    await prisma.mailboxAccount.delete({ where: { id: foreign.id } });
+    await prisma.workspace.delete({ where: { id: foreignWorkspace } });
   });
 });
