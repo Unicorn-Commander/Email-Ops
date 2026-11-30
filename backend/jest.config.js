@@ -78,6 +78,7 @@ const INTEGRATION_SPECS = [
   'mailbox-accounts/mailbox-accounts.cross-tenant.spec.ts',
   'provisioning/provisioning.cross-tenant.spec.ts',
   'agent-controls/agent-controls.cross-tenant.spec.ts',
+  'agent-controls/agent-controls.http-door.integration.spec.ts',
 ];
 
 const base = {
