@@ -41,6 +41,7 @@ import {
   ConnectedAccountsListResult,
   ConnectedAccountsStatsResult,
   ConnectedProvider,
+  EngineArchiveRestoreResult,
   EngineMessageSummary,
   LinkedAccountView,
 } from './connected-accounts.types';
@@ -943,6 +944,40 @@ export class ConnectedAccountsService {
         `no linked ${batch.provider} account: sign in via ${batch.provider} first`,
       );
     }
+    const archiveRetained = await this.hasVaultEntitlement(user, workspaceId);
+
+    // EO-TWICE-F2: claim the batch BEFORE the engine call — the same conditional
+    // updateMany the email approve path uses (EmailService.approveAgentInboxItem).
+    // There is no in-flight batch state and no migration here, so the claim is
+    // PENDING + approvedByUcUid IS NULL → approvedByUcUid set: exactly one racing
+    // approve flips count to 1 and reaches executeCleanupInternal; the loser
+    // returns the batch's current state, the same answer a second approve gets
+    // today. The success/failure writes below already stamp approvedByUcUid.
+    const claimed = await this.prisma.withWorkspace(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      (tx) =>
+        tx.cleanupBatch.updateMany({
+          where: {
+            id: batch.id,
+            workspaceId,
+            state: CleanupBatchState.PENDING,
+            approvedByUcUid: null,
+          },
+          data: { approvedByUcUid: ucUidOf(user as WithWorkspaceClaim) },
+        }),
+    );
+    if (claimed.count !== 1) {
+      const current = await this.prisma.withWorkspace(
+        workspaceId,
+        ucUidOf(user as WithWorkspaceClaim),
+        (tx) =>
+          tx.cleanupBatch.findFirst({
+            where: { id: batchId, workspaceId },
+          }),
+      );
+      return current ? this.cleanupResultFromBatch(current) : null;
+    }
     let result: CleanupExecutionResult;
     try {
       result = await this.executeCleanupInternal(
@@ -956,7 +991,7 @@ export class ConnectedAccountsService {
           batchId: batch.id,
           agentInboxItemId: batch.agentInboxItemId,
           requestedByUcUid: ucUidOf(user as WithWorkspaceClaim),
-          archiveRetained: await this.hasVaultEntitlement(user, workspaceId),
+          archiveRetained,
         },
       );
     } catch (err) {
