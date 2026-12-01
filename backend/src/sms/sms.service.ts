@@ -285,6 +285,28 @@ export class SmsService {
         };
       }
 
+      // EO-TWICE-F1: claim PENDING → APPROVED with a conditional updateMany
+      // BEFORE the external hand-off — the same claim the email approve path
+      // uses (EmailService.approveAgentInboxItem). Only the winner of a race
+      // reaches Twilio; the loser gets the current state, exactly like a
+      // second approve today. A throw below aborts the whole withWorkspace
+      // tx, so the claim reverts with it (today's failure handling, unchanged).
+      const claimed = await tx.agentInboxItem.updateMany({
+        where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+        data: { state: AgentInboxState.APPROVED },
+      });
+      if (claimed.count !== 1) {
+        const current = await tx.agentInboxItem.findFirst({
+          where: { id: itemId, workspaceId, smsMessageId: { not: null } },
+          include: { smsMessage: true },
+        });
+        if (!current || !current.smsMessage) return null;
+        return {
+          inbox: this.inboxView(current, current.smsMessage),
+          message: this.composeView(current.smsMessage),
+        };
+      }
+
       const sent = await this.handToTwilio(tx, item.smsMessage.id, {
         fromPhoneNumber: item.smsMessage.fromPhoneNumber ?? '',
         toPhoneNumber: item.smsMessage.toPhoneNumber ?? '',

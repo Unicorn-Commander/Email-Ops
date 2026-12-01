@@ -36,6 +36,9 @@ describe('ConnectedAccountsService', () => {
     cleanupBatch: {
       create: jest.fn().mockImplementation(async ({ data }) => ({ id: 'batch-1', ...data })),
       update: jest.fn().mockImplementation(async ({ data }) => ({ id: 'batch-1', ...data })),
+      // Conditional claims (EO-TWICE-F2/F3) succeed by default; the race specs
+      // below override this with a stateful check-and-set.
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       findFirst: jest.fn(),
       findMany: jest.fn().mockResolvedValue([]),
     },
@@ -494,6 +497,141 @@ describe('ConnectedAccountsService', () => {
     expect(res.status).toBe('failed');
     // The batch is NOT written to UNDONE, so archiveLive() stays true and a retry works.
     expect(tx.cleanupBatch.update).not.toHaveBeenCalled();
+  });
+
+  // ── EO-TWICE-F2 / EO-TWICE-F3: claim before the external side effect ─────
+  // The engine is mocked; the DB layer is a simulated withWorkspace over one
+  // in-memory batch row whose updateMany is an atomic check-and-set (the same
+  // semantics as a conditional UPDATE under READ COMMITTED).
+
+  function statefulBatch(batchRow: Record<string, unknown>) {
+    (tx.cleanupBatch.findFirst as jest.Mock).mockImplementation(async () => ({ ...batchRow }));
+    (tx.cleanupBatch.updateMany as jest.Mock).mockImplementation(async ({ where, data }) => {
+      const matches =
+        batchRow.id === where.id &&
+        (where.state === undefined || batchRow.state === where.state) &&
+        (batchRow.approvedByUcUid ?? null) === (where.approvedByUcUid ?? null) &&
+        (batchRow.restoredAt ?? null) === (where.restoredAt ?? null);
+      if (!matches) return { count: 0 };
+      Object.assign(batchRow, data);
+      return { count: 1 };
+    });
+  }
+
+  it('EO-TWICE-F2: two concurrent approves of one cleanup batch run the engine once', async () => {
+    const batchRow: Record<string, unknown> = {
+      id: 'batch-1',
+      workspaceId: 'ws-1',
+      provider: 'gmail',
+      mode: 'trash',
+      action: CleanupActionKind.TRASH,
+      state: CleanupBatchState.PENDING,
+      approvedByUcUid: null,
+      plan: {
+        provider: 'gmail',
+        criteria: { query: 'from:promo@example.com' },
+        counts: { reviewed: 1, safe: 1, protected: 0 },
+        freesBytes: 100,
+        protected: [],
+        safe: [{ id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100 }],
+        backup_query: 'from:promo@example.com',
+      },
+      result: null,
+      backupRef: null,
+      backupVerified: false,
+      agentInboxItemId: 'item-1',
+    };
+    statefulBatch(batchRow);
+    (engine.batchTrash as jest.Mock).mockResolvedValue({ count: 1 });
+
+    const results = await Promise.all([
+      service().approveCleanupBatch('ws-1', user, 'batch-1'),
+      service().approveCleanupBatch('ws-1', user, 'batch-1'),
+    ]);
+
+    // Exactly one approve claimed the PENDING batch and reached the engine;
+    // the loser returns the batch's current state, never a second execution.
+    expect(engine.batchTrash).toHaveBeenCalledTimes(1);
+    expect(batchRow.approvedByUcUid).toBe('kc-sub-user');
+    expect(results.every((r) => r !== null)).toBe(true);
+    expect(results.filter((r) => r?.status === 'completed')).toHaveLength(1);
+  });
+
+  function undoableBatch(): Record<string, unknown> {
+    return {
+      id: 'batch-1',
+      workspaceId: 'ws-1',
+      provider: 'gmail',
+      mode: 'delete',
+      action: CleanupActionKind.DELETE,
+      plan: { safe: [] },
+      result: { completed: 1 },
+      backupRef: 'archive.zip',
+      backupVerified: true,
+      archiveBucket: 'archives',
+      archiveKey: 'archive.zip',
+      archiveExpiresAt: new Date(Date.now() + 3600_000),
+      archiveRetained: false,
+      restoredAt: null,
+      state: CleanupBatchState.COMPLETED,
+    };
+  }
+
+  it('EO-TWICE-F3: two concurrent undos restore the archive exactly once', async () => {
+    const batchRow = undoableBatch();
+    statefulBatch(batchRow);
+    let releaseRestore!: () => void;
+    let enteredRestore!: () => void;
+    const parked = new Promise<void>((resolve) => {
+      releaseRestore = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      enteredRestore = resolve;
+    });
+    // The park self-releases after 300 ms so a code path that starts TWO
+    // restores (the bug) fails on a clean assertion, not on a hung test.
+    const timedPark = Promise.race([parked, new Promise((resolve) => setTimeout(resolve, 300))]);
+    (engine.archiveRestore as jest.Mock).mockImplementation(async () => {
+      enteredRestore();
+      await timedPark;
+      return { restored: 1, failed: [] };
+    });
+
+    const calls = [service().undoBatch(user, 'gmail', 'batch-1'), service().undoBatch(user, 'gmail', 'batch-1')];
+    await entered; // the winner is inside the external restore
+    const loser = await Promise.race(calls);
+    // The loser never touches the provider: the same honest "not undoable
+    // right now" answer a second undo gets today.
+    expect(loser.status).toBe('rejected');
+    expect(engine.archiveRestore).toHaveBeenCalledTimes(1);
+    releaseRestore();
+    await Promise.all(calls);
+    expect(engine.archiveRestore).toHaveBeenCalledTimes(1);
+  }, 15000);
+
+  it('EO-TWICE-F3: a failed restore releases the claim so a retry can restore', async () => {
+    const batchRow = undoableBatch();
+    statefulBatch(batchRow);
+    (engine.archiveRestore as jest.Mock).mockRejectedValueOnce(new Error('Fictional restore boom'));
+
+    await expect(service().undoBatch(user, 'gmail', 'batch-1')).rejects.toThrow(
+      'Fictional restore boom',
+    );
+    // The claim (restoredAt null -> now) was taken before the call and released
+    // after the failure, so the archive is live for a retry.
+    expect(tx.cleanupBatch.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ restoredAt: null }) }),
+    );
+    expect(tx.cleanupBatch.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ restoredAt: null }) }),
+    );
+    expect(batchRow.restoredAt).toBeNull();
+
+    (engine.archiveRestore as jest.Mock).mockResolvedValueOnce({ restored: 1, failed: [] });
+    const retry = await service().undoBatch(user, 'gmail', 'batch-1');
+    expect(retry.ok).toBe(true);
+    expect(retry.status).toBe('undone');
+    expect(engine.archiveRestore).toHaveBeenCalledTimes(2);
   });
 
   it('organize performs real non-destructive archive; honours explicit messageIds', async () => {
