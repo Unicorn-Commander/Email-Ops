@@ -107,14 +107,26 @@ export class ApiError extends Error {
   }
 }
 
-/** Best-effort extraction of a backend error ({ message, code } | string). */
-async function errorDetails(res: Response, fallback: string): Promise<{ message: string; code?: string }> {
+/**
+ * Best-effort extraction of a backend error ({ message, code } | string).
+ * ERR-EO-5: an unhandled 5xx body can carry internals (stacks, paths). For
+ * status >= 500 with NO string `code` in the body the user sees only the
+ * caller's fallback; a coded 5xx (a deliberate server message) and every 4xx
+ * pass through unchanged.
+ */
+async function errorDetails(
+  res: Response,
+  status: number,
+  fallback: string,
+): Promise<{ message: string; code?: string }> {
   try {
     const data = await res.json();
     const code = typeof data?.code === 'string' ? data.code : undefined;
+    if (status >= 500 && code === undefined) return { message: fallback };
     if (typeof data?.message === 'string') return { message: data.message, code };
     if (Array.isArray(data?.message)) return { message: data.message.join(', '), code };
     if (typeof data === 'string') return { message: data };
+    if (status >= 500) return { message: fallback, code };
   } catch {
     /* non-JSON body */
   }
@@ -129,7 +141,7 @@ export async function apiGet<T = unknown>(path: string, token?: string): Promise
     headers: bearer ? { Authorization: `Bearer ${bearer}` } : {},
   });
   if (!res.ok) {
-    const error = await errorDetails(res, `GET ${path} failed: ${res.status}`);
+    const error = await errorDetails(res, res.status, `GET ${path} failed: ${res.status}`);
     throw new ApiError(res.status, error.message, error.code);
   }
   return (await res.json()) as T;
@@ -154,7 +166,7 @@ export async function apiPost<T = unknown>(
     body: JSON.stringify(body ?? {}),
   });
   if (!res.ok) {
-    const error = await errorDetails(res, `POST ${path} failed: ${res.status}`);
+    const error = await errorDetails(res, res.status, `POST ${path} failed: ${res.status}`);
     throw new ApiError(res.status, error.message, error.code);
   }
   // Tolerate an empty 200/204 body.
@@ -312,7 +324,7 @@ export async function apiPatch<T = unknown>(
     body: JSON.stringify(body ?? {}),
   });
   if (!res.ok) {
-    const error = await errorDetails(res, `PATCH ${path} failed: ${res.status}`);
+    const error = await errorDetails(res, res.status, `PATCH ${path} failed: ${res.status}`);
     throw new ApiError(res.status, error.message, error.code);
   }
   // Tolerate an empty 200/204 body.
@@ -333,7 +345,7 @@ export async function apiPut<T = unknown>(path: string, body?: unknown, token?: 
     body: JSON.stringify(body ?? {}),
   });
   if (!res.ok) {
-    const error = await errorDetails(res, `PUT ${path} failed: ${res.status}`);
+    const error = await errorDetails(res, res.status, `PUT ${path} failed: ${res.status}`);
     throw new ApiError(res.status, error.message, error.code);
   }
   const text = await res.text();
@@ -349,7 +361,7 @@ export async function apiDelete<T = unknown>(path: string, token?: string): Prom
     headers: bearer ? { Authorization: `Bearer ${bearer}` } : {},
   });
   if (!res.ok) {
-    const error = await errorDetails(res, `DELETE ${path} failed: ${res.status}`);
+    const error = await errorDetails(res, res.status, `DELETE ${path} failed: ${res.status}`);
     throw new ApiError(res.status, error.message, error.code);
   }
   // Tolerate an empty 200/204 body.
