@@ -656,30 +656,101 @@ export class ConnectedAccountsService {
       throw new NotFoundException('Cleanup batch not found.');
     }
 
+    // EO-TWICE-F3: claim the undo BEFORE the external restore — the same
+    // conditional updateMany the email approve path uses. restoredAt is the
+    // undo's in-flight marker (archiveLive() reads it), so the claim is
+    // restoredAt NULL → now with count === 1 required: a racing second undo
+    // loses and falls through to the honest "not undoable right now" answer
+    // below — the same answer a second undo gets today. If the restore throws
+    // or only partially lands, the claim is released (restoredAt cleared
+    // again) so a retry can claim and restore once more.
+    let undoClaimed = false;
     if (this.archiveLive(batch)) {
-      const accessToken = await this.requireAccessToken(user, provider);
-      const restored = await this.engine.archiveRestore(
-        provider,
-        this.credentialsFor(provider, accessToken),
-        batch.archiveBucket!,
-        batch.archiveKey!,
+      const claimStamp = new Date();
+      const releaseClaim = () =>
+        this.prisma.withWorkspace(workspaceId, ucUidOf(user as WithWorkspaceClaim), async (tx) => {
+          await tx.cleanupBatch.updateMany({
+            where: { id: batch.id, workspaceId, restoredAt: claimStamp },
+            data: { restoredAt: null },
+          });
+        });
+      const claimed = await this.prisma.withWorkspace(
+        workspaceId,
+        ucUidOf(user as WithWorkspaceClaim),
+        (tx) =>
+          tx.cleanupBatch.updateMany({
+            where: { id: batch.id, workspaceId, restoredAt: null },
+            data: { restoredAt: claimStamp },
+          }),
       );
-      if (!restored) {
-        throw new ForbiddenException('Cleaner Engine unavailable while restoring archive.');
-      }
-      const restoreFailed = Array.isArray(restored.failed)
-        ? restored.failed.length
-        : Number(restored.failed ?? 0);
-      if (restoreFailed > 0) {
-        // A reachable engine that re-imported only SOME (or none) of the archive must
-        // NOT flip the batch to UNDONE: that sets restoredAt, which retires the still-
-        // live archive (archiveLive() => false) and strands whatever failed. Leave the
-        // archive live for a retry and report the partial outcome honestly.
-        this.logger.warn(
-          `undo batch ${batch.id}: restore incomplete (${restored.restored} ok, ${restoreFailed} failed) — archive kept live for retry`,
+      undoClaimed = claimed.count === 1;
+
+      if (undoClaimed) {
+        let restored: EngineArchiveRestoreResult;
+        try {
+          const accessToken = await this.requireAccessToken(user, provider);
+          const restoreResult = await this.engine.archiveRestore(
+            provider,
+            this.credentialsFor(provider, accessToken),
+            batch.archiveBucket!,
+            batch.archiveKey!,
+          );
+          if (!restoreResult) {
+            throw new ForbiddenException('Cleaner Engine unavailable while restoring archive.');
+          }
+          restored = restoreResult;
+        } catch (err) {
+          // The restore never completed: release the claim so a retry works.
+          await releaseClaim();
+          throw err;
+        }
+        const restoreFailed = Array.isArray(restored.failed)
+          ? restored.failed.length
+          : Number(restored.failed ?? 0);
+        if (restoreFailed > 0) {
+          // A reachable engine that re-imported only SOME (or none) of the archive must
+          // NOT flip the batch to UNDONE: that retires the still-live archive and
+          // strands whatever failed. Release the claim (restoredAt back to null,
+          // archiveLive() true again) and report the partial outcome honestly for retry.
+          await releaseClaim();
+          this.logger.warn(
+            `undo batch ${batch.id}: restore incomplete (${restored.restored} ok, ${restoreFailed} failed) — archive kept live for retry`,
+          );
+          return {
+            ok: false,
+            provider,
+            mode: 'undo',
+            batch_id: batch.id,
+            action: 'undo',
+            plan: batch.plan as unknown as CleanupPlanResult,
+            result: this.cleanupResult({
+              completed: restored.restored,
+              failed: restoreFailed,
+              bytesFreed: 0,
+              totalAttempted: restored.restored + restoreFailed,
+            }),
+            status: 'failed',
+            reason:
+              `Restore incomplete: ${restored.restored} message(s) came back, ${restoreFailed} could not be ` +
+              `re-imported. The archive is still available — try again, or download it to re-import manually.`,
+          };
+        }
+        await this.prisma.withWorkspace(
+          workspaceId,
+          ucUidOf(user as WithWorkspaceClaim),
+          async (tx) => {
+            await tx.cleanupBatch.update({
+              where: { id: batch.id },
+              data: {
+                state: CleanupBatchState.UNDONE,
+                restoredAt: new Date(),
+                undoneAt: new Date(),
+              },
+            });
+          },
         );
         return {
-          ok: false,
+          ok: true,
           provider,
           mode: 'undo',
           batch_id: batch.id,
@@ -687,51 +758,19 @@ export class ConnectedAccountsService {
           plan: batch.plan as unknown as CleanupPlanResult,
           result: this.cleanupResult({
             completed: restored.restored,
-            failed: restoreFailed,
+            failed: Array.isArray(restored.failed)
+              ? restored.failed.length
+              : Number(restored.failed ?? 0),
             bytesFreed: 0,
-            totalAttempted: restored.restored + restoreFailed,
+            totalAttempted:
+              restored.restored +
+              (Array.isArray(restored.failed)
+                ? restored.failed.length
+                : Number(restored.failed ?? 0)),
           }),
-          status: 'failed',
-          reason:
-            `Restore incomplete: ${restored.restored} message(s) came back, ${restoreFailed} could not be ` +
-            `re-imported. The archive is still available — try again, or download it to re-import manually.`,
+          status: 'undone',
         };
       }
-      await this.prisma.withWorkspace(
-        workspaceId,
-        ucUidOf(user as WithWorkspaceClaim),
-        async (tx) => {
-          await tx.cleanupBatch.update({
-            where: { id: batch.id },
-            data: {
-              state: CleanupBatchState.UNDONE,
-              restoredAt: new Date(),
-              undoneAt: new Date(),
-            },
-          });
-        },
-      );
-      return {
-        ok: true,
-        provider,
-        mode: 'undo',
-        batch_id: batch.id,
-        action: 'undo',
-        plan: batch.plan as unknown as CleanupPlanResult,
-        result: this.cleanupResult({
-          completed: restored.restored,
-          failed: Array.isArray(restored.failed)
-            ? restored.failed.length
-            : Number(restored.failed ?? 0),
-          bytesFreed: 0,
-          totalAttempted:
-            restored.restored +
-            (Array.isArray(restored.failed)
-              ? restored.failed.length
-              : Number(restored.failed ?? 0)),
-        }),
-        status: 'undone',
-      };
     }
 
     const providerTrash = provider === 'gmail' ? 'Gmail Trash' : 'Outlook Deleted Items';
