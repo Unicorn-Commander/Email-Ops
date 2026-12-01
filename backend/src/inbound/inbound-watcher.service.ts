@@ -487,7 +487,9 @@ export class InboundWatcherService {
    * Each retry first takes a lease (draftRetryAt pushed out by CLAIM_TTL_MS and
    * draftAttempts incremented IN THE SAME WRITE, conditional on the value read,
    * so two sweeps never run the same retry and a crash mid-retry still burns
-   * the attempt); a crash leaves the lease to expire and the draft is retried.
+   * the attempt); a crash leaves the lease to expire and the draft is retried
+   * UNTIL the counted draftAttempts reach MAX_ATTEMPTS: a due row at the cap is
+   * finished as failed (never leased, its draft never runs again).
    * The draft itself is idempotent on its external_ref.
    */
   private async retryPendingDrafts(mb: MailboxAccount): Promise<void> {
@@ -501,6 +503,26 @@ export class InboundWatcherService {
       }),
     );
     for (const row of due) {
+      const ref = `${mb.emailAddress} message=${row.messageKey}`;
+      // EO-168-G-3: the attempt count counted IN THE LEASE is the BOUND. A row
+      // that already used MAX_ATTEMPTS (e.g. an attempt that killed the worker,
+      // so the lease expired without settling) is finished as failed here and
+      // its draft NEVER runs again.
+      if (row.draftAttempts >= MAX_ATTEMPTS) {
+        const gaveUp = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+          tx.inboundProcessedMessage.updateMany({
+            where: { id: row.id, draftStatus: 'pending', draftRetryAt: row.draftRetryAt },
+            data: { draftStatus: 'failed', draftRetryAt: null, draftMessage: Prisma.DbNull },
+          }),
+        );
+        if (gaveUp.count === 1) {
+          this.logger.warn(
+            `agent-reply draft FAILED for ${ref}: lease expired at attempt ` +
+              `${row.draftAttempts}/${MAX_ATTEMPTS}; giving up`,
+          );
+        }
+        continue;
+      }
       const leased = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
         tx.inboundProcessedMessage.updateMany({
           where: { id: row.id, draftStatus: 'pending', draftRetryAt: row.draftRetryAt },
@@ -515,7 +537,6 @@ export class InboundWatcherService {
       );
       if (leased.count !== 1) continue;
       const attempt = row.draftAttempts + 1;
-      const ref = `${mb.emailAddress} message=${row.messageKey}`;
       const msg = row.draftMessage as unknown as InboundMessageRef | null;
       const outcome: AgentReplyOutcome = msg?.threadId
         ? await this.runDraft(mb, msg)

@@ -1,4 +1,9 @@
-import { DRAFT_TIMEOUT_MS, InboundWatcherService, draftBackoffMs } from './inbound-watcher.service';
+import {
+  DRAFT_TIMEOUT_MS,
+  InboundWatcherService,
+  MAX_ATTEMPTS,
+  draftBackoffMs,
+} from './inbound-watcher.service';
 import { BUSINESS_TIME_ZONE } from '../common/business-time';
 
 /**
@@ -599,6 +604,40 @@ describe('InboundWatcherService', () => {
     releaseDraft({ status: 'staged', id: 'x' });
     expect(await run).toBe(0);
     expect(row).toMatchObject({ draftStatus: 'staged', draftAttempts: 2, draftRetryAt: null });
+  });
+
+  it('EO-168-G-3: a due draft at MAX_ATTEMPTS gives up instead of being leased and run again', async () => {
+    const msgs = [m('a', '2026-07-02T00:00:00Z')];
+    const draft = jest.fn().mockResolvedValue({ status: 'failed', reason: 'llm_unavailable' });
+    const { svc, claims } = make({
+      mailboxes: [agentBox()],
+      poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: msgs }),
+      draftReplyForInbound: draft,
+    });
+    expect(await svc.runSweep()).toBe(1); // first attempt fails: draft parked at 1
+    const row = [...claims.rows.values()][0];
+
+    // MAX_ATTEMPTS - 1 still runs once: the lease burns the final attempt.
+    row.draftAttempts = MAX_ATTEMPTS - 1;
+    row.draftRetryAt = new Date(Date.now() - 1);
+    expect(await svc.runSweep()).toBe(0);
+    expect(draft).toHaveBeenCalledTimes(2);
+
+    // THE CRASH CASE: the lease counted attempt MAX_ATTEMPTS but the worker
+    // died before the attempt settled, so the lease expired with the row still
+    // pending and its message ref still stored. The next sweep must give up,
+    // NOT run the draft a third time.
+    row.draftStatus = 'pending';
+    row.draftAttempts = MAX_ATTEMPTS;
+    row.draftRetryAt = new Date(Date.now() - 1);
+    row.draftMessage = msgs[0];
+    expect(await svc.runSweep()).toBe(0);
+    expect(draft).toHaveBeenCalledTimes(2); // the draft function was never called again
+    expect(row).toMatchObject({
+      draftStatus: 'failed',
+      draftAttempts: MAX_ATTEMPTS,
+      draftRetryAt: null,
+    });
   });
 
   it('F-8: a draft that never settles is bounded by DRAFT_TIMEOUT_MS and parked', async () => {
