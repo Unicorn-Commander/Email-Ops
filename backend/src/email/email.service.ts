@@ -71,6 +71,7 @@ import {
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
 import { MAX_TARGET_ROWS } from '../connected-accounts/cleanup-targets';
 import { isAgentOrigin } from '../common/agent-origin';
+import { autonomousSendEnabled as autonomousSendEnabledEnv } from '../common/workspace/feature-flags';
 import {
   readTrustedComposeSources,
   reservedComposeRefusal,
@@ -5913,7 +5914,7 @@ export class EmailService {
     ]
       .map((r) => normalizeAddress(r))
       .filter(Boolean);
-    const autonomousSendEnabled = process.env.AGENT_AUTONOMOUS_SEND_ENABLED !== 'false';
+    const autonomousSendEnabled = autonomousSendEnabledEnv();
     try {
       // Sending-mailbox class: agent-linked (ownerKind AGENT, the denormalized
       // Agent.mailboxAccountId cache, or an AgentMailbox junction row with an

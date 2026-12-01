@@ -478,6 +478,47 @@ describe('EmailService — Wave 7 autonomy matrix (verify DB; engine MOCKED)', (
     }
   });
 
+  it('EO-CONFIG-2: "false ", "0", "off" and "False" also stage EXTERNAL agent auto-sends (safe parse)', async () => {
+    for (const value of ['false ', '0', 'off', 'False']) {
+      process.env.AGENT_AUTONOMOUS_SEND_ENABLED = value;
+      try {
+        await prisma.trustedCorrespondent.create({
+          data: { workspaceId: WS, address: 'jane@ext.test', source: 'MANUAL' },
+        });
+        const res = await compose(L2_KEY, {
+          toAddress: 'jane@ext.test',
+          inReplyToThreadId: `w7-switch-${value.replace(/\s/g, '_')}-${Date.now()}`,
+          inboundReplyAttestation: { fromAddress: 'jane@ext.test' },
+        });
+        expect(res.status).toBe('pending_approval');
+        const { policy } = await policyOf(res.id);
+        expect(policy?.reasons?.map((r) => r.code)).toEqual(['autonomous-send-disabled']);
+        await prisma.trustedCorrespondent.deleteMany({ where: { workspaceId: WS, address: 'jane@ext.test' } });
+      } finally {
+        delete process.env.AGENT_AUTONOMOUS_SEND_ENABLED;
+      }
+    }
+  });
+
+  it('EO-CONFIG-2: "true" keeps autonomous external sends ON (safe parse, no behavior change)', async () => {
+    process.env.AGENT_AUTONOMOUS_SEND_ENABLED = 'true';
+    try {
+      await prisma.trustedCorrespondent.create({
+        data: { workspaceId: WS, address: 'jane@ext.test', source: 'MANUAL' },
+      });
+      const res = await compose(L2_KEY, {
+        toAddress: 'jane@ext.test',
+        inReplyToThreadId: `w7-switch-true-${Date.now()}`,
+        inboundReplyAttestation: { fromAddress: 'jane@ext.test' },
+      });
+      expect(res.status).toBe('sent');
+      expect(stalwart.sendCalls).toHaveLength(1);
+      await prisma.trustedCorrespondent.deleteMany({ where: { workspaceId: WS, address: 'jane@ext.test' } });
+    } finally {
+      delete process.env.AGENT_AUTONOMOUS_SEND_ENABLED;
+    }
+  });
+
   it('the human trusted-source lane is UNCHANGED: sends to anyone, no policy payload, no footer', async () => {
     const res = await service.composeEmail(WS, UC_UID, {
       contactId: null,

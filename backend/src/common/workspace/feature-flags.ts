@@ -108,3 +108,16 @@ export function inboundWatcherEnabled(getEnv: EnvGetter = defaultGetter): boolea
 export function inboundWatcherExternalEnabled(getEnv: EnvGetter = defaultGetter): boolean {
   return truthy(getEnv('INBOUND_WATCHER_EXTERNAL_ENABLED'), false);
 }
+
+/**
+ * The global switch for autonomous (agent-initiated) external sends (Wave 7).
+ *
+ * DEFAULT ON == today's behavior when the variable is unset. EO-CONFIG-2: the
+ * old read was `!== 'false'`, so '0', 'off', 'no', 'False' and 'false ' (a
+ * trailing space) all left autonomous sends ON. This parses with the shared
+ * trimmed, case-insensitive boolean parser above: any of false/0/no/off turns
+ * the switch OFF; true/1/yes/on and an unset/empty value keep it ON.
+ */
+export function autonomousSendEnabled(getEnv: EnvGetter = defaultGetter): boolean {
+  return truthy(getEnv('AGENT_AUTONOMOUS_SEND_ENABLED'), true);
+}
