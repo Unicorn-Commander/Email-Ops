@@ -30,6 +30,7 @@ const DB_URL = TEST_DATABASE_URL;
 class FakeStalwart extends StalwartPort {
   public sendCalls: Array<{ req: StalwartSendRequest; transactional: boolean }> = [];
   public acceptSend = true;
+  readonly name = 'james';
   isConfigured(): boolean {
     return true;
   }

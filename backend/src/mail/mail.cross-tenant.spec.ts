@@ -60,6 +60,7 @@ const SENTINEL_MESSAGE: StalwartMessage = {
 };
 
 class FakeStalwart extends StalwartPort {
+  readonly name = 'james';
   calls: string[] = [];
   private record(name: string) {
     this.calls.push(name);

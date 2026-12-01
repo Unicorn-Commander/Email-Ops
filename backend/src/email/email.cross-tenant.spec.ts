@@ -28,6 +28,7 @@ const fakeMailProvider = {
 const DB_URL = TEST_DATABASE_URL;
 
 class FakeStalwart extends StalwartPort {
+  readonly name = 'james';
   // Wave-5 port surface — degrade-clean no-ops (these RLS/webhook specs never exercise them).
   async listFolderThreads() {
     return { threads: [] };

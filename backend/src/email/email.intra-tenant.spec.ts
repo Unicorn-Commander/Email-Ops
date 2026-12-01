@@ -60,6 +60,7 @@ const externalProvider = {
 } as unknown as MailProviderPort;
 
 class FakeStalwart extends StalwartPort {
+  readonly name = 'james';
   // Wave-5 port surface — degrade-clean no-ops (these RLS/webhook specs never exercise them).
   async listFolderThreads() {
     return { threads: [] };

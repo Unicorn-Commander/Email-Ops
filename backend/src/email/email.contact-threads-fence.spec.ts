@@ -20,6 +20,7 @@ import { EmailService, NO_MAILBOX_TO_SEND_FROM } from './email.service';
 const DB_URL = TEST_DATABASE_URL;
 
 class FakeStalwart extends StalwartPort {
+  readonly name = 'james';
   readonly listThreadsCalls: string[] = [];
   // Wave-5 port surface — degrade-clean no-ops (these RLS/webhook specs never exercise them).
   async listFolderThreads() {
