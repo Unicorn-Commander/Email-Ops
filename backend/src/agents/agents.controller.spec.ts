@@ -4,12 +4,14 @@ import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { AgentsController } from './agents.controller';
 import { AgentsService } from './agents.service';
+import { PrismaService } from '../prisma/prisma.service';
 
 /**
  * AgentsController: prove it (1) gates writes through the provisioning policy
  * (deny → 403, never reaches the service), then (2) delegates to AgentsService
  * with the resolved workspace + acting sub, mapping snake_case → camelCase. Both
- * the service + the policy are mocked.
+ * the service + the policy are mocked; one EO-165-P3(b) test wires the REAL
+ * policy + service over a fake tx so the actual gate decision is exercised.
  */
 describe('AgentsController (delegation + RBAC gate)', () => {
   const WS = '0190a000-7e57-7000-8000-00000000e001';
@@ -153,6 +155,44 @@ describe('AgentsController (delegation + RBAC gate)', () => {
       } as never),
     ).rejects.toBeInstanceOf(ForbiddenException);
     expect(authorizeAndCreateAgent).toHaveBeenCalled();
+  });
+
+  it('EO-165-P3(b): the REAL provisioning policy denies a MEMBER create (403) and the service create is never reached', async () => {
+    // EO-165-P3(b): the gate above is MOCKED. This wires the REAL
+    // ProvisioningPolicyService + decideProvision through the REAL
+    // AgentsService over a fake tx (the way mcp.tools.provision-agent.spec.ts
+    // wires it), so the actual policy decision is under test.
+    const tx = {
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      provisioningPolicy: {
+        findUnique: jest.fn().mockResolvedValue({
+          humanMailboxCreateMode: 'MANAGER',
+          humanMailboxEditMode: 'MANAGER',
+          agentMailboxCreateMode: 'ADMIN_ONLY',
+          agentMailboxEditMode: 'ADMIN_ONLY',
+          agentCreateMode: 'MANAGER', // a MEMBER sits below this rung -> deny
+          agentEditMode: 'MANAGER',
+          approverMinRole: WorkspaceRole.ADMIN,
+          allowSelfServiceOwnMailbox: false,
+          maxAgentsPerWorkspace: null,
+          maxMailboxesPerWorkspace: null,
+        }),
+      },
+      agent: { create: jest.fn(), count: jest.fn().mockResolvedValue(0) },
+    };
+    const prisma = {
+      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) =>
+        fn(tx),
+      ),
+    } as unknown as PrismaService;
+    const ctl = new AgentsController(
+      new AgentsService(prisma),
+      new ProvisioningPolicyService(prisma),
+    );
+    await expect(
+      ctl.create(WS, user(), WorkspaceRole.MEMBER, { key: 'x', display_name: 'X' } as never),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(tx.agent.create).not.toHaveBeenCalled();
   });
 
   it('GET :id maps a missing agent to 404', async () => {

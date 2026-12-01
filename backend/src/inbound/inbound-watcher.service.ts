@@ -191,7 +191,13 @@ export class InboundWatcherService {
       const now = new Date();
       const inserted = await tx.inboundProcessedMessage.createMany({
         data: [
-          { workspaceId: mb.workspaceId, mailboxId: mb.id, messageKey: key, claimedAt: now, attempts: 1 },
+          {
+            workspaceId: mb.workspaceId,
+            mailboxId: mb.id,
+            messageKey: key,
+            claimedAt: now,
+            attempts: 1,
+          },
         ],
         skipDuplicates: true,
       });
@@ -376,7 +382,9 @@ export class InboundWatcherService {
         // The work ran but is not recorded as done: hold the cursor. After the
         // claim TTL a later sweep retakes it (rules are not re-applied and the
         // draft is idempotent).
-        this.logger.warn(`inbound finish failed for ${ref}: ${(err as Error).message}; cursor held`);
+        this.logger.warn(
+          `inbound finish failed for ${ref}: ${(err as Error).message}; cursor held`,
+        );
         return 'stop';
       }
       return 'processed';
@@ -476,9 +484,12 @@ export class InboundWatcherService {
 
   /**
    * Retry this mailbox's parked drafts whose backoff ran out (EO168-R3-P2-1).
-   * Each retry first takes a lease (draftRetryAt pushed out by CLAIM_TTL_MS,
-   * conditional on the value read, so two sweeps never run the same retry);
-   * a crash mid-retry leaves the lease to expire and the draft is tried again.
+   * Each retry first takes a lease (draftRetryAt pushed out by CLAIM_TTL_MS and
+   * draftAttempts incremented IN THE SAME WRITE, conditional on the value read,
+   * so two sweeps never run the same retry and a crash mid-retry still burns
+   * the attempt); a crash leaves the lease to expire and the draft is retried
+   * UNTIL the counted draftAttempts reach MAX_ATTEMPTS: a due row at the cap is
+   * finished as failed (never leased, its draft never runs again).
    * The draft itself is idempotent on its external_ref.
    */
   private async retryPendingDrafts(mb: MailboxAccount): Promise<void> {
@@ -492,15 +503,40 @@ export class InboundWatcherService {
       }),
     );
     for (const row of due) {
+      const ref = `${mb.emailAddress} message=${row.messageKey}`;
+      // EO-168-G-3: the attempt count counted IN THE LEASE is the BOUND. A row
+      // that already used MAX_ATTEMPTS (e.g. an attempt that killed the worker,
+      // so the lease expired without settling) is finished as failed here and
+      // its draft NEVER runs again.
+      if (row.draftAttempts >= MAX_ATTEMPTS) {
+        const gaveUp = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+          tx.inboundProcessedMessage.updateMany({
+            where: { id: row.id, draftStatus: 'pending', draftRetryAt: row.draftRetryAt },
+            data: { draftStatus: 'failed', draftRetryAt: null, draftMessage: Prisma.DbNull },
+          }),
+        );
+        if (gaveUp.count === 1) {
+          this.logger.warn(
+            `agent-reply draft FAILED for ${ref}: lease expired at attempt ` +
+              `${row.draftAttempts}/${MAX_ATTEMPTS}; giving up`,
+          );
+        }
+        continue;
+      }
       const leased = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
         tx.inboundProcessedMessage.updateMany({
           where: { id: row.id, draftStatus: 'pending', draftRetryAt: row.draftRetryAt },
-          data: { draftRetryAt: new Date(Date.now() + CLAIM_TTL_MS) },
+          // EO-168-G-3: the attempt is COUNTED IN THE LEASE, so a crash or kill
+          // during runDraft still burns one of MAX_ATTEMPTS (the record written
+          // after the attempt sets draftAttempts to the same number, no re-inc).
+          data: {
+            draftRetryAt: new Date(Date.now() + CLAIM_TTL_MS),
+            draftAttempts: { increment: 1 },
+          },
         }),
       );
       if (leased.count !== 1) continue;
       const attempt = row.draftAttempts + 1;
-      const ref = `${mb.emailAddress} message=${row.messageKey}`;
       const msg = row.draftMessage as unknown as InboundMessageRef | null;
       const outcome: AgentReplyOutcome = msg?.threadId
         ? await this.runDraft(mb, msg)
