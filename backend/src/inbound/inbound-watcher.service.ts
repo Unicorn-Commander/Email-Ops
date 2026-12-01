@@ -476,9 +476,10 @@ export class InboundWatcherService {
 
   /**
    * Retry this mailbox's parked drafts whose backoff ran out (EO168-R3-P2-1).
-   * Each retry first takes a lease (draftRetryAt pushed out by CLAIM_TTL_MS,
-   * conditional on the value read, so two sweeps never run the same retry);
-   * a crash mid-retry leaves the lease to expire and the draft is tried again.
+   * Each retry first takes a lease (draftRetryAt pushed out by CLAIM_TTL_MS and
+   * draftAttempts incremented IN THE SAME WRITE, conditional on the value read,
+   * so two sweeps never run the same retry and a crash mid-retry still burns
+   * the attempt); a crash leaves the lease to expire and the draft is retried.
    * The draft itself is idempotent on its external_ref.
    */
   private async retryPendingDrafts(mb: MailboxAccount): Promise<void> {
@@ -495,7 +496,10 @@ export class InboundWatcherService {
       const leased = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
         tx.inboundProcessedMessage.updateMany({
           where: { id: row.id, draftStatus: 'pending', draftRetryAt: row.draftRetryAt },
-          data: { draftRetryAt: new Date(Date.now() + CLAIM_TTL_MS) },
+          // EO-168-G-3: the attempt is COUNTED IN THE LEASE, so a crash or kill
+          // during runDraft still burns one of MAX_ATTEMPTS (the record written
+          // after the attempt sets draftAttempts to the same number, no re-inc).
+          data: { draftRetryAt: new Date(Date.now() + CLAIM_TTL_MS), draftAttempts: { increment: 1 } },
         }),
       );
       if (leased.count !== 1) continue;

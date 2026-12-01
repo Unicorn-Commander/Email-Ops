@@ -34,15 +34,19 @@ describe('InboundWatcherService', () => {
         return { count };
       }),
       findUnique: jest.fn(async ({ where }: any) => rows.get(k(where.mailboxId_messageKey)) ?? null),
-      // Only the pending-draft query shape the watcher issues.
+      // Only the pending-draft query shape the watcher issues. Rows are COPIED
+      // (like Prisma returns): a later write to the row never mutates what the
+      // reader already saw.
       findMany: jest.fn(async ({ where }: any) =>
-        [...rows.values()].filter(
-          (r) =>
-            r.mailboxId === where.mailboxId &&
-            r.draftStatus === where.draftStatus &&
-            r.draftRetryAt != null &&
-            r.draftRetryAt.getTime() <= where.draftRetryAt.lte.getTime(),
-        ),
+        [...rows.values()]
+          .filter(
+            (r) =>
+              r.mailboxId === where.mailboxId &&
+              r.draftStatus === where.draftStatus &&
+              r.draftRetryAt != null &&
+              r.draftRetryAt.getTime() <= where.draftRetryAt.lte.getTime(),
+          )
+          .map((r) => ({ ...r })),
       ),
       updateMany: jest.fn(async ({ where, data }: any) => {
         let count = 0;
@@ -557,6 +561,44 @@ describe('InboundWatcherService', () => {
     expect(row).toMatchObject({ draftStatus: 'staged', draftAttempts: 2, draftRetryAt: null });
     expect(await svc.runSweep()).toBe(0);
     expect(draft).toHaveBeenCalledTimes(2);
+  });
+
+  it('EO-168-G-3: the retry attempt is counted IN THE LEASE: a runDraft that never returns still burns one attempt, and a settled one is not counted twice', async () => {
+    const msgs = [m('a', '2026-07-02T00:00:00Z')];
+    let releaseDraft: (v: unknown) => void = () => undefined;
+    const draft = jest
+      .fn()
+      .mockResolvedValueOnce({ status: 'failed', reason: 'llm_unavailable' })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseDraft = resolve;
+          }),
+      );
+    const { svc, claims } = make({
+      mailboxes: [agentBox()],
+      poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: msgs }),
+      draftReplyForInbound: draft,
+    });
+    expect(await svc.runSweep()).toBe(1); // first attempt fails: draft parked at 1
+    const row = [...claims.rows.values()][0];
+    expect(row).toMatchObject({ draftStatus: 'pending', draftAttempts: 1 });
+    row.draftRetryAt = new Date(Date.now() - 1);
+
+    const run = svc.runSweep();
+    for (let i = 0; i < 10_000 && draft.mock.calls.length < 2; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    expect(draft).toHaveBeenCalledTimes(2);
+    // THE CRASH POINT: the worker dies during runDraft, after the lease write.
+    // The attempt is already counted, so MAX_ATTEMPTS still bounds the retries.
+    expect(row).toMatchObject({ draftStatus: 'pending', draftAttempts: 2 });
+
+    // And when the attempt DOES settle, the record reuses that attempt number
+    // instead of incrementing a second time (2, not 3).
+    releaseDraft({ status: 'staged', id: 'x' });
+    expect(await run).toBe(0);
+    expect(row).toMatchObject({ draftStatus: 'staged', draftAttempts: 2, draftRetryAt: null });
   });
 
   it('F-8: a draft that never settles is bounded by DRAFT_TIMEOUT_MS and parked', async () => {
