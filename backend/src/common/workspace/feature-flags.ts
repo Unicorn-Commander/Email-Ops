@@ -10,9 +10,23 @@ type EnvGetter = (key: string) => string | undefined;
 
 const defaultGetter: EnvGetter = (k) => process.env[k];
 
+/**
+ * Parse an env flag value as a boolean. Trims, then case-insensitive:
+ *   - unset/empty      → `fallback` (the flag's documented default)
+ *   - false/0/no/off   → false  (any of these, trimmed + any case, turns OFF)
+ *   - true/1/yes/on    → true
+ *   - anything else    → `fallback`
+ * The trim is what makes this agree with the other parser the codebase has
+ * (PrismaService's read of EMAIL_OPS_TENANCY_ENABLED, which trims): 'true '
+ * and 'False ' must read the same in both. There is no separate falsy twin in
+ * this module — a value that is not a truth word resolves to false for the
+ * default-OFF flags and to the fallback for the default-ON ones.
+ */
 function truthy(value: string | undefined | null, fallback: boolean): boolean {
-  if (value == null || value === '') return fallback;
-  const s = value.toLowerCase();
+  if (value == null) return fallback;
+  const s = value.trim().toLowerCase();
+  if (s === '') return fallback;
+  if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
   return s === 'true' || s === '1' || s === 'yes' || s === 'on';
 }
 
