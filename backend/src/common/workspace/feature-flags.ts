@@ -121,3 +121,72 @@ export function inboundWatcherExternalEnabled(getEnv: EnvGetter = defaultGetter)
 export function autonomousSendEnabled(getEnv: EnvGetter = defaultGetter): boolean {
   return truthy(getEnv('AGENT_AUTONOMOUS_SEND_ENABLED'), true);
 }
+
+/**
+ * The Twilio inbound-SMS webhook master switch (SMS_WEBHOOKS_ENABLED).
+ *
+ * Default OFF == today's behavior: the POST /webhooks/twilio route 503s
+ * (receiver off). The receiver is open only when this is on AND
+ * TWILIO_WEBHOOK_SECRET is set; both are required, like the Postmark pair.
+ * (The Postmark lane has its own switch, EMAIL_WEBHOOKS_ENABLED, read by
+ * `webhooksEnabled` above; these are two different providers.)
+ */
+export function smsWebhooksEnabled(getEnv: EnvGetter = defaultGetter): boolean {
+  return truthy(getEnv('SMS_WEBHOOKS_ENABLED'), false);
+}
+
+/** The mail-engine name as a log-safe string (never a URL or credential). */
+export type MailEngineName = 'james' | 'stalwart' | 'none';
+
+/**
+ * The `email_ops_controls` boot summary (EO-CONFIG-14): the boolean-only state
+ * of the security + ops controls, so a boot log line says what is ON without
+ * ever carrying a secret or URL value.
+ *
+ * Keys (booleans only, except `mailEngine`):
+ *   - tenancyEnabled            EMAIL_OPS_TENANCY_ENABLED   (default ON)
+ *   - audienceEnforcementOn     KEYCLOAK_ENFORCE_AUDIENCE   (default OFF)
+ *   - autonomousSendOn          AGENT_AUTONOMOUS_SEND_ENABLED (default ON)
+ *   - webhooksEnabled           Postmark + Twilio inbound webhooks BOTH on
+ *   - brigadeFederationConfigured BRIGADE_TRUSTED_ISSUERS non-empty (true/false
+ *                               only — NEVER the issuer list)
+ *   - mailEngine                the sovereign engine name: james | stalwart | none
+ *   - cleanerEngineConfigured   CLEANER_ENGINE_URL set
+ *   - production                NODE_ENV is production
+ *
+ * PURE: it reads only through `getEnv` and the passed `mailEngine` string, so a
+ * unit test drives it with a fake getter + engine name and asserts the shape
+ * (booleans + one enum string, no URL/secret-looking value) without a live app.
+ */
+export interface EmailOpsControls {
+  tenancyEnabled: boolean;
+  audienceEnforcementOn: boolean;
+  autonomousSendOn: boolean;
+  webhooksEnabled: boolean;
+  brigadeFederationConfigured: boolean;
+  mailEngine: MailEngineName;
+  cleanerEngineConfigured: boolean;
+  production: boolean;
+}
+
+/**
+ * Build the `email_ops_controls` dict from an env getter + the resolved mail
+ * engine name. The mail engine name is resolved by the CALLER (the DI layer
+ * already selected the port via `selectMailEngine`), so this stays a pure
+ * function of its inputs — no port injection, no engine internals.
+ */
+export function buildEmailOpsControls(
+  getEnv: EnvGetter,
+  mailEngine: MailEngineName,
+): EmailOpsControls {
+  return {
+    tenancyEnabled: tenancyEnabled(getEnv),
+    audienceEnforcementOn: truthy(getEnv('KEYCLOAK_ENFORCE_AUDIENCE'), false),
+    autonomousSendOn: autonomousSendEnabled(getEnv),
+    webhooksEnabled: webhooksEnabled(getEnv) && smsWebhooksEnabled(getEnv),
+    brigadeFederationConfigured: (getEnv('BRIGADE_TRUSTED_ISSUERS') ?? '').trim() !== '',
+    mailEngine,
+    cleanerEngineConfigured: (getEnv('CLEANER_ENGINE_URL') ?? '').trim() !== '',
+    production: (getEnv('NODE_ENV') ?? '').trim().toLowerCase() === 'production',
+  };
+}
