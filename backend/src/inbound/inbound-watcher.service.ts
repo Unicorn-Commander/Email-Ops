@@ -191,7 +191,13 @@ export class InboundWatcherService {
       const now = new Date();
       const inserted = await tx.inboundProcessedMessage.createMany({
         data: [
-          { workspaceId: mb.workspaceId, mailboxId: mb.id, messageKey: key, claimedAt: now, attempts: 1 },
+          {
+            workspaceId: mb.workspaceId,
+            mailboxId: mb.id,
+            messageKey: key,
+            claimedAt: now,
+            attempts: 1,
+          },
         ],
         skipDuplicates: true,
       });
@@ -376,7 +382,9 @@ export class InboundWatcherService {
         // The work ran but is not recorded as done: hold the cursor. After the
         // claim TTL a later sweep retakes it (rules are not re-applied and the
         // draft is idempotent).
-        this.logger.warn(`inbound finish failed for ${ref}: ${(err as Error).message}; cursor held`);
+        this.logger.warn(
+          `inbound finish failed for ${ref}: ${(err as Error).message}; cursor held`,
+        );
         return 'stop';
       }
       return 'processed';
@@ -499,7 +507,10 @@ export class InboundWatcherService {
           // EO-168-G-3: the attempt is COUNTED IN THE LEASE, so a crash or kill
           // during runDraft still burns one of MAX_ATTEMPTS (the record written
           // after the attempt sets draftAttempts to the same number, no re-inc).
-          data: { draftRetryAt: new Date(Date.now() + CLAIM_TTL_MS), draftAttempts: { increment: 1 } },
+          data: {
+            draftRetryAt: new Date(Date.now() + CLAIM_TTL_MS),
+            draftAttempts: { increment: 1 },
+          },
         }),
       );
       if (leased.count !== 1) continue;
