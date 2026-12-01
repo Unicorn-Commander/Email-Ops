@@ -7,7 +7,12 @@ import compression from 'compression';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { assistantBodyLimit } from './assistant/assistant-body-limit';
-import { tenancyEnabled } from './common/workspace/feature-flags';
+import {
+  tenancyEnabled,
+  buildEmailOpsControls,
+  MailEngineName,
+} from './common/workspace/feature-flags';
+import { StalwartPort } from './stalwart/stalwart.port';
 import { createMcpCorsMiddleware } from './auth/oauth-discovery/mcp-cors';
 
 async function bootstrap() {
@@ -38,6 +43,26 @@ async function bootstrap() {
     );
     throw new Error('tenancy-required-in-production');
   }
+
+  // EO-CONFIG-14: one INFO boot line summarizing the security + ops controls.
+  // Booleans + the mail-engine NAME only — never a secret or URL value. The
+  // engine name comes from the selected port (the DI layer already picked it),
+  // resolved to a plain 'james'/'stalwart' string; 'none' is not possible here
+  // (the port always resolves to a concrete engine, degrade-clean when unset).
+  const mailEngineName: MailEngineName =
+    (app.get(StalwartPort) as { name?: string }).name === 'james' ? 'james' : 'stalwart';
+  const controls = buildEmailOpsControls((k) => process.env[k], mailEngineName);
+  logger.log(
+    'email_ops_controls ' +
+      `tenancy=${controls.tenancyEnabled} ` +
+      `audience_enforcement=${controls.audienceEnforcementOn} ` +
+      `autonomous_send=${controls.autonomousSendOn} ` +
+      `webhooks=${controls.webhooksEnabled} ` +
+      `brigade_federation=${controls.brigadeFederationConfigured} ` +
+      `mail_engine=${controls.mailEngine} ` +
+      `cleaner_engine=${controls.cleanerEngineConfigured} ` +
+      `production=${controls.production}`,
+  );
 
   // Graceful shutdown: drain in-flight work + run onModuleDestroy hooks (Prisma
   // disconnects, timers cleared) on SIGTERM/SIGINT.

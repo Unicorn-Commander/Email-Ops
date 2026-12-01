@@ -22,6 +22,7 @@ import { StalwartDraftRequest, StalwartSendResult, StalwartVacationState } from 
 const DB_URL = TEST_DATABASE_URL;
 
 class FakeStalwart extends StalwartPort {
+  readonly name = 'james';
   isConfigured(): boolean {
     return false;
   }

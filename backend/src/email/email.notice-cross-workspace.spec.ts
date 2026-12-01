@@ -192,6 +192,7 @@ function bDetail(): StalwartMessageDetail {
 }
 
 class FakeStalwart extends StalwartPort {
+  readonly name = 'james';
   constructor(private readonly calls: { mailbox: string; threadId: string }[] = []) {
     super();
   }

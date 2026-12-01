@@ -50,6 +50,7 @@ import {
 @Injectable()
 export class StalwartClient extends StalwartPort {
   private readonly logger = new Logger(StalwartClient.name);
+  readonly name = 'stalwart';
 
   constructor(private readonly config: ConfigService) {
     super();

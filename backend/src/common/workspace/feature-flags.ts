@@ -10,9 +10,23 @@ type EnvGetter = (key: string) => string | undefined;
 
 const defaultGetter: EnvGetter = (k) => process.env[k];
 
+/**
+ * Parse an env flag value as a boolean. Trims, then case-insensitive:
+ *   - unset/empty      → `fallback` (the flag's documented default)
+ *   - false/0/no/off   → false  (any of these, trimmed + any case, turns OFF)
+ *   - true/1/yes/on    → true
+ *   - anything else    → `fallback`
+ * The trim is what makes this agree with the other parser the codebase has
+ * (PrismaService's read of EMAIL_OPS_TENANCY_ENABLED, which trims): 'true '
+ * and 'False ' must read the same in both. There is no separate falsy twin in
+ * this module — a value that is not a truth word resolves to false for the
+ * default-OFF flags and to the fallback for the default-ON ones.
+ */
 function truthy(value: string | undefined | null, fallback: boolean): boolean {
-  if (value == null || value === '') return fallback;
-  const s = value.toLowerCase();
+  if (value == null) return fallback;
+  const s = value.trim().toLowerCase();
+  if (s === '') return fallback;
+  if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
   return s === 'true' || s === '1' || s === 'yes' || s === 'on';
 }
 
@@ -93,4 +107,86 @@ export function inboundWatcherEnabled(getEnv: EnvGetter = defaultGetter): boolea
  */
 export function inboundWatcherExternalEnabled(getEnv: EnvGetter = defaultGetter): boolean {
   return truthy(getEnv('INBOUND_WATCHER_EXTERNAL_ENABLED'), false);
+}
+
+/**
+ * The global switch for autonomous (agent-initiated) external sends (Wave 7).
+ *
+ * DEFAULT ON == today's behavior when the variable is unset. EO-CONFIG-2: the
+ * old read was `!== 'false'`, so '0', 'off', 'no', 'False' and 'false ' (a
+ * trailing space) all left autonomous sends ON. This parses with the shared
+ * trimmed, case-insensitive boolean parser above: any of false/0/no/off turns
+ * the switch OFF; true/1/yes/on and an unset/empty value keep it ON.
+ */
+export function autonomousSendEnabled(getEnv: EnvGetter = defaultGetter): boolean {
+  return truthy(getEnv('AGENT_AUTONOMOUS_SEND_ENABLED'), true);
+}
+
+/**
+ * The Twilio inbound-SMS webhook master switch (SMS_WEBHOOKS_ENABLED).
+ *
+ * Default OFF == today's behavior: the POST /webhooks/twilio route 503s
+ * (receiver off). The receiver is open only when this is on AND
+ * TWILIO_WEBHOOK_SECRET is set; both are required, like the Postmark pair.
+ * (The Postmark lane has its own switch, EMAIL_WEBHOOKS_ENABLED, read by
+ * `webhooksEnabled` above; these are two different providers.)
+ */
+export function smsWebhooksEnabled(getEnv: EnvGetter = defaultGetter): boolean {
+  return truthy(getEnv('SMS_WEBHOOKS_ENABLED'), false);
+}
+
+/** The mail-engine name as a log-safe string (never a URL or credential). */
+export type MailEngineName = 'james' | 'stalwart' | 'none';
+
+/**
+ * The `email_ops_controls` boot summary (EO-CONFIG-14): the boolean-only state
+ * of the security + ops controls, so a boot log line says what is ON without
+ * ever carrying a secret or URL value.
+ *
+ * Keys (booleans only, except `mailEngine`):
+ *   - tenancyEnabled            EMAIL_OPS_TENANCY_ENABLED   (default ON)
+ *   - audienceEnforcementOn     KEYCLOAK_ENFORCE_AUDIENCE   (default OFF)
+ *   - autonomousSendOn          AGENT_AUTONOMOUS_SEND_ENABLED (default ON)
+ *   - webhooksEnabled           Postmark + Twilio inbound webhooks BOTH on
+ *   - brigadeFederationConfigured BRIGADE_TRUSTED_ISSUERS non-empty (true/false
+ *                               only — NEVER the issuer list)
+ *   - mailEngine                the sovereign engine name: james | stalwart | none
+ *   - cleanerEngineConfigured   CLEANER_ENGINE_URL set
+ *   - production                NODE_ENV is production
+ *
+ * PURE: it reads only through `getEnv` and the passed `mailEngine` string, so a
+ * unit test drives it with a fake getter + engine name and asserts the shape
+ * (booleans + one enum string, no URL/secret-looking value) without a live app.
+ */
+export interface EmailOpsControls {
+  tenancyEnabled: boolean;
+  audienceEnforcementOn: boolean;
+  autonomousSendOn: boolean;
+  webhooksEnabled: boolean;
+  brigadeFederationConfigured: boolean;
+  mailEngine: MailEngineName;
+  cleanerEngineConfigured: boolean;
+  production: boolean;
+}
+
+/**
+ * Build the `email_ops_controls` dict from an env getter + the resolved mail
+ * engine name. The mail engine name is resolved by the CALLER (the DI layer
+ * already selected the port via `selectMailEngine`), so this stays a pure
+ * function of its inputs — no port injection, no engine internals.
+ */
+export function buildEmailOpsControls(
+  getEnv: EnvGetter,
+  mailEngine: MailEngineName,
+): EmailOpsControls {
+  return {
+    tenancyEnabled: tenancyEnabled(getEnv),
+    audienceEnforcementOn: truthy(getEnv('KEYCLOAK_ENFORCE_AUDIENCE'), false),
+    autonomousSendOn: autonomousSendEnabled(getEnv),
+    webhooksEnabled: webhooksEnabled(getEnv) && smsWebhooksEnabled(getEnv),
+    brigadeFederationConfigured: (getEnv('BRIGADE_TRUSTED_ISSUERS') ?? '').trim() !== '',
+    mailEngine,
+    cleanerEngineConfigured: (getEnv('CLEANER_ENGINE_URL') ?? '').trim() !== '',
+    production: (getEnv('NODE_ENV') ?? '').trim().toLowerCase() === 'production',
+  };
 }

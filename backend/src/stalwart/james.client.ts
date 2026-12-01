@@ -93,6 +93,7 @@ const FOLDER_ROLE: Record<StalwartFolderQuery['folder'], string> = {
 @Injectable()
 export class JamesClient extends StalwartPort {
   private readonly logger = new Logger(JamesClient.name);
+  readonly name = 'james';
 
   /** Cached JMAP mail accountId for the authenticated principal (resolved once). */
   private accountIdCache: string | null = null;

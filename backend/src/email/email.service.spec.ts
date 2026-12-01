@@ -61,6 +61,7 @@ const DB_URL = TEST_DATABASE_URL;
 
 // A configurable fake mail engine.
 class FakeStalwart extends StalwartPort {
+  readonly name = 'james';
   async pollInbound(): Promise<null> {
     return null;
   }

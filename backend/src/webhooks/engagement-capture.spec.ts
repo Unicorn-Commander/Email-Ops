@@ -46,6 +46,7 @@ import { mapPostmarkRecord, PostmarkWebhookBody } from './postmark.types';
 const DB_URL = TEST_DATABASE_URL;
 
 class FakeStalwart extends StalwartPort {
+  readonly name = 'james';
   async setThreadFlags(): Promise<boolean> {
     return false;
   }

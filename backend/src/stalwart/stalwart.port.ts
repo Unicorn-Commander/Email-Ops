@@ -43,6 +43,12 @@ import {
 
 export abstract class StalwartPort {
   /**
+   * The engine's own NAME ('stalwart' / 'james'). A plain name, never a URL or
+   * credential, so it is safe to log (EO-CONFIG-9 names the picked engine).
+   */
+  abstract get name(): string;
+
+  /**
    * Is a Stalwart mail engine configured at all (STALWART_JMAP_URL or
    * STALWART_IMAP_HOST set)? When false, reads return empty and sends record
    * FAILED without an engine call. Pure/synchronous so the service can branch
