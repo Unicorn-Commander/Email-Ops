@@ -91,6 +91,11 @@ const base = {
   transformIgnorePatterns: [],
   testEnvironment: 'node',
   setupFiles: ['<rootDir>/../jest.setup-env.js'],
+  // EO-FLAKE-1b: a worker that grew past 512 MB is recycled once it goes
+  // idle, so memory accumulated by earlier specs (the app.module.spec.ts
+  // SIGKILL on the CI runner) cannot ride into the next spec and hit the
+  // job's memory cap. Per-worker cap only: maxWorkers stays as CI sets it.
+  workerIdleMemoryLimit: '512MB',
 };
 
 // Integration project: match exactly the enumerated specs (testMatch globs).

@@ -1359,8 +1359,11 @@ describe('provisioning routes with the flag ON', () => {
     ['an impossible day', '2026-02-31T00:00:00Z'],
     ['an impossible offset', '2026-11-28T10:00:00+99:99'],
     ['an empty string', ''],
-    ['more than five seconds ahead', new Date(Date.now() + 8_000).toISOString()],
-    ['minutes ahead', new Date(Date.now() + 2 * 60_000).toISOString()],
+    // Far-future margins: this table is built at collection time, so a margin
+    // of seconds (or minutes) can be gone before the case runs on a slow CI
+    // runner, and the removal would answer 204 instead of the 400 asserted.
+    ['more than five seconds ahead', new Date(Date.now() + 60 * 60_000).toISOString()],
+    ['minutes ahead', new Date(Date.now() + 10 * 60_000).toISOString()],
   ])('DELETE member: eventAt as %s is a 400 and removes nobody', async (_label, eventAt) => {
     const before = started.w.db.snapshot();
     const res = await started.call('DELETE', `/${WS_A}/members/sub-ada`, { eventAt });
