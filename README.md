@@ -256,6 +256,16 @@ The app's public origin is read under three different variable names. The code r
 
 Related but distinct variables, not aliases: `FRONTEND_URL` is the browser origin used for auth redirects and approval/unsubscribe links in mail (for example `backend/src/approvals/approval-tokens.service.ts:45`), and `NEXT_PUBLIC_API_URL` is the frontend's API base, baked in at build time (see the table above).
 
+### Workspace-provisioning secret names
+
+The workspace-provisioning service secret is read under three names. `provisioningSecret()` (`backend/src/provisioning/workspace-provisioning.auth.ts:47`) takes the first non-empty value in the order below, so the first name is canonical and the other two are aliases; set only one. A value shorter than 32 bytes counts as unset. Names only, never values.
+
+| Variable | Read at | Used for |
+|---|---|---|
+| `PROVISIONING_SERVICE_JWT_SECRET` | `backend/src/provisioning/workspace-provisioning.auth.ts:25` | Canonical name; first checked. |
+| `OPS_CENTER_SERVICE_JWT_SECRET` | `backend/src/provisioning/workspace-provisioning.auth.ts:26` | Alias; second checked. |
+| `OPSCENTER_SERVICE_JWT_SECRET` | `backend/src/provisioning/workspace-provisioning.auth.ts:27` | Alias; third checked. |
+
 ## Architecture
 
 ```mermaid
