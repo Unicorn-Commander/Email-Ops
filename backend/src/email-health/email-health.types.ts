@@ -44,6 +44,12 @@ export interface EmailHealthReport {
     unknown_outcome_7d: number;
     /** Age in hours of the oldest unknown_outcome send in the last 7 days; null when there are none. */
     oldest_unknown_outcome_age_hours: number | null;
+    /**
+     * EO-168-G-2: inbound messages the watcher finished as failed (failedAt set,
+     * the rules/reply retries gave up at its attempt cap) in the last 24 hours.
+     * Count only - no message content, ids, or addresses.
+     */
+    inbound_failed_24h: number;
   };
   generated_at: string;
 }

@@ -23,6 +23,8 @@ import { EmailHealthCheck, EmailHealthReport } from './email-health.types';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_PENDING_HOURS = 24;
+/** EO-168-G-2: the failedAt window the report surfaces (counts only). */
+const INBOUND_FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Message statuses that count as a failed send in the health report: every
@@ -114,9 +116,18 @@ export class EmailHealthService {
   async getReport(workspaceId: string, ucUid: string | null): Promise<EmailHealthReport> {
     const engineConfigured = this.stalwart.isConfigured();
     const since = new Date(Date.now() - SEVEN_DAYS_MS);
+    const inboundSince = new Date(Date.now() - INBOUND_FAILED_WINDOW_MS);
 
-    const { mailboxes, agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown } =
-      await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+    const {
+      mailboxes,
+      agents,
+      pending,
+      proposedKits,
+      failed7d,
+      unknown7d,
+      oldestUnknown,
+      inboundFailed24h,
+    } = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
         const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
         const mailboxes = await tx.mailboxAccount.findMany({
           where: {
@@ -137,7 +148,8 @@ export class EmailHealthService {
         // EO-VIS-1: the agent rows counted are the caller's granted agents.
         const agentScope = agentVisibleWhere(scope);
         const kitScope = scope.governed ? { fromAddress: { in: visibleAddresses } } : {};
-        const [agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown] =
+        const inboundScope = scope.governed ? { mailboxId: { in: visibleMailboxIds } } : {};
+        const [agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown, inboundFailed24h] =
           await Promise.all([
             tx.agent.findMany({
               where: {
@@ -184,8 +196,27 @@ export class EmailHealthService {
               select: { createdAt: true },
               orderBy: { createdAt: 'asc' },
             }),
+            // EO-168-G-2: failedAt was written by the inbound watcher's give-up
+            // path and read by nothing; surface the count (and only the count)
+            // so a poison message that stopped a mailbox is visible here.
+            tx.inboundProcessedMessage.count({
+              where: {
+                workspaceId,
+                failedAt: { gte: inboundSince },
+                ...inboundScope,
+              },
+            }),
           ]);
-        return { mailboxes, agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown };
+        return {
+          mailboxes,
+          agents,
+          pending,
+          proposedKits,
+          failed7d,
+          unknown7d,
+          oldestUnknown,
+          inboundFailed24h,
+        };
       });
 
     const defaultMailbox = mailboxes.find((m) => m.isDefault)?.emailAddress ?? null;
@@ -284,6 +315,25 @@ export class EmailHealthService {
       });
     }
 
+    // EO-168-G-2: inbound messages the watcher gave up on (failedAt) in the
+    // last 24 h. Counts only - the message stays in the mailbox, but a nonzero
+    // count means a rules/reply failure stopped processing somewhere.
+    if (inboundFailed24h === 0) {
+      checks.push({
+        key: 'inbound_failures',
+        label: 'Inbound failures',
+        status: 'ok',
+        detail: 'No inbound messages finished as failed in the last 24 hours.',
+      });
+    } else {
+      checks.push({
+        key: 'inbound_failures',
+        label: 'Inbound failures',
+        status: 'warn',
+        detail: `${inboundFailed24h} inbound message${inboundFailed24h === 1 ? '' : 's'} finished as failed in the last 24 hours (the watcher's retries gave up; the mail itself stays in the mailbox).`,
+      });
+    }
+
     if (agentsWithoutMailbox > 0) {
       checks.push({
         key: 'agents_without_mailbox',
@@ -326,6 +376,7 @@ export class EmailHealthService {
         failed_sends_7d: failed7d,
         unknown_outcome_7d: unknown7d,
         oldest_unknown_outcome_age_hours: oldestUnknownOutcomeAgeHours,
+        inbound_failed_24h: inboundFailed24h,
       },
       generated_at: new Date().toISOString(),
     };

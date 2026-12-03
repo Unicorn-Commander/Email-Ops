@@ -15,6 +15,7 @@ describe('EmailHealthService', () => {
 
   /** The tx of the most recent make(), so a test can inspect the queries the report ran. */
   let lastEmailMessage: { count: jest.Mock; findFirst: jest.Mock };
+  let lastInbound: { count: jest.Mock };
 
   function make(opts: {
     engineConfigured: boolean;
@@ -26,16 +27,20 @@ describe('EmailHealthService', () => {
     unknown7d?: number;
     /** createdAt of the oldest UNKNOWN_OUTCOME send in the window. */
     oldestUnknownAt?: Date | null;
+    /** EO-168-G-2: inbound messages finished as failed (failedAt) in the last 24 h. */
+    inboundFailed24h?: number;
   }) {
     const count = jest.fn(({ where }: { where: { status: unknown } }) =>
       Promise.resolve(
         where.status === EmailMessageStatus.UNKNOWN_OUTCOME ? (opts.unknown7d ?? 0) : opts.failed7d,
       ),
     );
+    const inboundCount = jest.fn().mockResolvedValue(opts.inboundFailed24h ?? 0);
     const tx = {
       mailboxAccount: { findMany: jest.fn().mockResolvedValue(opts.mailboxes) },
       agent: { findMany: jest.fn().mockResolvedValue(opts.agents) },
       agentInboxItem: { findMany: jest.fn().mockResolvedValue(opts.pending) },
+      inboundProcessedMessage: { count: inboundCount },
       emailMessage: {
         count,
         findFirst: jest
@@ -44,6 +49,7 @@ describe('EmailHealthService', () => {
       },
     };
     lastEmailMessage = tx.emailMessage;
+    lastInbound = tx.inboundProcessedMessage;
     const prisma = {
       withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) =>
         fn(tx),
@@ -198,5 +204,43 @@ describe('EmailHealthService', () => {
     expect(r.setup.default_mailbox).toBeNull();
     expect(check(r, 'default_mailbox')?.status).toBe('warn');
     expect(r.status).toBe('attention');
+  });
+
+  // ------------------------------------------------- EO-168-G-2 inbound failedAt
+
+  it('EO-168-G-2: counts inbound messages finished as failed in the last 24 h (warn)', async () => {
+    const before = Date.now();
+    const svc = make({
+      engineConfigured: true,
+      mailboxes: [{ emailAddress: 'desk@example.com', isDefault: true }],
+      agents: [],
+      pending: [],
+      failed7d: 0,
+      inboundFailed24h: 3,
+    });
+    const r = await svc.getReport(WS, UID);
+    expect(r.queue.inbound_failed_24h).toBe(3);
+    expect(check(r, 'inbound_failures')?.status).toBe('warn');
+    expect(check(r, 'inbound_failures')?.detail).toContain('3 inbound messages');
+    expect(r.status).toBe('attention');
+    const where = lastInbound.count.mock.calls[0][0].where;
+    expect(where.workspaceId).toBe(WS);
+    expect(where.failedAt.gte.getTime()).toBeGreaterThanOrEqual(before - 24 * 3_600_000);
+    expect(where.failedAt.gte.getTime()).toBeLessThanOrEqual(Date.now() - 23.9 * 3_600_000);
+  });
+
+  it('EO-168-G-2: zero inbound failures in the window is an ok check', async () => {
+    const svc = make({
+      engineConfigured: true,
+      mailboxes: [{ emailAddress: 'desk@example.com', isDefault: true }],
+      agents: [],
+      pending: [],
+      failed7d: 0,
+      inboundFailed24h: 0,
+    });
+    const r = await svc.getReport(WS, UID);
+    expect(r.queue.inbound_failed_24h).toBe(0);
+    expect(check(r, 'inbound_failures')?.status).toBe('ok');
+    expect(r.status).toBe('ok');
   });
 });
