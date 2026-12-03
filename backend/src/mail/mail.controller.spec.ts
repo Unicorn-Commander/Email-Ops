@@ -93,6 +93,36 @@ describe('MailController (webmail wave)', () => {
     expect(JSON.stringify(out)).not.toMatch(/token=|Bearer /i);
   });
 
+  it('EO-SILENT-F1b: GET :mailboxId/threads echoes live_unavailable (ok + stale mirror rows)', async () => {
+    const listMailboxInboxPage = jest.fn().mockResolvedValue({
+      threads: [{ id: 't-mirror' }],
+      nextPageToken: null,
+      hasMore: false,
+      pagingMode: 'offset',
+      searchSupported: true,
+      reason: null,
+      status: 'ok',
+      liveUnavailable: true,
+    });
+    const out = await make({ listMailboxInboxPage }).threads(WS, user(), 'mb-1');
+    expect(out).toMatchObject({ status: 'ok', live_unavailable: true });
+  });
+
+  it('EO-SILENT-F1b: a completed read echoes live_unavailable:false', async () => {
+    const listMailboxInboxPage = jest.fn().mockResolvedValue({
+      threads: [],
+      nextPageToken: null,
+      hasMore: false,
+      pagingMode: 'offset',
+      searchSupported: true,
+      reason: null,
+      status: 'ok',
+      liveUnavailable: false,
+    });
+    const out = await make({ listMailboxInboxPage }).threads(WS, user(), 'mb-1');
+    expect(out).toMatchObject({ status: 'ok', live_unavailable: false });
+  });
+
   it('GET threads/aggregate delegates with folder/limit/q/offset and echoes count + status', async () => {
     const listAggregateInboxPage = jest.fn().mockResolvedValue({
       threads: [{ id: 't1', mailbox_id: 'mb-1', mailbox_address: 'hq@x.test' }],

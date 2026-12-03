@@ -17,6 +17,11 @@ import { EmailService } from './email.service';
  * serving when they merged). A COMPLETED read of an empty folder stays `ok`
  * with [].
  *
+ * EO-SILENT-F1b (send-back): a merged non-empty page during an outage is still
+ * `ok` (the enum is untouched) but the page carries the additive boolean
+ * `live_unavailable: true` whenever the live read FAILED, whatever the thread
+ * count — a stale mirror page must never read as an up-to-date inbox.
+ *
  * Fictional data only (example.test). No network, no database.
  */
 
@@ -103,16 +108,18 @@ describe('EO-SILENT-F1: a JMAP engine outage is provider_error, not an empty inb
     const page = await service.listMailboxInboxPage(WS, UC_UID, MB_ID);
     expect(page.threads).toEqual([]);
     expect(page.status).toBe('provider_error');
+    expect(page.liveUnavailable).toBe(true);
   });
 
-  it('a COMPLETED read of an empty folder stays ok with []', async () => {
+  it('a COMPLETED read of an empty folder stays ok with [] and no live_unavailable', async () => {
     const service = buildService(makeTx([]), cannedStalwart({ threads: [] }));
     const page = await service.listMailboxInboxPage(WS, UC_UID, MB_ID);
     expect(page.threads).toEqual([]);
     expect(page.status).toBe('ok');
+    expect(page.liveUnavailable).toBe(false);
   });
 
-  it('mirror rows keep serving through an outage (status ok when the page is non-empty)', async () => {
+  it('EO-SILENT-F1b: mirror rows served through an outage stay ok BUT flag live_unavailable', async () => {
     const service = buildService(
       makeTx([mirrorMessage()]),
       cannedStalwart({ threads: [], error: true }),
@@ -120,6 +127,7 @@ describe('EO-SILENT-F1: a JMAP engine outage is provider_error, not an empty inb
     const page = await service.listMailboxInboxPage(WS, UC_UID, MB_ID);
     expect(page.threads.map((t) => t.id)).toEqual(['thr-mirror-1']);
     expect(page.status).toBe('ok');
+    expect(page.liveUnavailable).toBe(true);
   });
 
   it('live threads from a partially-failed read still render (status ok)', async () => {
@@ -143,5 +151,6 @@ describe('EO-SILENT-F1: a JMAP engine outage is provider_error, not an empty inb
     const page = await service.listMailboxInboxPage(WS, UC_UID, MB_ID);
     expect(page.threads.map((t) => t.id)).toEqual(['thr-live-1']);
     expect(page.status).toBe('ok');
+    expect(page.liveUnavailable).toBe(true);
   });
 });

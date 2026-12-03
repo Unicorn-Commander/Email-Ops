@@ -164,6 +164,11 @@ export interface UseMailClient {
    * read. A non-ok value with an empty list is UNAVAILABLE, not empty.
    */
   threadsStatus: MailReadStatus | null;
+  /**
+   * EO-SILENT-F1b: the last list read FAILED on the live mail engine, so the
+   * shown threads are only messages saved earlier — even when status is 'ok'.
+   */
+  threadsLiveUnavailable: boolean;
   refreshThreads: () => void;
   /**
    * Silently refetch the current list + unread counts (the manual Refresh
@@ -334,6 +339,7 @@ export function useMailClient(): UseMailClient {
   const [threadsLoad, setThreadsLoad] = useState<Load>('loading');
   const [threadsError, setThreadsError] = useState<string | null>(null);
   const [threadsStatus, setThreadsStatus] = useState<MailReadStatus | null>(null);
+  const [threadsLiveUnavailable, setThreadsLiveUnavailable] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   // Opaque provider cursor for external mailboxes (Gmail/Graph ignore `offset`).
   const nextPageTokenRef = useRef<string | null>(null);
@@ -543,6 +549,9 @@ export function useMailClient(): UseMailClient {
           return [...prev, ...res.threads.filter((t) => !seen.has(t.id))];
         });
         setThreadsStatus(status);
+        // EO-SILENT-F1b: additive honesty flag — the live read failed and the
+        // rows are only messages saved earlier, even when status stayed ok.
+        setThreadsLiveUnavailable(res.live_unavailable === true);
         const mbxMeta = mailboxesRef.current.find((m) => m.id === mailboxId);
         const externalList =
           mailboxId !== ALL_INBOXES && isExternalProvider(mbxMeta?.provider);
@@ -588,6 +597,7 @@ export function useMailClient(): UseMailClient {
   useEffect(() => {
     if (!workspace || !selectedMailboxId) {
       setThreads([]);
+      setThreadsLiveUnavailable(false);
       setHasMore(false);
       setThreadsLoad(workspace && !selectedMailboxId ? 'ready' : 'loading');
       return;
@@ -1314,6 +1324,7 @@ export function useMailClient(): UseMailClient {
     threadsLoad,
     threadsError,
     threadsStatus,
+    threadsLiveUnavailable,
     refreshThreads,
     refresh,
     refreshing,

@@ -876,6 +876,13 @@ export class EmailService {
     searchSupported: boolean;
     reason: string | null;
     status: MailReadStatus;
+    /**
+     * EO-SILENT-F1b: true when the LIVE read FAILED but the page may still be
+     * serving merged mirror rows. Additive honesty flag — the status enum is
+     * untouched: an empty failed read stays provider_error, a non-empty merged
+     * page stays ok, but the caller/reader is told the live side is stale.
+     */
+    liveUnavailable: boolean;
   }> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const mailbox = await this.mailboxForCallerInTx(tx, workspaceId, ucUid, mailboxId);
@@ -888,6 +895,7 @@ export class EmailService {
           searchSupported: true,
           reason: null,
           status: 'ok' as const,
+          liveUnavailable: false,
         };
       }
       if (this.mailProvider.handles(mailbox)) {
@@ -906,6 +914,7 @@ export class EmailService {
           searchSupported: page.searchSupported,
           reason: page.reason,
           status: parseMailReadStatus(page.status),
+          liveUnavailable: false,
         };
       }
 
@@ -914,7 +923,9 @@ export class EmailService {
       // when the merged page is empty the status is provider_error, exactly
       // like the engine provider's unavailable shape (engine-mail-provider
       // answers the status only when it has no threads to show). Mirror rows
-      // that DID merge keep serving with status ok.
+      // that DID merge keep serving with status ok — but EO-SILENT-F1b: the
+      // page then carries liveUnavailable:true so a merged page never claims
+      // the live mailbox is up to date while the read FAILED.
       const { threads, liveError } = await this.listMailboxInboxWithStatus(
         workspaceId,
         ucUid,
@@ -933,6 +944,7 @@ export class EmailService {
         searchSupported: true,
         reason: null,
         status: liveError && threads.length === 0 ? 'provider_error' : 'ok',
+        liveUnavailable: liveError,
       };
     });
   }

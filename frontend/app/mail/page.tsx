@@ -36,6 +36,7 @@ import {
 import { Button, Skeleton, cn } from '@/components/ui';
 import { Tooltip } from '@/components/Tooltip';
 import { HelpHintBar } from '@/components/mail/HelpHintBar';
+import { LiveUnavailableNotice } from '@/components/mail/LiveUnavailableNotice';
 import { MailUnavailableView } from '@/components/mail/MailUnavailableView';
 import { isMailReadUnavailable, type MailReadStatus } from '@/lib/mailApi';
 import { useActiveSpace } from '@/components/ActiveSpaceProvider';
@@ -1481,6 +1482,7 @@ export default function MailPage() {
               banner={banner}
               error={mail.threadsError ?? mail.error}
               readStatus={mail.threadsStatus}
+              liveUnavailable={mail.threadsLiveUnavailable}
               title={listTitle}
               unreadCount={listUnread}
               filter={filter}
@@ -2531,6 +2533,7 @@ function ConversationList({
   banner,
   error,
   readStatus,
+  liveUnavailable,
   title,
   unreadCount,
   filter,
@@ -2567,6 +2570,8 @@ function ConversationList({
   banner: ListBanner | null;
   error: string | null;
   readStatus: MailReadStatus | null;
+  /** EO-SILENT-F1b: live engine read failed; rows are only saved-earlier mail. */
+  liveUnavailable?: boolean;
   title: string;
   unreadCount: number | null;
   filter: SegFilter;
@@ -2712,6 +2717,7 @@ function ConversationList({
           <EmptyList filter={filter} searching={searching} />
         ) : (
           <>
+            {liveUnavailable === true && <LiveUnavailableNotice />}
             <WindowedThreadList
               items={threads}
               pinnedIds={[cursorThreadId, selectedThreadId]}
