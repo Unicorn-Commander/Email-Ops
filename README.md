@@ -244,6 +244,18 @@ The Docker profile uses [`.env.selfhost.example`](.env.selfhost.example). Source
 
 Request throttling is configurable with `THROTTLE_SESSION_SHORT=300`, `THROTTLE_SESSION_LONG=5000`, `THROTTLE_CREDENTIAL_SHORT=20`, `THROTTLE_CREDENTIAL_LONG=200`, and `THROTTLE_IP_PER_MIN=200`; browser sessions use the session pair while PAT, MCP bearer, and anonymous callers retain the strict pair. Health checks use `HEALTH_RSS_LIMIT_MB=1536` and `HEALTH_HEAP_LIMIT_MB=200` (MB), and log the configured limits once at startup.
 
+### Public base URL names
+
+The app's public origin is read under three different variable names. The code resolves them through fallback chains that try `EMAIL_OPS_PUBLIC_BASE_URL` first, then `PUBLIC_BASE_URL`, then `PUBLIC_API_BASE_URL`, so the first name is canonical and the other two are aliases; set only one, and if more than one is set they must all agree.
+
+| Variable | Read at | Used for |
+|---|---|---|
+| `EMAIL_OPS_PUBLIC_BASE_URL` | `backend/src/agents/agent-avatar.ts:46`, `backend/src/auth/oauth-discovery/oauth-discovery.service.ts:71`, `backend/src/auth/oauth-discovery/mcp-cors.ts:89` | Canonical app origin: absolute URLs in outbound mail (agent avatars), OAuth/MCP discovery metadata, CORS allow-list. |
+| `PUBLIC_BASE_URL` | `backend/src/mcp/mcp-manifest.controller.ts:86`, `backend/src/auth/oauth-discovery/oauth-discovery.service.ts:72`, `backend/src/auth/oauth-discovery/mcp-cors.ts:90` | Alias of the same origin, second in the fallback chains; also the Brigade manifest override. |
+| `PUBLIC_API_BASE_URL` | `backend/src/auth/oauth-discovery/oauth-discovery.service.ts:73`, `backend/src/auth/oauth-discovery/mcp-cors.ts:91` | Alias of the same origin, last in the fallback chains. |
+
+Related but distinct variables, not aliases: `FRONTEND_URL` is the browser origin used for auth redirects and approval/unsubscribe links in mail (for example `backend/src/approvals/approval-tokens.service.ts:45`), and `NEXT_PUBLIC_API_URL` is the frontend's API base, baked in at build time (see the table above).
+
 ## Architecture
 
 ```mermaid
