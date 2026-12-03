@@ -47,6 +47,12 @@ describe('MCP placeholder_rules edge schema', () => {
     expect(text).not.toMatch(/"additionalProperties":\{"type":"string","maxLength":64\}/);
   });
 
+  it('EO-ABUSE-3-2: the manifest teaches the thousands-number repeat group form', () => {
+    const text = JSON.stringify(MCP_MANIFEST_CATALOG);
+    expect(text).toContain('thousands-number repeat group');
+    expect(text).toContain('(,[0-9]{3})*');
+  });
+
   it('EO-ABUSE-3: the refusal text names the thousands-number repeat group', () => {
     expect(() =>
       buildAgentSendKitDefinition({
