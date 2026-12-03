@@ -43,4 +43,39 @@ describe('scheduled send list', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     assert.equal(cancelled, 'scheduled-1');
   });
+
+  it('EO-SILENT-F2b: a FAILED row is listed with a plain label and no Cancel button', () => {
+    const { render, screen } = testing;
+    const failed: ScheduledSendView = {
+      id: 'scheduled-failed',
+      mailbox_id: 'mailbox-1',
+      payload: { toAddress: 'recipient@example.com', subject: 'Never went out', body: '' },
+      send_at: '2026-11-15T09:00:00.000Z',
+      state: 'failed',
+      created_by: 'fictional-user',
+      created_at: '2026-11-14T12:00:00.000Z',
+      sent_at: null,
+    };
+    render(<ScheduledSendList items={[failed]} onCancel={() => assert.fail('must offer no action') } />);
+    assert.ok(screen.getByText('Never went out'));
+    assert.ok(screen.getByText('Failed, not sent'));
+    assert.equal(screen.queryByRole('button', { name: 'Cancel' }), null);
+  });
+
+  it('EO-SILENT-F2b: an outcome-unknown row says to check Sent (defensive state)', () => {
+    const { render, screen } = testing;
+    const unknown: ScheduledSendView = {
+      id: 'scheduled-unknown',
+      mailbox_id: 'mailbox-1',
+      payload: { toAddress: 'recipient@example.com', subject: 'Did it leave?', body: '' },
+      send_at: '2026-11-15T09:00:00.000Z',
+      state: 'unknown_outcome',
+      created_by: 'fictional-user',
+      created_at: '2026-11-14T12:00:00.000Z',
+      sent_at: null,
+    };
+    render(<ScheduledSendList items={[unknown]} onCancel={() => assert.fail('must offer no action')} />);
+    assert.ok(screen.getByText('Outcome unknown, check Sent before retrying'));
+    assert.equal(screen.queryByRole('button', { name: 'Cancel' }), null);
+  });
 });

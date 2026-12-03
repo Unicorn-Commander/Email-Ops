@@ -509,6 +509,43 @@ describe('SchedulingService', () => {
     expect(out.item?.state).toBe('pending');
   });
 
+  it('EO-SILENT-F2b: listScheduledSends lists FAILED rows with their state (a failed send never vanishes)', async () => {
+    const tx = {
+      mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) },
+      user: { findFirst: jest.fn().mockResolvedValue(null) },
+      scheduledSend: {
+        findMany: jest.fn().mockResolvedValue([
+          scheduled(),
+          scheduled({ id: 'sch-failed', state: ScheduledSendState.FAILED }),
+        ]),
+      },
+    };
+    const { service } = make({ tx });
+    const rows = await service.listScheduledSends(user, WS, 'mb-1');
+    // The FAILED row is LISTED, carrying its state (no retry, no state change).
+    expect(rows.map((r) => r.state)).toEqual(['pending', 'failed']);
+    expect(rows[1]).toMatchObject({ id: 'sch-failed', state: 'failed' });
+    // The query includes FAILED next to PENDING/CLAIMED (SENT/CANCELLED stay out).
+    expect(tx.scheduledSend.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          workspaceId: WS,
+          mailboxId: 'mb-1',
+          state: {
+            in: expect.arrayContaining([
+              ScheduledSendState.PENDING,
+              ScheduledSendState.CLAIMED,
+              ScheduledSendState.FAILED,
+            ]),
+          },
+        }),
+      }),
+    );
+    const stateIn = (tx.scheduledSend.findMany.mock.calls[0] as any)[0].where.state.in;
+    expect(stateIn).not.toContain(ScheduledSendState.SENT);
+    expect(stateIn).not.toContain(ScheduledSendState.CANCELLED);
+  });
+
   it('getScheduledSend returns a terminal row the pending list hides (undo-bar verdict)', async () => {
     const tx = {
       mailboxAccount: { findFirst: jest.fn().mockResolvedValue(mailbox) },

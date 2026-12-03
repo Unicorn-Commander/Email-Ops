@@ -2015,7 +2015,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'list_scheduled_sends',
       description:
-        'List the pending (and in-flight) scheduled sends for one sovereign mailbox, each with its send time and payload. Read-only / member-level. Returns { scheduled_sends, count } - an empty list when the mailbox is dormant or external.',
+        'List the pending, in-flight and FAILED scheduled sends for one sovereign mailbox, each with its send time and payload. Read-only / member-level. Returns { scheduled_sends, count } - an empty list when the mailbox is dormant or external.',
       input_schema: {
         type: 'object',
         properties: {

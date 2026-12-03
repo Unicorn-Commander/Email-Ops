@@ -419,6 +419,11 @@ export class SchedulingService {
     return { cancelled: updated.count === 1 };
   }
 
+  /**
+   * The mailbox's scheduled sends: PENDING + CLAIMED + FAILED (EO-SILENT-F2b:
+   * a FAILED send must stay visible with its state, never vanish). Read-only
+   * listing; SENT/CANCELLED stay hidden (getScheduledSend answers those).
+   */
   async listScheduledSends(
     user: SchedulingUser,
     workspaceId: string,
@@ -427,12 +432,21 @@ export class SchedulingService {
     const ucUid = ucUidOf(user);
     const mailbox = await this.resolveSovereignMailboxForCaller(workspaceId, ucUid, mailboxId);
     if (!mailbox || !this.stalwart.isConfigured()) return [];
+    // EO-SILENT-F2b: FAILED rows are LISTED (with their state) - a send that
+    // went FAILED must not vanish from the schedule; the user has to be able
+    // to see it did not go out. SENT/CANCELLED stay hidden (they are answered
+    // outcomes; the undo-send bar polls getScheduledSend for those verdicts).
+    // UNKNOWN_OUTCOME is NOT a ScheduledSendState (it is an EmailMessageStatus,
+    // and an UNKNOWN_OUTCOME send resets its scheduled row back to PENDING in
+    // email.service.ts withdrawScheduledSend), so there is nothing more to add.
     const rows = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
       tx.scheduledSend.findMany({
         where: {
           workspaceId,
           mailboxId,
-          state: { in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED] },
+          state: {
+            in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED, ScheduledSendState.FAILED],
+          },
         },
         orderBy: { sendAt: 'asc' },
       }),
@@ -440,7 +454,7 @@ export class SchedulingService {
     return rows.map((row) => this.scheduledView(row));
   }
 
-  /** Fetch ONE scheduled send in ANY state (the list hides terminal rows). The
+  /** Fetch ONE scheduled send in ANY state (the list hides SENT/CANCELLED). The
    *  undo-send bar polls this after its window closes for a truthful SENT/FAILED
    *  verdict instead of guessing from absence. Null = missing/foreign/dormant. */
   async getScheduledSend(

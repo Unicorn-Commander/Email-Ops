@@ -320,6 +320,13 @@ export interface MailThreadsResponse {
    * `threads` list is UNAVAILABLE — never treat it as "no mail".
    */
   status?: MailReadStatus;
+  /**
+   * EO-SILENT-F1b (additive): true when the LIVE mail-engine read FAILED and
+   * the listed threads are only messages saved earlier — status can still be
+   * `ok` while rows merged, so this flag is what marks the page as stale.
+   * Absent/false means the live read completed.
+   */
+  live_unavailable?: boolean;
 }
 
 /** Typed read-path status for a connected mailbox. Additive on the wire. */
@@ -1124,7 +1131,8 @@ export async function cancelScheduledSend(
   );
 }
 
-/** Pending scheduled sends for one mailbox (empty when dormant/external). */
+/** Scheduled sends for one mailbox: pending, in-flight and FAILED (EO-SILENT-F2b);
+ *  empty when dormant/external. */
 export async function listScheduledSends(
   workspaceId: string,
   mailboxId: string,

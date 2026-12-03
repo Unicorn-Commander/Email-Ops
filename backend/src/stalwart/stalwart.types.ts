@@ -124,6 +124,14 @@ export interface StalwartFolderThreadsResult {
   threads: StalwartThread[];
   /** The total matching count when the engine reports one (JMAP calculateTotal); undefined otherwise. */
   total?: number;
+  /**
+   * EO-SILENT-F1: true when the engine CALL itself failed (transport error,
+   * HTTP error, non-JSON body): an empty `threads` then means UNAVAILABLE,
+   * not an empty mailbox. Absent/falsy on a completed read (including a real
+   * empty folder) and on the degrade-clean non-call paths (no engine, no
+   * folder): only a failed call is dishonest as "empty".
+   */
+  error?: boolean;
 }
 
 /**

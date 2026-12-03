@@ -1632,7 +1632,7 @@ export class McpService {
       {
         title: 'List scheduled sends',
         description:
-          'List the pending (and in-flight) scheduled sends for one sovereign mailbox, each ' +
+          'List the pending, in-flight and FAILED scheduled sends for one sovereign mailbox, each ' +
           'with its send time and payload. Read-only / member-level. Returns ' +
           '{ scheduled_sends, count } — an empty list when the mailbox is dormant or external.',
         inputSchema: {

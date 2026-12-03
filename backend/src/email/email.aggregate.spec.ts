@@ -137,6 +137,7 @@ describe('EmailService.listAggregateInbox — bounded multi-mailbox fan-out', ()
       searchSupported: true,
       reason: null,
       status: mailboxId === 'mb-0' ? 'provider_auth_failed' : 'ok',
+      liveUnavailable: mailboxId === 'mb-0',
     }));
     const out = await svc.listAggregateInboxPage(WS, UID, 'inbox', 50, null, 0);
     expect(out.threads).toEqual([]);
@@ -153,6 +154,7 @@ describe('EmailService.listAggregateInbox — bounded multi-mailbox fan-out', ()
       searchSupported: true,
       reason: null,
       status: 'ok',
+      liveUnavailable: false,
     });
     const out = await svc.listAggregateInboxPage(WS, UID, 'inbox', 50, null, 0);
     expect(out.threads).toEqual([]);
@@ -169,6 +171,7 @@ describe('EmailService.listAggregateInbox — bounded multi-mailbox fan-out', ()
       searchSupported: true,
       reason: null,
       status: mailboxId === 'mb-1' ? 'engine_unreachable' : 'ok',
+      liveUnavailable: mailboxId === 'mb-1',
     }));
     const out = await svc.listAggregateInboxPage(WS, UID, 'inbox', 50, null, 0);
     expect(out.threads).toHaveLength(1);

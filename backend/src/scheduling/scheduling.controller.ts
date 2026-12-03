@@ -165,7 +165,9 @@ export class SchedulingController {
   }
 
   @Get(':mailboxId/scheduled-sends')
-  @ApiOperation({ summary: 'List pending scheduled sends for one sovereign mailbox.' })
+  @ApiOperation({
+    summary: 'List pending, in-flight and FAILED scheduled sends for one sovereign mailbox.',
+  })
   async listScheduledSends(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,

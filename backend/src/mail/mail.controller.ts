@@ -361,7 +361,11 @@ export class MailController {
   })
   @ApiResponse({
     status: 200,
-    description: 'The threads + count + folder + honest paging metadata.',
+    description:
+      'The threads + count + folder + honest paging metadata. ' +
+      'live_unavailable:true (additive) = the live mail-engine read FAILED; the listed ' +
+      'threads are messages saved earlier and new mail may be missing (status stays ok ' +
+      'when rows merged, provider_error when the page is empty).',
   })
   async threads(
     @ResolvedWorkspace() workspaceId: string,
@@ -395,6 +399,7 @@ export class MailController {
       search_supported: page.searchSupported,
       reason: page.reason,
       status: page.status,
+      live_unavailable: page.liveUnavailable,
     };
   }
 
