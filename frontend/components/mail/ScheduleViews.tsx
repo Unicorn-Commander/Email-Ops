@@ -332,7 +332,7 @@ export function ScheduledDialog({ open, onClose, workspaceId, mailbox, onChanged
       open={open}
       onClose={onClose}
       title="Scheduled"
-      description="Messages queued to send later. Cancel one below before it leaves — it will not send once cancelled."
+      description="Messages queued to send later. Cancel one below before it leaves — it will not send once cancelled. Sends that failed stay listed and say so."
       count={load === 'ready' ? items.length : null}
     >
       {load === 'loading' ? (
@@ -356,6 +356,20 @@ export function ScheduledDialog({ open, onClose, workspaceId, mailbox, onChanged
   );
 }
 
+/**
+ * EO-SILENT-F2b plain-state label for a listed scheduled send. The list now
+ * includes terminal FAILED rows (a failed send must never vanish); the label
+ * says what happened in plain words, with no retry affordance and no state
+ * change. 'unknown_outcome' is defensive: the backend list only ever yields
+ * pending/claimed/failed today (an UNKNOWN_OUTCOME send resets its row to
+ * PENDING), but if that state ever surfaces the row must not claim "sends at".
+ */
+export function scheduledSendStatusLabel(state: string): string | null {
+  if (state === 'failed') return 'Failed, not sent';
+  if (state === 'unknown_outcome') return 'Outcome unknown, check Sent before retrying';
+  return null;
+}
+
 /** Presentational rows shared by the dialog and component tests. */
 export function ScheduledSendList({
   items,
@@ -368,29 +382,41 @@ export function ScheduledSendList({
 }) {
   return (
     <ul className="divide-y divide-subtle">
-      {items.map((row) => (
-        <li key={row.id} className="flex items-center gap-3 py-2.5">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-surface-overlay text-tertiary">
-            <SendClockIcon className="h-4 w-4" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-[13px] font-medium text-primary">
-              {row.payload.subject?.trim() || '(no subject)'}
-            </p>
-            <p className="truncate text-[11px] text-tertiary">
-              To {row.payload.toAddress || 'unknown'} · sends {formatScheduleAbsolute(row.send_at) ?? 'soon'}
-            </p>
-          </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={busyId === row.id}
-            onClick={() => onCancel(row)}
-          >
-            {busyId === row.id ? 'Cancelling…' : 'Cancel'}
-          </Button>
-        </li>
-      ))}
+      {items.map((row) => {
+        const statusLabel = scheduledSendStatusLabel(row.state);
+        return (
+          <li key={row.id} className="flex items-center gap-3 py-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-surface-overlay text-tertiary">
+              <SendClockIcon className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[13px] font-medium text-primary">
+                {row.payload.subject?.trim() || '(no subject)'}
+              </p>
+              <p className="truncate text-[11px] text-tertiary">
+                To {row.payload.toAddress || 'unknown'}
+                {statusLabel
+                  ? ''
+                  : ` · sends ${formatScheduleAbsolute(row.send_at) ?? 'soon'}`}
+              </p>
+            </div>
+            {statusLabel ? (
+              // Terminal row: honest label, no Cancel (cancel only ever acted
+              // on PENDING rows), no retry button, no state change.
+              <span className="shrink-0 text-[11px] font-medium text-danger">{statusLabel}</span>
+            ) : (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={busyId === row.id}
+                onClick={() => onCancel(row)}
+              >
+                {busyId === row.id ? 'Cancelling…' : 'Cancel'}
+              </Button>
+            )}
+          </li>
+        );
+      })}
     </ul>
   );
 }

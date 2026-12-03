@@ -1124,7 +1124,8 @@ export async function cancelScheduledSend(
   );
 }
 
-/** Pending scheduled sends for one mailbox (empty when dormant/external). */
+/** Scheduled sends for one mailbox: pending, in-flight and FAILED (EO-SILENT-F2b);
+ *  empty when dormant/external. */
 export async function listScheduledSends(
   workspaceId: string,
   mailboxId: string,
