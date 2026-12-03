@@ -309,6 +309,8 @@ function LegacyCalendarPage() {
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [load, setLoad] = useState<LoadState>('loading');
   const [error, setError] = useState<string | null>(null);
+  // EO-SILENT-F4: per-mailbox calendar reads that failed while others worked.
+  const [partialFailure, setPartialFailure] = useState<string | null>(null);
   const [demoMode, setDemoMode] = useState(false);
   const [editor, setEditor] = useState<EventForm | null>(null);
   const [saving, setSaving] = useState(false);
@@ -323,6 +325,7 @@ function LegacyCalendarPage() {
     if (!workspaceId) return;
     setLoad('loading');
     setError(null);
+    setPartialFailure(null);
     setDemoMode(false);
     try {
       const mailboxResult = await listMailboxes(workspaceId);
@@ -339,6 +342,20 @@ function LegacyCalendarPage() {
           return { mailbox, calendars: [], failed: true };
         }
       }));
+      // EO-SILENT-F4: the per-mailbox `failed` flag was never read, so a sweep
+      // where every mailbox failed rendered as an empty calendar. All failed is
+      // an error; some failed is a one-line notice naming the count.
+      const failedCount = results.filter((result) => result.failed).length;
+      if (failedCount === results.length) {
+        setLoad('error');
+        setError('No mailbox calendars could be read. Try again.');
+        return;
+      }
+      if (failedCount > 0) {
+        setPartialFailure(
+          `${failedCount} mailbox${failedCount === 1 ? '' : 'es'} could not be read; the calendars shown may be incomplete.`,
+        );
+      }
       const byMailbox = Object.fromEntries(results.map((result) => [result.mailbox.id, result.calendars]));
       setCalendarsByMailbox(byMailbox);
       const storedMailboxId = readStoredCalendarMailbox(workspaceId);
@@ -537,6 +554,9 @@ function LegacyCalendarPage() {
             Times display in {DISPLAY_TIMEZONE} and are stored as UTC.
           </p>
           {error && <p role="status" className="mt-3 text-sm text-warning">{error}</p>}
+          {partialFailure && (
+            <p role="status" className="mt-1 text-sm text-warning">{partialFailure}</p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <CalendarMailboxPicker mailboxes={mailboxes} value={mailboxId} onChange={selectMailbox} />

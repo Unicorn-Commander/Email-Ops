@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ai.llm_analyzer import LLMAnalyzer
+from ai.llm_analyzer import LLMAnalyzer, RecommendationsUnavailableError
 from backup.manager import BackupManager
 from cleanup.analyzer import InboxAnalyzer
 from cleanup.executor import CleanupExecutor
@@ -435,6 +435,11 @@ def _analyze_inbox(provider: Any, request_id: Any, progress_callback) -> dict[st
             detailed_messages[:50],
         )
         analysis["recommendations"] = recommendations
+    except RecommendationsUnavailableError:
+        # EO-SILENT-F7: an LLM outage is not "no recommendations". Let the typed
+        # error reach the endpoint, which answers 502 instead of streaming an
+        # empty result that reads as a clean run.
+        raise
     except Exception as e:
         logger.warning("AI recommendations failed (continuing without): %s", e)
         analysis["recommendations"] = []
@@ -921,18 +926,30 @@ def archive_restore(request: ArchiveRestoreRequest) -> dict[str, Any]:
 def ai_analyze(request: AiAnalyzeRequest):
     provider = _create_authenticated_provider(request.provider, request.credentials.model_dump())
 
-    def generate():
-        events: list[str] = []
+    events: list[str] = []
 
-        def progress_callback(request_id: Any, stage: str, percent: int, message: str) -> None:
-            events.append(_sse_event("progress", {
-                "id": request_id,
-                "stage": stage,
-                "percent": int(percent),
-                "message": message,
-            }))
+    def progress_callback(request_id: Any, stage: str, percent: int, message: str) -> None:
+        events.append(_sse_event("progress", {
+            "id": request_id,
+            "stage": stage,
+            "percent": int(percent),
+            "message": message,
+        }))
 
+    # The analysis already ran fully before the first SSE frame was emitted (the
+    # old generator buffered every event), so running it before the response is
+    # built changes no client-visible timing - and it lets an LLM outage answer
+    # as a real 502 instead of a 200 stream with an empty result (EO-SILENT-F7).
+    try:
         analysis = _analyze_inbox(provider, request_id=None, progress_callback=progress_callback)
+    except RecommendationsUnavailableError as exc:
+        logger.warning("ai analyze: recommendations unavailable: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Analysis is unavailable, try again",
+        )
+
+    def generate():
         for event in events:
             yield event
         yield _sse_event("result", analysis)

@@ -176,9 +176,23 @@ describe('InboundWatcherService claims (integration)', () => {
     const rule = { id: 'r1', mailboxId } as never;
     const pollOne = (svc as unknown as { pollOne: (m: unknown, r: unknown[]) => Promise<number> }).pollOne.bind(svc);
     const mb = async () => prisma.mailboxAccount.findUniqueOrThrow({ where: { id: mailboxId } });
-    for (let i = 0; i < MAX_ATTEMPTS; i++) expect(await pollOne(await mb(), [rule])).toBe(0);
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      // EO-168-G-1: a failed rules apply PARKS the claim for the attempt's
+      // backoff instead of expiring it; age it out so this sweep takes it
+      // over. The counted attempts still bound the retries at MAX_ATTEMPTS.
+      await prisma.inboundProcessedMessage.updateMany({
+        where: { mailboxId },
+        data: { claimedAt: new Date(Date.now() - CLAIM_TTL_MS - 1000) },
+      });
+      expect(await pollOne(await mb(), [rule])).toBe(0);
+    }
     expect(await cursor()).toBe('2026-08-01T09:00:00Z');
     applyInbound.mockResolvedValue({ matched: 0, applied: 0 });
+    // Age the last parked claim out so the give-up check is reached.
+    await prisma.inboundProcessedMessage.updateMany({
+      where: { mailboxId },
+      data: { claimedAt: new Date(Date.now() - CLAIM_TTL_MS - 1000) },
+    });
     expect(await pollOne(await mb(), [rule])).toBe(1); // m1 given up, m2 processed
     expect(await cursor()).toBe('2026-08-01T10:01:00Z');
     expect(draftedKeys(draft)).toEqual(['m2']);
@@ -238,6 +252,13 @@ describe('InboundWatcherService claims (integration)', () => {
 
     expect(await pollOne(await mb(), [rule])).toBe(0); // stamp failed: held, released
     expect(await cursor()).toBe('2026-08-01T09:00:00Z');
+    // EO-168-G-1: the release PARKS the claim for the rules-apply backoff
+    // (1 min at attempt 1) instead of expiring it, so the next sweep leaves it
+    // alone. Age it out to reach the retry.
+    await prisma.inboundProcessedMessage.updateMany({
+      where: { mailboxId },
+      data: { claimedAt: new Date(Date.now() - CLAIM_TTL_MS - 1000) },
+    });
     expect(await pollOne(await mb(), [rule])).toBe(1);
     expect(applyInbound).toHaveBeenCalledTimes(1);
     expect(draftedKeys(draft)).toEqual(['m1']);
