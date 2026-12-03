@@ -199,7 +199,9 @@ export class InboundWatcherService {
     mb: MailboxAccount,
     key: string,
   ): Promise<
-    { state: 'claimed'; rulesDone: boolean; attempts: number } | { state: 'done' } | { state: 'busy' }
+    | { state: 'claimed'; rulesDone: boolean; attempts: number }
+    | { state: 'done' }
+    | { state: 'busy' }
   > {
     return this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', async (tx) => {
       const now = new Date();

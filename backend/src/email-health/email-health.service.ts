@@ -128,96 +128,96 @@ export class EmailHealthService {
       oldestUnknown,
       inboundFailed24h,
     } = await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-        const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-        const mailboxes = await tx.mailboxAccount.findMany({
-          where: {
-            workspaceId,
-            active: true,
-            ...(scope.governed ? { id: { in: scope.ids } } : {}),
-          },
-          select: { id: true, emailAddress: true, isDefault: true },
-        });
-        const visibleMailboxIds = scope.ids;
-        const visibleAddresses = mailboxes.map((mailbox) => mailbox.emailAddress);
-        const mailboxMessageScope = scope.governed
-          ? { mailboxAccountId: { in: visibleMailboxIds } }
-          : {};
-        const inboxItemScope = scope.governed
-          ? { message: { is: { mailboxAccountId: { in: visibleMailboxIds } } } }
-          : {};
-        // EO-VIS-1: the agent rows counted are the caller's granted agents.
-        const agentScope = agentVisibleWhere(scope);
-        const kitScope = scope.governed ? { fromAddress: { in: visibleAddresses } } : {};
-        const inboundScope = scope.governed ? { mailboxId: { in: visibleMailboxIds } } : {};
-        const [agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown, inboundFailed24h] =
-          await Promise.all([
-            tx.agent.findMany({
-              where: {
-                workspaceId,
-                active: true,
-                ...agentScope,
-              },
-              select: { autonomyLevel: true, mailboxAccountId: true },
-            }),
-            tx.agentInboxItem.findMany({
-              where: { workspaceId, state: AgentInboxState.PENDING, ...inboxItemScope },
-              select: { createdAt: true },
-              orderBy: { createdAt: 'asc' },
-            }),
-            tx.agentSendKit?.findMany
-              ? tx.agentSendKit.findMany({
-                  where: { workspaceId, state: AgentSendKitState.PROPOSED, ...kitScope },
-                  select: { proposedAt: true },
-                })
-              : Promise.resolve([]),
-            tx.emailMessage.count({
-              where: {
-                workspaceId,
-                status: { in: FAILED_SEND_STATUSES },
-                createdAt: { gte: since },
-                ...mailboxMessageScope,
-              },
-            }),
-            tx.emailMessage.count({
-              where: {
-                workspaceId,
-                status: EmailMessageStatus.UNKNOWN_OUTCOME,
-                createdAt: { gte: since },
-                ...mailboxMessageScope,
-              },
-            }),
-            tx.emailMessage.findFirst({
-              where: {
-                workspaceId,
-                status: EmailMessageStatus.UNKNOWN_OUTCOME,
-                createdAt: { gte: since },
-                ...mailboxMessageScope,
-              },
-              select: { createdAt: true },
-              orderBy: { createdAt: 'asc' },
-            }),
-            // EO-168-G-2: failedAt was written by the inbound watcher's give-up
-            // path and read by nothing; surface the count (and only the count)
-            // so a poison message that stopped a mailbox is visible here.
-            tx.inboundProcessedMessage.count({
-              where: {
-                workspaceId,
-                failedAt: { gte: inboundSince },
-                ...inboundScope,
-              },
-            }),
-          ]);
-        return {
-          mailboxes,
-          agents,
-          pending,
-          proposedKits,
-          failed7d,
-          unknown7d,
-          oldestUnknown,
-          inboundFailed24h,
-        };
+      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      const mailboxes = await tx.mailboxAccount.findMany({
+        where: {
+          workspaceId,
+          active: true,
+          ...(scope.governed ? { id: { in: scope.ids } } : {}),
+        },
+        select: { id: true, emailAddress: true, isDefault: true },
       });
+      const visibleMailboxIds = scope.ids;
+      const visibleAddresses = mailboxes.map((mailbox) => mailbox.emailAddress);
+      const mailboxMessageScope = scope.governed
+        ? { mailboxAccountId: { in: visibleMailboxIds } }
+        : {};
+      const inboxItemScope = scope.governed
+        ? { message: { is: { mailboxAccountId: { in: visibleMailboxIds } } } }
+        : {};
+      // EO-VIS-1: the agent rows counted are the caller's granted agents.
+      const agentScope = agentVisibleWhere(scope);
+      const kitScope = scope.governed ? { fromAddress: { in: visibleAddresses } } : {};
+      const inboundScope = scope.governed ? { mailboxId: { in: visibleMailboxIds } } : {};
+      const [agents, pending, proposedKits, failed7d, unknown7d, oldestUnknown, inboundFailed24h] =
+        await Promise.all([
+          tx.agent.findMany({
+            where: {
+              workspaceId,
+              active: true,
+              ...agentScope,
+            },
+            select: { autonomyLevel: true, mailboxAccountId: true },
+          }),
+          tx.agentInboxItem.findMany({
+            where: { workspaceId, state: AgentInboxState.PENDING, ...inboxItemScope },
+            select: { createdAt: true },
+            orderBy: { createdAt: 'asc' },
+          }),
+          tx.agentSendKit?.findMany
+            ? tx.agentSendKit.findMany({
+                where: { workspaceId, state: AgentSendKitState.PROPOSED, ...kitScope },
+                select: { proposedAt: true },
+              })
+            : Promise.resolve([]),
+          tx.emailMessage.count({
+            where: {
+              workspaceId,
+              status: { in: FAILED_SEND_STATUSES },
+              createdAt: { gte: since },
+              ...mailboxMessageScope,
+            },
+          }),
+          tx.emailMessage.count({
+            where: {
+              workspaceId,
+              status: EmailMessageStatus.UNKNOWN_OUTCOME,
+              createdAt: { gte: since },
+              ...mailboxMessageScope,
+            },
+          }),
+          tx.emailMessage.findFirst({
+            where: {
+              workspaceId,
+              status: EmailMessageStatus.UNKNOWN_OUTCOME,
+              createdAt: { gte: since },
+              ...mailboxMessageScope,
+            },
+            select: { createdAt: true },
+            orderBy: { createdAt: 'asc' },
+          }),
+          // EO-168-G-2: failedAt was written by the inbound watcher's give-up
+          // path and read by nothing; surface the count (and only the count)
+          // so a poison message that stopped a mailbox is visible here.
+          tx.inboundProcessedMessage.count({
+            where: {
+              workspaceId,
+              failedAt: { gte: inboundSince },
+              ...inboundScope,
+            },
+          }),
+        ]);
+      return {
+        mailboxes,
+        agents,
+        pending,
+        proposedKits,
+        failed7d,
+        unknown7d,
+        oldestUnknown,
+        inboundFailed24h,
+      };
+    });
 
     const defaultMailbox = mailboxes.find((m) => m.isDefault)?.emailAddress ?? null;
     const autonomousAgents = agents.filter(
