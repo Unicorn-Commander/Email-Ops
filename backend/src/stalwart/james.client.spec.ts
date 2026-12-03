@@ -735,6 +735,36 @@ describe('JamesClient', () => {
       expect(result).toEqual({ threads: [] });
     });
 
+    it('EO-SILENT-F1: listFolderThreads flags error:true when the JMAP transport fails (never an empty inbox)', async () => {
+      // Transport error (fetch rejects) on the Email/query call.
+      const downSpy = jest.fn().mockImplementation(async (url: string) => {
+        if (String(url).endsWith('/session')) return jsonResponse(SESSION);
+        throw new Error('ECONNREFUSED james.example.test');
+      });
+      global.fetch = downSpy as any;
+      const client = new JamesClient(makeConfig(CONFIGURED));
+      const down = await client.listFolderThreads('hq@unicorncommander.ai', {
+        folder: 'inbox',
+        limit: 10,
+        offset: 0,
+      });
+      expect(down).toEqual({ threads: [], error: true });
+
+      // HTTP error (500) on the Email/query call is the same outage.
+      const httpSpy = jest.fn().mockImplementation(async (url: string) => {
+        if (String(url).endsWith('/session')) return jsonResponse(SESSION);
+        return jsonResponse({}, false, 500);
+      });
+      global.fetch = httpSpy as any;
+      const client500 = new JamesClient(makeConfig(CONFIGURED));
+      const failed = await client500.listFolderThreads('hq@unicorncommander.ai', {
+        folder: 'inbox',
+        limit: 10,
+        offset: 0,
+      });
+      expect(failed).toEqual({ threads: [], error: true });
+    });
+
     it('getThreadDetail returns raw HTML/text bodies, cc, threading headers, read state, and attachments', async () => {
       const fetchSpy = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
         if (String(url).endsWith('/session')) return jsonResponse(SESSION);

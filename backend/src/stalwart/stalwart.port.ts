@@ -73,7 +73,9 @@ export abstract class StalwartPort {
    * Live, folder-scoped, paged, (optionally) full-text-searched thread listing
    * (the human email client's inbox list) — the webmail-wave search+paging
    * surface. Returns `{ threads: [] }` when not configured / the folder can't
-   * be resolved / the call fails (degrade-clean, never throws).
+   * be resolved (degrade-clean, never throws). A FAILED engine call returns
+   * `{ threads: [], error: true }` (EO-SILENT-F1): an outage is never an
+   * empty folder.
    */
   abstract listFolderThreads(
     mailbox: string,

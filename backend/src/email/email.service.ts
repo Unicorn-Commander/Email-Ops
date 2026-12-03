@@ -910,7 +910,12 @@ export class EmailService {
       }
 
       // Sovereign (JMAP) path: reuse listMailboxInbox rows; offset paging.
-      const threads = await this.listMailboxInbox(
+      // EO-SILENT-F1: a FAILED live JMAP read is honest, not an empty inbox:
+      // when the merged page is empty the status is provider_error, exactly
+      // like the engine provider's unavailable shape (engine-mail-provider
+      // answers the status only when it has no threads to show). Mirror rows
+      // that DID merge keep serving with status ok.
+      const { threads, liveError } = await this.listMailboxInboxWithStatus(
         workspaceId,
         ucUid,
         mailboxId,
@@ -927,7 +932,7 @@ export class EmailService {
         pagingMode: 'offset' as const,
         searchSupported: true,
         reason: null,
-        status: 'ok' as const,
+        status: liveError && threads.length === 0 ? 'provider_error' : 'ok',
       };
     });
   }
@@ -942,9 +947,37 @@ export class EmailService {
     offset = 0,
     pageToken?: string | null,
   ): Promise<ThreadView[]> {
+    const { threads } = await this.listMailboxInboxWithStatus(
+      workspaceId,
+      ucUid,
+      mailboxId,
+      limit,
+      folder,
+      query,
+      offset,
+      pageToken,
+    );
+    return threads;
+  }
+
+  /**
+   * The listMailboxInbox body plus the EO-SILENT-F1 honesty flag: `liveError`
+   * is true when the live JMAP folder read FAILED (engine outage); the caller
+   * turns that into status provider_error instead of an empty/ok inbox.
+   */
+  private async listMailboxInboxWithStatus(
+    workspaceId: string,
+    ucUid: string | null,
+    mailboxId: string,
+    limit = 50,
+    folder: MailFolder = 'inbox',
+    query?: string | null,
+    offset = 0,
+    pageToken?: string | null,
+  ): Promise<{ threads: ThreadView[]; liveError: boolean }> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const mailbox = await this.mailboxForCallerInTx(tx, workspaceId, ucUid, mailboxId);
-      if (!mailbox) return [];
+      if (!mailbox) return { threads: [], liveError: false };
 
       // External account (gmail / microsoft): the provider folders are
       // authoritative — fetch the live folder threads through the provider (the
@@ -962,7 +995,7 @@ export class EmailService {
           pageToken,
           offset,
         });
-        return page.threads;
+        return { threads: page.threads, liveError: false };
       }
 
       const addr = mailbox.emailAddress;
@@ -975,7 +1008,10 @@ export class EmailService {
       // semantics, which the local-only supplement below doesn't have. Still
       // overlay-filter it so a triaged-out thread never shows in the wrong folder.
       if ((query && query.trim()) || offset > 0) {
-        return this.overlayFilterThreads(tx, workspaceId, live, folder);
+        return {
+          threads: await this.overlayFilterThreads(tx, workspaceId, live.threads, folder),
+          liveError: live.error,
+        };
       }
 
       // Folder membership is a MESSAGE property. Load every SoR message the
@@ -1113,14 +1149,14 @@ export class EmailService {
       // Live JMAP threads win on id collision (richer/authoritative); local-only
       // rows fill in anything the engine hasn't (yet) surfaced.
       const byId = new Map<string, ThreadView>();
-      for (const t of live) byId.set(t.id, t);
+      for (const t of live.threads) byId.set(t.id, t);
       for (const t of localThreads) if (!byId.has(t.id)) byId.set(t.id, t);
       const merged = [...byId.values()].sort((a, b) => this.threadTime(b) - this.threadTime(a));
       // Overlay-filter the LIVE half too: a thread just archived/trashed must not
       // reappear in the inbox from the live JMAP result before James finishes the
       // move (the "triage undoes itself" bug). The overlay is view-authoritative.
       const filtered = await this.overlayFilterThreads(tx, workspaceId, merged, folder);
-      return filtered.slice(0, limit);
+      return { threads: filtered.slice(0, limit), liveError: live.error };
     });
   }
 
@@ -1132,8 +1168,9 @@ export class EmailService {
   /**
    * Live, folder-scoped (+ searched + paged) JMAP threads for one mailbox,
    * mapped onto the ThreadView wire shape. Degrade-clean: [] when the engine
-   * isn't configured / the call fails (StalwartPort.listFolderThreads never
-   * throws).
+   * isn't configured (StalwartPort.listFolderThreads never throws). EO-SILENT-F1:
+   * `error: true` means the engine CALL failed; the empty list is then an
+   * outage, not an empty folder, and the caller must not answer `ok`.
    */
   private async liveFolderThreads(
     address: string,
@@ -1142,9 +1179,9 @@ export class EmailService {
     offset: number,
     query?: string | null,
     mailboxId?: string | null,
-  ): Promise<ThreadView[]> {
-    if (!this.stalwart.isConfigured()) return [];
-    const { threads } = await this.stalwart.listFolderThreads(address, {
+  ): Promise<{ threads: ThreadView[]; error: boolean }> {
+    if (!this.stalwart.isConfigured()) return { threads: [], error: false };
+    const res = await this.stalwart.listFolderThreads(address, {
       folder,
       limit,
       offset,
@@ -1152,17 +1189,20 @@ export class EmailService {
       // A custom-folder id scopes the query straight to that mailbox (folder ignored).
       mailboxId: mailboxId ?? null,
     });
-    return threads.map((t) => ({
-      id: t.id,
-      subject: t.subject,
-      message_count: t.messageCount,
-      unread: t.unread,
-      flagged: t.flagged,
-      last_message_at: t.lastMessageAt,
-      last_snippet: t.lastSnippet,
-      participants: t.participants.map((p) => ({ address: p.address, name: p.name })),
-      has_attachments: t.hasAttachments,
-    }));
+    return {
+      threads: (res.threads ?? []).map((t) => ({
+        id: t.id,
+        subject: t.subject,
+        message_count: t.messageCount,
+        unread: t.unread,
+        flagged: t.flagged,
+        last_message_at: t.lastMessageAt,
+        last_snippet: t.lastSnippet,
+        participants: t.participants.map((p) => ({ address: p.address, name: p.name })),
+        has_attachments: t.hasAttachments,
+      })),
+      error: res.error === true,
+    };
   }
 
   // ── webmail wave: unified inbox / counts / read state / blobs / bulk ────
@@ -2002,7 +2042,15 @@ export class EmailService {
   ): Promise<ThreadView[]> {
     const mailbox = await this.resolveMailboxForCaller(workspaceId, ucUid, mailboxId);
     if (!mailbox || this.mailProvider.handles(mailbox)) return [];
-    return this.liveFolderThreads(mailbox.emailAddress, 'inbox', limit, offset, query, folderId);
+    const live = await this.liveFolderThreads(
+      mailbox.emailAddress,
+      'inbox',
+      limit,
+      offset,
+      query,
+      folderId,
+    );
+    return live.threads;
   }
 
   /**

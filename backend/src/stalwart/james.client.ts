@@ -451,6 +451,19 @@ export class JamesClient extends StalwartPort {
 
   /** Resolve the JMAP mailbox id for a folder's role, under `forAddress`'s account. Null when absent. */
   private async resolveMailboxIdForRole(forAddress: string, role: string): Promise<string | null> {
+    return (await this.resolveMailboxIdForRoleWithStatus(forAddress, role)).id;
+  }
+
+  /**
+   * resolveMailboxIdForRole + the EO-SILENT-F1 honesty flag: `error: true`
+   * means the lookup CALL failed (transport/HTTP), so a null id is an outage,
+   * not a missing folder. A well-formed answer without the role stays a clean
+   * null (the folder genuinely does not exist).
+   */
+  private async resolveMailboxIdForRoleWithStatus(
+    forAddress: string,
+    role: string,
+  ): Promise<{ id: string | null; error: boolean }> {
     // Older James releases reject the `role` filter for some system folders
     // (notably Sent and Drafts), while still exposing the role on Mailbox/get.
     // Keep the query fast path for engines that support it, then use the full
@@ -462,7 +475,7 @@ export class JamesClient extends StalwartPort {
     const queryResult = queryResponses ? this.named(queryResponses, 'Mailbox/query') : undefined;
     if (queryResult && typeof queryResult === 'object' && typeof queryResult.type !== 'string') {
       const ids = queryResult.ids;
-      if (Array.isArray(ids) && typeof ids[0] === 'string') return ids[0];
+      if (Array.isArray(ids) && typeof ids[0] === 'string') return { id: ids[0], error: false };
     }
 
     const getResponses = await this.jmap(
@@ -470,7 +483,9 @@ export class JamesClient extends StalwartPort {
       forAddress,
     );
     const list = getResponses ? this.named(getResponses, 'Mailbox/get')?.list : undefined;
-    if (!Array.isArray(list)) return null;
+    // No usable Mailbox/get list: a null response is a FAILED call (outage);
+    // a well-formed response without a list is a JMAP-level answer, not one.
+    if (!Array.isArray(list)) return { id: null, error: getResponses === null };
 
     const normalizedRole = role.trim().toLowerCase();
     const roleMatch = list.find(
@@ -479,7 +494,7 @@ export class JamesClient extends StalwartPort {
         typeof mailbox?.role === 'string' &&
         mailbox.role.trim().toLowerCase() === normalizedRole,
     );
-    if (typeof roleMatch?.id === 'string') return roleMatch.id;
+    if (typeof roleMatch?.id === 'string') return { id: roleMatch.id, error: false };
 
     const fallbackNames =
       normalizedRole === 'sent'
@@ -487,14 +502,16 @@ export class JamesClient extends StalwartPort {
         : normalizedRole === 'drafts'
           ? new Set(['drafts'])
           : null;
-    if (!fallbackNames) return null;
+    if (!fallbackNames) return { id: null, error: false };
     const nameMatch = list.find(
       (mailbox: any) =>
         typeof mailbox?.id === 'string' &&
         typeof mailbox?.name === 'string' &&
         fallbackNames.has(mailbox.name.trim().toLowerCase()),
     );
-    return typeof nameMatch?.id === 'string' ? nameMatch.id : null;
+    return typeof nameMatch?.id === 'string'
+      ? { id: nameMatch.id, error: false }
+      : { id: null, error: false };
   }
 
   // --- StalwartPort implementation ----------------------------------------
@@ -643,8 +660,9 @@ export class JamesClient extends StalwartPort {
    * the webmail wave's search+paging surface. Resolves the folder's JMAP
    * mailbox id (by role) under the mailbox's own account, then
    * Email/query(inMailbox[+text]) → Email/get(incl. hasAttachment) →
-   * Thread/get(counts). Degrade-clean at every step (missing folder / failed
-   * call → `{ threads: [] }`).
+   * Thread/get(counts). Degrade-clean at every step (missing folder →
+   * `{ threads: [] }`); a FAILED call returns `{ threads: [], error: true }`
+   * (EO-SILENT-F1) so an outage never reads as an empty folder.
    */
   async listFolderThreads(
     mailbox: string,
@@ -654,10 +672,12 @@ export class JamesClient extends StalwartPort {
     // A custom-folder id (query.mailboxId) overrides the role — the query is
     // scoped straight to that mailbox. A foreign id yields an empty (account-
     // scoped) result rather than leaking, so no extra validation is needed here.
-    const mailboxId = query.mailboxId
-      ? query.mailboxId
-      : await this.resolveMailboxIdForRole(mailbox, FOLDER_ROLE[query.folder] ?? 'inbox');
-    if (!mailboxId) return { threads: [] };
+    const resolved = query.mailboxId
+      ? { id: query.mailboxId as string | null, error: false }
+      : await this.resolveMailboxIdForRoleWithStatus(mailbox, FOLDER_ROLE[query.folder] ?? 'inbox');
+    // A missing folder is a clean empty; a FAILED lookup call is an outage.
+    if (!resolved.id) return resolved.error ? { threads: [], error: true } : { threads: [] };
+    const mailboxId = resolved.id;
 
     // Search v2: parse Gmail-style operators (from:/to:/subject:/has:attachment/
     // before:/after:) out of the query and build the JMAP filter, AND-ed with the
@@ -706,7 +726,10 @@ export class JamesClient extends StalwartPort {
       ],
       mailbox,
     );
-    if (!responses) return { threads: [] };
+    // EO-SILENT-F1: null responses = the JMAP call failed (transport error,
+    // HTTP error, non-JSON body). That is NOT an empty folder; flag it so the
+    // service can answer provider_error instead of serving an empty inbox.
+    if (!responses) return { threads: [], error: true };
     const emails = this.named(responses, 'Email/get')?.list;
     if (!Array.isArray(emails)) return { threads: [] };
     const threadList = this.named(responses, 'Thread/get')?.list;
