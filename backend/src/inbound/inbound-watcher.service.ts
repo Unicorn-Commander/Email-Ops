@@ -45,6 +45,18 @@ export function draftBackoffMs(attempt: number): number {
 }
 
 /**
+ * EO-168-G-1: backoff before the next rules-apply attempt of a message whose
+ * rules apply failed: 1, 2, 4 ... minutes, capped at 60. The attempt count is
+ * the one the claim already records (incremented on every takeover), and
+ * MAX_ATTEMPTS still finishes the message as failed - only the retry PACE
+ * changes, so one poison message is no longer retried on every sweep.
+ */
+export const RULES_APPLY_BACKOFF_CAP_MS = 60 * 60_000;
+export function rulesApplyBackoffMs(attempts: number): number {
+  return Math.min(RULES_APPLY_BACKOFF_CAP_MS, 60_000 * 2 ** Math.max(0, attempts - 1));
+}
+
+/**
  * The inbound half of the agent-email fabric: a per-mailbox JMAP delta poll that
  * turns a message ARRIVING at a sovereign James mailbox into (a) an app-layer
  * classification (sender-policy + SpamPort → disposition — this is the single
@@ -186,7 +198,11 @@ export class InboundWatcherService {
   private async claimMessage(
     mb: MailboxAccount,
     key: string,
-  ): Promise<{ state: 'claimed'; rulesDone: boolean } | { state: 'done' } | { state: 'busy' }> {
+  ): Promise<
+    | { state: 'claimed'; rulesDone: boolean; attempts: number }
+    | { state: 'done' }
+    | { state: 'busy' }
+  > {
     return this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', async (tx) => {
       const now = new Date();
       const inserted = await tx.inboundProcessedMessage.createMany({
@@ -201,7 +217,7 @@ export class InboundWatcherService {
         ],
         skipDuplicates: true,
       });
-      if (inserted.count === 1) return { state: 'claimed', rulesDone: false } as const;
+      if (inserted.count === 1) return { state: 'claimed', rulesDone: false, attempts: 1 } as const;
       const row = await tx.inboundProcessedMessage.findUnique({
         where: { mailboxId_messageKey: { mailboxId: mb.id, messageKey: key } },
       });
@@ -221,12 +237,17 @@ export class InboundWatcherService {
       }
       // A stale, unfinished claim: take it over. Conditional on the claimedAt we
       // read, so two sweeps cannot both take over the same claim.
+      const attemptsAfterTakeover = row.attempts + 1;
       const taken = await tx.inboundProcessedMessage.updateMany({
         where: { id: row.id, claimedAt: row.claimedAt, processedAt: null },
         data: { claimedAt: now, attempts: { increment: 1 } },
       });
       return taken.count === 1
-        ? ({ state: 'claimed', rulesDone: row.rulesAppliedAt != null } as const)
+        ? ({
+            state: 'claimed',
+            rulesDone: row.rulesAppliedAt != null,
+            attempts: attemptsAfterTakeover,
+          } as const)
         : ({ state: 'busy' } as const);
     });
   }
@@ -345,7 +366,7 @@ export class InboundWatcherService {
           );
         } catch (err) {
           this.logger.warn(`rules apply failed for ${ref}: ${(err as Error).message}`);
-          return this.release(mb, key, ref);
+          return this.release(mb, key, ref, claim.attempts);
         }
         this.rulesRanUnstamped.add(rulesKey);
       }
@@ -358,7 +379,7 @@ export class InboundWatcherService {
         this.logger.warn(
           `rules ran but the rules stamp failed for ${ref}: ${(err as Error).message}; rules will not re-run`,
         );
-        return this.release(mb, key, ref);
+        return this.release(mb, key, ref, claim.attempts);
       }
     }
     // Public-contact mail must be classified BEFORE it reaches an agent. A
@@ -551,17 +572,31 @@ export class InboundWatcherService {
   }
 
   /**
-   * Hand an unfinished message back: expire the claim (claimedAt in the past)
-   * so the next sweep takes it over at once, keeping rulesAppliedAt. Always
-   * stops the mailbox at this message.
+   * Hand an unfinished message back: park the claim so the next sweep may take
+   * it over only after the rules-apply backoff of the recorded attempt count
+   * (EO-168-G-1: it used to rewind claimedAt to the epoch, so the same message
+   * was retried on EVERY sweep). Writing claimedAt = now - CLAIM_TTL_MS +
+   * backoff keeps the claim looking live until now + backoff; the mailbox
+   * still stops at this message and rulesAppliedAt is kept. Always stops the
+   * mailbox at this message. Logs the message id only.
    */
-  private async release(mb: MailboxAccount, key: string, ref: string): Promise<'stop'> {
+  private async release(
+    mb: MailboxAccount,
+    key: string,
+    ref: string,
+    attempts: number,
+  ): Promise<'stop'> {
+    const backoff = rulesApplyBackoffMs(attempts);
     try {
       await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
         tx.inboundProcessedMessage.updateMany({
           where: { mailboxId: mb.id, messageKey: key, processedAt: null },
-          data: { claimedAt: new Date(0) },
+          data: { claimedAt: new Date(Date.now() - CLAIM_TTL_MS + backoff) },
         }),
+      );
+      this.logger.warn(
+        `inbound retry parked message=${key} attempt=${attempts}/${MAX_ATTEMPTS} ` +
+          `next try in ${Math.round(backoff / 60_000)} min`,
       );
     } catch (err) {
       // The claim stays live until CLAIM_TTL_MS; the message is retried then.

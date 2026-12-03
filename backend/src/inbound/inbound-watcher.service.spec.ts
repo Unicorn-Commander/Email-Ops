@@ -1,8 +1,10 @@
 import {
+  CLAIM_TTL_MS,
   DRAFT_TIMEOUT_MS,
   InboundWatcherService,
   MAX_ATTEMPTS,
   draftBackoffMs,
+  rulesApplyBackoffMs,
 } from './inbound-watcher.service';
 import { BUSINESS_TIME_ZONE } from '../common/business-time';
 
@@ -465,6 +467,67 @@ describe('InboundWatcherService', () => {
     expect(await svc.runSweep()).toBe(0);
     expect(classifyInbound).toHaveBeenCalledTimes(1);
     expect(update).not.toHaveBeenCalled();
+  });
+
+  // ------------------------------------------------- EO-168-G-1 rules backoff
+
+  it('EO-168-G-1: rules-apply backoff doubles from 1 min and caps at 60 min', () => {
+    expect(rulesApplyBackoffMs(1)).toBe(60_000);
+    expect(rulesApplyBackoffMs(2)).toBe(120_000);
+    expect(rulesApplyBackoffMs(3)).toBe(240_000);
+    expect(rulesApplyBackoffMs(7)).toBe(3_600_000);
+    expect(rulesApplyBackoffMs(8)).toBe(3_600_000);
+  });
+
+  it('EO-168-G-1: a rules failure parks the claim (1 min backoff); the next sweep does NOT retry', async () => {
+    const { svc, claims, applyInbound } = make({
+      mailboxes: [
+        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
+      ],
+      rules: [ruleRow],
+      applyInbound: jest.fn().mockRejectedValue(new Error('rules exploded')),
+      poll: async () => ({
+        cursor: 'd',
+        newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: 'd' }],
+      }),
+    });
+
+    await svc.runSweep();
+    expect(applyInbound).toHaveBeenCalledTimes(1);
+    const row = [...claims.rows.values()][0];
+    // Parked, not rewound to the epoch: takeover becomes possible ~1 min out.
+    const waitMs = row.claimedAt.getTime() + CLAIM_TTL_MS - Date.now();
+    expect(waitMs).toBeGreaterThan(30_000);
+    expect(waitMs).toBeLessThanOrEqual(70_000);
+
+    // An immediate second sweep finds a live claim and leaves the rules alone.
+    await svc.runSweep();
+    expect(applyInbound).toHaveBeenCalledTimes(1);
+  });
+
+  it('EO-168-G-1: after a takeover the next backoff doubles (attempt 2 -> 2 min)', async () => {
+    const { svc, claims, applyInbound } = make({
+      mailboxes: [
+        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
+      ],
+      rules: [ruleRow],
+      applyInbound: jest.fn().mockRejectedValue(new Error('rules exploded')),
+      poll: async () => ({
+        cursor: 'd',
+        newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: 'd' }],
+      }),
+    });
+
+    await svc.runSweep();
+    const row = [...claims.rows.values()][0];
+    // Age the parked claim past the TTL so the next sweep takes it over.
+    row.claimedAt = new Date(Date.now() - CLAIM_TTL_MS - 1);
+    await svc.runSweep();
+    expect(applyInbound).toHaveBeenCalledTimes(2);
+    expect(row.attempts).toBe(2);
+    const waitMs = row.claimedAt.getTime() + CLAIM_TTL_MS - Date.now();
+    expect(waitMs).toBeGreaterThan(90_000);
+    expect(waitMs).toBeLessThanOrEqual(130_000);
   });
 
   it('a rules PRELOAD failure degrades clean: the sweep still classifies + advances', async () => {

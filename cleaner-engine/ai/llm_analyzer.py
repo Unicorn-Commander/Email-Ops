@@ -14,6 +14,14 @@ from openai import OpenAI
 logger = logging.getLogger(__name__)
 
 
+class RecommendationsUnavailableError(RuntimeError):
+    """EO-SILENT-F7: the LLM could not produce recommendations at all.
+
+    Returning [] here read as "the analysis ran and found nothing"; the caller
+    turns this typed error into a 502 so an outage cannot look like an empty
+    result. A successful run with no recommendations is still []."""
+
+
 class LLMAnalyzer:
     """Email analysis powered by a LiteLLM-backed chat-completions API."""
 
@@ -236,6 +244,9 @@ class LLMAnalyzer:
 
         Returns:
             List of recommendation dicts.
+
+        Raises:
+            RecommendationsUnavailableError: the LLM call or its parse failed.
         """
         from ai.prompts import CLEANUP_ADVISOR_PROMPT
 
@@ -266,7 +277,9 @@ class LLMAnalyzer:
             return []
         except (json.JSONDecodeError, Exception) as e:
             logger.error("Failed to generate recommendations: %s", e)
-            return []
+            raise RecommendationsUnavailableError(
+                "Recommendation analysis is unavailable, try again"
+            ) from e
 
     def chat(self, message: str, context: dict[str, Any] | None = None) -> str:
         """Answer a user question about their inbox.

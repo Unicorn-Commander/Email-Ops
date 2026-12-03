@@ -652,6 +652,59 @@ def test_ai_analyze_degrades_clean_when_ai_unavailable(client, monkeypatch):
     assert '"ai_categories": []' in response.text
 
 
+def test_generate_recommendations_raises_typed_error_on_llm_failure(monkeypatch, ai_enabled):
+    from ai.llm_analyzer import LLMAnalyzer, RecommendationsUnavailableError
+
+    analyzer = LLMAnalyzer()
+    monkeypatch.setattr(
+        analyzer, "_generate", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("gateway down"))
+    )
+    with pytest.raises(RecommendationsUnavailableError):
+        analyzer.generate_recommendations({"total_messages": 1}, [])
+
+
+def test_ai_analyze_answers_502_when_recommendations_llm_fails(monkeypatch, fake_provider_factory, ai_enabled):
+    # EO-SILENT-F7: an LLM failure in generate_recommendations must not stream
+    # back an empty recommendations list as if the analysis succeeded; the
+    # endpoint answers 502 "Analysis is unavailable, try again".
+    call_log: list[dict[str, Any]] = []
+
+    class FakeResponse:
+        def __init__(self, content: str):
+            self.choices = [SimpleNamespace(message=SimpleNamespace(content=content))]
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            call_log.append(kwargs)
+            if "Inbox statistics:" in kwargs["messages"][-1]["content"]:
+                raise RuntimeError("recommendations gateway down")
+            return FakeResponse(
+                json.dumps([
+                    {"id": "msg-1", "category": "promotional", "confidence": 0.9, "reason": "Marketing"},
+                ])
+            )
+
+    class FakeChat:
+        def __init__(self):
+            self.completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            self.chat = FakeChat()
+
+    monkeypatch.setattr("ai.llm_analyzer.OpenAI", FakeClient)
+    client = TestClient(app.app)
+
+    response = client.post(
+        "/ai/analyze",
+        headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}},
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Analysis is unavailable, try again"
+    assert any("Inbox statistics:" in kwargs["messages"][-1]["content"] for kwargs in call_log)
+
+
 @pytest.mark.parametrize("provider", ["gmail", "microsoft"])
 def test_mail_threads_happy_path(client, fake_provider_factory, provider):
     response = client.post(

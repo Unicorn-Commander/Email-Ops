@@ -47,14 +47,22 @@ export default function CleanupPage() {
   const [archiveUrl, setArchiveUrl] = useState<string | null>(null);
   const [undoToast, setUndoToast] = useState<CleanupBatchView | null>(null);
   const [activity, setActivity] = useState<CleanupBatchView[]>([]);
+  // EO-SILENT-F3: a failed audit-log fetch must not read as "No audit entries
+  // yet." - keep the failure visible with a Retry, and keep the empty state
+  // for a real empty list.
+  const [activityError, setActivityError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
   const refreshActivity = useCallback(async () => {
     try {
       const res = await cleanupActivity(activeProvider);
       setActivity(res.items ?? []);
-    } catch {
+      setActivityError(null);
+    } catch (err) {
       setActivity([]);
+      setActivityError(
+        err instanceof Error ? err.message : 'Could not load the audit log.',
+      );
     }
   }, [activeProvider]);
 
@@ -506,10 +514,29 @@ export default function CleanupPage() {
           <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-tertiary">
             Agent Activity & Audit
           </h2>
-          <span className="font-mono text-xs text-muted">{activity.length} batches</span>
+          <span className="font-mono text-xs text-muted">
+            {activityError ? 'audit unavailable' : `${activity.length} batches`}
+          </span>
         </div>
         <div className="space-y-2">
-          {activity.length === 0 ? (
+          {activityError ? (
+            <Card padded role="alert" className="border-warning/30 bg-warning-subtle">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-primary">Audit log unavailable</p>
+                  <p className="mt-1 text-sm text-tertiary">{activityError}</p>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => void refreshActivity()}
+                >
+                  Retry
+                </Button>
+              </div>
+            </Card>
+          ) : activity.length === 0 ? (
             <Card padded>
               <p className="text-sm text-tertiary">No audit entries yet.</p>
             </Card>

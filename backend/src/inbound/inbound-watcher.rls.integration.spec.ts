@@ -96,7 +96,9 @@ describe('inbound_processed_messages RLS + grants (integration)', () => {
       claimMessage: (m: unknown, k: string) => Promise<{ state: string }>;
     }).claimMessage.bind(svc);
 
-    expect(await claim(mb, 'id:m1')).toEqual({ state: 'claimed', rulesDone: false });
+    // EO-168-G-1: the claim result now also carries the attempt count the
+    // rules-apply backoff is derived from.
+    expect(await claim(mb, 'id:m1')).toEqual({ state: 'claimed', rulesDone: false, attempts: 1 });
     // A second claim of the same key reads the row back through the policy.
     expect(await claim(mb, 'id:m1')).toEqual({ state: 'busy' });
 
