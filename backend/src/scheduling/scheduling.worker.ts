@@ -111,9 +111,15 @@ export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
       typeof (this.scheduling as any).fireDueAgentInboxSends === 'function'
         ? await this.scheduling.fireDueAgentInboxSends(now)
         : 0;
-    if (snoozes || scheduledSends || deferredAgentSends) {
+    // EO-TWICE-N1: fail cleanup batches whose approval claim outlived the
+    // process that made it (claimed, but no engine result ever came back).
+    const stuckCleanupBatches =
+      typeof (this.scheduling as any).sweepStuckApprovedCleanupBatches === 'function'
+        ? await this.scheduling.sweepStuckApprovedCleanupBatches(now)
+        : 0;
+    if (snoozes || scheduledSends || deferredAgentSends || stuckCleanupBatches) {
       this.logger.log(
-        `scheduling sweep: surfaced=${snoozes} sent=${scheduledSends} deferred=${deferredAgentSends}`,
+        `scheduling sweep: surfaced=${snoozes} sent=${scheduledSends} deferred=${deferredAgentSends} stuck-cleanup=${stuckCleanupBatches}`,
       );
     }
     return { snoozes, scheduledSends };
