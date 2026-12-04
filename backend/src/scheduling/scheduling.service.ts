@@ -246,7 +246,7 @@ export class SchedulingService {
   /**
    * EO-TWICE-N1: a cleanup batch whose approval was CLAIMED (approvedByUcUid
    * set, state still PENDING, no engine result) but whose process died before
-   * the result write can never be approved again — the claim predicate
+   * the result write can never be approved again: the claim predicate
    * (approvedByUcUid IS NULL) now excludes it forever. This sweep fails such
    * batches once the claim is older than STUCK_APPROVED_CLEANUP_BATCH_MS and
    * no result came back. Existing status values and columns only; the reason

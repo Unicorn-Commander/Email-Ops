@@ -1,13 +1,13 @@
 import { Global, Injectable, Module } from '@nestjs/common';
 
 /**
- * EO-SILENT-F5 (informational): the periodic workers used to fail silently —
+ * EO-SILENT-F5 (informational): the periodic workers used to fail silently:
  * /health reported db + memory only, so a worker that stopped sweeping looked
  * exactly like a healthy process. Each periodic worker records an in-memory
  * lastSweepOkAt here after a successful pass; /health renders the registry as
  * an informational `workers` block. A worker is `stale` when its last
  * successful sweep is older than WORKER_STALE_AFTER_INTERVALS of its own
- * interval (or it never completed one — dormant workers read as stale, which
+ * interval, or it never completed one (dormant workers read as stale, which
  * is the truth). This NEVER feeds the HTTP status: whether a stale sweep
  * should fail /health is an operator decision, not a code default.
  */
