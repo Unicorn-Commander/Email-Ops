@@ -1,10 +1,11 @@
-import { Controller, Get, Logger } from '@nestjs/common';
+import { Controller, Get, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import { SKIP_ALL_THROTTLERS } from '../auth/identity-throttle';
 import { HealthCheck, HealthCheckService, MemoryHealthIndicator } from '@nestjs/terminus';
 import { PrismaHealthIndicator } from './prisma.health';
+import { WorkerHeartbeatRegistry } from './worker-heartbeats';
 import { Public } from '../common/decorators/public.decorator';
 
 @ApiTags('health')
@@ -23,6 +24,8 @@ export class HealthController {
     private memory: MemoryHealthIndicator,
     private prismaHealth: PrismaHealthIndicator,
     config: ConfigService,
+    // EO-SILENT-F5: optional (last) so the positional unit specs stay valid.
+    @Optional() private readonly heartbeats?: WorkerHeartbeatRegistry,
   ) {
     const heapLimitMb = readPositiveMegabytes(config, 'HEALTH_HEAP_LIMIT_MB', 200);
     const rssLimitMb = readPositiveMegabytes(config, 'HEALTH_RSS_LIMIT_MB', 1536);
@@ -39,11 +42,20 @@ export class HealthController {
   @ApiResponse({ status: 200, description: 'Service is healthy' })
   @ApiResponse({ status: 503, description: 'Service is unhealthy' })
   check() {
-    return this.health.check([
-      () => this.prismaHealth.isHealthy('database'),
-      () => this.memory.checkHeap('memory_heap', this.heapLimitBytes),
-      () => this.memory.checkRSS('memory_rss', this.rssLimitBytes),
-    ]);
+    // EO-SILENT-F5: the `workers` block is appended to the SUCCESS body only,
+    // purely informational. It never feeds the terminus checks, so the HTTP
+    // status of /health is unchanged by a stale (or absent) worker; whether a
+    // stale sweep should fail health is an operator decision.
+    return this.health
+      .check([
+        () => this.prismaHealth.isHealthy('database'),
+        () => this.memory.checkHeap('memory_heap', this.heapLimitBytes),
+        () => this.memory.checkRSS('memory_rss', this.rssLimitBytes),
+      ])
+      .then((result) => ({
+        ...result,
+        workers: this.heartbeats ? this.heartbeats.snapshot() : {},
+      }));
   }
 
   @Get('live')

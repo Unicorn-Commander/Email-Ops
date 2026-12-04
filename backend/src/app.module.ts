@@ -15,6 +15,7 @@ import { WorkspaceModule } from './common/workspace/workspace.module';
 import { AuthModule } from './auth/auth.module';
 import { OAuthDiscoveryModule } from './auth/oauth-discovery/oauth-discovery.module';
 import { HealthModule } from './health/health.module';
+import { WorkerHeartbeatsModule } from './health/worker-heartbeats';
 import { StalwartModule } from './stalwart/stalwart.module';
 import { EmailModule } from './email/email.module';
 import { SmsModule } from './sms/sms.module';
@@ -81,6 +82,7 @@ import { MailboxPrincipalInterceptor } from './common/mailbox/mailbox-principal'
     AuthModule,
     OAuthDiscoveryModule,
     HealthModule,
+    WorkerHeartbeatsModule,
     // The mail engine seam (Stalwart IMAP/JMAP + Postmark lane; degrade-clean).
     StalwartModule,
     // The Email-Ops core domain: the SoR + the EmailOpsPort contract + the
