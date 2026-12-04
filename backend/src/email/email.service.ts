@@ -4559,6 +4559,41 @@ export class EmailService {
         if (item.kind === AgentInboxKind.NOTICE) {
           const calendarPayload = getCalendarDraftPayload(item.payload);
           if (calendarPayload) {
+            // EO-TWICE-F7: the human-session and configuration refusals run INSIDE
+            // the tx so they roll the claim back (a refusal keeps the draft
+            // PENDING). Then claim before leaving the transaction, exactly like
+            // the mail branch below: only the winner of the conditional
+            // PENDING → APPROVED flip applies the calendar change, so two
+            // concurrent approvals can never both apply it.
+            if (agentPrincipal) {
+              throw new ForbiddenException(
+                'Only a fresh verified human session may approve a calendar notice.',
+              );
+            }
+            if (!this.calendar) {
+              throw new ServiceUnavailableException(
+                'Calendar approval is not configured; the calendar draft remains pending.',
+              );
+            }
+            const claimed = await tx.agentInboxItem.updateMany({
+              where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+              data: { state: AgentInboxState.APPROVED },
+            });
+            if (claimed.count === 0) {
+              const current = await tx.agentInboxItem.findFirst({
+                where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+                include: { message: true },
+              });
+              return current
+                ? {
+                    kind: 'result',
+                    value: {
+                      inbox: this.inboxView(current, current.message),
+                      message: current.message ? this.composeView(current.message) : null,
+                    },
+                  }
+                : { kind: 'null' };
+            }
             return {
               kind: 'calendar',
               itemId,
@@ -5097,22 +5132,37 @@ export class EmailService {
     }
 
     if (prep.kind === 'calendar') {
-      if (agentPrincipal) {
-        throw new ForbiddenException(
-          'Only a fresh verified human session may approve a calendar notice.',
-        );
-      }
-      if (!this.calendar) {
-        throw new ServiceUnavailableException(
-          'Calendar approval is not configured; the calendar draft remains pending.',
-        );
-      }
+      // EO-TWICE-F7: the PENDING → APPROVED claim was already WON inside the
+      // authorize tx (human-session + configuration refusals run there too,
+      // before the claim, so they roll it back). Only this caller can therefore
+      // apply the change; a concurrent approver lost the claim and returned
+      // the current row instead. A failed application releases the claim again
+      // so the notice returns to PENDING for a retry (the pre-fix posture).
       const result = await this.applyCalendarApproval(
         workspaceId,
         ucUid,
         prep.payload,
         calendarIncoming,
-      );
+      ).catch(async (error: unknown) => {
+        try {
+          await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+            tx.agentInboxItem.updateMany({
+              where: {
+                id: prep.itemId,
+                workspaceId,
+                state: AgentInboxState.APPROVED,
+                reviewedAt: null,
+              },
+              data: { state: AgentInboxState.PENDING },
+            }),
+          );
+        } catch (revertError) {
+          this.logger.warn(
+            `calendar approval claim release failed for ${prep.itemId}: ${(revertError as Error).message}`,
+          );
+        }
+        throw error;
+      });
       return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
         const updated = await tx.agentInboxItem.update({
           where: { id: prep.itemId },
