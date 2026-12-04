@@ -6,14 +6,6 @@ import { AuthService } from '../auth.service';
 import { OAuthStateCookieStore } from './oauth-state-cookie.store';
 
 /**
- * EO-F92-13: bound the userinfo round-trip. Without a timeout a hung identity
- * provider pins the login callback open forever (same connect-timeout posture
- * as ConnectedAccountsClient.chatStream). On expiry the fetch rejects and the
- * existing catch handles it exactly like an unreachable IdP today.
- */
-export const KEYCLOAK_USERINFO_TIMEOUT_MS = 10_000;
-
-/**
  * Keycloak OIDC (Authorization Code) strategy for the browser login flow.
  * Redirects the user to the uchub realm, then on callback fetches the userinfo
  * and JIT-provisions / resolves the Email-Ops User via AuthService.
@@ -79,7 +71,6 @@ export class KeycloakStrategy extends PassportStrategy(Strategy, 'keycloak') {
     try {
       const response = await fetch(this.userinfoURL, {
         headers: { Authorization: `Bearer ${accessToken}` },
-        signal: AbortSignal.timeout(KEYCLOAK_USERINFO_TIMEOUT_MS),
       });
       if (response.ok) {
         const userinfo = await response.json();
