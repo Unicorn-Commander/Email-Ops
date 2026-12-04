@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { AuthService } from '../auth.service';
-import { KeycloakStrategy } from './keycloak.strategy';
+import { KEYCLOAK_USERINFO_TIMEOUT_MS, KeycloakStrategy } from './keycloak.strategy';
 
 describe('KeycloakStrategy.validate', () => {
   const config = {
@@ -98,5 +98,36 @@ describe('KeycloakStrategy.validate', () => {
     // ConfigService.get returns '' (not the default) for a variable set to empty.
     const blank = { get: () => '' } as unknown as ConfigService;
     expect(() => new KeycloakStrategy(blank, authService)).not.toThrow();
+  });
+
+  it('EO-F92-13: aborts a never-resolving userinfo fetch on the module timeout', async () => {
+    // Real AbortSignal.timeout machinery, shortened so the suite stays fast.
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeoutSpy = jest
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms?: number) => realTimeout(Math.min(ms ?? 10, 10)));
+    // A hung identity provider: the promise never settles on its own; it only
+    // rejects when the request's signal aborts.
+    (global.fetch as jest.Mock).mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init.signal;
+          if (!signal) return;
+          if (signal.aborted) return reject(signal.reason);
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+    );
+    (authService.validateKeycloakUser as jest.Mock).mockResolvedValue({ id: 'u1' });
+
+    const strategy = new KeycloakStrategy(config, authService);
+    // Same outcome as an unreachable identity provider today: the fetch error
+    // is swallowed and the passport profile still resolves the user.
+    await expect(
+      strategy.validate('access-token', 'refresh-token', { sub: 'kc-sub' }),
+    ).resolves.toEqual({ id: 'u1' });
+
+    expect(timeoutSpy).toHaveBeenCalledWith(KEYCLOAK_USERINFO_TIMEOUT_MS);
+    expect(authService.validateKeycloakUser).toHaveBeenCalledWith('kc-sub', { sub: 'kc-sub' });
+    timeoutSpy.mockRestore();
   });
 });
