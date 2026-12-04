@@ -8,6 +8,7 @@ import {
 import {
   AgentInboxState,
   AgentActionKind,
+  CleanupBatchState,
   EmailMessageStatus,
   MailboxAccount,
   MembershipStatus,
@@ -57,6 +58,17 @@ const SCHEDULER_AGENT_SOURCE = 'scheduled-agent';
  * column, so this stays a hard backstop.
  */
 export const DEFAULT_MAX_PENDING_SCHEDULED_SENDS = 50;
+
+/**
+ * EO-TWICE-N1: how old an approval claim (approvedByUcUid set, no result) must
+ * be before the sweep treats it as a crashed approval and fails the batch.
+ * Well above any legitimate engine round-trip so an in-flight cleanup is
+ * never reaped.
+ */
+export const STUCK_APPROVED_CLEANUP_BATCH_MS = 30 * 60_000;
+
+/** The reason recorded on a batch the EO-TWICE-N1 sweep fails. */
+export const STUCK_APPROVED_CLEANUP_BATCH_REASON = 'stuck after approval';
 
 @Injectable()
 export class SchedulingService {
@@ -229,6 +241,61 @@ export class SchedulingService {
       recovered++;
     }
     return recovered;
+  }
+
+  /**
+   * EO-TWICE-N1: a cleanup batch whose approval was CLAIMED (approvedByUcUid
+   * set, state still PENDING, no engine result) but whose process died before
+   * the result write can never be approved again: the claim predicate
+   * (approvedByUcUid IS NULL) now excludes it forever. This sweep fails such
+   * batches once the claim is older than STUCK_APPROVED_CLEANUP_BATCH_MS and
+   * no result came back. Existing status values and columns only; the reason
+   * is recorded in the batch's own result JSON.
+   */
+  async sweepStuckApprovedCleanupBatches(now = new Date(), take = 50): Promise<number> {
+    const cutoff = new Date(now.getTime() - STUCK_APPROVED_CLEANUP_BATCH_MS);
+    const rows = await this.prisma.systemClient.cleanupBatch.findMany({
+      where: {
+        state: CleanupBatchState.PENDING,
+        approvedByUcUid: { not: null },
+        result: { equals: Prisma.DbNull },
+        updatedAt: { lt: cutoff },
+      },
+      select: { id: true, workspaceId: true },
+      take,
+    });
+    let failed = 0;
+    for (const row of rows) {
+      // Conditional re-check inside the tenant fence: only a STILL-stuck row
+      // flips, so a result that landed between the scan and this write wins.
+      const updated = await this.prisma.withWorkspace(row.workspaceId, 'scheduling-sweep', (tx) =>
+        tx.cleanupBatch.updateMany({
+          where: {
+            id: row.id,
+            workspaceId: row.workspaceId,
+            state: CleanupBatchState.PENDING,
+            approvedByUcUid: { not: null },
+            result: { equals: Prisma.DbNull },
+            updatedAt: { lt: cutoff },
+          },
+          data: {
+            state: CleanupBatchState.FAILED,
+            result: {
+              completed: 0,
+              failed: 0,
+              bytes_freed: 0,
+              total_attempted: 0,
+              reason: STUCK_APPROVED_CLEANUP_BATCH_REASON,
+            } as Prisma.InputJsonValue,
+          },
+        }),
+      );
+      if (updated.count === 1) failed += 1;
+    }
+    if (failed > 0) {
+      this.logger.log(`cleanup-batch sweep: failed ${failed} batch(es) stuck after approval`);
+    }
+    return failed;
   }
 
   async snoozeThread(

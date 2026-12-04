@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
@@ -14,6 +14,7 @@ import {
 } from '../common/workspace/feature-flags';
 import { AgentReplyOutcome, AgentReplyService } from '../agent-reply/agent-reply.service';
 import { withTimeout } from '../common/async/concurrency';
+import { WORKER_HEARTBEAT_NAMES, WorkerHeartbeatRegistry } from '../health/worker-heartbeats';
 import { MailboxAccount, MessageDisposition, Prisma } from '@prisma/client';
 
 /**
@@ -56,6 +57,9 @@ export function rulesApplyBackoffMs(attempts: number): number {
   return Math.min(RULES_APPLY_BACKOFF_CAP_MS, 60_000 * 2 ** Math.max(0, attempts - 1));
 }
 
+/** EO-SILENT-F5: the inbound cron period (CronExpression.EVERY_MINUTE). */
+export const INBOUND_SWEEP_INTERVAL_MS = 60_000;
+
 /**
  * The inbound half of the agent-email fabric: a per-mailbox JMAP delta poll that
  * turns a message ARRIVING at a sovereign James mailbox into (a) an app-layer
@@ -89,7 +93,12 @@ export class InboundWatcherService {
     private readonly triage: MailTriageService,
     private readonly rules: MailRulesService,
     private readonly agentReply: AgentReplyService,
-  ) {}
+    // EO-SILENT-F5: optional (last) so the positional unit specs stay valid.
+    @Optional() private readonly heartbeats?: WorkerHeartbeatRegistry,
+  ) {
+    // Declared even when the watcher is dormant, so /health lists it (stale).
+    this.heartbeats?.register(WORKER_HEARTBEAT_NAMES.inboundWatcher, INBOUND_SWEEP_INTERVAL_MS);
+  }
 
   @Cron(CronExpression.EVERY_MINUTE, { timeZone: BUSINESS_TIME_ZONE })
   async scheduledSweep(): Promise<void> {
@@ -98,6 +107,8 @@ export class InboundWatcherService {
     this.running = true;
     try {
       const seen = await this.runSweep();
+      // EO-SILENT-F5: a completed sweep is the heartbeat.
+      this.heartbeats?.markOk(WORKER_HEARTBEAT_NAMES.inboundWatcher);
       if (seen > 0) this.logger.log(`inbound sweep: classified ${seen} new message(s)`);
     } catch (err) {
       this.logger.warn(`inbound sweep failed: ${(err as Error).message}`);

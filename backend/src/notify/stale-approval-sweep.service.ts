@@ -21,16 +21,20 @@
  * silently suppressing the reminder.
  */
 
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { AgentInboxState, Prisma } from '@prisma/client';
 import { BUSINESS_TIME_ZONE } from '../common/business-time';
 import { PrismaService } from '../prisma/prisma.service';
+import { WORKER_HEARTBEAT_NAMES, WorkerHeartbeatRegistry } from '../health/worker-heartbeats';
 import { notifySweepEnabled } from './notify.flags';
 import { AGENT_INBOX_DEEP_LINK, StableNotifierService } from './stable-notifier.service';
 
 /** An item must be at least this old before it escalates. */
 export const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
+
+/** EO-SILENT-F5: the escalation cron period (CronExpression.EVERY_HOUR). */
+export const STALE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
 /** …and it is re-reminded at most once per this interval. */
 export const REMIND_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -108,7 +112,12 @@ export class StaleApprovalSweepService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifier: StableNotifierService,
-  ) {}
+    // EO-SILENT-F5: optional (last) so the positional unit specs stay valid.
+    @Optional() private readonly heartbeats?: WorkerHeartbeatRegistry,
+  ) {
+    // Declared even when the sweep is dormant, so /health lists it (stale).
+    this.heartbeats?.register(WORKER_HEARTBEAT_NAMES.staleApprovalSweep, STALE_SWEEP_INTERVAL_MS);
+  }
 
   @Cron(CronExpression.EVERY_HOUR, { timeZone: BUSINESS_TIME_ZONE })
   async scheduledSweep(): Promise<void> {
@@ -118,6 +127,8 @@ export class StaleApprovalSweepService {
     this.running = true;
     try {
       const reminded = await this.runSweep();
+      // EO-SILENT-F5: a completed sweep is the heartbeat.
+      this.heartbeats?.markOk(WORKER_HEARTBEAT_NAMES.staleApprovalSweep);
       if (reminded > 0)
         this.logger.log(`stale-approval sweep: reminded on ${reminded} pending item(s)`);
     } catch (err) {

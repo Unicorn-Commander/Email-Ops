@@ -10,6 +10,8 @@ requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
   "fastapi>=0.115",
+  # opentelemetry-api 1.46.0 changed get_logger: TypeError get_logger() takes 1 positional argument but 3 positional arguments (and 1 keyword-only argument) were given from fastapi/telemetry/_asgi.py
+  "opentelemetry-api<1.46",
   "uvicorn[standard]>=0.30",
   "openai>=1.0",
   "google-api-python-client>=2.0",

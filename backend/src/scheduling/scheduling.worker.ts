@@ -1,6 +1,7 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, Optional, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { SchedulingService } from './scheduling.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { WORKER_HEARTBEAT_NAMES, WorkerHeartbeatRegistry } from '../health/worker-heartbeats';
 
 /**
  * The cross-process scheduler lock (Kit F92, periodic-jobs sweep).
@@ -38,15 +39,21 @@ export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly scheduling: SchedulingService,
     private readonly prisma: PrismaService,
-  ) {}
+    // EO-SILENT-F5: optional (last) so the positional unit specs stay valid.
+    @Optional() private readonly heartbeats?: WorkerHeartbeatRegistry,
+  ) {
+    // Declared even when the worker is disabled, so /health lists it (stale).
+    this.heartbeats?.register(WORKER_HEARTBEAT_NAMES.scheduling, this.intervalMs());
+  }
+
+  private intervalMs(): number {
+    const intervalMs = Number.parseInt(process.env.SCHEDULING_WORKER_INTERVAL_MS ?? '30000', 10);
+    return Number.isFinite(intervalMs) ? intervalMs : 30000;
+  }
 
   onModuleInit(): void {
     if ((process.env.SCHEDULING_WORKER_DISABLED ?? '').trim().toLowerCase() === 'true') return;
-    const intervalMs = Number.parseInt(process.env.SCHEDULING_WORKER_INTERVAL_MS ?? '30000', 10);
-    this.timer = setInterval(
-      () => void this.runOnce(),
-      Number.isFinite(intervalMs) ? intervalMs : 30000,
-    );
+    this.timer = setInterval(() => void this.runOnce(), this.intervalMs());
     this.timer.unref?.();
   }
 
@@ -83,7 +90,12 @@ export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
           }
           locked = true;
           try {
-            return await this.sweep();
+            const result = await this.sweep();
+            // EO-SILENT-F5: a completed sweep is the heartbeat. A tick skipped
+            // because another instance holds the lock is NOT one (this process
+            // did no work); a failed sweep is not one either.
+            this.heartbeats?.markOk(WORKER_HEARTBEAT_NAMES.scheduling);
+            return result;
           } catch (err) {
             this.logger.warn(`scheduling sweep failed: ${(err as Error).message}`);
             return NOTHING;
@@ -111,9 +123,15 @@ export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
       typeof (this.scheduling as any).fireDueAgentInboxSends === 'function'
         ? await this.scheduling.fireDueAgentInboxSends(now)
         : 0;
-    if (snoozes || scheduledSends || deferredAgentSends) {
+    // EO-TWICE-N1: fail cleanup batches whose approval claim outlived the
+    // process that made it (claimed, but no engine result ever came back).
+    const stuckCleanupBatches =
+      typeof (this.scheduling as any).sweepStuckApprovedCleanupBatches === 'function'
+        ? await this.scheduling.sweepStuckApprovedCleanupBatches(now)
+        : 0;
+    if (snoozes || scheduledSends || deferredAgentSends || stuckCleanupBatches) {
       this.logger.log(
-        `scheduling sweep: surfaced=${snoozes} sent=${scheduledSends} deferred=${deferredAgentSends}`,
+        `scheduling sweep: surfaced=${snoozes} sent=${scheduledSends} deferred=${deferredAgentSends} stuck-cleanup=${stuckCleanupBatches}`,
       );
     }
     return { snoozes, scheduledSends };
