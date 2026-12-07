@@ -364,8 +364,12 @@ export function ScheduledDialog({ open, onClose, workspaceId, mailbox, onChanged
  * pending/claimed/failed today (an UNKNOWN_OUTCOME send resets its row to
  * PENDING), but if that state ever surfaces the row must not claim "sends at".
  */
-export function scheduledSendStatusLabel(state: string): string | null {
-  if (state === 'failed') return 'Failed, not sent';
+export function scheduledSendStatusLabel(state: string, failureReason?: string | null): string | null {
+  if (state === 'failed') {
+    // EO-STATE r2-2: a send refused by the workspace lock says so plainly.
+    if (failureReason === 'workspace_inactive') return 'Not sent: this workspace is locked';
+    return 'Failed, not sent';
+  }
   if (state === 'unknown_outcome') return 'Outcome unknown, check Sent before retrying';
   return null;
 }
@@ -383,7 +387,7 @@ export function ScheduledSendList({
   return (
     <ul className="divide-y divide-subtle">
       {items.map((row) => {
-        const statusLabel = scheduledSendStatusLabel(row.state);
+        const statusLabel = scheduledSendStatusLabel(row.state, row.failure_reason);
         return (
           <li key={row.id} className="flex items-center gap-3 py-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-surface-overlay text-tertiary">

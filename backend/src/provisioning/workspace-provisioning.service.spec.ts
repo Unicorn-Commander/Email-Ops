@@ -114,4 +114,60 @@ describe('WorkspaceProvisioningService', () => {
       NotFoundException,
     );
   });
+
+  it('EO-STATE r2-1: a status-changing PATCH takes the workspace row FOR UPDATE before writing', async () => {
+    const { prisma, rows } = makePrisma([
+      {
+        id: 'workspace-1',
+        opsCenterOrgId: org,
+        slug: 'lantern-harbor',
+        displayName: 'Lantern Harbor',
+        status: 'active',
+      },
+    ]);
+    const statements: string[] = [];
+    prisma.$transaction = jest.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
+      fn({
+        $executeRaw: (strings: TemplateStringsArray, ...values: unknown[]) => {
+          statements.push(
+            strings.reduce((acc, part, i) => acc + part + String(values[i] ?? ''), ''),
+          );
+          return Promise.resolve(1);
+        },
+        workspace: prisma.workspace,
+      }),
+    );
+    const view = await new WorkspaceProvisioningService(prisma).patch({
+      orgId: org,
+      status: 'suspended',
+    });
+    expect(view.status).toBe('suspended');
+    expect(rows.get('workspace-1')!.status).toBe('suspended');
+    // The lock statement ran first, on the workspace row, FOR UPDATE: the send
+    // hand-off re-check takes the same row FOR SHARE, so a lock committed
+    // before that re-check is always seen by it.
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toContain('FOR UPDATE');
+    expect(statements[0]).toContain('workspaces');
+  });
+
+  it('EO-STATE r2-1: a metadata-only PATCH writes without the lifecycle lock', async () => {
+    const { prisma } = makePrisma([
+      {
+        id: 'workspace-1',
+        opsCenterOrgId: org,
+        slug: 'lantern-harbor',
+        displayName: 'Lantern Harbor',
+        status: 'active',
+      },
+    ]);
+    prisma.$transaction = jest.fn();
+    const view = await new WorkspaceProvisioningService(prisma).patch({
+      orgId: org,
+      displayName: 'New Name',
+    });
+    expect(view.display_name).toBe('New Name');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.workspace.update).toHaveBeenCalledTimes(1);
+  });
 });

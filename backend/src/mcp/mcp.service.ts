@@ -52,7 +52,7 @@ import {
   AGENT_SEND_KIT_MAX_ALT_RULE_CHARS,
   assertPlaceholderRulesSize,
 } from '../email/agent-send-kit';
-import { enforceMcpToolScope, McpToolName, PatTaggedIdentity } from './mcp-scopes';
+import { enforceMcpToolScope, isMcpWriteTool, McpToolName, PatTaggedIdentity } from './mcp-scopes';
 
 // EO-ABUSE-1-R6-1 / EO-ABUSE-2 F2: edge size limits on a new rule map. A source is
 // capped at 1024 here and assertPlaceholderRulesSize applies the exact rule (64
@@ -191,11 +191,26 @@ export class McpService {
       config: Record<string, unknown>,
       handler: (...args: any[]) => any,
     ) =>
-      server.registerTool(name, config, (...args: any[]) => {
+      server.registerTool(name, config, async (...args: any[]) => {
         enforceMcpToolScope(identity, name);
         // ERR-EO-3: a handler error must never echo a raw upstream message to a
         // PAT holder; the MCP SDK returns err.message, so throw a fixed category.
-        return guardToolCall(this.logger, name, () => handler(...args));
+        // EO-STATE r2-4: the write seam runs INSIDE that guard, so a non-HTTP
+        // failure out of resolveAndAuthorize / the status read is redacted to
+        // tool_execution_failed like any other internal error; the locked
+        // workspace's 403 problem is an HttpException and passes through.
+        return guardToolCall(this.logger, name, async () => {
+          // EO-STATE-2: the MCP write seam. A tool that WRITES in a workspace
+          // is refused there when the workspace is locked (suspended / archived
+          // / deleting), before its body runs: the same gate the REST
+          // WorkspaceMembershipGuard applies to non-GET. Reads and the stop /
+          // preview tools (isMcpWriteTool) are exempt. resolveAndAuthorize is
+          // the SAME workspace resolution the tool body uses (PAT-bound,
+          // membership-checked), so the gate cannot be steered around a
+          // workspace_id arg.
+          await enforceMcpWorkspaceWritable(this.membership, identity, name, args[0]);
+          return handler(...args);
+        });
       });
 
     const tools = new EmailOpsTools(
@@ -1934,6 +1949,30 @@ export async function guardToolCall<T>(
     logger.warn(`MCP tool ${tool} failed: ${raw.slice(0, 200)}`);
     throw new Error('tool_execution_failed');
   }
+}
+
+/**
+ * EO-STATE-2: the MCP write seam, run in the dispatch wrapper right after
+ * enforceMcpToolScope and before any tool body. For a tool that writes in a
+ * workspace, resolve the workspace the tool will act in (the SAME
+ * resolveAndAuthorize the tool body uses, honoring the tool's workspace_id arg
+ * and the PAT binding) and assert it is ACTIVE. A locked workspace (status not
+ * active) throws the workspace-inactive 403 before the tool runs. Read and
+ * stop/preview tools (isMcpWriteTool false) return without a DB read.
+ * EO-STATE r2-5: the check is assertWorkspaceActive, NOT assertWorkspaceWritable
+ * — the lifecycle lock does not depend on EMAIL_OPS_TENANCY_ENABLED, same as
+ * the compose / approve choke point refusing with the flag off.
+ */
+export async function enforceMcpWorkspaceWritable(
+  membership: Pick<MembershipService, 'resolveAndAuthorize' | 'assertWorkspaceActive'>,
+  identity: User,
+  name: McpToolName,
+  args: unknown,
+): Promise<void> {
+  if (!isMcpWriteTool(name)) return;
+  const requested = (args as { workspace_id?: string } | undefined)?.workspace_id;
+  const workspaceId = await membership.resolveAndAuthorize(identity, requested ?? null);
+  await membership.assertWorkspaceActive(workspaceId);
 }
 
 function wrap(payload: unknown) {

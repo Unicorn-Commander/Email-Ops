@@ -1049,6 +1049,10 @@ model ScheduledSend {
   payload     Json
   sendAt      DateTime
   state       ScheduledSendState @default(PENDING)
+  // EO-STATE r2-2: stable machine reason for a TERMINAL FAILED row (today:
+  // 'workspace_inactive' when the workspace lock refused the send at fire
+  // time). Nullable, no default: every pre-existing row stays NULL.
+  failureReason String?
   createdBy   String?
   createdAt   DateTime           @default(now())
   claimedAt   DateTime?

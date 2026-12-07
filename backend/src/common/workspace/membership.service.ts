@@ -1,4 +1,10 @@
-import { ForbiddenException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  ForbiddenException,
+  HttpException,
+  Injectable,
+  Logger,
+  OnModuleInit,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Membership, MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -9,6 +15,46 @@ import { insertActiveMembership, lockPersonKeys } from './membership-revocation'
 
 /** The one cross-app actor whose principal is declared at first verified use (AUD-EO-5). */
 export const CUSTOMER_OPS_FEDERATION_ACTOR = 'customer-ops';
+
+/**
+ * EO-STATE-1: the ONE RFC-8058 problem body every locked-workspace refusal
+ * throws, so a suspended / archived / deleting workspace answers the same 403
+ * whether the write arrives over REST (assertWorkspaceWritable), the compose /
+ * approve send choke point, or the MCP write seam.
+ */
+export function workspaceInactiveProblem(
+  workspaceId: string,
+  status: string,
+  detail = 'Workspace writes are disabled while this workspace is inactive.',
+): Record<string, unknown> {
+  return {
+    type: 'https://docs.unicorncommander.ai/problems/workspace-inactive',
+    title: 'Workspace is not active',
+    status: 403,
+    detail,
+    workspace_id: workspaceId,
+    workspace_status: status,
+  };
+}
+
+/** Stable reason a deferred agent send is parked for when its workspace is locked. */
+export const WORKSPACE_INACTIVE_SEND_REASON = 'workspace_inactive';
+
+/**
+ * EO-STATE-1: true for the 403 a locked workspace throws (compose / approve /
+ * assertWorkspaceWritable). The scheduler parks a deferred agent send carrying
+ * this reason instead of letting a locked workspace re-enter approve every tick.
+ */
+export function isWorkspaceInactiveError(err: unknown): boolean {
+  if (!(err instanceof HttpException)) return false;
+  const body = err.getResponse();
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    (body as { type?: string }).type ===
+      'https://docs.unicorncommander.ai/problems/workspace-inactive'
+  );
+}
 
 /**
  * Workspace membership resolution + gating (SUITE-IDENTITY §3, §D5).
@@ -196,19 +242,23 @@ export class MembershipService implements OnModuleInit {
    */
   async assertWorkspaceWritable(workspaceId: string): Promise<void> {
     if (!this.enabled) return;
+    await this.assertWorkspaceActive(workspaceId);
+  }
+
+  /**
+   * EO-STATE r2-5: the status half of assertWorkspaceWritable, INDEPENDENT of
+   * the EMAIL_OPS_TENANCY_ENABLED flag. A suspended / archived / deleting
+   * workspace is locked whether or not multi-tenant mode is on, so the send
+   * choke point and the MCP write seam call THIS (the flag only governs
+   * membership resolution, never the lifecycle lock).
+   */
+  async assertWorkspaceActive(workspaceId: string): Promise<void> {
     const workspace = await this.prisma.workspace.findUnique({
       where: { id: workspaceId },
       select: { id: true, status: true },
     });
     if (workspace && workspace.status !== 'active') {
-      throw new ForbiddenException({
-        type: 'https://docs.unicorncommander.ai/problems/workspace-inactive',
-        title: 'Workspace is not active',
-        status: 403,
-        detail: 'Workspace writes are disabled while this workspace is inactive.',
-        workspace_id: workspace.id,
-        workspace_status: workspace.status,
-      });
+      throw new ForbiddenException(workspaceInactiveProblem(workspace.id, workspace.status));
     }
   }
 
