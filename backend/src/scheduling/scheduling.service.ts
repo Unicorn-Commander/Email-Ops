@@ -71,8 +71,25 @@ export const DEFAULT_MAX_PENDING_SCHEDULED_SENDS = 50;
  */
 export const STUCK_APPROVED_CLEANUP_BATCH_MS = 30 * 60_000;
 
+/** Env dial (whole minutes) overriding the sweep window; default 30. */
+export const STUCK_APPROVED_CLEANUP_BATCH_MINUTES_ENV = 'CLEANUP_STUCK_CLAIM_MINUTES';
+
+/** The sweep window in ms: env override in minutes, else the 30-minute default. */
+export function stuckApprovedCleanupBatchMs(): number {
+  const raw = Number.parseInt(process.env[STUCK_APPROVED_CLEANUP_BATCH_MINUTES_ENV] ?? '', 10);
+  const defaultMinutes = STUCK_APPROVED_CLEANUP_BATCH_MS / 60_000;
+  const minutes = Number.isFinite(raw) && raw > 0 ? raw : defaultMinutes;
+  return minutes * 60_000;
+}
+
 /** The reason recorded on a batch the EO-TWICE-N1 sweep fails. */
-export const STUCK_APPROVED_CLEANUP_BATCH_REASON = 'stuck after approval';
+export function stuckApprovedCleanupBatchReason(windowMs: number): string {
+  const minutes = Math.round(windowMs / 60_000);
+  return (
+    `cleanup claimed but no result after ${minutes} minutes; ` +
+    'nothing was executed after the claim, re-run the cleanup'
+  );
+}
 
 @Injectable()
 export class SchedulingService {
@@ -252,12 +269,15 @@ export class SchedulingService {
    * set, state still PENDING, no engine result) but whose process died before
    * the result write can never be approved again: the claim predicate
    * (approvedByUcUid IS NULL) now excludes it forever. This sweep fails such
-   * batches once the claim is older than STUCK_APPROVED_CLEANUP_BATCH_MS and
-   * no result came back. Existing status values and columns only; the reason
-   * is recorded in the batch's own result JSON.
+   * batches once the claim is older than the sweep window (default 30 minutes,
+   * env-overridable via CLEANUP_STUCK_CLAIM_MINUTES) and no result came back.
+   * Existing status values and columns only; the reason is recorded in the
+   * batch's own result JSON. One WARN is logged per failed batch.
    */
   async sweepStuckApprovedCleanupBatches(now = new Date(), take = 50): Promise<number> {
-    const cutoff = new Date(now.getTime() - STUCK_APPROVED_CLEANUP_BATCH_MS);
+    const windowMs = stuckApprovedCleanupBatchMs();
+    const cutoff = new Date(now.getTime() - windowMs);
+    const reason = stuckApprovedCleanupBatchReason(windowMs);
     const rows = await this.prisma.systemClient.cleanupBatch.findMany({
       where: {
         state: CleanupBatchState.PENDING,
@@ -265,20 +285,21 @@ export class SchedulingService {
         result: { equals: Prisma.DbNull },
         updatedAt: { lt: cutoff },
       },
-      select: { id: true, workspaceId: true },
+      select: { id: true, workspaceId: true, approvedByUcUid: true },
       take,
     });
     let failed = 0;
     for (const row of rows) {
       // Conditional re-check inside the tenant fence: only a STILL-stuck row
-      // flips, so a result that landed between the scan and this write wins.
+      // flips (same state, the SAME claim that was scanned, still no result),
+      // so a result or a re-claim that landed between scan and write wins.
       const updated = await this.prisma.withWorkspace(row.workspaceId, 'scheduling-sweep', (tx) =>
         tx.cleanupBatch.updateMany({
           where: {
             id: row.id,
             workspaceId: row.workspaceId,
             state: CleanupBatchState.PENDING,
-            approvedByUcUid: { not: null },
+            approvedByUcUid: row.approvedByUcUid,
             result: { equals: Prisma.DbNull },
             updatedAt: { lt: cutoff },
           },
@@ -289,15 +310,17 @@ export class SchedulingService {
               failed: 0,
               bytes_freed: 0,
               total_attempted: 0,
-              reason: STUCK_APPROVED_CLEANUP_BATCH_REASON,
+              reason,
             } as Prisma.InputJsonValue,
           },
         }),
       );
-      if (updated.count === 1) failed += 1;
-    }
-    if (failed > 0) {
-      this.logger.log(`cleanup-batch sweep: failed ${failed} batch(es) stuck after approval`);
+      if (updated.count === 1) {
+        failed += 1;
+        this.logger.warn(
+          `cleanup-batch sweep: batch=${row.id} workspace=${row.workspaceId}: ${reason}`,
+        );
+      }
     }
     return failed;
   }
