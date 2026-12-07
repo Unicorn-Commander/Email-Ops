@@ -155,6 +155,22 @@ describe('EO-FWD-CAPRACE-1: forward cap check + claim in one locked transaction 
       mailbox,
     );
 
+  it('r2(a): getThreadDetail throws once → claim released, nothing sent; next poll of the same message forwards once', async () => {
+    getThreadDetail.mockRejectedValueOnce(new Error('transient engine failure'));
+
+    await runForward('msg-flaky'); // claim, then the engine read throws
+
+    // The claim was released: no row remains, nothing was sent, no skip record.
+    await expect(prisma.mailRuleForward.count({ where: { workspaceId: ws } })).resolves.toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    await expect(prisma.agentInboxItem.count({ where: { workspaceId: ws } })).resolves.toBe(0);
+
+    await runForward('msg-flaky'); // next watcher poll retries the SAME message
+
+    expect(send).toHaveBeenCalledTimes(1);
+    await expect(prisma.mailRuleForward.count({ where: { workspaceId: ws } })).resolves.toBe(1);
+  }, 30_000);
+
   it('r2(b): duplicate claim (repeated poll) → returns with no skip record, and the next statement on a fresh call works', async () => {
     process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5'; // room for two distinct forwards
 

@@ -19,7 +19,7 @@ import {
 import { SuppressionService } from '../unsubscribe/suppression.service';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { StalwartMessageDetail } from '../stalwart/stalwart.types';
+import { StalwartMessageDetail, StalwartSendRequest } from '../stalwart/stalwart.types';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { MailboxAccount } from '@prisma/client';
 import {
@@ -463,8 +463,9 @@ export class MailRulesService {
     // written INSIDE that same per-workspace-locked transaction — the compose
     // pattern (assert, then create the row, in one transaction) — so two
     // forwards arriving together at cap - 1 cannot both pass the check. A
-    // later failure after the claim leaves the claim in place on purpose: the
-    // forward was attempted, so it counts against the cap.
+    // failure BEFORE the send attempt releases the claim (next poll retries);
+    // once send() has been called the claim stays on purpose: the forward was
+    // attempted, so it counts against the cap.
     const markerMessageId = msg.messageId?.trim() || msg.threadId;
     if (!markerMessageId) return false;
     const block = await this.forwardBlockReason(workspaceId, destination, ruleId, markerMessageId);
@@ -474,54 +475,63 @@ export class MailRulesService {
       return false;
     }
 
-    const detail = await this.findForwardDetail(mailboxEmail, msg);
-    if (!detail) {
-      this.logger.warn(
-        `rules: FORWARD_COPY skipped, original not readable from the engine rule=${ruleId} thread=${msg.threadId} message=${msg.messageId ?? '?'}`,
-      );
-      return false;
-    }
-    if (this.forwardedHeader(detail.headers)) return false;
+    // EO-FWD-CAPRACE-1 r2: the claim is now held. Everything between the claim
+    // and the actual send attempt (engine reads, attachment prep, body build)
+    // runs under a release-on-throw guard: a transient failure there (e.g. a
+    // Stalwart error from getThreadDetail / downloadBlob) deletes THIS claim
+    // and rethrows, so the next watcher poll retries — before this PR the
+    // claim was written after these reads, so such an error left no claim.
+    // Once send() has been called the claim stays: an attempted send counts.
+    let request: StalwartSendRequest;
+    try {
+      const detail = await this.findForwardDetail(mailboxEmail, msg);
+      if (!detail) {
+        this.logger.warn(
+          `rules: FORWARD_COPY skipped, original not readable from the engine rule=${ruleId} thread=${msg.threadId} message=${msg.messageId ?? '?'}`,
+        );
+        return false;
+      }
+      if (this.forwardedHeader(detail.headers)) return false;
 
-    const originalFrom = detail.from?.address ?? msg.fromAddress;
-    if (!originalFrom || this.sameAddress(originalFrom, destination)) return false;
-    const originalSubject = detail.subject ?? msg.subject ?? '';
-    const originalDate = detail.sentAt ?? msg.receivedAt ?? '';
-    const originalTo = detail.to.length
-      ? detail.to.map((participant) => participant.address).join(', ')
-      : (msg.toAddresses ?? []).join(', ');
-    const originalMessageId =
-      detail.messageIdHeader?.trim() || msg.messageIdHeader?.trim() || msg.threadId;
-    const attachment = await this.prepareForwardAttachment(mailboxEmail, detail);
-    if (attachment.unavailable) return false;
+      const originalFrom = detail.from?.address ?? msg.fromAddress;
+      if (!originalFrom || this.sameAddress(originalFrom, destination)) return false;
+      const originalSubject = detail.subject ?? msg.subject ?? '';
+      const originalDate = detail.sentAt ?? msg.receivedAt ?? '';
+      const originalTo = detail.to.length
+        ? detail.to.map((participant) => participant.address).join(', ')
+        : (msg.toAddresses ?? []).join(', ');
+      const originalMessageId =
+        detail.messageIdHeader?.trim() || msg.messageIdHeader?.trim() || msg.threadId;
+      const attachment = await this.prepareForwardAttachment(mailboxEmail, detail);
+      if (attachment.unavailable) return false;
 
-    const bodyLines = [
-      `From: ${originalFrom}`,
-      `Date: ${originalDate}`,
-      `To: ${originalTo}`,
-      `Subject: ${originalSubject}`,
-      '',
-      detail.textBody ?? '',
-    ];
-    if (attachment.tooLarge) {
-      bodyLines.push('', 'The original message was too large to attach.');
-    }
+      const bodyLines = [
+        `From: ${originalFrom}`,
+        `Date: ${originalDate}`,
+        `To: ${originalTo}`,
+        `Subject: ${originalSubject}`,
+        '',
+        detail.textBody ?? '',
+      ];
+      if (attachment.tooLarge) {
+        bodyLines.push('', 'The original message was too large to attach.');
+      }
 
-    const htmlBody = detail.htmlBody
-      ? [
-          '<div>',
-          `<p><strong>From:</strong> ${this.escapeHtml(originalFrom)}</p>`,
-          `<p><strong>Date:</strong> ${this.escapeHtml(originalDate)}</p>`,
-          `<p><strong>To:</strong> ${this.escapeHtml(originalTo)}</p>`,
-          `<p><strong>Subject:</strong> ${this.escapeHtml(originalSubject)}</p>`,
-          '</div><hr>',
-          detail.htmlBody,
-          ...(attachment.tooLarge ? ['<p>The original message was too large to attach.</p>'] : []),
-        ].join('')
-      : null;
-    const sent = await this.stalwart.send(
-      mailboxEmail,
-      {
+      const htmlBody = detail.htmlBody
+        ? [
+            '<div>',
+            `<p><strong>From:</strong> ${this.escapeHtml(originalFrom)}</p>`,
+            `<p><strong>Date:</strong> ${this.escapeHtml(originalDate)}</p>`,
+            `<p><strong>To:</strong> ${this.escapeHtml(originalTo)}</p>`,
+            `<p><strong>Subject:</strong> ${this.escapeHtml(originalSubject)}</p>`,
+            '</div><hr>',
+            detail.htmlBody,
+            ...(attachment.tooLarge
+              ? ['<p>The original message was too large to attach.</p>']
+              : []),
+          ].join('')
+        : null;
+      request = {
         fromAddress: mailboxEmail,
         toAddress: destination,
         subject: `Fwd: ${originalSubject}`,
@@ -539,9 +549,12 @@ export class MailRulesService {
               ],
             }
           : {}),
-      },
-      false,
-    );
+      };
+    } catch (err) {
+      await this.releaseForwardClaim(workspaceId, ruleId, markerMessageId);
+      throw err;
+    }
+    const sent = await this.stalwart.send(mailboxEmail, request, false);
     if (!sent.accepted) {
       this.logger.warn(
         `rules: FORWARD_COPY declined by the engine (${sent.reason ?? 'no reason given'}) rule=${ruleId} thread=${msg.threadId} lane=${sent.lane ?? '?'}`,
@@ -615,6 +628,32 @@ export class MailRulesService {
     } catch (err) {
       if ((err as { code?: string }).code === 'P2002') return 'already_claimed';
       throw err;
+    }
+  }
+
+  /**
+   * EO-FWD-CAPRACE-1 r2: undo THIS forward's claim (workspaceId + ruleId +
+   * messageId) after a failure between a successful claim and the send
+   * attempt, so a transient engine error does not drop the forward forever —
+   * the next watcher poll retries. Its own transaction (the claim's own
+   * transaction is long committed); a failed release only logs: the original
+   * error is what the caller must see.
+   */
+  private async releaseForwardClaim(
+    workspaceId: string,
+    ruleId: string,
+    markerMessageId: string,
+  ): Promise<void> {
+    try {
+      await this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, (tx) =>
+        tx.mailRuleForward.deleteMany({
+          where: { workspaceId, ruleId, messageId: markerMessageId },
+        }),
+      );
+    } catch (err) {
+      this.logger.warn(
+        `rules: FORWARD_COPY claim release failed rule=${ruleId} message=${markerMessageId}: ${(err as Error).message}`,
+      );
     }
   }
 
