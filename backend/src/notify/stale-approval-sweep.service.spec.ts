@@ -212,6 +212,19 @@ describe('StaleApprovalSweepService', () => {
       expect(notifyText).not.toHaveBeenCalled();
       expect(executeRaw).not.toHaveBeenCalled();
     });
+
+    it('EO-SW2-2: a claim failure logs a WARN naming the item id (degrade-clean)', async () => {
+      const { svc, withWorkspace } = makeSweep({ rows: [row({ id: 'warn-1' })] });
+      const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+      (withWorkspace as jest.Mock).mockImplementation((_ws: string, _uc: string | null, cb: any) =>
+        cb({ $executeRaw: jest.fn().mockRejectedValue(new Error('deadlock')) }),
+      );
+
+      expect(await svc.runSweep(NOW)).toBe(0);
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('stale-approval claim failed for item warn-1'),
+      );
+    });
   });
 
   describe('scheduledSweep gating', () => {

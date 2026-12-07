@@ -58,7 +58,9 @@ export interface InboundSmsInput {
 }
 
 export interface InboundSmsResult {
-  outcome: 'recorded' | 'duplicate' | 'unmatched';
+  // EO-STATE-3: 'workspace_inactive' = the owning workspace is locked (status
+  // not active), so the inbound row was NOT recorded; the webhook still ACKs.
+  outcome: 'recorded' | 'duplicate' | 'unmatched' | 'workspace_inactive';
   workspaceId: string | null;
   smsMessageId: string | null;
 }

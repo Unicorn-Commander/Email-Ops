@@ -829,6 +829,13 @@ describe('AgentReplyService', () => {
       expect(input.bodyHtml).not.toContain('<blockquote');
       expect(input.body).toContain('--\nConcierge · AI agent');
     });
+
+    it('EO-SW2-2: an LLM failure attempt logs a WARN (was DEBUG) naming the thread', async () => {
+      const { svc } = make({ chat: jest.fn().mockRejectedValue(new Error('gateway down')) });
+      const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+      await svc.draftReplyForInbound('ws1', MAILBOX, MSG);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('agent-reply LLM failed'));
+    });
   });
 });
 
