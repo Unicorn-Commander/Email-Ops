@@ -1282,4 +1282,17 @@ describe('MailRulesService', () => {
     expect(out).toEqual({ matched: 1, applied: 0 });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('no James sending identity for from-address'));
   });
+
+  it('EO-SW2-2: a hit-counter bump failure logs a WARN naming the mailbox', async () => {
+    const { service, tx } = make();
+    const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+    (tx.mailRule.updateMany as jest.Mock).mockRejectedValue(new Error('rls hiccup'));
+    const out = await service.applyInbound(WS, 'mb-1', 'founder@acme.test', inboundMsg, [
+      ruleRow(),
+    ] as any);
+    expect(out).toEqual({ matched: 1, applied: 1 });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('hit-counter bump failed mailbox=mb-1'),
+    );
+  });
 });

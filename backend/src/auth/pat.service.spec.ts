@@ -608,5 +608,24 @@ describe('PatService — mint-side hardening', () => {
       expect(legacyLines).toHaveLength(1);
       warn.mockRestore();
     });
+
+    it('EO-SW2-2: a failed lastUsedAt stamp logs a WARN naming the PAT id, never the token', async () => {
+      const { prisma } = makePrisma({ u1: { id: 'u1', isActive: true } });
+      const svc = new PatService(prisma);
+      const minted = await svc.createPat('u1', 'my-agent', VALID_OPTS());
+      (prisma.personalAccessToken.update as jest.Mock).mockRejectedValue(new Error('db down'));
+      const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+
+      await expect(svc.resolvePatRecord(minted.token)).resolves.toMatchObject({
+        user: { id: 'u1' },
+      });
+      await new Promise((r) => setImmediate(r));
+
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to stamp lastUsedAt for PAT pat-1'),
+      );
+      const logged = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(logged).not.toContain(minted.token);
+    });
   });
 });
