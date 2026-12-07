@@ -421,13 +421,14 @@ export class AuthService implements OnModuleInit {
       const user = await tx.user.update({ where: { id: userId }, data: { keycloakId } });
       await carryRemovals(tx, [...keys, keycloakId]);
       // A rebind retires the old subject: future key lookups cannot see it.
-      // Move every membership, including tombstones, before committing the
-      // link. A destination collision aborts this entire transaction; merging
+      // Move every source key (local id AND old subject), including tombstones,
+      // before committing the link. A destination collision aborts this entire
+      // transaction; merging
       // two independently assigned memberships needs an operator decision.
-      const oldSubject = keys.find((key) => key !== userId && key !== keycloakId);
-      if (oldSubject) {
+      const sourceKeys = keys.filter((key) => key !== keycloakId);
+      if (sourceKeys.length) {
         await tx.membership.updateMany({
-          where: { userKey: oldSubject },
+          where: { userKey: { in: sourceKeys } },
           data: { userKey: keycloakId },
         });
       }

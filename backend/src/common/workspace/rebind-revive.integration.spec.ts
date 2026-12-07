@@ -10,7 +10,7 @@ import { CalendarBridgeClient } from '../../calendar/calendar-bridge.client';
 import { MemberRemovalService } from '../../provisioning/member-removal.service';
 import { WorkspaceProvisioningService } from '../../workspaces/workspace-provisioning.service';
 import { Harness, openHarness, ZONES } from '../../../test/removed-member-harness';
-import { writeRevoked } from './membership-revocation';
+import { carryRemovals, lockPersonKeys, writeRevoked } from './membership-revocation';
 import { MembershipService } from './membership.service';
 import { WorkspacesService } from '../../workspaces/workspaces.service';
 import {
@@ -104,6 +104,74 @@ describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
       expect(rebound.id).toBe(user.id);
     },
   );
+
+  it.each([true, false])('F1: moves every source key (unlinked=%s)', async (local) => {
+    const { auth, prisma } = await world();
+    const user = await testUser('all-keys', { local });
+    const newKey = `kc-all-${randomUUID()}`;
+    const activeWs = await h.workspace();
+    const revokedWs = await h.workspace();
+    await h.member(activeWs, user.id, WorkspaceRole.ADMIN, MembershipStatus.ACTIVE, {
+      isDefault: true,
+    });
+    await h.member(revokedWs, user.id, WorkspaceRole.VIEWER);
+    await writeRevoked(prisma, revokedWs, user.id);
+    const sources = [
+      { ws: activeWs, key: user.id },
+      { ws: revokedWs, key: user.id },
+    ];
+    if (user.keycloakId) {
+      const oldWs = await h.workspace();
+      await h.member(oldWs, user.keycloakId, WorkspaceRole.OWNER);
+      sources.push({ ws: oldWs, key: user.keycloakId });
+    }
+    const before = await Promise.all(sources.map(({ ws, key }) => h.row(ws, key)));
+    const linked = await auth.validateKeycloakUser(newKey, {
+      email: user.email,
+      email_verified: true,
+    });
+    expect(linked.keycloakId).toBe(newKey);
+    for (const [i, { ws, key }] of sources.entries()) {
+      expect(await h.row(ws, newKey)).toEqual(before[i]);
+      expect(await h.row(ws, key)).toBeNull();
+    }
+  });
+
+  it.each([true, false])('F1: a clash rolls back every source key (unlinked=%s)', async (local) => {
+    const { auth, prisma } = await world();
+    const user = await testUser('all-keys-collision', { local });
+    const newKey = `kc-clash-${randomUUID()}`;
+    const activeWs = await h.workspace();
+    const revokedWs = await h.workspace();
+    await h.member(activeWs, user.id, WorkspaceRole.ADMIN);
+    await h.member(revokedWs, user.id, WorkspaceRole.VIEWER);
+    await writeRevoked(prisma, revokedWs, user.id);
+    await h.member(revokedWs, newKey, WorkspaceRole.OWNER);
+    const sources = [
+      { ws: activeWs, key: user.id },
+      { ws: revokedWs, key: user.id },
+      { ws: revokedWs, key: newKey },
+    ];
+    if (user.keycloakId) {
+      const oldWs = await h.workspace();
+      await h.member(oldWs, user.keycloakId, WorkspaceRole.MEMBER);
+      sources.push({ ws: oldWs, key: user.keycloakId });
+    }
+    const before = await Promise.all(sources.map(({ ws, key }) => h.row(ws, key)));
+    await expect(
+      auth.validateKeycloakUser(newKey, {
+        email: user.email,
+        email_verified: true,
+      }),
+    ).rejects.toThrow();
+    expect((await h.admin.user.findUniqueOrThrow({ where: { id: user.id } })).keycloakId).toBe(
+      user.keycloakId,
+    );
+    for (const [i, { ws, key }] of sources.entries()) {
+      expect(await h.row(ws, key)).toEqual(before[i]);
+    }
+    expect(await h.row(activeWs, newKey)).toBeNull();
+  });
 
   it('R1: a conflicting destination rolls back the identity and every membership', async () => {
     const { auth } = await world();
@@ -251,11 +319,11 @@ describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
     ['identity link', 'invitation'],
     ['identity link', 'admin'],
   ])('R3: %s revocation does not restore stale grants through %s', async (source, wayBack) => {
-    const { prisma, auth, removal } = await world();
+    const { prisma, removal } = await world();
     const ws = await h.workspace();
     const owner = await testUser('grant-owner');
-    const user = await testUser('grant-member', { local: source === 'identity link' });
-    const key = user.keycloakId ?? `kc-link-${randomUUID()}`;
+    const user = await testUser('grant-member');
+    const key = user.keycloakId!;
     await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
     await h.member(ws, key);
     const mailbox = await h.admin.mailboxAccount.create({
@@ -286,7 +354,7 @@ describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
       await h.admin.agentGrant.create({ data: { workspaceId: ws, memberKey, agentId: agent.id } });
     }
     let record: BootstrapPruneRevertRecord;
-    let returning = user;
+    const returning = user;
     if (source === 'prune') {
       process.env.EMAIL_OPS_ACCESS_LIST = `${owner.email}:OWNER`;
       __resetAccessListCacheForTests();
@@ -309,12 +377,12 @@ describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
       expect(parts).toHaveLength(3);
       await prisma.$executeRaw(Prisma.sql(parts, ws, [key]));
     } else {
-      // Remove the local key, then link it to a subject that has an ACTIVE
-      // membership and grants. carryRemovals revokes that subject row too.
-      await removal.remove(ws, user.id);
-      returning = await auth.validateKeycloakUser(key, {
-        email: user.email,
-        email_verified: true,
+      // Exercise link-time propagation on legacy aliases directly. A link
+      // with two rows in the same workspace now aborts on the key collision.
+      await prisma.$transaction(async (tx) => {
+        const keys = await lockPersonKeys(tx, user.id, 'EXCLUSIVE');
+        await writeRevoked(tx, ws, user.id);
+        await carryRemovals(tx, keys);
       });
     }
     expect((await h.row(ws, key))?.status).toBe('REVOKED');
