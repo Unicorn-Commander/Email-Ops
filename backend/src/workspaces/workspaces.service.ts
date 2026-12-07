@@ -6,11 +6,11 @@
  * missing: minting a new org (the caller becomes its OWNER), listing + managing
  * its members, and the invite → accept flow.
  *
- * Why NOT `withWorkspace` here: `workspaces`, `memberships`, and `invitations`
- * are CONTROL/IDENTITY tables, deliberately NOT RLS-fenced (create-org has no
- * prior workspace context; accept-by-token + list-mine span workspaces). So
- * these are plain Prisma writes, exactly as AuthService/MembershipService write
- * the global tables.
+ * `workspaces` and `memberships` are global control tables. Invitations are
+ * workspace scoped: admin paths use `withWorkspace` ahead of their follow-up
+ * RLS policy. Accept-by-token and
+ * list-mine resolve through the filtered system client, since they have no
+ * workspace context at entry.
  *
  * The fence is enforced HERE, in app code, by resolving the caller's ACTUAL
  * membership role per request (`resolveCallerRole`) — NOT the membership guard's
