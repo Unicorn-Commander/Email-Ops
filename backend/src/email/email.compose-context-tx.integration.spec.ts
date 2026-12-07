@@ -115,13 +115,7 @@ describe('EO-TXN-1 — compose context DB error vs the compose tx (real Postgres
             ucUid: string | null | undefined,
             fn: (tx: WorkspaceTxClient) => unknown,
             options?: Parameters<PrismaService['withWorkspace']>[3],
-          ) =>
-            target.withWorkspace(
-              workspaceId,
-              ucUid,
-              (tx) => fn(wrapTx(tx)) as never,
-              options,
-            );
+          ) => target.withWorkspace(workspaceId, ucUid, (tx) => fn(wrapTx(tx)) as never, options);
         }
         const value = Reflect.get(target, prop, receiver);
         return typeof value === 'function' ? value.bind(target) : value;
