@@ -397,6 +397,8 @@ export class WorkspacesService {
     // affecting changes serialize and can't both pass the check (the TOCTOU race).
     // The target is re-read under the lock (its role/status may have moved).
     const updated = await this.prisma.$transaction(async (tx) => {
+      // requireRole above authorized this workspace; grant cleanup is RLS-scoped.
+      await tx.$executeRaw`SELECT set_config('app.current_workspace', ${workspaceId}, true)`;
       // A re-add is a revive: hold the person's User row (a removal holds it
       // exclusively) and read every key they are known by under it.
       const personKeys = readd ? await lockPersonKeys(tx, targetUserKey, 'SHARE') : [];
@@ -769,6 +771,9 @@ export class WorkspacesService {
       if (invite.email.trim().toLowerCase() !== (user.email ?? '').trim().toLowerCase()) {
         throw new ForbiddenException('This invitation was issued to a different email address.');
       }
+      // The invitation establishes the workspace before touching RLS grant
+      // tables: a successful revive clears grants retained by other removers.
+      await tx.$executeRaw`SELECT set_config('app.current_workspace', ${invite.workspaceId}, true)`;
       // Serialize against workspace suspension/deletion before granting access.
       await tx.$queryRaw`SELECT id FROM workspaces WHERE id = ${invite.workspaceId} FOR SHARE`;
       const ws = await tx.workspace.findUniqueOrThrow({ where: { id: invite.workspaceId } });

@@ -274,12 +274,33 @@ export async function writeRevokedIfStatus(
 }
 
 /**
+ * Prune and carryRemovals retain grant rows; MemberRemovalService deletes
+ * them. A successful revive must not resurrect those retained permissions.
+ * Call only after the conditional UPDATE succeeded, in the SAME transaction
+ * with app.current_workspace set by the authorized caller. Delete only the
+ * revived row's grants; failed/stale revives and other members are untouched.
+ */
+async function clearRevivedGrants(
+  tx: RawClient,
+  workspaceId: Prisma.Sql,
+  userKey: string,
+): Promise<void> {
+  await tx.$executeRaw(Prisma.sql`
+    DELETE FROM "mailbox_grants"
+    WHERE "workspaceId" = ${workspaceId} AND "memberKey" = ${userKey}`);
+  await tx.$executeRaw(Prisma.sql`
+    DELETE FROM "agent_grants"
+    WHERE "workspaceId" = ${workspaceId} AND "memberKey" = ${userKey}`);
+}
+
+/**
  * Way back (a): an invitation created AFTER the removal, accepted. The compare
  * is column to column inside the UPDATE (the invitation's `createdAt` against
  * the row's `revokedAt`, both written by the database clock), and the member
  * takes the INVITATION's role. False: the row is not REVOKED any more, or the
  * invitation is older than the removal (or the moment is unknown), under this
- * key or under any other key of the person (`keys`).
+ * key or under any other key of the person (`keys`). No revocation source
+ * bypasses this strict rule; a successful revive starts with no retained grants.
  */
 export async function reviveByInvitation(
   tx: RawClient,
@@ -293,6 +314,13 @@ export async function reviveByInvitation(
       AND m."workspaceId" = i."workspaceId" AND m."userKey" = ${args.userKey}
       AND ${revivableBefore(Prisma.sql`i."createdAt"`)}
       AND NOT ${removedUnderAnyKey(Prisma.sql`i."workspaceId"`, args.keys, Prisma.sql`i."createdAt"`)}`);
+  if (changed === 1) {
+    await clearRevivedGrants(
+      tx,
+      Prisma.sql`(SELECT "workspaceId" FROM "invitations" WHERE "id" = ${args.invitationId})`,
+      args.userKey,
+    );
+  }
   return changed === 1;
 }
 
@@ -312,12 +340,13 @@ export async function readDbNow(tx: RawClient): Promise<string> {
 }
 
 /**
- * Way back (b) and the operator's undo: a deliberate re-add decided at
+ * Way back (b): a deliberate re-add decided at
  * `decidedAt` (from `readDbNow`). A removal stamped at or after that moment
  * wins, including a control plane `eventAt` a few seconds ahead. The
  * moment is cut to the column's precision so the compare cannot be opened by
  * sub-millisecond rounding. `status` is ACTIVE for the members API; the prune
- * undo may restore SUSPENDED.
+ * undo may restore SUSPENDED. Undo uses exact prune provenance instead of
+ * the normal strict-before rule. Both discard the revived row's old grants.
  */
 export async function reviveAt(
   tx: RawClient,
@@ -361,6 +390,7 @@ export async function reviveAt(
     WHERE m."workspaceId" = ${args.workspaceId} AND m."userKey" = ${args.userKey}
       AND ${predicate}
       AND NOT ${blocked}`);
+  if (changed === 1) await clearRevivedGrants(tx, Prisma.sql`${args.workspaceId}`, args.userKey);
   return changed === 1;
 }
 

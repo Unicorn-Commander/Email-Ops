@@ -244,6 +244,7 @@ export async function revertBootstrapPrune(
   const skipped: string[] = [];
   for (const row of record.rows) {
     const revived = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('app.current_workspace', ${record.workspaceId}, true)`;
       await tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${record.workspaceId} FOR KEY SHARE`;
       const keys = await lockPersonKeys(tx, row.userKey, 'SHARE');
       await lockMemberRows(tx, record.workspaceId, keys);

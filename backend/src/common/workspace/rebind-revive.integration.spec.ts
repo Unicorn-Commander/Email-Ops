@@ -242,4 +242,153 @@ describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
     delete legacy.issuedAt;
     await expect(revertBootstrapPrune(prisma, legacy)).rejects.toThrow(/issue time/);
   });
+  it.each([
+    ['prune', 'invitation'],
+    ['prune', 'admin'],
+    ['prune', 'undo'],
+    ['runbook', 'invitation'],
+    ['runbook', 'admin'],
+    ['identity link', 'invitation'],
+    ['identity link', 'admin'],
+  ])('R3: %s revocation does not restore stale grants through %s', async (source, wayBack) => {
+    const { prisma, auth, removal } = await world();
+    const ws = await h.workspace();
+    const owner = await testUser('grant-owner');
+    const user = await testUser('grant-member', { local: source === 'identity link' });
+    const key = user.keycloakId ?? `kc-link-${randomUUID()}`;
+    await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+    await h.member(ws, key);
+    const mailbox = await h.admin.mailboxAccount.create({
+      data: {
+        workspaceId: ws,
+        emailAddress: `desk-${randomUUID()}@example.com`,
+        provider: 'stalwart',
+        ownerKind: 'SHARED',
+        kind: 'shared',
+      },
+    });
+    const agent = await h.admin.agent.create({
+      data: {
+        workspaceId: ws,
+        key: `agent-${randomUUID()}`,
+        displayName: 'Example Agent',
+      },
+    });
+    // Another member's grants prove that cleanup is limited to the revived row.
+    for (const memberKey of [key, owner.keycloakId!]) {
+      await h.admin.mailboxGrant.create({
+        data: {
+          workspaceId: ws,
+          memberKey,
+          mailboxAccountId: mailbox.id,
+        },
+      });
+      await h.admin.agentGrant.create({ data: { workspaceId: ws, memberKey, agentId: agent.id } });
+    }
+    let record: BootstrapPruneRevertRecord;
+    let returning = user;
+    if (source === 'prune') {
+      process.env.EMAIL_OPS_ACCESS_LIST = `${owner.email}:OWNER`;
+      __resetAccessListCacheForTests();
+      await pruneForeignBootstrapMemberships(prisma, {
+        bootstrapWorkspaceId: ws,
+        bootstrapDomains: 'operator.example.com',
+        apply: true,
+        writeRevertRecord: (r) => {
+          record = r;
+        },
+      });
+    } else if (source === 'runbook') {
+      // Execute the documented removal statement itself with bound fixture values.
+      const runbook = readFileSync(
+        join(__dirname, '../../../../docs/ops/customer-data-export-and-deletion.md'),
+        'utf8',
+      );
+      const sql = runbook.match(/^UPDATE "memberships" SET "status" = 'REVOKED'[^;]+;/m)![0];
+      const parts = sql.split(/:w\b|:revoke_member_keys\b/);
+      expect(parts).toHaveLength(3);
+      await prisma.$executeRaw(Prisma.sql(parts, ws, [key]));
+    } else {
+      // Remove the local key, then link it to a subject that has an ACTIVE
+      // membership and grants. carryRemovals revokes that subject row too.
+      await removal.remove(ws, user.id);
+      returning = await auth.validateKeycloakUser(key, {
+        email: user.email,
+        email_verified: true,
+      });
+    }
+    expect((await h.row(ws, key))?.status).toBe('REVOKED');
+    expect(await h.admin.mailboxGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+      1,
+    );
+    const service = new WorkspacesService(
+      prisma,
+      new MembershipService(prisma, new ConfigService({ EMAIL_OPS_TENANCY_ENABLED: 'true' })),
+      removal,
+    );
+    if (wayBack === 'invitation') {
+      const revoked = await h.row(ws, key);
+      const stale = await service.invite(ws, owner, { email: user.email });
+      await h.admin.invitation.update({
+        where: { id: stale.id },
+        data: {
+          createdAt: new Date(revoked!.revokedAt!),
+        },
+      });
+      await expect(service.acceptInvite(returning, stale.token!)).rejects.toThrow(
+        /before you were removed/,
+      );
+      expect(await h.row(ws, key)).toEqual(revoked);
+      expect(await h.admin.mailboxGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+        1,
+      );
+      expect(await h.admin.agentGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+        1,
+      );
+      // An unknown revocation is closed too, regardless of invitation age.
+      await h.admin.membership.update({
+        where: { userKey_workspaceId: { userKey: key, workspaceId: ws } },
+        data: { revokedAt: null },
+      });
+      const unknown = await service.invite(ws, owner, { email: user.email });
+      await expect(service.acceptInvite(returning, unknown.token!)).rejects.toThrow(
+        /before you were removed/,
+      );
+      expect(await h.row(ws, key)).toMatchObject({ status: 'REVOKED', revokedAt: null });
+      expect(await h.admin.mailboxGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+        1,
+      );
+      expect(await h.admin.agentGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+        1,
+      );
+      // Return this fixture to its original source's stamp for the successful path.
+      await h.admin.membership.update({
+        where: { userKey_workspaceId: { userKey: key, workspaceId: ws } },
+        data: { revokedAt: new Date(revoked!.revokedAt!) },
+      });
+      const invitation = await service.invite(ws, owner, {
+        email: user.email,
+        role: WorkspaceRole.VIEWER,
+      });
+      await service.acceptInvite(returning, invitation.token!);
+      expect((await h.row(ws, key))?.role).toBe('VIEWER');
+    } else if (wayBack === 'admin') {
+      await service.updateMember(ws, owner, key, { status: MembershipStatus.ACTIVE });
+    } else {
+      expect((await revertBootstrapPrune(prisma, record!)).restored).toContain(key);
+    }
+    expect((await h.row(ws, key))?.status).toBe('ACTIVE');
+    expect(await h.admin.mailboxGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(
+      0,
+    );
+    expect(await h.admin.agentGrant.count({ where: { workspaceId: ws, memberKey: key } })).toBe(0);
+    expect(
+      await h.admin.mailboxGrant.count({
+        where: { workspaceId: ws, memberKey: owner.keycloakId! },
+      }),
+    ).toBe(1);
+    expect(
+      await h.admin.agentGrant.count({ where: { workspaceId: ws, memberKey: owner.keycloakId! } }),
+    ).toBe(1);
+  });
 });
