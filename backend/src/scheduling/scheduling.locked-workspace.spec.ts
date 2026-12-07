@@ -79,5 +79,56 @@ describe('EO-STATE-1 a scheduled send due in a locked workspace', () => {
     const last = updateMany.mock.calls.at(-1)![0];
     expect(last.where).toEqual({ id: 'sch-locked', state: ScheduledSendState.CLAIMED });
     expect(last.data.state).toBe(ScheduledSendState.FAILED);
+    // EO-STATE r2-2: the locked refusal keeps its stable reason on the row.
+    expect(last.data.failureReason).toBe('workspace_inactive');
+  });
+
+  it('EO-STATE r2-2: the stored reason is projected on the API view (failure_reason)', async () => {
+    // The row as the fire loop left it: FAILED carrying workspace_inactive.
+    const failed = {
+      id: 'sch-locked',
+      workspaceId: WS,
+      mailboxId: 'mb-1',
+      payload: { toAddress: 'you@acme.test', subject: 'Later', body: 'Body' },
+      sendAt: new Date('2026-07-18T10:00:00.000Z'),
+      state: ScheduledSendState.FAILED,
+      failureReason: 'workspace_inactive',
+      createdBy: UC,
+      createdAt: new Date('2026-07-17T10:00:00.000Z'),
+      sentAt: null,
+    };
+    const tx: any = {
+      user: { findFirst: jest.fn().mockResolvedValue(null) },
+      membership: { findUnique: jest.fn().mockResolvedValue(null) },
+      mailboxAccount: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'mb-1',
+          workspaceId: WS,
+          active: true,
+          provider: 'stalwart',
+          emailAddress: 'desk@example.test',
+          ownerKind: 'SHARED',
+          ownerKey: null,
+        }),
+      },
+      scheduledSend: { findFirst: jest.fn().mockResolvedValue(failed) },
+    };
+    const prisma: any = {
+      systemClient: {},
+      withWorkspace: jest.fn(async (_w: string, _u: string | null, fn: (t: unknown) => unknown) =>
+        fn(tx),
+      ),
+    };
+    const stalwart: any = { isConfigured: () => true };
+    const mailProvider: any = { handles: () => false };
+    const service = new SchedulingService(prisma, stalwart, mailProvider, {} as never);
+    const view = await service.getScheduledSend(
+      { id: UC, keycloakId: UC } as never,
+      WS,
+      'mb-1',
+      'sch-locked',
+    );
+    expect(view?.state).toBe('failed');
+    expect(view?.failure_reason).toBe('workspace_inactive');
   });
 });

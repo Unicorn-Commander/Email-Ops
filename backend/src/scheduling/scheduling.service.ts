@@ -743,8 +743,14 @@ export class SchedulingService {
           await this.deferScheduledSendForCap(row, now).catch(() => undefined);
           continue;
         }
+        // EO-STATE r2-2: a locked workspace keeps its reason on the row, so the
+        // schedule view can say "Not sent: this workspace is locked". FAILED is
+        // terminal (out of the due query), so there is no retry storm.
+        const lockedReason = isWorkspaceInactiveError(err) ? WORKSPACE_INACTIVE_SEND_REASON : null;
         this.logger.warn(`scheduled send failed row=${row.id}: ${(err as Error).message}`);
-        await this.markScheduledSend(row, ScheduledSendState.FAILED).catch(() => undefined);
+        await this.markScheduledSend(row, ScheduledSendState.FAILED, null, lockedReason).catch(
+          () => undefined,
+        );
       }
     }
     return sent;
@@ -1103,10 +1109,14 @@ export class SchedulingService {
     row: Pick<ScheduledSend, 'id'>,
     state: ScheduledSendState,
     sentAt: Date | null = null,
+    failureReason: string | null = null,
   ): Promise<void> {
+    // EO-STATE r2-2: a terminal FAILED row carries its stable reason (today
+    // 'workspace_inactive'); every other transition clears it (NULL), so a
+    // reason never outlives the failure it explains.
     await this.prisma.systemClient.scheduledSend.updateMany({
       where: { id: row.id, state: ScheduledSendState.CLAIMED },
-      data: { state, sentAt },
+      data: { state, sentAt, failureReason },
     });
   }
 
@@ -1350,6 +1360,9 @@ export class SchedulingService {
       created_by: row.createdBy,
       created_at: row.createdAt.toISOString(),
       sent_at: row.sentAt?.toISOString() ?? null,
+      // EO-STATE r2-2: the stable reason a terminal FAILED row carries
+      // ('workspace_inactive' for a locked workspace), NULL otherwise.
+      failure_reason: row.failureReason ?? null,
     };
   }
 }

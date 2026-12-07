@@ -1,0 +1,11 @@
+-- EO-STATE r2-2: a locked scheduled send keeps its reason.
+--
+-- A scheduled send that came due in a suspended / archived / deleting
+-- workspace is refused at the compose choke point and parked FAILED. The row
+-- must say WHY in a stable machine reason ("workspace_inactive") so the API
+-- can project it and the schedule view can say "Not sent: this workspace is
+-- locked" instead of a bare failure.
+--
+-- Additive only: one nullable column, no default, no rewrite, no constraint,
+-- no index. Every pre-existing row stays NULL.
+ALTER TABLE "scheduled_sends" ADD COLUMN IF NOT EXISTS "failureReason" TEXT;

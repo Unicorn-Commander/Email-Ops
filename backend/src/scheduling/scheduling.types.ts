@@ -75,6 +75,8 @@ export interface ScheduledSendView {
   created_by: string | null;
   created_at: string;
   sent_at: string | null;
+  /** EO-STATE r2-2: stable reason for a terminal FAILED row (e.g. 'workspace_inactive'), else null. */
+  failure_reason: string | null;
 }
 
 export type SnoozeState = SnoozedThreadState;

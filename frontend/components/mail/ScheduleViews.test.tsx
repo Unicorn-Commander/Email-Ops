@@ -78,4 +78,22 @@ describe('scheduled send list', () => {
     assert.ok(screen.getByText('Outcome unknown, check Sent before retrying'));
     assert.equal(screen.queryByRole('button', { name: 'Cancel' }), null);
   });
+
+  it('EO-STATE r2-2: a workspace-locked failure says the workspace is locked', () => {
+    const { render, screen } = testing;
+    const locked: ScheduledSendView = {
+      id: 'scheduled-locked',
+      mailbox_id: 'mailbox-1',
+      payload: { toAddress: 'recipient@example.com', subject: 'Blocked by the lock', body: '' },
+      send_at: '2026-11-15T09:00:00.000Z',
+      state: 'failed',
+      created_by: 'fictional-user',
+      created_at: '2026-11-14T12:00:00.000Z',
+      sent_at: null,
+      failure_reason: 'workspace_inactive',
+    };
+    render(<ScheduledSendList items={[locked]} onCancel={() => assert.fail('must offer no action')} />);
+    assert.ok(screen.getByText('Not sent: this workspace is locked'));
+    assert.equal(screen.queryByText('Failed, not sent'), null);
+  });
 });
