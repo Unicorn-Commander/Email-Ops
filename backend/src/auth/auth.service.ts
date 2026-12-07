@@ -420,6 +420,17 @@ export class AuthService implements OnModuleInit {
       const keys = await lockPersonKeys(tx, userId, 'EXCLUSIVE');
       const user = await tx.user.update({ where: { id: userId }, data: { keycloakId } });
       await carryRemovals(tx, [...keys, keycloakId]);
+      // A rebind retires the old subject: future key lookups cannot see it.
+      // Move every membership, including tombstones, before committing the
+      // link. A destination collision aborts this entire transaction; merging
+      // two independently assigned memberships needs an operator decision.
+      const oldSubject = keys.find((key) => key !== userId && key !== keycloakId);
+      if (oldSubject) {
+        await tx.membership.updateMany({
+          where: { userKey: oldSubject },
+          data: { userKey: keycloakId },
+        });
+      }
       return user;
     });
   }
@@ -445,12 +456,11 @@ export class AuthService implements OnModuleInit {
     //    identity is a conflict (email reuse / offboarding / a forged email
     //    claim), and rebinding would hand the existing account — its id, stored
     //    Keycloak refresh token, and any id-keyed data — to the new sub. (Note it
-    //    would NOT even transfer workspace access: memberships key off keycloakId,
-    //    so a rebind orphans them — auto-rebind was never a complete migration
-    //    path.) The historical auto-rebind is preserved behind
+    //    transfers workspace access too: the link transaction re-keys all
+    //    memberships, preserving revocations.) Rebinding is gated behind
     //    EMAIL_OPS_ALLOW_KEYCLOAK_REBIND (default OFF = fail closed), for a
     //    Keycloak realm migration where users keep their email but get a new sub
-    //    — and even then the operator must also re-key memberships.
+    //    — conflicting destination memberships abort the link transaction.
     //    EO-AUTH-1: only an email the identity provider VERIFIED may link or
     //    rebind a row. The lookup itself is not gated, so an unverified claim on
     //    an already-linked email is still refused as an identity conflict. An
@@ -473,7 +483,7 @@ export class AuthService implements OnModuleInit {
           user = await this.linkKeycloakId(byEmail.id, keycloakId);
           this.logger.warn(
             `Rebound ${email} from Keycloak sub ${byEmail.keycloakId} to ${keycloakId} ` +
-              `(EMAIL_OPS_ALLOW_KEYCLOAK_REBIND enabled — migration window; re-key memberships too)`,
+              `(EMAIL_OPS_ALLOW_KEYCLOAK_REBIND enabled — migration window; memberships re-keyed)`,
           );
         } else {
           this.logger.warn(
