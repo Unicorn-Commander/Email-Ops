@@ -62,17 +62,18 @@ describe('scheduled send list', () => {
     assert.equal(screen.queryByRole('button', { name: 'Cancel' }), null);
   });
 
-  it('EO-SILENT-F2b: an outcome-unknown row says to check Sent (defensive state)', () => {
+  it('EO-SILENT-F2: an unknown outcome says to check Sent and cannot be retried', () => {
     const { render, screen } = testing;
     const unknown: ScheduledSendView = {
       id: 'scheduled-unknown',
       mailbox_id: 'mailbox-1',
       payload: { toAddress: 'recipient@example.com', subject: 'Did it leave?', body: '' },
       send_at: '2026-11-15T09:00:00.000Z',
-      state: 'unknown_outcome',
+      state: 'failed',
       created_by: 'fictional-user',
       created_at: '2026-11-14T12:00:00.000Z',
       sent_at: null,
+      failure_reason: 'send_outcome_unknown',
     };
     render(<ScheduledSendList items={[unknown]} onCancel={() => assert.fail('must offer no action')} />);
     assert.ok(screen.getByText('Outcome unknown, check Sent before retrying'));

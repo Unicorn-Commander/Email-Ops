@@ -161,6 +161,23 @@ function accountIdOf(fetchSpy: jest.Mock, method: string, nth = 0): string | und
 }
 
 describe('JamesClient', () => {
+  it.each([
+    ['explicit rejection', { notCreated: { sub: { type: 'forbidden' } } }, 'james submission not created: forbidden'],
+    ['submission accepted without Email id', { created: { sub: { id: 'submission-1' } } }, 'UNKNOWN_OUTCOME'],
+  ])('%s is classified before a scheduler retry', async (_label, submission, reason) => {
+    const client = new JamesClient(makeConfig(CONFIGURED));
+    jest.spyOn(client as any, 'resolveMailboxIdForRole').mockResolvedValue('mailbox-1');
+    jest.spyOn(client as any, 'jmap').mockImplementation(async (calls: any[]) =>
+      calls[0][0] === 'Identity/get'
+        ? [['Identity/get', { list: [{ id: 'identity-1', email: 'desk@example.com' }] }, '0']]
+        : [['Email/set', { created: {} }, '0'], ['EmailSubmission/set', submission, '1']],
+    );
+    const result = await client.send('desk@example.com', {
+      fromAddress: 'desk@example.com', toAddress: 'reader@example.com', subject: 'Later', body: 'Hello',
+    }, false);
+    expect(result).toMatchObject({ accepted: false, reason });
+  });
+
   const origFetch = global.fetch;
   afterEach(() => {
     global.fetch = origFetch;

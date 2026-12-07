@@ -13,12 +13,11 @@ import { EmailService } from './email.service';
  * listFolderThreads now flags that with `error: true` (an empty threads list
  * from a FAILED call is an outage, not an empty folder). EmailService must turn
  * that into status `provider_error` exactly like EngineMailProvider.listInbox
- * does (status only when there are no threads to show; mirror rows keep
- * serving when they merged). A COMPLETED read of an empty folder stays `ok`
+ * does. Mirror rows keep serving when they merged. A COMPLETED empty folder stays `ok`
  * with [].
  *
  * EO-SILENT-F1b (send-back): a merged non-empty page during an outage is still
- * `ok` (the enum is untouched) but the page carries the additive boolean
+ * `provider_error` and the page carries the additive boolean
  * `live_unavailable: true` whenever the live read FAILED, whatever the thread
  * count — a stale mirror page must never read as an up-to-date inbox.
  *
@@ -119,18 +118,18 @@ describe('EO-SILENT-F1: a JMAP engine outage is provider_error, not an empty inb
     expect(page.liveUnavailable).toBe(false);
   });
 
-  it('EO-SILENT-F1b: mirror rows served through an outage stay ok BUT flag live_unavailable', async () => {
+  it('EO-SILENT-F1: mirror rows served through an outage report provider_error', async () => {
     const service = buildService(
       makeTx([mirrorMessage()]),
       cannedStalwart({ threads: [], error: true }),
     );
     const page = await service.listMailboxInboxPage(WS, UC_UID, MB_ID);
     expect(page.threads.map((t) => t.id)).toEqual(['thr-mirror-1']);
-    expect(page.status).toBe('ok');
+    expect(page.status).toBe('provider_error');
     expect(page.liveUnavailable).toBe(true);
   });
 
-  it('live threads from a partially-failed read still render (status ok)', async () => {
+  it('live threads from a partially-failed read still render with provider_error', async () => {
     const service = buildService(
       makeTx([]),
       cannedStalwart({
@@ -150,7 +149,7 @@ describe('EO-SILENT-F1: a JMAP engine outage is provider_error, not an empty inb
     );
     const page = await service.listMailboxInboxPage(WS, UC_UID, MB_ID);
     expect(page.threads.map((t) => t.id)).toEqual(['thr-live-1']);
-    expect(page.status).toBe('ok');
+    expect(page.status).toBe('provider_error');
     expect(page.liveUnavailable).toBe(true);
   });
 });

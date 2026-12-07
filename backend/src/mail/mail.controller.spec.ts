@@ -93,7 +93,7 @@ describe('MailController (webmail wave)', () => {
     expect(JSON.stringify(out)).not.toMatch(/token=|Bearer /i);
   });
 
-  it('EO-SILENT-F1b: GET :mailboxId/threads echoes live_unavailable (ok + stale mirror rows)', async () => {
+  it('EO-SILENT-F1: GET :mailboxId/threads echoes provider_error with stale rows', async () => {
     const listMailboxInboxPage = jest.fn().mockResolvedValue({
       threads: [{ id: 't-mirror' }],
       nextPageToken: null,
@@ -101,11 +101,11 @@ describe('MailController (webmail wave)', () => {
       pagingMode: 'offset',
       searchSupported: true,
       reason: null,
-      status: 'ok',
+      status: 'provider_error',
       liveUnavailable: true,
     });
     const out = await make({ listMailboxInboxPage }).threads(WS, user(), 'mb-1');
-    expect(out).toMatchObject({ status: 'ok', live_unavailable: true });
+    expect(out).toMatchObject({ status: 'provider_error', live_unavailable: true });
   });
 
   it('EO-SILENT-F1b: a completed read echoes live_unavailable:false', async () => {
