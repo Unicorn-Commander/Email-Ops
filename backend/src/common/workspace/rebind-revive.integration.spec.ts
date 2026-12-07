@@ -9,7 +9,15 @@ import { __resetAccessListCacheForTests } from '../../auth/access-list';
 import { CalendarBridgeClient } from '../../calendar/calendar-bridge.client';
 import { MemberRemovalService } from '../../provisioning/member-removal.service';
 import { WorkspaceProvisioningService } from '../../workspaces/workspace-provisioning.service';
-import { Harness, openHarness, ZONES } from '../../../test/removed-member-harness';
+import {
+  background,
+  Harness,
+  openHarness,
+  waitUntilBlockedBy,
+  whileHolding,
+  ZONES,
+} from '../../../test/removed-member-harness';
+import * as revocation from './membership-revocation';
 import {
   carryRemovals,
   lockPersonKeys,
@@ -296,6 +304,100 @@ describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
         }),
       ).toBe(true);
     });
+  });
+
+  it.each([MembershipStatus.REVOKED, MembershipStatus.SUSPENDED])(
+    'P1: prune records only its own writes after a concurrent %s change',
+    async (status) => {
+      const { prisma } = await world();
+      const ws = await h.workspace();
+      const user = await testUser('prune-race');
+      const key = user.keycloakId!;
+      await h.member(ws, key, WorkspaceRole.ADMIN, MembershipStatus.ACTIVE, { isDefault: true });
+      let record: BootstrapPruneRevertRecord | undefined;
+      let clock: jest.SpyInstance | undefined;
+      try {
+        const result = await whileHolding(
+          prisma,
+          (tx) => lockPersonKeys(tx, key, 'EXCLUSIVE'),
+          async (held) => {
+            const pruning = background(
+              pruneForeignBootstrapMemberships(prisma, {
+                bootstrapWorkspaceId: ws,
+                bootstrapDomains: 'operator.example.com',
+                apply: true,
+                writeRevertRecord: (r) => {
+                  record = r;
+                },
+              }),
+            );
+            await waitUntilBlockedBy(h.admin, held.pid);
+            await held.release(async (tx) => {
+              if (status === MembershipStatus.REVOKED) {
+                await writeRevoked(tx, ws, key);
+                const [row] = await tx.$queryRaw`
+                  SELECT to_char("revokedAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS stamp
+                  FROM "memberships" WHERE "workspaceId" = ${ws} AND "userKey" = ${key}`;
+                // Force the prune's decision into this removal's millisecond.
+                // Locks and conditional writes still run on real PostgreSQL.
+                clock = jest.spyOn(revocation, 'readDbNow').mockResolvedValue(row.stamp);
+              } else {
+                await tx.membership.update({
+                  where: { userKey_workspaceId: { userKey: key, workspaceId: ws } },
+                  data: { status, isDefault: false },
+                });
+              }
+            });
+            return pruning;
+          },
+        );
+        expect(record).toBeDefined();
+        const undo = await revertBootstrapPrune(prisma, record!);
+        expect((await h.row(ws, key))?.status).toBe(status);
+        if (status === MembershipStatus.REVOKED) {
+          expect(record!.rows).toEqual([]);
+          expect(result.revoke).toEqual([]);
+          expect(result.kept).toEqual([{ userKey: key, reason: expect.stringMatching(/skipped/) }]);
+          expect(undo).toEqual({ restored: [], skipped: [] });
+        } else {
+          expect(record!.rows).toEqual([
+            { userKey: key, priorStatus: status, priorIsDefault: false },
+          ]);
+          expect(result.revoke).toEqual([
+            expect.objectContaining({ userKey: key, priorStatus: status, priorIsDefault: false }),
+          ]);
+          expect(undo).toEqual({ restored: [key], skipped: [] });
+          expect((await h.row(ws, key))?.isDefault).toBe(false);
+        }
+      } finally {
+        clock?.mockRestore();
+      }
+    },
+  );
+
+  it('P1: a failed record write rolls back every prune update', async () => {
+    const { prisma } = await world();
+    const ws = await h.workspace();
+    const active = await testUser('prune-rollback-active');
+    const suspended = await testUser('prune-rollback-suspended');
+    const keys = [active.keycloakId!, suspended.keycloakId!];
+    await h.member(ws, keys[0], WorkspaceRole.ADMIN, MembershipStatus.ACTIVE, { isDefault: true });
+    await h.member(ws, keys[1], WorkspaceRole.VIEWER, MembershipStatus.SUSPENDED);
+    const before = await Promise.all(keys.map((key) => h.row(ws, key)));
+    let recorded: BootstrapPruneRevertRecord | undefined;
+    await expect(
+      pruneForeignBootstrapMemberships(prisma, {
+        bootstrapWorkspaceId: ws,
+        bootstrapDomains: 'operator.example.com',
+        apply: true,
+        writeRevertRecord: (record) => {
+          recorded = record;
+          throw new Error('fixture record write failed');
+        },
+      }),
+    ).rejects.toThrow('fixture record write failed');
+    expect(recorded?.rows).toHaveLength(2);
+    expect(await Promise.all(keys.map((key) => h.row(ws, key)))).toEqual(before);
   });
 
   it('R2: prune, members API removal, undo keeps the later removal', async () => {

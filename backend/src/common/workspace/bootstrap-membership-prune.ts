@@ -1,6 +1,7 @@
 import { InvitationStatus, MembershipStatus, PrismaClient } from '@prisma/client';
 import { resolveUserAccess } from '../../auth/access-list';
 import {
+  LockedMemberRow,
   lockMemberRows,
   lockPersonKeys,
   readDbNow,
@@ -30,9 +31,9 @@ import {
  * operator too).
  *
  * Way back: with `apply`, `writeRevertRecord` is REQUIRED and is awaited with
- * every affected row's prior status and isDefault BEFORE any row changes (a
- * failed write aborts the prune). `revertBootstrapPrune` restores exactly
- * those rows from that record.
+ * only successfully changed rows' locked prior status and isDefault BEFORE
+ * COMMIT (a failed record write rolls back the prune). `revertBootstrapPrune`
+ * restores exactly those rows from that record.
  */
 export interface BootstrapPruneRevertRecord {
   kind: 'bootstrap-membership-prune';
@@ -46,7 +47,7 @@ export interface BootstrapPruneOptions {
   bootstrapWorkspaceId: string;
   bootstrapDomains: string | undefined;
   apply: boolean;
-  /** Durably store the revert record; awaited before any update. Required with apply. */
+  /** Durably store successful updates' revert record before commit. Required with apply. */
   writeRevertRecord?: (record: BootstrapPruneRevertRecord) => Promise<void> | void;
 }
 
@@ -165,29 +166,55 @@ export async function pruneForeignBootstrapMemberships(
     if (!options.writeRevertRecord) {
       throw new Error('Refusing to apply without a revert record writer.');
     }
-    await prisma.$transaction(async (tx) => {
+    result.revoke = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${workspaceId} FOR KEY SHARE`;
       const people: string[][] = [];
       for (const r of [...result.revoke].sort((a, b) => a.userKey.localeCompare(b.userKey))) {
         people.push(await lockPersonKeys(tx, r.userKey, 'EXCLUSIVE'));
       }
-      for (const keys of people) await lockMemberRows(tx, workspaceId, keys);
-      // Millisecond precision, exactly as stored in revokedAt. Persist this
-      // before writing, while holding the locks: undo must identify THIS prune.
+      const lockedRows = new Map<string, LockedMemberRow>();
+      for (const keys of people) {
+        for (const row of await lockMemberRows(tx, workspaceId, keys)) {
+          lockedRows.set(row.userKey, row);
+        }
+      }
+      // Re-read by locking: the candidate scan may predate another removal or
+      // status/default change. Record only writes THIS prune actually performs.
       const issuedAt = await readDbNow(tx);
+      const changed: BootstrapPruneResult['revoke'] = [];
+      for (const candidate of result.revoke) {
+        const row = lockedRows.get(candidate.userKey);
+        if (
+          !row ||
+          row.status === MembershipStatus.REVOKED ||
+          !(await writeRevokedIfStatus(tx, workspaceId, row.userKey, row.status, issuedAt))
+        ) {
+          result.kept.push({
+            userKey: candidate.userKey,
+            reason: 'skipped: membership disappeared, was revoked, or conditional write failed',
+          });
+          continue;
+        }
+        changed.push({
+          ...candidate,
+          role: String(row.role),
+          priorStatus: row.status,
+          priorIsDefault: row.isDefault,
+        });
+      }
+      // Still inside the transaction: failure to persist the exact undo record
+      // must roll back all writes, while failed writes must never enter it.
       await options.writeRevertRecord!({
         kind: 'bootstrap-membership-prune',
         workspaceId,
         issuedAt,
-        rows: result.revoke.map((r) => ({
+        rows: changed.map((r) => ({
           userKey: r.userKey,
           priorStatus: r.priorStatus,
           priorIsDefault: r.priorIsDefault,
         })),
       });
-      for (const r of result.revoke) {
-        await writeRevokedIfStatus(tx, workspaceId, r.userKey, r.priorStatus, issuedAt);
-      }
+      return changed;
     });
     result.applied = true;
   }

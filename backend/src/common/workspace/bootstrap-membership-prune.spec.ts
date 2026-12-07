@@ -102,7 +102,15 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
       { workspaceId: BOOT, status: InvitationStatus.ACCEPTED, acceptedByKey: 'kc-invited' },
     ];
     const prisma = {
-      $transaction: jest.fn(async (fn: any) => fn(prisma)),
+      $transaction: jest.fn(async (fn: any) => {
+        const before = memberships.map((m) => ({ ...m }));
+        try {
+          return await fn(prisma);
+        } catch (error) {
+          memberships.splice(0, memberships.length, ...before);
+          throw error;
+        }
+      }),
       membership: {
         findMany: jest.fn(async ({ where }: any) =>
           memberships
@@ -226,7 +234,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         record = JSON.parse(JSON.stringify(r));
       },
     });
-    expect(updatesBeforeRecord).toBe(0);
+    expect(updatesBeforeRecord).toBe(2);
     expect(memberships.find((m) => m.userKey === 'kc-b')!.status).toBe(MembershipStatus.REVOKED);
     // EOREM-1: every write of REVOKED carries its moment.
     for (const key of ['kc-a', 'kc-b']) {
@@ -275,8 +283,9 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
     expect(prisma.$executeRaw).not.toHaveBeenCalled();
   });
 
-  it('a failed revert record write aborts before any update', async () => {
-    const { prisma } = fake();
+  it('a failed revert record write rolls back every update', async () => {
+    const { prisma, memberships } = fake();
+    const before = memberships.map((m) => ({ ...m }));
     await expect(
       pruneForeignBootstrapMemberships(prisma as any, {
         bootstrapWorkspaceId: BOOT,
@@ -287,7 +296,31 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         },
       }),
     ).rejects.toThrow(/disk full/);
-    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
+    expect(memberships).toEqual(before);
+  });
+
+  it('reports a failed conditional write as skipped and excludes it from undo', async () => {
+    const { prisma, memberships } = fake();
+    prisma.$executeRaw.mockResolvedValueOnce(0);
+    let record: BootstrapPruneRevertRecord | undefined;
+    const result = await pruneForeignBootstrapMemberships(prisma as any, {
+      bootstrapWorkspaceId: BOOT,
+      bootstrapDomains: 'operator.example.com',
+      apply: true,
+      writeRevertRecord: (r) => {
+        record = r;
+      },
+    });
+    expect(result.revoke.map((r) => r.userKey)).toEqual(['kc-b']);
+    expect(result.kept).toContainEqual({
+      userKey: 'kc-a',
+      reason: expect.stringMatching(/skipped/),
+    });
+    expect(record!.rows).toEqual([
+      { userKey: 'kc-b', priorStatus: MembershipStatus.SUSPENDED, priorIsDefault: false },
+    ]);
+    expect(memberships.find((m) => m.userKey === 'kc-a')!.status).toBe(MembershipStatus.ACTIVE);
   });
 
   it('revert refuses a malformed record and restores nothing', async () => {

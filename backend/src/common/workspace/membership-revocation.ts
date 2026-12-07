@@ -257,7 +257,7 @@ export async function carryRemovals(tx: RawClient, keys: string[]): Promise<void
 /**
  * Revoke a row only while it still has the status the caller recorded (the
  * operator prune). Its database issue time was read after locks were held
- * and durably recorded before this write. True when it changed.
+ * and is durably recorded for successful writes before commit. True when it changed.
  */
 export async function writeRevokedIfStatus(
   tx: RawClient,

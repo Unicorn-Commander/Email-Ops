@@ -1,5 +1,51 @@
 # EO-REBIND-1 receipt — bb93abc3
 
+## Round 3 — P1 prune undo provenance
+
+Review base: `06fd3f3`. The accompanying `EO-REBIND-1 R2 P1` commit fixes
+the remaining prune race; F1/F2 and the earlier R2/R3 changes are retained.
+
+- Before: `backend/src/common/workspace/bootstrap-membership-prune.ts:174–189`
+  discarded the locked rows, recorded the stale candidate scan, and ignored
+  the conditional write result. A concurrent removal at the recorded millisecond
+  could therefore be restored by undo even though prune changed nothing.
+- After: the same file at `:175–203` reads status/default/role under row locks,
+  skips missing or already-revoked rows, and collects only successful writes.
+  At `:205–218` it persists exactly that collection before transaction commit;
+  a record-write failure rolls back every prune update. Skips appear in `kept`
+  with an explicit reason and never in `revoke` or the undo record.
+- Real-PG regressions at `rebind-revive.integration.spec.ts:309–401` force an
+  overlapping removal behind the user lock, pin only the prune decision to the
+  removal's database millisecond, and verify undo leaves it REVOKED. They also
+  verify a concurrent ACTIVE-to-SUSPENDED/default change is recorded accurately
+  and a record-writer failure rolls back both ACTIVE and SUSPENDED fixtures.
+  Existing R2/R3 cases retain normal prune/undo round-trip coverage.
+- Unit regression at `bootstrap-membership-prune.spec.ts:303` verifies an explicit
+  failed conditional write is reported as skipped and absent from the record.
+- Red on unchanged `06fd3f3` production code: **6 failed, 3 passed** focused P1
+  cases; undo incorrectly restored the removed row in UTC, Chicago, and Tokyo.
+  Green: **9/9 passed**. Logs: `$TMPDIR/bb93-r3-{red,green}.log`.
+
+Verification uses PostgreSQL 16 in the run-owned `eo_rebind_bb93abc3_r3` database,
+Unix socket only, with the `email_ops_app` NOBYPASSRLS runtime role. Data and logs
+are under `$TMPDIR`; a short `/tmp` symlink avoids the Unix socket path limit.
+No new spec registration is needed: `backend/jest.config.js:20` already lists it.
+
+Commands from `backend/` (scratch `TEST_DATABASE_URL` set, no network calls in tests):
+
+- `npx jest --selectProjects integration --runInBand --runTestsByPath src/common/workspace/rebind-revive.integration.spec.ts`: **69/69 pass three consecutive times** (`$TMPDIR/bb93-r3-rebind-{1,2,3}.log`). Each run in EACH zone (UTC, Chicago, Tokyo): **1,000 later allowed, 0 later refused, 1,000 same-ms refused, 0 future stamps**.
+- Same integration command for `src/provisioning/removed-member.removal.integration.spec.ts`: **58/58 pass** (`bb93-r3-removal.log`).
+- `npx jest --selectProjects unit --runInBand --runTestsByPath src/common/workspace/bootstrap-membership-prune.spec.ts`: **10/10 pass** (`bb93-r3-unit.log`).
+- `npm ci`, `npx prisma generate`, scratch `npx prisma migrate deploy`, `npx tsc --noEmit -p tsconfig.json`: pass. ESLint on both changed production files and Prettier on both changed specs: pass. `git diff --check`: pass.
+- `npm run lint -- --no-fix`: **58 existing errors**, none in changed files (`bb93-r3-lint.log`); CI marks this lane non-blocking. No full Jest suite was run.
+
+Current-main update remains blocked: `git fetch origin main` failed because Git
+could not read a username. No credentials/configuration were changed or alternate
+access attempted. The available `main`/`origin/main` remain `13c27db`, an ancestor
+of this branch. Dispatcher must update onto current main and preserve #201 if
+merged, then rerun checks. The earlier R4 identity decision and R5/C4 receipt
+remain applicable; this round changes neither the rebind flag nor those contracts.
+
 ## Round 2 — F1 / F2 send-back
 
 Review base: `3e8c929`. F1 is fixed in `c097840`; F2 is the accompanying
