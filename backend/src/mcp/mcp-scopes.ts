@@ -122,6 +122,11 @@ export const MCP_READ_SCOPES: ReadonlySet<PatScope> = new Set<PatScope>([
  *   - cancel_scheduled_send: stop a pending send.
  *   - get_inbox_stats / analyze_inbox / plan_cleanup: cleaner:run scope but
  *     read-only previews (cleaner-engine analysis, no mutation).
+ *   - get_agent_inbox_draft: EO-STATE r2-3: a pure READ of a draft this caller
+ *     staged. Its PAT scope stays mail:write (reading your own draft still
+ *     costs what staging it cost); only the workspace-WRITE gate is lifted, so
+ *     an application can still check its draft's fate while the workspace is
+ *     locked.
  */
 export const MCP_LOCK_EXEMPT_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
   'pause_agent',
@@ -130,6 +135,7 @@ export const MCP_LOCK_EXEMPT_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolNa
   'get_inbox_stats',
   'analyze_inbox',
   'plan_cleanup',
+  'get_agent_inbox_draft',
 ]);
 
 /**

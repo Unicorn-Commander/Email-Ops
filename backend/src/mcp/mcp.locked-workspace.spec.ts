@@ -28,6 +28,14 @@ jest.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
 
 const WS_LOCKED = '00000000-0000-4000-8000-00000000000a';
 const USER = { id: 'user-1', keycloakId: 'kc-1', email: 'owner@example.test' } as unknown as User;
+// A credential-tagged caller: get_agent_inbox_draft fences to the credential
+// that staged the draft, so the lookup needs one to reach the service call.
+const CLIENT_USER = {
+  id: 'user-2',
+  keycloakId: 'kc-2',
+  email: 'app@example.test',
+  __clientId: 'client-fictional',
+} as unknown as User;
 
 function setup(workspaceStatus: string) {
   const calls: Record<string, number> = {};
@@ -72,6 +80,10 @@ function setup(workspaceStatus: string) {
       bump('listThreads');
       return [];
     }),
+    getAgentInboxDraft: jest.fn(async () => {
+      bump('getAgentInboxDraft');
+      return { state: 'pending', message_status: 'PENDING_APPROVAL' };
+    }),
   };
   const agents: any = {
     setPaused: jest.fn(async () => {
@@ -103,8 +115,11 @@ function setup(workspaceStatus: string) {
   return { service, membership, calls, bump };
 }
 
-async function handlers(service: McpService): Promise<Record<string, (a: any) => Promise<unknown>>> {
-  const server: any = await service.createServerForUser(USER);
+async function handlers(
+  service: McpService,
+  user: User = USER,
+): Promise<Record<string, (a: any) => Promise<unknown>>> {
+  const server: any = await service.createServerForUser(user);
   return server.registered;
 }
 
@@ -150,6 +165,21 @@ describe('EO-STATE-2 MCP write seam refuses a locked workspace', () => {
     ).resolves.toBeDefined();
     expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
     expect(calls['setPaused']).toBe(1);
+  });
+
+  it('EO-STATE r2-3: get_agent_inbox_draft (a READ) still answers on a locked workspace', async () => {
+    const { service, membership, calls } = setup('suspended');
+    const h = await handlers(service, CLIENT_USER);
+    await expect(
+      h['get_agent_inbox_draft']({
+        workspace_id: WS_LOCKED,
+        external_source: 'fictional-app',
+        external_ref: 'ref-1',
+      }),
+    ).resolves.toBeDefined();
+    // The write gate never ran; the lookup body did.
+    expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
+    expect(calls['getAgentInboxDraft']).toBe(1);
   });
 
   it('an ACTIVE workspace passes the seam and the write tool body runs', async () => {
