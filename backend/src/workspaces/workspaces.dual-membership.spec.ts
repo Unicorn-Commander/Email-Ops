@@ -116,9 +116,16 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
       membership: { findFirst: hostileFindFirst },
       user: { findUnique: jest.fn().mockResolvedValue(invitee) },
       $transaction: jest.fn(async (fn: (client: typeof tx) => unknown) => fn(tx)),
+      withWorkspace: jest.fn(
+        async (_workspaceId: string, _userKey: string, fn: (client: typeof tx) => unknown) =>
+          fn(tx),
+      ),
+      systemClient: {
+        $transaction: jest.fn(async (fn: (client: typeof tx) => unknown) => fn(tx)),
+      },
     };
     const service = new WorkspacesService(prisma as never, {} as never);
-    return { service, invitationUpdate, membershipCreate: membershipInsert };
+    return { service, prisma, invitationUpdate, membershipCreate: membershipInsert };
   }
 
   const invitee = { id: 'legacy-invitee-id', keycloakId: 'kc-invitee', email: 'grace@example.com' };
@@ -129,7 +136,7 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
   };
 
   it('invite: a SUSPENDED keycloakId row is reported even beside an ACTIVE legacy row', async () => {
-    const { service } = makeInviteHarness(
+    const { service, prisma } = makeInviteHarness(
       [
         adminRow,
         { userKey: 'kc-invitee', role: WorkspaceRole.MEMBER, status: MembershipStatus.SUSPENDED },
@@ -144,10 +151,12 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
     await expect(
       service.invite(WS, user as never, { email: invitee.email } as never),
     ).rejects.toThrow(/suspended membership/);
+    expect(prisma.withWorkspace).toHaveBeenCalledWith(WS, user.keycloakId, expect.any(Function));
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it('acceptInvite: a SUSPENDED keycloakId row refuses beside an ACTIVE legacy row', async () => {
-    const { service, invitationUpdate, membershipCreate } = makeInviteHarness(
+    const { service, prisma, invitationUpdate, membershipCreate } = makeInviteHarness(
       [
         { userKey: 'kc-invitee', role: WorkspaceRole.MEMBER, status: MembershipStatus.SUSPENDED },
         {
@@ -163,10 +172,12 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
     );
     expect(invitationUpdate).not.toHaveBeenCalled();
     expect(membershipCreate).not.toHaveBeenCalled();
+    expect(prisma.systemClient.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it('acceptInvite: an ACTIVE keycloakId row keeps ITS role, not the legacy row role', async () => {
-    const { service, membershipCreate } = makeInviteHarness(
+    const { service, prisma, membershipCreate } = makeInviteHarness(
       [
         { userKey: 'kc-invitee', role: WorkspaceRole.VIEWER, status: MembershipStatus.ACTIVE },
         {
@@ -180,5 +191,7 @@ describe('WorkspacesService caller membership tiebreak (dual key rows)', () => {
     const joined = await service.acceptInvite(invitee as never, 'token-1');
     expect(joined.role).toBe('viewer');
     expect(membershipCreate).not.toHaveBeenCalled();
+    expect(prisma.systemClient.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 });
