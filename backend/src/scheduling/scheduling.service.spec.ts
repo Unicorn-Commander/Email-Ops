@@ -860,7 +860,11 @@ describe('SchedulingService', () => {
       expect(email.composeEmail).toHaveBeenCalledTimes(sends ? 1 : 0);
       const last = systemClient.scheduledSend.updateMany.mock.calls.at(-1)![0];
       expect(last.data.state).toBe(sends ? 'SENT' : 'CANCELLED');
-      expect(last.where).toEqual({ id: row.id, state: 'CLAIMED' });
+      expect(last.where).toEqual({
+        id: row.id,
+        state: 'CLAIMED',
+        claimedAt: new Date('2026-07-18T10:00:00.000Z'),
+      });
     },
   );
 
@@ -1516,8 +1520,10 @@ describe('SchedulingService', () => {
       const defer = calls.find((c) => c.data.state === ScheduledSendState.PENDING);
       expect(defer.where).toEqual({
         id: row.id,
-        state: { in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED] },
+        state: ScheduledSendState.CLAIMED,
+        claimedAt: now,
       });
+      expect(defer.data.attemptCount).toEqual({ decrement: 1 });
       expect(defer.data.sendAt.getTime()).toBe(now.getTime() + 30 * 60 * 1000);
       expect(defer.data.claimedAt).toBeNull();
       expect(defer.data.payload.sendCapDeferrals).toBe(1);

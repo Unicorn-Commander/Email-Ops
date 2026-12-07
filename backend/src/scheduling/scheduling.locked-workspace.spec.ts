@@ -34,6 +34,7 @@ function dueRow() {
     state: ScheduledSendState.PENDING,
     createdBy: UC,
     createdAt: new Date('2026-07-17T10:00:00.000Z'),
+    claimedAt: null,
     sentAt: null,
   };
 }
@@ -77,7 +78,11 @@ describe('EO-STATE-1 a scheduled send due in a locked workspace', () => {
     // The final transition is CLAIMED -> FAILED: terminal, so the due-set query
     // (PENDING or stale CLAIMED) never returns the row again -> no retry storm.
     const last = updateMany.mock.calls.at(-1)![0];
-    expect(last.where).toEqual({ id: 'sch-locked', state: ScheduledSendState.CLAIMED });
+    expect(last.where).toEqual({
+      id: 'sch-locked',
+      state: ScheduledSendState.CLAIMED,
+      claimedAt: new Date('2026-07-18T10:00:00.000Z'),
+    });
     expect(last.data.state).toBe(ScheduledSendState.FAILED);
     // EO-STATE r2-2: the locked refusal keeps its stable reason on the row.
     expect(last.data.failureReason).toBe('workspace_inactive');

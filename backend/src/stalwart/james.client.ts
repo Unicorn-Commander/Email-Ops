@@ -1824,34 +1824,27 @@ export class JamesClient extends StalwartPort {
         providerMessageId: null,
         threadId: request.inReplyToThreadId ?? null,
         lane: 'james',
-        reason: 'james submission failed (no response)',
+        reason: 'UNKNOWN_OUTCOME',
       };
     }
     const created = this.named(responses, 'Email/set')?.created?.outbound;
     const providerMessageId = created?.id ?? null;
     const threadId = created?.threadId ?? request.inReplyToThreadId ?? null;
-    if (providerMessageId == null) {
-      return {
-        accepted: false,
-        providerMessageId: null,
-        threadId,
-        lane: 'james',
-        reason: 'james submission returned no id',
-      };
-    }
     // The staged Email can be created while the submission itself is refused
     // (notCreated, or a method-level error). Then nothing left the server: report
     // it, and the staged copy stays in its staging folder for the sender to retry.
     const submission = this.named(responses, 'EmailSubmission/set');
-    if (!submission?.created?.sub) {
-      const failure = submission?.notCreated?.sub ?? this.named(responses, 'error');
-      const why = typeof failure?.type === 'string' ? failure.type : 'no submission created';
+    if (!submission?.created?.sub || providerMessageId == null) {
+      const failure = submission?.created?.sub
+        ? null
+        : (submission?.notCreated?.sub ?? this.named(responses, 'Email/set')?.notCreated?.outbound);
+      const why = typeof failure?.type === 'string' ? failure.type : null;
       return {
         accepted: false,
         providerMessageId: null,
         threadId,
         lane: 'james',
-        reason: `james submission not created: ${why}`,
+        reason: why ? `james submission not created: ${why}` : 'UNKNOWN_OUTCOME',
       };
     }
     if (sentPatch)

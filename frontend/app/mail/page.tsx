@@ -929,11 +929,12 @@ export default function MailPage() {
           // may have moved since.
           const out = await mailCompose(body, smbx);
           // ok merely means recorded — only a non-failed status is a real send.
+          if (out.message?.status === 'unknown_outcome') return 'unknown';
           return out.ok && out.message?.status !== 'failed' ? 'sent' : 'failed';
         },
         verify: async () => {
           const state = await mailScheduledState(sid, smbx);
-          if (state === 'sent') {
+          if (state?.state === 'sent') {
             // The message left AFTER the list last refreshed — pull it in so a
             // scheduled reply shows up in its thread like an immediate one.
             void mailRefresh();

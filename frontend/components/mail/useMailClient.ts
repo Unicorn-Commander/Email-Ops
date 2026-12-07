@@ -296,7 +296,7 @@ export interface UseMailClient {
   getScheduledSendState: (
     id: string,
     mailboxId: string,
-  ) => Promise<'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed' | null>;
+  ) => Promise<{ state: 'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed'; failureReason: string | null } | null>;
 }
 
 function messageOf(err: unknown, fallback: string): string {
@@ -541,6 +541,8 @@ export function useMailClient(): UseMailClient {
         // A background poll must not wipe a working list into "unavailable" on
         // a transient engine blip — keep what we have; the next tick recovers.
         if (silent && isMailReadUnavailable(status) && threadsRef.current.length > 0) {
+          setThreadsStatus(status);
+          setThreadsLiveUnavailable(res.live_unavailable === true);
           return;
         }
         setThreads((prev) => {
@@ -550,7 +552,7 @@ export function useMailClient(): UseMailClient {
         });
         setThreadsStatus(status);
         // EO-SILENT-F1b: additive honesty flag — the live read failed and the
-        // rows are only messages saved earlier, even when status stayed ok.
+        // rows are only messages saved earlier.
         setThreadsLiveUnavailable(res.live_unavailable === true);
         const mbxMeta = mailboxesRef.current.find((m) => m.id === mailboxId);
         const externalList =
@@ -945,7 +947,7 @@ export function useMailClient(): UseMailClient {
     async (
       id: string,
       mailboxId: string,
-    ): Promise<'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed' | null> => {
+    ): Promise<{ state: 'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed'; failureReason: string | null } | null> => {
       const ws = workspaceRef.current;
       if (!ws) return null;
       try {
@@ -956,7 +958,7 @@ export function useMailClient(): UseMailClient {
           state === 'sent' ||
           state === 'cancelled' ||
           state === 'failed'
-          ? state
+          ? { state, failureReason: res.item?.failure_reason ?? null }
           : null;
       } catch {
         // Degrade quietly (older backend without the GET-one route, transient
