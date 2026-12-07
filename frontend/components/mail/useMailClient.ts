@@ -296,7 +296,7 @@ export interface UseMailClient {
   getScheduledSendState: (
     id: string,
     mailboxId: string,
-  ) => Promise<'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed' | null>;
+  ) => Promise<{ state: 'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed'; failureReason: string | null } | null>;
 }
 
 function messageOf(err: unknown, fallback: string): string {
@@ -947,7 +947,7 @@ export function useMailClient(): UseMailClient {
     async (
       id: string,
       mailboxId: string,
-    ): Promise<'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed' | null> => {
+    ): Promise<{ state: 'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed'; failureReason: string | null } | null> => {
       const ws = workspaceRef.current;
       if (!ws) return null;
       try {
@@ -958,7 +958,7 @@ export function useMailClient(): UseMailClient {
           state === 'sent' ||
           state === 'cancelled' ||
           state === 'failed'
-          ? state
+          ? { state, failureReason: res.item?.failure_reason ?? null }
           : null;
       } catch {
         // Degrade quietly (older backend without the GET-one route, transient

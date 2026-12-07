@@ -48,14 +48,14 @@ export interface UndoEntry {
   /** Cancel + restore into the composer. 'too-late' = the worker already owns it. */
   undo: () => Promise<'restored' | 'too-late'>;
   /** Cancel the scheduled copy and send immediately. */
-  sendNow: () => Promise<'sent' | 'raced' | 'failed'>;
+  sendNow: () => Promise<'sent' | 'raced' | 'failed' | 'unknown'>;
   /** Truthful post-window verdict off the scheduled item's real state. */
-  verify: () => Promise<'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed' | null>;
+  verify: () => Promise<{ state: 'pending' | 'claimed' | 'sent' | 'cancelled' | 'failed'; failureReason: string | null } | null>;
   /** Reopen the composer seeded with this message (offered after a failure). */
   restore?: () => void;
 }
 
-type Phase = 'counting' | 'sending' | 'sent' | 'failed';
+type Phase = 'counting' | 'sending' | 'sent' | 'failed' | 'unknown';
 
 /** Verify attempts after the window closes: quick, then past one worker tick,
  *  then past a second tick (the worker fires every ~30s). */
@@ -124,11 +124,11 @@ function UndoSendBarInner({
         window.setTimeout(() => {
           void entry.verify().then((state) => {
             if (cancelled || !aliveRef.current) return;
-            if (state === 'sent') {
+            if (state?.state === 'sent') {
               setPhase('sent');
-            } else if (state === 'failed') {
-              setPhase('failed');
-            } else if (state === 'cancelled') {
+            } else if (state?.state === 'failed') {
+              setPhase(state.failureReason === 'send_outcome_unknown' ? 'unknown' : 'failed');
+            } else if (state?.state === 'cancelled') {
               // Undone from another tab/surface — nothing to report here.
               onDone(entry.key);
             } else if (i + 1 < VERIFY_DELAYS_MS.length) {
@@ -180,6 +180,7 @@ function UndoSendBarInner({
       if (!aliveRef.current) return;
       if (res === 'sent') setPhase('sent');
       else if (res === 'raced') setPhase('sending');
+      else if (res === 'unknown') setPhase('unknown');
       else setPhase('failed');
     } finally {
       if (aliveRef.current) setBusy(false);
@@ -237,6 +238,16 @@ function UndoSendBarInner({
               Edit message
             </button>
           )}
+          <button type="button" onClick={() => onDone(entry.key)} className={`${btn} border border-subtle text-secondary hover:bg-surface-overlay`}>
+            Dismiss
+          </button>
+        </>
+      )}
+      {phase === 'unknown' && (
+        <>
+          <span className="min-w-0 truncate text-sm font-medium text-danger">
+            Outcome unknown, check Sent before retrying · {entry.summary}
+          </span>
           <button type="button" onClick={() => onDone(entry.key)} className={`${btn} border border-subtle text-secondary hover:bg-surface-overlay`}>
             Dismiss
           </button>
