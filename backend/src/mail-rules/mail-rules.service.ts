@@ -588,25 +588,34 @@ export class MailRulesService {
       if (!isWorkspaceInactiveError(err)) throw err;
       return 'workspace_locked';
     }
-    return this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, async (tx) => {
-      const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [destination]);
-      if (suppressed) return 'suppressed';
-      try {
-        await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
-      } catch (err) {
-        if (isWorkspaceSendCapError(err) || isSendCapLockTimeoutError(err)) return 'send_cap';
-        throw err;
-      }
-      try {
+    // EO-FWD-CAPRACE-1 r2: the claim create must NOT catch P2002 inside the
+    // callback — on PostgreSQL the failed INSERT aborts the transaction (every
+    // later statement fails with 25P02 and the COMMIT Prisma sends is silently
+    // turned into a ROLLBACK). Let the create throw OUT of the transaction and
+    // map P2002 to 'already_claimed' outside it, exactly like the removed
+    // claimForward did with .catch on the withWorkspace promise.
+    try {
+      return await this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, async (tx) => {
+        const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [
+          destination,
+        ]);
+        if (suppressed) return 'suppressed' as const;
+        try {
+          await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
+        } catch (err) {
+          if (isWorkspaceSendCapError(err) || isSendCapLockTimeoutError(err))
+            return 'send_cap' as const;
+          throw err;
+        }
         await tx.mailRuleForward.create({
           data: { workspaceId, ruleId, messageId: markerMessageId },
         });
-      } catch (err) {
-        if ((err as { code?: string }).code === 'P2002') return 'already_claimed';
-        throw err;
-      }
-      return null;
-    });
+        return null;
+      });
+    } catch (err) {
+      if ((err as { code?: string }).code === 'P2002') return 'already_claimed';
+      throw err;
+    }
   }
 
   /** Visible agent-inbox NOTICE for a blocked forward (same record as every skip). */

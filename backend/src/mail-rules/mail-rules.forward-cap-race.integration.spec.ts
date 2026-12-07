@@ -121,7 +121,9 @@ describe('EO-FWD-CAPRACE-1: forward cap check + claim in one locked transaction 
       uploadBlob: jest.fn().mockResolvedValue({ blobId: 'b', type: 'message/rfc822', size: 32 }),
       send,
     } as unknown as StalwartPort;
-    const mailProvider = { handles: jest.fn().mockReturnValue(false) } as unknown as MailProviderPort;
+    const mailProvider = {
+      handles: jest.fn().mockReturnValue(false),
+    } as unknown as MailProviderPort;
     const config = { get: () => undefined } as never;
     service = new MailRulesService(
       prisma,
@@ -152,6 +154,26 @@ describe('EO-FWD-CAPRACE-1: forward cap check + claim in one locked transaction 
       [rule] as MailRuleRow[],
       mailbox,
     );
+
+  it('r2(b): duplicate claim (repeated poll) → returns with no skip record, and the next statement on a fresh call works', async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5'; // room for two distinct forwards
+
+    await runForward('msg-dup');
+    await runForward('msg-dup'); // repeated poll: P2002 → already_claimed
+
+    // One send, one claim, and NO skip record for the duplicate.
+    expect(send).toHaveBeenCalledTimes(1);
+    await expect(prisma.mailRuleForward.count({ where: { workspaceId: ws } })).resolves.toBe(1);
+    await expect(prisma.agentInboxItem.count({ where: { workspaceId: ws } })).resolves.toBe(0);
+
+    // A fresh call runs on a clean transaction: the duplicate's P2002 was
+    // mapped OUTSIDE the withWorkspace callback, so no 25P02 aborted-transaction
+    // error leaks into the next statement.
+    await runForward('msg-next');
+    expect(send).toHaveBeenCalledTimes(2);
+    await expect(prisma.mailRuleForward.count({ where: { workspaceId: ws } })).resolves.toBe(2);
+    await expect(prisma.agentInboxItem.count({ where: { workspaceId: ws } })).resolves.toBe(0);
+  }, 30_000);
 
   it('cap 2 with 1 used: two CONCURRENT forwards → exactly one proceeds, the other skips as send_cap', async () => {
     await Promise.all([runForward('msg-1'), runForward('msg-2')]);
