@@ -408,12 +408,13 @@ UPDATE "workspaces" SET "status" = 'deleting', "agentsPaused" = true WHERE "id" 
 -- stamp is closed to every way back until it is stamped. :revoke_member_keys must
 -- hold EVERY key of each person, "users"."id" AND "users"."keycloakId" (a linked
 -- account may have a row under each); a person with no row yet gets one.
+-- Truncate the UTC database clock to milliseconds before assignment; never round.
 -- Advance an elapsed fence at millisecond precision so a later removal cannot
 -- be mistaken for an earlier bootstrap prune during undo. Keep future fences.
-UPDATE "memberships" SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = GREATEST("revokedAt", (clock_timestamp() AT TIME ZONE 'UTC'), CASE WHEN "revokedAt" <= (clock_timestamp() AT TIME ZONE 'UTC') THEN "revokedAt" + interval '1 millisecond' END)
+UPDATE "memberships" SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = GREATEST("revokedAt", date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC'), CASE WHEN "revokedAt" <= date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC') THEN "revokedAt" + interval '1 millisecond' END)
 WHERE "workspaceId" = :w AND "userKey" = ANY(:revoke_member_keys);
 -- WRITE: run only inside a transaction after the export ran
-INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt") SELECT k, :w, 'VIEWER', 'REVOKED', false, (clock_timestamp() AT TIME ZONE 'UTC'), (clock_timestamp() AT TIME ZONE 'UTC') FROM unnest(:revoke_member_keys) AS k ON CONFLICT ("userKey", "workspaceId") DO NOTHING;
+INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt") SELECT k, :w, 'VIEWER', 'REVOKED', false, date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC'), date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC') FROM unnest(:revoke_member_keys) AS k ON CONFLICT ("userKey", "workspaceId") DO NOTHING;
 -- WRITE: run only inside a transaction after the export ran
 -- Invitation @ backend/prisma/schema.prisma:510, 6ad9f00.
 UPDATE "invitations" SET "status" = 'REVOKED'

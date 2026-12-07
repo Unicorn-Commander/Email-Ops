@@ -174,7 +174,7 @@ export async function pruneForeignBootstrapMemberships(
       for (const keys of people) await lockMemberRows(tx, workspaceId, keys);
       // Millisecond precision, exactly as stored in revokedAt. Persist this
       // before writing, while holding the locks: undo must identify THIS prune.
-      const issuedAt = (await readDbNow(tx)).slice(0, 23);
+      const issuedAt = await readDbNow(tx);
       await options.writeRevertRecord!({
         kind: 'bootstrap-membership-prune',
         workspaceId,

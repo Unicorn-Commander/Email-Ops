@@ -10,7 +10,13 @@ import { CalendarBridgeClient } from '../../calendar/calendar-bridge.client';
 import { MemberRemovalService } from '../../provisioning/member-removal.service';
 import { WorkspaceProvisioningService } from '../../workspaces/workspace-provisioning.service';
 import { Harness, openHarness, ZONES } from '../../../test/removed-member-harness';
-import { carryRemovals, lockPersonKeys, writeRevoked } from './membership-revocation';
+import {
+  carryRemovals,
+  lockPersonKeys,
+  readDbNow,
+  reviveAt,
+  writeRevoked,
+} from './membership-revocation';
 import { MembershipService } from './membership.service';
 import { WorkspacesService } from '../../workspaces/workspaces.service';
 import {
@@ -192,6 +198,106 @@ describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
     expect((await h.row(ws, user.keycloakId!))?.status).toBe('REVOKED');
     expect((await h.row(ws, newKey))?.status).toBe('ACTIVE');
   });
+  it('F2: 1000 runbook removals allow later-ms admin re-adds, never same-ms', async () => {
+    const { prisma } = await world();
+    const ws = await h.workspace();
+    const user = await testUser('clock-loop');
+    const key = user.keycloakId!;
+    await h.member(ws, key);
+    const runbook = readFileSync(
+      join(__dirname, '../../../../docs/ops/customer-data-export-and-deletion.md'),
+      'utf8',
+    );
+    const sql = runbook.match(/^UPDATE "memberships" SET "status" = 'REVOKED'[^;]+;/m)![0];
+    // RETURNING observes the actual DB clock after the write. A rounded-up
+    // stamp can exceed this moment; a truncated stamp cannot. Keep the
+    // documented write unchanged, including its actual clock_timestamp().
+    const parts = sql
+      .replace(
+        /;$/,
+        ` RETURNING
+      to_char("revokedAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS "removedAt",
+      to_char(date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC'),
+        'YYYY-MM-DD"T"HH24:MI:SS.MS') AS "observedAt"`,
+      )
+      .split(/:w\b|:revoke_member_keys\b/);
+    expect(parts).toHaveLength(3);
+    const counts = { laterAllowed: 0, laterRefused: 0, sameRefused: 0, futureStamps: 0 };
+    for (let i = 0; i < 1000; i += 1) {
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT set_config('app.current_workspace', ${ws}, true)`;
+        const [stamp] = await tx.$queryRaw<{ removedAt: string; observedAt: string }[]>(
+          Prisma.sql(parts, ws, [key]),
+        );
+        if (stamp.removedAt > stamp.observedAt) counts.futureStamps += 1;
+        if (!(await reviveAt(tx, { workspaceId: ws, userKey: key, decidedAt: stamp.removedAt }))) {
+          counts.sameRefused += 1;
+        }
+        let decidedAt = await readDbNow(tx);
+        // Wait for a LATER millisecond of the actual clock, not the possibly
+        // rounded stored stamp: waiting on that stamp would hide the defect.
+        while (decidedAt.slice(0, 23) <= stamp.observedAt) decidedAt = await readDbNow(tx);
+        if (await reviveAt(tx, { workspaceId: ws, userKey: key, decidedAt })) {
+          counts.laterAllowed += 1;
+        } else {
+          counts.laterRefused += 1;
+          // Reset this fixture only, so a failure cannot affect later trials.
+          await tx.$executeRaw`UPDATE "memberships" SET "status" = 'ACTIVE', "revokedAt" = NULL
+            WHERE "workspaceId" = ${ws} AND "userKey" = ${key}`;
+        }
+      });
+    }
+    console.info(`F2 ${zone}: ${JSON.stringify(counts)}`);
+    expect(counts).toEqual({
+      laterAllowed: 1000,
+      laterRefused: 0,
+      sameRefused: 1000,
+      futureStamps: 0,
+    });
+  }, 60_000);
+
+  it('F2: readDbNow and removal truncate the database clock at the boundary', async () => {
+    const { prisma } = await world();
+    const ws = await h.workspace();
+    const user = await testUser('clock-boundary');
+    const key = user.keycloakId!;
+    await h.member(ws, key);
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('app.current_workspace', ${ws}, true)`;
+      // Pin the DB clock only; execute the real writer, reader and strict
+      // revival predicate on PostgreSQL. .000999 must never become .001.
+      const pin = (query: Prisma.Sql) =>
+        Prisma.sql(
+          query.strings.map((part) =>
+            part.replaceAll('clock_timestamp()', "TIMESTAMPTZ '2026-01-01T00:00:00.000999Z'"),
+          ),
+          ...query.values,
+        );
+      const clock = {
+        $queryRaw: ((query: Prisma.Sql) => tx.$queryRaw(pin(query))) as typeof tx.$queryRaw,
+        $executeRaw: ((query: Prisma.Sql) => tx.$executeRaw(pin(query))) as typeof tx.$executeRaw,
+      };
+      await writeRevoked(clock, ws, key);
+      const decidedAt = await readDbNow(clock);
+      expect(decidedAt).toBe('2026-01-01T00:00:00.000');
+      expect(await reviveAt(tx, { workspaceId: ws, userKey: key, decidedAt })).toBe(false);
+      expect(
+        await reviveAt(tx, {
+          workspaceId: ws,
+          userKey: key,
+          decidedAt: '2026-01-01T00:00:00.000999',
+        }),
+      ).toBe(false);
+      expect(
+        await reviveAt(tx, {
+          workspaceId: ws,
+          userKey: key,
+          decidedAt: '2026-01-01T00:00:00.001',
+        }),
+      ).toBe(true);
+    });
+  });
+
   it('R2: prune, members API removal, undo keeps the later removal', async () => {
     const { prisma, removal } = await world();
     const ws = await h.workspace();

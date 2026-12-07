@@ -125,9 +125,9 @@ function makeService(row = invitation()) {
     $transaction: jest.fn(async (callback: (client: typeof tx) => unknown) => callback(tx)),
   };
   const membership = {
-    findWorkspaces: jest.fn().mockResolvedValue([
-      { id: WORKSPACE_ID, displayName: 'Example Workspace' },
-    ]),
+    findWorkspaces: jest
+      .fn()
+      .mockResolvedValue([{ id: WORKSPACE_ID, displayName: 'Example Workspace' }]),
   };
   return {
     service: new WorkspacesService(prisma as never, membership as never),
@@ -155,7 +155,9 @@ describe('WorkspacesService invitation capabilities', () => {
       expect(q.values).not.toContain(created.token);
     }
     // The creation moment is the database clock, never a value this app sends.
-    expect(insert.sql).toContain(`(SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS "now")`);
+    expect(insert.sql).toContain(
+      `(SELECT date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC') AS "now")`,
+    );
     expect(insert.values.some((value) => value instanceof Date)).toBe(false);
 
     const listed = await service.listInvites(WORKSPACE_ID, owner);
@@ -196,7 +198,9 @@ describe('WorkspacesService invitation capabilities', () => {
     expect(update.values).not.toContain(refreshed!.token);
     // A re-issue is an issue: its moment moves to the database clock.
     expect(update.sql).toContain(`"createdAt" = c."now"`);
-    expect(update.sql).toContain(`(SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS "now")`);
+    expect(update.sql).toContain(
+      `(SELECT date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC') AS "now")`,
+    );
     expect(update.values.some((value) => value instanceof Date)).toBe(false);
     expect(refreshed?.can_reissue).toBe(true);
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);

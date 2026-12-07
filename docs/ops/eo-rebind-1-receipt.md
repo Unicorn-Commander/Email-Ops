@@ -1,5 +1,47 @@
 # EO-REBIND-1 receipt — bb93abc3
 
+## Round 2 — F1 / F2 send-back
+
+Review base: `3e8c929`. F1 is fixed in `c097840`; F2 is the accompanying
+`EO-REBIND-1 R2 F2: truncate removal and revival clocks` commit.
+The earlier receipt below is historical; its R1 approval was superseded by
+this send-back. R2 provenance/locking and R3 grant cleanup are retained.
+
+| Finding | Before (review base) | After |
+| --- | --- | --- |
+| F1 / R1 | `backend/src/auth/auth.service.ts:425` picked one subject and excluded the local id. | `auth.service.ts:426–432` moves every locked source key except the destination in one UPDATE inside the identity transaction. Runtime-role tests at `backend/src/common/workspace/rebind-revive.integration.spec.ts:114–179` check unlinked and mixed-key users, ACTIVE/REVOKED status, exact stamp/role/default preservation, and complete collision rollback. |
+| F2 / clock | MR`:45` used a raw UTC clock; MR`:338` returned microseconds; MR`:376` rounded the decision via timestamp(3). Runbook`:413–416` rounded writes. | MR`:48` floors the database UTC clock with `date_trunc('milliseconds', ...)`; all clock writes and `readDbNow` share it. MR`:220`, `:246`, `:273` preserve/truncate propagated and prune stamps. Prune`:181` directly records the millisecond DB reading. MR`:379` truncates decision inputs and retains strict `<`. Runbook`:414–417` uses the same floor for UPDATE and INSERT. |
+
+The explicit R2 `+ 1 millisecond` advancement on a repeated removal is retained,
+as requested, to distinguish it from the prune being undone. This logical
+provenance fence and future control-plane eventAt fences are intentional; F2
+removes accidental future stamps from rounding the database clock. Propagation
+preserves existing fences, including unknown NULL stamps.
+
+Regression evidence (PostgreSQL 16, Unix socket only, private database
+`eo_rebind_bb93abc3_r2`; runtime role `email_ops_app`, NOBYPASSRLS):
+
+- F1: **12 fail on `3e8c929`**, then **12 pass** with the fix. The focused F1/R1/link-grant run passed 27 tests (`bb93-f1-red.log`, `bb93-f1-green.log`).
+- F2: **6 fail** with unchanged review-base clock code/runbook (on the F1-only tree). Per 1,000 trials: UTC 393 later refusals / 452 future stamps; Chicago 426 / 465; Tokyo 401 / 453. All 1,000 same-millisecond attempts per zone were refused. Deterministic `.000999` clock coverage also failed (`bb93-f2-red.log`).
+- The F2 loop executes the runbook UPDATE, observes the actual DB clock, waits for a later actual millisecond, and uses `readDbNow` plus the production admin-readd `reviveAt`. It does not wait on a potentially rounded stored stamp. Boundary coverage also refuses a decision at `.000999` and allows `.001`.
+- `npx jest --selectProjects integration --runInBand --runTestsByPath src/common/workspace/rebind-revive.integration.spec.ts`: **60/60 pass, three consecutive runs**. In EACH run and EACH zone (UTC, Chicago, Tokyo): **1,000 later allowed, 0 later refused, 1,000 same-ms refused, 0 future stamps**. Logs: `$TMPDIR/bb93-rebind-{1,2,3}.log`.
+- Same Jest command for `src/provisioning/removed-member.removal.integration.spec.ts src/auth/auth.service.identity.spec.ts`: **79/79 pass**, `$TMPDIR/bb93-existing.log`.
+- Six named unit specs listed in the earlier receipt: **73/73 pass**, `$TMPDIR/bb93-unit.log`. Updated their SQL expectations/fake clock to the new precision.
+- `npm ci`, `npx prisma generate`, scratch `prisma migrate deploy`, `npx tsc --noEmit -p tsconfig.json`: pass. Changed-production ESLint and changed-spec/helper Prettier: pass. `npm run lint -- --no-fix`: existing non-blocking backlog (58 errors); `git diff --check`: pass.
+- No new spec registration needed: all new tests extend the already registered rebind spec (`backend/jest.config.js:20`). No full Jest suite or network calls in tests.
+
+**Main update blocked:** `git fetch origin main` failed because Git could not
+read a username. Stopped without touching credentials/configuration or trying
+another access path. The dispatcher's existing `origin/main` is `13c27db`,
+already an ancestor; it contains no EO-RLS-1a merge. The dispatcher must fetch
+and update onto current main, preserving both lanes if #201 merged, then rerun
+the named checks. Current remote main and #201 status could not be verified.
+R4's trusted identity mapping decision and R5/C4 behavior remain as documented
+below. The rebind flag remains default OFF. Fresh required reviews and main
+integration remain dispatcher work; this receipt does not authorize enablement.
+
+## Earlier round — historical receipt
+
 Inspected dispatcher main `13c27db0c84bfa4427a07c34f516a20e866f1494` before changes.
 R1–R3 are implemented; the full batch is **blocked on R4 and the Claude read**.
 `EMAIL_OPS_ALLOW_KEYCLOAK_REBIND` remains off unless explicitly enabled

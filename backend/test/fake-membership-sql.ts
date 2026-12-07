@@ -104,7 +104,7 @@ export function runMembershipSql(
 
   // readDbNow
   if (/SELECT to_char\(/.test(sql)) {
-    return [{ now: new Date().toISOString().replace('Z', '000') }];
+    return [{ now: new Date().toISOString().replace('Z', '') }];
   }
 
   // lockPersonKeys: the User row(s) behind a key.
@@ -263,7 +263,7 @@ export function runMembershipSql(
     const row = member(userKey, workspaceId);
     // The compare is at the column's millisecond precision, as in SQL.
     const moment = Date.parse(`${String(decidedAt).slice(0, 23)}Z`);
-    const undoPrune = /m\."revokedAt" = \?::timestamp/.test(sql);
+    const undoPrune = /m\."revokedAt" = date_trunc\('milliseconds', \?::timestamp\)/.test(sql);
     if (
       !row ||
       (undoPrune

@@ -41,8 +41,11 @@ type RawClient = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
  * The database clock in the form the TIMESTAMP(3) (no zone) columns hold: UTC.
  * Bare now() / clock_timestamp() would be converted with the SESSION TimeZone
  * on the way into such a column and shift the fence by the zone offset.
+ * Truncate BEFORE assignment: timestamp(3) casts round and can put a removal
+ * into the next millisecond, incorrectly refusing a later decision. All clock
+ * readers and writers use this same millisecond floor.
  */
-export const DB_NOW = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC')`;
+export const DB_NOW = Prisma.sql`date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC')`;
 
 /**
  * THE revive predicate, on a `memberships` row aliased `m`: the row is REVOKED,
@@ -214,7 +217,7 @@ export async function writeRevokedUnderKeys(
     UPDATE "memberships" AS m
     SET "status" = 'REVOKED',
         "isDefault" = false,
-        "revokedAt" = GREATEST(m."revokedAt", s."revokedAt")
+        "revokedAt" = date_trunc('milliseconds', GREATEST(m."revokedAt", s."revokedAt"))
     FROM "memberships" AS s
     WHERE s."workspaceId" = ${workspaceId} AND s."userKey" = ${subject}
       AND m."workspaceId" = ${workspaceId} AND m."userKey" IN (${Prisma.join(otherKeys)})`);
@@ -240,7 +243,7 @@ export async function carryRemovals(tx: RawClient, keys: string[]): Promise<void
     ORDER BY "workspaceId", "userKey" FOR UPDATE`);
   await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
-    SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = removed."at"
+    SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = date_trunc('milliseconds', removed."at")
     FROM (
       SELECT r."workspaceId",
              CASE WHEN bool_or(r."revokedAt" IS NULL) THEN NULL ELSE max(r."revokedAt") END AS "at"
@@ -267,7 +270,7 @@ export async function writeRevokedIfStatus(
     UPDATE "memberships" AS m
     SET "status" = 'REVOKED',
         "isDefault" = false,
-        "revokedAt" = GREATEST(m."revokedAt", ${issuedAt}::timestamp(3))
+        "revokedAt" = GREATEST(m."revokedAt", date_trunc('milliseconds', ${issuedAt}::timestamp))
     WHERE m."workspaceId" = ${workspaceId} AND m."userKey" = ${userKey}
       AND m."status" = ${expected}::"MembershipStatus"`);
   return changed === 1;
@@ -334,7 +337,7 @@ export async function reviveByInvitation(
  */
 export async function readDbNow(tx: RawClient): Promise<string> {
   const rows = await tx.$queryRaw<{ now: string }[]>(
-    Prisma.sql`SELECT to_char(${DB_NOW}, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS "now"`,
+    Prisma.sql`SELECT to_char(${DB_NOW}, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS "now"`,
   );
   return rows[0].now;
 }
@@ -373,7 +376,7 @@ export async function reviveAt(
     sets.push(Prisma.sql`"mailboxScope" = ${args.mailboxScope}::"MailboxScope"`);
   }
   if (args.isDefault !== undefined) sets.push(Prisma.sql`"isDefault" = ${args.isDefault}`);
-  const moment = Prisma.sql`${args.decidedAt}::timestamp(3)`;
+  const moment = Prisma.sql`date_trunc('milliseconds', ${args.decidedAt}::timestamp)`;
   const predicate = args.restorePrune
     ? Prisma.sql`m."status" = 'REVOKED' AND m."revokedAt" = ${moment}`
     : revivableBefore(moment);
