@@ -25,7 +25,7 @@ function fixture(outcomes: Array<'failed' | 'sent' | 'queued' | 'unknown_outcome
     mailboxId: mailbox.id,
     payload: { toAddress: 'reader@example.com', subject: 'Later', body: 'Hello' },
     sendAt: NOW,
-    state: ScheduledSendState.PENDING,
+    state: ScheduledSendState.PENDING as ScheduledSendState,
     attemptCount: 0,
     failureReason: null as string | null,
     createdBy: null,
@@ -80,10 +80,35 @@ function fixture(outcomes: Array<'failed' | 'sent' | 'queued' | 'unknown_outcome
   });
   const email = { composeEmail } as unknown as EmailService;
   const service = new SchedulingService(prisma, stalwart, provider, email);
-  return { row, service, composeEmail, findMany };
+  return { row, service, composeEmail, findMany, updateMany };
 }
 
 describe('EO-SILENT-F2 scheduled send retry', () => {
+  it('keeps a stale claimed attempt and its key when an earlier row hits the cap', async () => {
+    const cap = new HttpException({ code: WORKSPACE_SEND_CAP_CODE }, 429);
+    const { row, service, composeEmail, findMany, updateMany } = fixture([cap, 'sent']);
+    const stale = {
+      ...row,
+      id: 'accepted-earlier',
+      state: ScheduledSendState.CLAIMED,
+      attemptCount: 1,
+      claimedAt: new Date(NOW.getTime() - 10 * 60_000),
+    };
+    findMany.mockResolvedValueOnce([{ ...row }, stale]);
+    await service.fireDueScheduledSends(NOW);
+    expect(updateMany.mock.calls.some(([args]) => args.where.id === stale.id)).toBe(false);
+
+    // The next sweep reclaims the still-CLAIMED row, not a new PENDING attempt.
+    Object.assign(row, stale);
+    findMany.mockResolvedValueOnce([{ ...row }]);
+    await service.fireDueScheduledSends(new Date(NOW.getTime() + 60_000));
+    expect(row.state).toBe(ScheduledSendState.SENT);
+    expect(row.attemptCount).toBe(1);
+    expect((composeEmail.mock.calls[1][2] as { externalRef: string }).externalRef).toBe(
+      'scheduled-send:accepted-earlier',
+    );
+  });
+
   it('retries a confirmed transient failure, then sends exactly once', async () => {
     const { row, service, composeEmail } = fixture(['failed', 'sent']);
     expect(await service.fireDueScheduledSends(NOW)).toBe(0);

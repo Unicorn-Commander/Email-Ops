@@ -688,7 +688,11 @@ export class SchedulingService {
         continue;
       }
       if (capped.has(row.workspaceId)) {
-        await this.deferScheduledSendForCap(row, now).catch(() => undefined);
+        // A stale claim may already have reached the provider. Keep it CLAIMED
+        // so the next sweep replays its original attempt and externalRef.
+        if (row.state === ScheduledSendState.PENDING) {
+          await this.deferScheduledSendForCap(row, now).catch(() => undefined);
+        }
         continue;
       }
       try {
