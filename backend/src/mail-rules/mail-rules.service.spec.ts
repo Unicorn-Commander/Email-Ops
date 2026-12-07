@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { workspaceInactiveProblem } from '../common/workspace/membership.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
@@ -38,6 +39,8 @@ describe('MailRulesService', () => {
     opts: {
       tx?: Record<string, unknown>;
       systemClient?: Record<string, unknown>;
+      suppressions?: { findSuppressedInTx: jest.Mock };
+      membership?: { assertWorkspaceActive: jest.Mock };
     } = {},
   ) {
     const tx = opts.tx ?? {
@@ -69,6 +72,18 @@ describe('MailRulesService', () => {
       },
       mailRuleForward: {
         create: jest.fn().mockResolvedValue({ id: 'forward-1' }),
+      },
+      // EO-FWD-1: the forward gate reuses assertWorkspaceSendCap, whose raw
+      // lock calls + usage read run against these fakes (cap is env-gated).
+      $queryRaw: jest.fn().mockResolvedValue([{ v: '0' }]),
+      $executeRawUnsafe: jest.fn().mockResolvedValue(1),
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      emailMessage: {
+        findMany: jest.fn().mockResolvedValue([]),
+        delete: jest.fn(),
+        deleteMany: jest.fn(),
+        update: jest.fn(),
+        updateMany: jest.fn(),
       },
     };
     const systemClient = opts.systemClient ?? {
@@ -105,7 +120,18 @@ describe('MailRulesService', () => {
       trashThread: jest.fn().mockResolvedValue(true),
       setThreadRead: jest.fn().mockResolvedValue(true),
     } as unknown as MailProviderPort;
-    const service = new MailRulesService(prisma, stalwart, mailProvider);
+    // EO-FWD-1 / EO-STATE-FU-1: the forward gate reuses SuppressionService
+    // (suppression lookup) and MembershipService (workspace lock) — optional
+    // ctor params per the repo legacy-double convention, so doubles that omit
+    // them keep compiling.
+    const suppressions = opts.suppressions ?? {
+      findSuppressedInTx: jest.fn().mockResolvedValue(null),
+    };
+    const membership = opts.membership ?? {
+      assertWorkspaceActive: jest.fn().mockResolvedValue(undefined),
+    };
+    const Ctor = MailRulesService as unknown as new (...args: unknown[]) => MailRulesService;
+    const service = new Ctor(prisma, stalwart, mailProvider, suppressions, membership);
     return {
       service,
       prisma,
@@ -113,6 +139,8 @@ describe('MailRulesService', () => {
       systemClient: systemClient as any,
       stalwart: stalwart as any,
       mailProvider: mailProvider as any,
+      suppressions: suppressions as any,
+      membership: membership as any,
     };
   }
 
@@ -1295,4 +1323,129 @@ describe('MailRulesService', () => {
       expect.stringContaining('hit-counter bump failed mailbox=mb-1'),
     );
   });
+
+  // ------------------------------------------------- EO-FWD-1 / EO-STATE-FU-1
+  // A FORWARD_COPY is a human-configured rule (the rule IS the approval), but
+  // it is still a SEND: it must respect the suppression list, the workspace
+  // daily send cap and the workspace lifecycle lock, and every skip must be a
+  // visible agent-inbox NOTICE record.
+
+  const forwardDetail = {
+    id: 'jmap-message-1',
+    threadId: 'thr-1',
+    from: { address: 'sender@outside.test', name: null },
+    to: [{ address: 'founder@acme.test', name: null }],
+    cc: [],
+    bcc: [],
+    subject: 'Original subject',
+    sentAt: '2026-10-20T11:00:00.000Z',
+    preview: 'Original text',
+    direction: 'received',
+    htmlBody: null,
+    textBody: 'Original text',
+    messageIdHeader: '<original-1@outside.test>',
+    rawBlobId: 'raw-original-1',
+    size: 2048,
+    references: null,
+    headers: {},
+    isUnread: true,
+    flagged: false,
+    attachments: [],
+  };
+
+  // One FORWARD_COPY hit whose detail IS readable — on main this reaches
+  // stalwart.send; the gate must stop it before that.
+  function runForward(made: ReturnType<typeof make>) {
+    (made.stalwart.getThreadDetail as jest.Mock).mockResolvedValue([forwardDetail]);
+    return made.service.applyInbound(
+      WS,
+      'mb-1',
+      'founder@acme.test',
+      { ...inboundMsg, messageId: 'jmap-message-1' },
+      [
+        ruleRow({
+          id: 'rule-forward',
+          name: 'Forward important mail',
+          actions: [{ type: 'FORWARD_COPY', value: 'ops@acme.test' }],
+        }),
+      ] as any,
+      { ...mailbox, emailAddress: 'founder@acme.test', workspaceId: WS } as any,
+    );
+  }
+
+  it('EO-FWD-1: a FORWARD_COPY to a suppressed destination sends nothing and records the skip', async () => {
+    const { service, tx, stalwart } = make({
+      suppressions: {
+        findSuppressedInTx: jest.fn().mockResolvedValue({ id: 'sup-1', email: 'ops@acme.test' }),
+      },
+    });
+
+    const out = await runForward({ service, tx, stalwart } as any);
+
+    expect(stalwart.send).not.toHaveBeenCalled();
+    expect(tx.mailRuleForward.create).not.toHaveBeenCalled();
+    expect(out).toEqual({ matched: 1, applied: 0 });
+    expect(tx.agentInboxItem.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        kind: 'NOTICE',
+        state: 'PENDING',
+        draftedBy: 'mail-rule:rule-forward',
+        summary: 'forward skipped: destination suppressed',
+        payload: expect.objectContaining({
+          type: 'mail_rule_forward_skipped',
+          reason: 'suppressed',
+          ruleId: 'rule-forward',
+          threadId: 'thr-1',
+          destination: 'ops@acme.test',
+        }),
+      }),
+    });
+  });
+
+  it('EO-FWD-1: a FORWARD_COPY over the workspace send cap sends nothing and records the skip', async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '2';
+    try {
+      const { service, tx, stalwart } = make();
+      // Two recipients already sent inside the rolling 24 h window; the
+      // forward's single recipient would take the workspace past the cap of 2.
+      (tx.emailMessage.findMany as jest.Mock).mockResolvedValue([
+        { toAddress: 'a@x.test', toAddresses: [], ccAddresses: [], bccAddresses: [] },
+        { toAddress: 'b@x.test', toAddresses: [], ccAddresses: [], bccAddresses: [] },
+      ]);
+
+      const out = await runForward({ service, tx, stalwart } as any);
+
+      expect(stalwart.send).not.toHaveBeenCalled();
+      expect(tx.mailRuleForward.create).not.toHaveBeenCalled();
+      expect(out).toEqual({ matched: 1, applied: 0 });
+      expect(tx.agentInboxItem.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          kind: 'NOTICE',
+          state: 'PENDING',
+          draftedBy: 'mail-rule:rule-forward',
+          summary: 'forward skipped: send cap reached',
+          payload: expect.objectContaining({
+            type: 'mail_rule_forward_skipped',
+            reason: 'send_cap',
+            ruleId: 'rule-forward',
+            threadId: 'thr-1',
+            destination: 'ops@acme.test',
+          }),
+        }),
+      });
+    } finally {
+      process.env.EO_WORKSPACE_DAILY_SEND_CAP = '0';
+    }
+  });
+
+  it('EO-FWD-1 control: active, unsuppressed, under cap — exactly one send, no skip record', async () => {
+    const { service, tx, stalwart } = make();
+
+    const out = await runForward({ service, tx, stalwart } as any);
+
+    expect(stalwart.send).toHaveBeenCalledTimes(1);
+    expect(tx.agentInboxItem.create).not.toHaveBeenCalled();
+    expect(out).toEqual({ matched: 1, applied: 1 });
+  });
+
 });
