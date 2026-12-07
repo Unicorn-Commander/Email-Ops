@@ -102,15 +102,6 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
       { workspaceId: BOOT, status: InvitationStatus.ACCEPTED, acceptedByKey: 'kc-invited' },
     ];
     const prisma = {
-      $transaction: jest.fn(async (fn: any) => {
-        const before = memberships.map((m) => ({ ...m }));
-        try {
-          return await fn(prisma);
-        } catch (error) {
-          memberships.splice(0, memberships.length, ...before);
-          throw error;
-        }
-      }),
       membership: {
         findMany: jest.fn(async ({ where }: any) =>
           memberships
@@ -146,20 +137,34 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
       },
       $transaction: jest.fn(),
     };
+    // One transaction double preserves R2 rollback on record-write failure
+    // and #201's transaction-local invitation workspace scope.
     prisma.$transaction.mockImplementation(async (callback: any) => {
+      const before = memberships.map((m) => ({ ...m }));
       let scopedWorkspace = '';
-      return callback({
-        $queryRaw: jest.fn(async (_parts: TemplateStringsArray, workspace: string) => {
-          scopedWorkspace = workspace;
-          return [];
-        }),
-        invitation: {
-          findMany: jest.fn(async (args: any) =>
-            scopedWorkspace === args.where.workspaceId
-              ? prisma.invitation.findMany(args)
-              : []),
-        },
-      });
+      try {
+        return await callback({
+          ...prisma,
+          $queryRaw: jest.fn(async (first: any, ...rest: any[]) => {
+            if (
+              Array.isArray(first) &&
+              first.join('?').includes("set_config('app.current_workspace'")
+            ) {
+              scopedWorkspace = rest[0];
+              return [];
+            }
+            return prisma.$queryRaw(first, ...rest);
+          }),
+          invitation: {
+            findMany: jest.fn(async (args: any) =>
+              scopedWorkspace === args.where.workspaceId ? prisma.invitation.findMany(args) : [],
+            ),
+          },
+        });
+      } catch (error) {
+        memberships.splice(0, memberships.length, ...before);
+        throw error;
+      }
     });
     return { prisma, memberships };
   }
@@ -172,9 +177,11 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
       apply: false,
     });
     expect(result.kept).toContainEqual({ userKey: 'kc-invited', reason: 'accepted invitation' });
-    expect(prisma.invitation.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ workspaceId: BOOT }),
-    }));
+    expect(prisma.invitation.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ workspaceId: BOOT }),
+      }),
+    );
   });
 
   it('dry run reports the two customer owners and changes nothing', async () => {
