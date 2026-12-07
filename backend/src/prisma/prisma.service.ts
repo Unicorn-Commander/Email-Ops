@@ -15,15 +15,18 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   /**
    * BYPASSRLS system connection.
    *
-   * This client MUST stay limited to the documented cross-tenant resolvers that
-   * have no workspace id at call time:
+   * This client MUST stay limited to documented resolvers that have no
+   * workspace id at call time:
    *   1. Postmark providerMessageId -> email message workspace resolver.
    *   2. Twilio inbound toPhoneNumber -> SMS account workspace resolver.
    *   3. Archive-retention expired cleanup batch scanner.
    *   4. Mail-domain verification's bounded daily scheduler scan.
+   *   5. Invitation identity/list-mine lookup by normalized email, and atomic
+   *      acceptance by token hash followed by id + workspace-scoped writes.
    *
-   * Never use this for user-facing reads or writes. Follow-on mutations must
-   * run through withWorkspace(resolvedWorkspaceId, ...) on the normal client.
+   * Keep user-facing access behind its service authorization checks and an
+   * explicit resolver predicate. Other follow-on mutations run through
+   * withWorkspace(resolvedWorkspaceId, ...) on the normal client.
    */
   readonly systemClient: PrismaClient;
 
@@ -85,13 +88,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    *   await prisma.withWorkspace(workspaceId, ucUid, (tx) =>
    *     tx.emailMessage.findMany());
    *
-   * ROLLOUT NOTE (Phase 1): RLS is created-but-inert because the running app
-   * still connects as the table owner (which is BYPASSRLS). This method is the
-   * forward-compatible write path — mandatory once the runtime DATABASE_URL is
-   * flipped to the NOBYPASSRLS `email_ops_app` role. Setting the GUCs now is
-   * harmless and correct under the owner connection (the policy simply isn't
-   * enforced yet), so callers can adopt it incrementally without a behavior
-   * change.
+   * The runtime connects as NOBYPASSRLS `email_ops_app`; this method supplies
+   * the workspace GUC required by existing scoped table policies and the
+   * forthcoming invitation policy. Context-free
+   * resolvers use `systemClient` with a narrow predicate before any tenant
+   * operation can be performed.
    *
    * @param workspaceId resolved canonical workspace id (uc-registry uuidv7).
    * @param ucUid       acting user's uchub `sub` (for `app.uc_uid` attribution);

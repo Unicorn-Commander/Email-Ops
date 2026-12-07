@@ -95,6 +95,9 @@ function makeStore() {
       }),
     },
     invitation: { findFirst: jest.fn().mockResolvedValue(null) },
+    systemClient: {
+      invitation: { findFirst: jest.fn().mockResolvedValue(null) },
+    },
     workspace: {
       updateMany: jest.fn(async ({ where, data }: any) => {
         let count = 0;
@@ -364,6 +367,11 @@ describe('entitled workspace auth wiring', () => {
     ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
 
     expect(store.prisma.user.delete).toHaveBeenCalledTimes(1);
+    expect(store.prisma.systemClient.invitation.findFirst).toHaveBeenCalledWith({
+      where: expect.objectContaining({ email: 'unlisted@lantern-harbor.example' }),
+      select: { id: true },
+    });
+    expect(store.prisma.invitation.findFirst).not.toHaveBeenCalled();
     expect(store.workspaces.size).toBe(0);
     expect(store.memberships.size).toBe(0);
   });
