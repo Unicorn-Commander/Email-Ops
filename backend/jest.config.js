@@ -42,6 +42,8 @@ const INTEGRATION_SPECS = [
   // Wave 7: the agent-send autonomy matrix end-to-end + the trusted-
   // correspondent tenant fence (both construct a real PrismaService).
   'email/email.autonomy-wave7.spec.ts',
+  // EO-TXN-1: a DB error in the compose context must not poison the compose tx.
+  'email/email.compose-context-tx.integration.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
