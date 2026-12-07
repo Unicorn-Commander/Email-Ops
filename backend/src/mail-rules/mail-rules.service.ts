@@ -19,7 +19,7 @@ import {
 import { SuppressionService } from '../unsubscribe/suppression.service';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { StalwartMessageDetail } from '../stalwart/stalwart.types';
+import { StalwartMessageDetail, StalwartSendRequest } from '../stalwart/stalwart.types';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { MailboxAccount } from '@prisma/client';
 import {
@@ -459,65 +459,79 @@ export class MailRulesService {
     // locked workspace blocks ONLY the forward — inbound delivery of the
     // original (stored upstream by the watcher) is never touched. Checked
     // BEFORE the engine reads so a blocked forward does no work at all.
-    const block = await this.forwardBlockReason(workspaceId, destination);
+    // EO-FWD-CAPRACE-1: the claim (the mailRuleForward row the cap counts) is
+    // written INSIDE that same per-workspace-locked transaction — the compose
+    // pattern (assert, then create the row, in one transaction) — so two
+    // forwards arriving together at cap - 1 cannot both pass the check. A
+    // failure BEFORE the send attempt releases the claim (next poll retries);
+    // once send() has been called the claim stays on purpose: the forward was
+    // attempted, so it counts against the cap.
+    const markerMessageId = msg.messageId?.trim() || msg.threadId;
+    if (!markerMessageId) return false;
+    const block = await this.forwardBlockReason(workspaceId, destination, ruleId, markerMessageId);
+    if (block === 'already_claimed') return false;
     if (block) {
       await this.recordForwardSkip(workspaceId, mailboxEmail, msg, ruleId, destination, block);
       return false;
     }
 
-    const detail = await this.findForwardDetail(mailboxEmail, msg);
-    if (!detail) {
-      this.logger.warn(
-        `rules: FORWARD_COPY skipped, original not readable from the engine rule=${ruleId} thread=${msg.threadId} message=${msg.messageId ?? '?'}`,
-      );
-      return false;
-    }
-    if (this.forwardedHeader(detail.headers)) return false;
+    // EO-FWD-CAPRACE-1 r2: the claim is now held. Everything between the claim
+    // and the actual send attempt (engine reads, attachment prep, body build)
+    // runs under a release-on-throw guard: a transient failure there (e.g. a
+    // Stalwart error from getThreadDetail / downloadBlob) deletes THIS claim
+    // and rethrows, so the next watcher poll retries — before this PR the
+    // claim was written after these reads, so such an error left no claim.
+    // Once send() has been called the claim stays: an attempted send counts.
+    let request: StalwartSendRequest;
+    try {
+      const detail = await this.findForwardDetail(mailboxEmail, msg);
+      if (!detail) {
+        this.logger.warn(
+          `rules: FORWARD_COPY skipped, original not readable from the engine rule=${ruleId} thread=${msg.threadId} message=${msg.messageId ?? '?'}`,
+        );
+        return false;
+      }
+      if (this.forwardedHeader(detail.headers)) return false;
 
-    const originalFrom = detail.from?.address ?? msg.fromAddress;
-    if (!originalFrom || this.sameAddress(originalFrom, destination)) return false;
-    const originalSubject = detail.subject ?? msg.subject ?? '';
-    const originalDate = detail.sentAt ?? msg.receivedAt ?? '';
-    const originalTo = detail.to.length
-      ? detail.to.map((participant) => participant.address).join(', ')
-      : (msg.toAddresses ?? []).join(', ');
-    const originalMessageId =
-      detail.messageIdHeader?.trim() || msg.messageIdHeader?.trim() || msg.threadId;
-    const attachment = await this.prepareForwardAttachment(mailboxEmail, detail);
-    if (attachment.unavailable) return false;
+      const originalFrom = detail.from?.address ?? msg.fromAddress;
+      if (!originalFrom || this.sameAddress(originalFrom, destination)) return false;
+      const originalSubject = detail.subject ?? msg.subject ?? '';
+      const originalDate = detail.sentAt ?? msg.receivedAt ?? '';
+      const originalTo = detail.to.length
+        ? detail.to.map((participant) => participant.address).join(', ')
+        : (msg.toAddresses ?? []).join(', ');
+      const originalMessageId =
+        detail.messageIdHeader?.trim() || msg.messageIdHeader?.trim() || msg.threadId;
+      const attachment = await this.prepareForwardAttachment(mailboxEmail, detail);
+      if (attachment.unavailable) return false;
 
-    const bodyLines = [
-      `From: ${originalFrom}`,
-      `Date: ${originalDate}`,
-      `To: ${originalTo}`,
-      `Subject: ${originalSubject}`,
-      '',
-      detail.textBody ?? '',
-    ];
-    if (attachment.tooLarge) {
-      bodyLines.push('', 'The original message was too large to attach.');
-    }
+      const bodyLines = [
+        `From: ${originalFrom}`,
+        `Date: ${originalDate}`,
+        `To: ${originalTo}`,
+        `Subject: ${originalSubject}`,
+        '',
+        detail.textBody ?? '',
+      ];
+      if (attachment.tooLarge) {
+        bodyLines.push('', 'The original message was too large to attach.');
+      }
 
-    const markerMessageId = msg.messageId?.trim() || msg.threadId;
-    if (!markerMessageId || !(await this.claimForward(workspaceId, ruleId, markerMessageId))) {
-      return false;
-    }
-
-    const htmlBody = detail.htmlBody
-      ? [
-          '<div>',
-          `<p><strong>From:</strong> ${this.escapeHtml(originalFrom)}</p>`,
-          `<p><strong>Date:</strong> ${this.escapeHtml(originalDate)}</p>`,
-          `<p><strong>To:</strong> ${this.escapeHtml(originalTo)}</p>`,
-          `<p><strong>Subject:</strong> ${this.escapeHtml(originalSubject)}</p>`,
-          '</div><hr>',
-          detail.htmlBody,
-          ...(attachment.tooLarge ? ['<p>The original message was too large to attach.</p>'] : []),
-        ].join('')
-      : null;
-    const sent = await this.stalwart.send(
-      mailboxEmail,
-      {
+      const htmlBody = detail.htmlBody
+        ? [
+            '<div>',
+            `<p><strong>From:</strong> ${this.escapeHtml(originalFrom)}</p>`,
+            `<p><strong>Date:</strong> ${this.escapeHtml(originalDate)}</p>`,
+            `<p><strong>To:</strong> ${this.escapeHtml(originalTo)}</p>`,
+            `<p><strong>Subject:</strong> ${this.escapeHtml(originalSubject)}</p>`,
+            '</div><hr>',
+            detail.htmlBody,
+            ...(attachment.tooLarge
+              ? ['<p>The original message was too large to attach.</p>']
+              : []),
+          ].join('')
+        : null;
+      request = {
         fromAddress: mailboxEmail,
         toAddress: destination,
         subject: `Fwd: ${originalSubject}`,
@@ -535,9 +549,12 @@ export class MailRulesService {
               ],
             }
           : {}),
-      },
-      false,
-    );
+      };
+    } catch (err) {
+      await this.releaseForwardClaim(workspaceId, ruleId, markerMessageId);
+      throw err;
+    }
+    const sent = await this.stalwart.send(mailboxEmail, request, false);
     if (!sent.accepted) {
       this.logger.warn(
         `rules: FORWARD_COPY declined by the engine (${sent.reason ?? 'no reason given'}) rule=${ruleId} thread=${msg.threadId} lane=${sent.lane ?? '?'}`,
@@ -563,28 +580,81 @@ export class MailRulesService {
    * deps — no `if (dep)` guards here. If one were ever absent, the throw
    * aborts the forward (the applicator's per-action catch degrades it to
    * "not applied"); nothing is sent.
+   * EO-FWD-CAPRACE-1: the forward's claim (the mailRuleForward create the cap
+   * counts) runs INSIDE this same transaction, after the cap assert, so the
+   * per-workspace lock assertWorkspaceSendCap takes covers check AND claim —
+   * concurrent forwards at cap - 1 serialize, and the loser sees the winner's
+   * claim and skips as send_cap. A duplicate claim (unique ruleId+messageId,
+   * e.g. a repeated watcher poll) returns 'already_claimed': the caller
+   * returns false WITHOUT a skip record, exactly like the old separate
+   * claimForward did.
    */
   private async forwardBlockReason(
     workspaceId: string,
     destination: string,
-  ): Promise<ForwardBlockReason | null> {
+    ruleId: string,
+    markerMessageId: string,
+  ): Promise<ForwardBlockReason | 'already_claimed' | null> {
     try {
       await this.membership.assertWorkspaceActive(workspaceId);
     } catch (err) {
       if (!isWorkspaceInactiveError(err)) throw err;
       return 'workspace_locked';
     }
-    return this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, async (tx) => {
-      const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [destination]);
-      if (suppressed) return 'suppressed';
-      try {
-        await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
-      } catch (err) {
-        if (isWorkspaceSendCapError(err) || isSendCapLockTimeoutError(err)) return 'send_cap';
-        throw err;
-      }
-      return null;
-    });
+    // EO-FWD-CAPRACE-1 r2: the claim create must NOT catch P2002 inside the
+    // callback — on PostgreSQL the failed INSERT aborts the transaction (every
+    // later statement fails with 25P02 and the COMMIT Prisma sends is silently
+    // turned into a ROLLBACK). Let the create throw OUT of the transaction and
+    // map P2002 to 'already_claimed' outside it, exactly like the removed
+    // claimForward did with .catch on the withWorkspace promise.
+    try {
+      return await this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, async (tx) => {
+        const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [
+          destination,
+        ]);
+        if (suppressed) return 'suppressed' as const;
+        try {
+          await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
+        } catch (err) {
+          if (isWorkspaceSendCapError(err) || isSendCapLockTimeoutError(err))
+            return 'send_cap' as const;
+          throw err;
+        }
+        await tx.mailRuleForward.create({
+          data: { workspaceId, ruleId, messageId: markerMessageId },
+        });
+        return null;
+      });
+    } catch (err) {
+      if ((err as { code?: string }).code === 'P2002') return 'already_claimed';
+      throw err;
+    }
+  }
+
+  /**
+   * EO-FWD-CAPRACE-1 r2: undo THIS forward's claim (workspaceId + ruleId +
+   * messageId) after a failure between a successful claim and the send
+   * attempt, so a transient engine error does not drop the forward forever —
+   * the next watcher poll retries. Its own transaction (the claim's own
+   * transaction is long committed); a failed release only logs: the original
+   * error is what the caller must see.
+   */
+  private async releaseForwardClaim(
+    workspaceId: string,
+    ruleId: string,
+    markerMessageId: string,
+  ): Promise<void> {
+    try {
+      await this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, (tx) =>
+        tx.mailRuleForward.deleteMany({
+          where: { workspaceId, ruleId, messageId: markerMessageId },
+        }),
+      );
+    } catch (err) {
+      this.logger.warn(
+        `rules: FORWARD_COPY claim release failed rule=${ruleId} message=${markerMessageId}: ${(err as Error).message}`,
+      );
+    }
   }
 
   /** Visible agent-inbox NOTICE for a blocked forward (same record as every skip). */
@@ -708,18 +778,6 @@ export class MailRulesService {
       ...(detail.messageIdHeader ? [`Message-ID: ${detail.messageIdHeader}`] : []),
     ];
     return `${headers.join('\r\n')}\r\n\r\n${detail.textBody ?? detail.htmlBody ?? ''}`;
-  }
-
-  private claimForward(workspaceId: string, ruleId: string, messageId: string): Promise<boolean> {
-    return this.prisma
-      .withWorkspace(workspaceId, APPLICATOR_UC_UID, (tx) =>
-        tx.mailRuleForward.create({ data: { workspaceId, ruleId, messageId } }),
-      )
-      .then(() => true)
-      .catch((err: unknown) => {
-        if ((err as { code?: string }).code === 'P2002') return false;
-        throw err;
-      });
   }
 
   private forwardedHeader(headers?: Record<string, string>): boolean {
