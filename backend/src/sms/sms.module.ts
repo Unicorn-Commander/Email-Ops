@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { SmsService } from './sms.service';
 import { TwilioModule } from '../twilio/twilio.module';
+import { WorkspaceModule } from '../common/workspace/workspace.module';
 import { TwilioWebhookController } from './twilio-webhook.controller';
 import { TwilioWebhookGuard } from './twilio-webhook.guard';
 
@@ -13,7 +14,10 @@ import { TwilioWebhookGuard } from './twilio-webhook.guard';
  * one RLS path — exactly like EmailModule.
  */
 @Module({
-  imports: [TwilioModule],
+  // EO-STATE-3: MembershipService (assertWorkspaceActive) gates inbound SMS
+  // recording on the workspace lifecycle state, same helper as the send / MCP
+  // write seams (PR #194).
+  imports: [TwilioModule, WorkspaceModule],
   controllers: [TwilioWebhookController],
   providers: [SmsService, TwilioWebhookGuard],
   exports: [SmsService],

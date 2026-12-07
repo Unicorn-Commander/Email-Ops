@@ -1,4 +1,10 @@
-import { ConflictException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
 import {
   AgentActionKind,
   AgentInboxState,
@@ -8,6 +14,10 @@ import {
 } from '@prisma/client';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { isAgentOrigin } from '../common/agent-origin';
+import {
+  isWorkspaceInactiveError,
+  MembershipService,
+} from '../common/workspace/membership.service';
 import { agentInboxVisibleWhere, resolveMailboxScope } from '../common/mailbox/mailbox-scope';
 import { TwilioPort } from '../twilio/twilio.port';
 import { decideComposeMode } from '../email/autonomy';
@@ -69,9 +79,14 @@ export class SmsService {
       .filter(Boolean),
   );
 
+  // EO-STATE-3: the optional membership seam follows the repo's legacy-double
+  // convention (see EmailService.workspaceStatusForShare): Nest ALWAYS injects
+  // it in the app (SmsModule imports WorkspaceModule, so a missing provider is
+  // a boot error, never a silent skip); only hand-built test doubles omit it.
   constructor(
     private readonly prisma: PrismaService,
     private readonly twilio: TwilioPort,
+    private readonly membership?: MembershipService,
   ) {}
 
   // ── compose (idempotent; autonomy-gated; kill-switch-fenced) ────────────
@@ -410,13 +425,35 @@ export class SmsService {
       );
       return { outcome: 'unmatched', workspaceId: null, smsMessageId: null };
     }
+    const workspaceId = account.workspaceId;
+
+    // EO-STATE-3: a locked workspace (status not active) must not receive
+    // inbound SMS rows, and agent triage must never see them. REUSES the exact
+    // EO-STATE helper from PR #194 — MembershipService.assertWorkspaceActive
+    // (common/workspace/membership.service.ts), the tenancy-flag-independent
+    // status check behind the send choke point and the MCP write seam. Here a
+    // refusal is NOT a 403: the webhook still ACKs 200 (the controller turns
+    // any outcome into empty TwiML) so Twilio stops retrying; the row is
+    // simply never written. Log line: workspace id + state only — never the
+    // message body or a phone number.
+    if (this.membership) {
+      try {
+        await this.membership.assertWorkspaceActive(workspaceId);
+      } catch (err) {
+        if (!isWorkspaceInactiveError(err)) throw err;
+        const body = (err as HttpException).getResponse() as { workspace_status?: string };
+        this.logger.warn(
+          `recordInboundSms: workspace ${workspaceId} is ${body?.workspace_status ?? 'inactive'} (locked) — inbound SMS NOT recorded, no triage feed (ACKing so Twilio stops retrying)`,
+        );
+        return { outcome: 'workspace_inactive' as const, workspaceId, smsMessageId: null };
+      }
+    }
 
     // 2. RLS-scoped write, idempotent on the provider id. Idempotency key:
     // (providerMessageId = Twilio MessageSid, direction = RECEIVED), enforced by
     // the unique index sms_messages_providerMessageId_direction_key. The
     // find-first below is only the cheap path: under READ COMMITTED two racing
     // deliveries both pass it, and the unique index refuses the second insert.
-    const workspaceId = account.workspaceId;
     const findExisting = () =>
       this.prisma.withWorkspace(workspaceId, null, (tx) =>
         tx.smsMessage.findFirst({
