@@ -35,9 +35,9 @@ datasource db {
 // 4-role split + current_workspace_id() GUC + withWorkspace(), the
 // Keycloak auth aud=email-ops membership-gated, the StalwartPort +
 // degrade-clean client, the EmailOpsPort contract MCP server, and the
-// agent-inbox). RLS is ENABLE+FORCE-d on every scoped table; the fence
-// goes live the moment the runtime DATABASE_URL flips to the
-// NOBYPASSRLS email_ops_app role.
+// agent-inbox). The runtime uses the NOBYPASSRLS email_ops_app role, so
+// existing scoped-table policies are active. Invitations join them in the
+// follow-up migration after their call-site release.
 // ============================================================
 
 // ============================================================
@@ -408,12 +408,9 @@ enum SpaceVisibility {
 // SUITE TENANCY (SUITE-IDENTITY.md §2 — VERBATIM)
 // ============================================================
 //
-// Phase 1 of the suite tenancy foundation. These two models + a
-// `workspaceId` on every tenant-scoped model land the DB-enforced
-// tenancy boundary. RLS is created-and-FORCED by the migration but
-// inert for the running app until the runtime DATABASE_URL is flipped
-// to the NOBYPASSRLS `email_ops_app` role (a later phase). Nothing
-// here changes the running app's default behavior.
+// The suite tenancy foundation. These two models + a `workspaceId` on
+// tenant-scoped models form the DB-enforced tenancy boundary. The runtime
+// uses the NOBYPASSRLS `email_ops_app` role, so scoped-table RLS is active.
 
 /// Thin mirror of the uc-registry workspace record. Email-Ops NEVER mints workspace_id.
 model Workspace {
@@ -509,13 +506,13 @@ model Membership {
   @@map("memberships")
 }
 
-/// A pending invitation into a workspace (the create-org → invite layer). Like
-/// Membership, this is a control/identity table (NO RLS): the accept-by-token
-/// and list-mine paths span workspace boundaries, so they cannot be fenced by
-/// the current_workspace GUC. The app layer fences the admin surface by the
-/// caller's actual membership role; accept-by-token is self-authorizing (the
-/// random token is the secret, while only its hash is persisted). `email` is
-/// stored lowercased for the match.
+/// A pending invitation into a workspace (the create-org → invite layer).
+/// Workspace-scoped operations use a workspace transaction. Their RLS policy
+/// ships in the follow-up migration after these call sites are live. Accept-by-token
+/// and list-mine resolve through the filtered system client because they have
+/// no workspace context yet. The app layer also checks the caller's actual
+/// membership role for admin operations. Only the token hash is persisted;
+/// `email` is stored lowercased for the invitee match.
 model Invitation {
   id            String           @id @default(uuid())
   workspaceId   String

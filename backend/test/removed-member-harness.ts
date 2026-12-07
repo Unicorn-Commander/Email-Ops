@@ -33,7 +33,8 @@ async function open(url: string): Promise<PrismaService> {
   // PrismaService takes its URLs from the environment, and Prisma resolves
   // them while connecting: keep them in place until the connection is up.
   const before = URL_VARS.map((name) => process.env[name]);
-  for (const name of URL_VARS) process.env[name] = url;
+  process.env.DATABASE_URL = url;
+  process.env.ADMIN_DATABASE_URL = TEST_DATABASE_URL;
   try {
     const prisma = new PrismaService();
     await prisma.$connect();
