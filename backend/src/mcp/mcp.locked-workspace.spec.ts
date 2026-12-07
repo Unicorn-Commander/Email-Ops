@@ -7,12 +7,13 @@ import { McpService } from './mcp.service';
  * EO-STATE-2: the MCP write seam.
  *
  * A suspended / archived / deleting workspace must refuse a WRITE tool in the
- * MCP dispatch BEFORE the tool body runs, while reads and the stop / preview
- * tools keep working. The SDK is faked so createServerForUser records each
- * registered handler without a transport; invoking the recorded handler runs the
- * REAL dispatch wrapper (enforceMcpToolScope + the writable gate + guardToolCall)
- * and the REAL tool body against fake services, so "refused before the body" is
- * proven by the fake email/agents method never being called.
+ * MCP dispatch BEFORE the tool body runs, while reads and the stop / preview /
+ * draft-lookup tools keep working. The SDK is faked so createServerForUser
+ * records each registered handler without a transport; invoking the recorded
+ * handler runs the REAL dispatch wrapper (enforceMcpToolScope + the writable
+ * gate inside guardToolCall) and the REAL tool body against fake services, so
+ * "refused before the body" is proven by the fake email/agents method never
+ * being called.
  *
  * Fictional data only (example.test). No network, no database.
  */
@@ -37,11 +38,15 @@ const CLIENT_USER = {
   __clientId: 'client-fictional',
 } as unknown as User;
 
-function setup(workspaceStatus: string, opts: { resolveThrows?: Error } = {}) {
+function setup(
+  workspaceStatus: string,
+  opts: { tenancyEnabled?: boolean; resolveThrows?: Error } = {},
+) {
   const calls: Record<string, number> = {};
   const bump = (k: string) => {
     calls[k] = (calls[k] ?? 0) + 1;
   };
+  const tenancyEnabled = opts.tenancyEnabled !== false;
 
   const membership: any = {
     resolveAndAuthorize: jest.fn(async () => {
@@ -50,10 +55,20 @@ function setup(workspaceStatus: string, opts: { resolveThrows?: Error } = {}) {
       return WS_LOCKED;
     }),
     // The gate: throws the workspace-inactive 403 for a non-active workspace,
-    // exactly like the real assertWorkspaceWritable with tenancy on.
+    // exactly like the real assertWorkspaceActive (EO-STATE r2-5: the status
+    // check is INDEPENDENT of the tenancy flag, so it throws with the flag off
+    // too).
+    assertWorkspaceActive: jest.fn(async () => {
+      bump('assertWorkspaceActive');
+      if (workspaceStatus !== 'active') {
+        throw new ForbiddenException(workspaceInactiveProblem(WS_LOCKED, workspaceStatus));
+      }
+    }),
+    // The REST half: with tenancy OFF the real assertWorkspaceWritable no-ops.
+    // The seam must not use it (EO-STATE r2-5), so it is never called here.
     assertWorkspaceWritable: jest.fn(async () => {
       bump('assertWorkspaceWritable');
-      if (workspaceStatus !== 'active') {
+      if (tenancyEnabled && workspaceStatus !== 'active') {
         throw new ForbiddenException(workspaceInactiveProblem(WS_LOCKED, workspaceStatus));
       }
     }),
@@ -143,9 +158,9 @@ describe('EO-STATE-2 MCP write seam refuses a locked workspace', () => {
           workspace_status: 'suspended',
         }),
       });
-      // The gate ran (workspace resolved + writability asserted) and the tool
-      // body never executed.
-      expect(membership.assertWorkspaceWritable).toHaveBeenCalledWith(WS_LOCKED);
+      // The gate ran (workspace resolved + status asserted) and the tool body
+      // never executed.
+      expect(membership.assertWorkspaceActive).toHaveBeenCalledWith(WS_LOCKED);
       expect(calls[bodyMethod]).toBeUndefined();
     },
   );
@@ -154,7 +169,7 @@ describe('EO-STATE-2 MCP write seam refuses a locked workspace', () => {
     const { service, membership, calls } = setup('suspended');
     const h = await handlers(service);
     await expect(h['list_threads']({ workspace_id: WS_LOCKED })).resolves.toBeDefined();
-    expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
+    expect(membership.assertWorkspaceActive).not.toHaveBeenCalled();
     expect(calls['listThreads']).toBe(1);
   });
 
@@ -164,7 +179,7 @@ describe('EO-STATE-2 MCP write seam refuses a locked workspace', () => {
     await expect(
       h['pause_agent']({ workspace_id: WS_LOCKED, agent_id: 'agent-1' }),
     ).resolves.toBeDefined();
-    expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
+    expect(membership.assertWorkspaceActive).not.toHaveBeenCalled();
     expect(calls['setPaused']).toBe(1);
   });
 
@@ -179,8 +194,35 @@ describe('EO-STATE-2 MCP write seam refuses a locked workspace', () => {
       }),
     ).resolves.toBeDefined();
     // The write gate never ran; the lookup body did.
-    expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
+    expect(membership.assertWorkspaceActive).not.toHaveBeenCalled();
     expect(calls['getAgentInboxDraft']).toBe(1);
+  });
+
+  it('EO-STATE r2-5: the seam refuses with EMAIL_OPS_TENANCY_ENABLED=false too', async () => {
+    // Flag off: the real assertWorkspaceWritable no-ops (the fake above models
+    // that). The seam must go through assertWorkspaceActive, which refuses
+    // regardless of the flag, exactly like compose / approve.
+    const { service, membership, calls } = setup('suspended', { tenancyEnabled: false });
+    const h = await handlers(service);
+    await expect(
+      h['compose_email']({
+        to_address: 'x@example.test',
+        subject: 's',
+        body: 'b',
+        mode: 'send',
+        external_source: 'a',
+        external_ref: 'r',
+        workspace_id: WS_LOCKED,
+      }),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({
+        type: expect.stringContaining('/problems/workspace-inactive'),
+        status: 403,
+        workspace_status: 'suspended',
+      }),
+    });
+    expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
+    expect(calls['composeEmail']).toBeUndefined();
   });
 
   it('EO-STATE r2-4: an internal (non-HTTP) failure of the seam is redacted (ERR-EO-3)', async () => {

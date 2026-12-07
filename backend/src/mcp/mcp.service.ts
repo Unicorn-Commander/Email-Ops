@@ -1956,12 +1956,15 @@ export async function guardToolCall<T>(
  * enforceMcpToolScope and before any tool body. For a tool that writes in a
  * workspace, resolve the workspace the tool will act in (the SAME
  * resolveAndAuthorize the tool body uses, honoring the tool's workspace_id arg
- * and the PAT binding) and assert it is writable. A locked workspace (status
- * not active) throws the workspace-inactive 403 before the tool runs. Read and
+ * and the PAT binding) and assert it is ACTIVE. A locked workspace (status not
+ * active) throws the workspace-inactive 403 before the tool runs. Read and
  * stop/preview tools (isMcpWriteTool false) return without a DB read.
+ * EO-STATE r2-5: the check is assertWorkspaceActive, NOT assertWorkspaceWritable
+ * — the lifecycle lock does not depend on EMAIL_OPS_TENANCY_ENABLED, same as
+ * the compose / approve choke point refusing with the flag off.
  */
 export async function enforceMcpWorkspaceWritable(
-  membership: Pick<MembershipService, 'resolveAndAuthorize' | 'assertWorkspaceWritable'>,
+  membership: Pick<MembershipService, 'resolveAndAuthorize' | 'assertWorkspaceActive'>,
   identity: User,
   name: McpToolName,
   args: unknown,
@@ -1969,7 +1972,7 @@ export async function enforceMcpWorkspaceWritable(
   if (!isMcpWriteTool(name)) return;
   const requested = (args as { workspace_id?: string } | undefined)?.workspace_id;
   const workspaceId = await membership.resolveAndAuthorize(identity, requested ?? null);
-  await membership.assertWorkspaceWritable(workspaceId);
+  await membership.assertWorkspaceActive(workspaceId);
 }
 
 function wrap(payload: unknown) {

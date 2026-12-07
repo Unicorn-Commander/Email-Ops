@@ -242,6 +242,17 @@ export class MembershipService implements OnModuleInit {
    */
   async assertWorkspaceWritable(workspaceId: string): Promise<void> {
     if (!this.enabled) return;
+    await this.assertWorkspaceActive(workspaceId);
+  }
+
+  /**
+   * EO-STATE r2-5: the status half of assertWorkspaceWritable, INDEPENDENT of
+   * the EMAIL_OPS_TENANCY_ENABLED flag. A suspended / archived / deleting
+   * workspace is locked whether or not multi-tenant mode is on, so the send
+   * choke point and the MCP write seam call THIS (the flag only governs
+   * membership resolution, never the lifecycle lock).
+   */
+  async assertWorkspaceActive(workspaceId: string): Promise<void> {
     const workspace = await this.prisma.workspace.findUnique({
       where: { id: workspaceId },
       select: { id: true, status: true },
