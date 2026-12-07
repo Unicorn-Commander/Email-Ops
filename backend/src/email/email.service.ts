@@ -2256,6 +2256,34 @@ export class EmailService {
           ...(input.bcc ?? []),
         ]);
 
+        // EO-STATE-1 + EO-STATE r2-6: the workspace row is read FIRST, before
+        // the idempotency lookup, so even a RETRY of an already-recorded tuple
+        // cannot return a prior view (or reach the transport) from a locked
+        // workspace. A suspended / archived / deleting workspace is LOCKED: no
+        // compose leaves it, in EITHER mode: mode=send would put mail on the
+        // wire, mode=draft would stage a draft a later approval could send. This
+        // runs before any SoR row is written and before the phase-2 transport
+        // hand-off, and it is independent of the tenancy flag (unlike
+        // assertWorkspaceWritable, which no-ops when tenancy is off). A missing
+        // status only happens on a legacy test double; the real Workspace.status
+        // column is a non-null enum, so a loaded row always carries one.
+        const ws = await tx.workspace.findUnique({
+          where: { id: workspaceId },
+          select: { agentsPaused: true, approvalKeywords: true, status: true },
+        });
+        if (ws?.status && ws.status !== 'active') {
+          this.logger.log(
+            `compose_email blocked: workspace ${workspaceId} is ${ws.status} (locked)`,
+          );
+          throw new ForbiddenException(
+            workspaceInactiveProblem(
+              workspaceId,
+              ws.status,
+              'This workspace is locked; mail cannot be composed or sent from it.',
+            ),
+          );
+        }
+
         // Idempotency: a prior row with the same tuple returns unchanged.
         const existing = await tx.emailMessage.findUnique({
           where: {
@@ -2303,32 +2331,9 @@ export class EmailService {
 
         // Kill switch: when the workspace is paused, agent-originated compose
         // is blocked. Human web-client compose remains available so operators
-        // can continue working while the fleet is paused.
+        // can continue working while the fleet is paused. (The workspace row
+        // was already read + lock-checked above, before the idempotency lookup.)
         const agentInitiated = isAgentOrigin(input.externalSource, input.draftedBy) || !!agent;
-        const ws = await tx.workspace.findUnique({
-          where: { id: workspaceId },
-          select: { agentsPaused: true, approvalKeywords: true, status: true },
-        });
-        // EO-STATE-1: a suspended / archived / deleting workspace is LOCKED. No
-        // compose leaves it, in EITHER mode: mode=send would put mail on the
-        // wire, mode=draft would stage a draft a later approval could send. This
-        // runs before any SoR row is written and before the phase-2 transport
-        // hand-off, and it is independent of the tenancy flag (unlike
-        // assertWorkspaceWritable, which no-ops when tenancy is off). A missing
-        // status only happens on a legacy test double; the real Workspace.status
-        // column is a non-null enum, so a loaded row always carries one.
-        if (ws?.status && ws.status !== 'active') {
-          this.logger.log(
-            `compose_email blocked: workspace ${workspaceId} is ${ws.status} (locked)`,
-          );
-          throw new ForbiddenException(
-            workspaceInactiveProblem(
-              workspaceId,
-              ws.status,
-              'This workspace is locked; mail cannot be composed or sent from it.',
-            ),
-          );
-        }
         if (ws?.agentsPaused && agentInitiated) {
           this.logger.log(`compose_email blocked: agents paused for workspace ${workspaceId}`);
           throw new ForbiddenException('Agents are paused for this workspace.');

@@ -358,3 +358,34 @@ describe('EO-STATE r2-1: a lock that lands between prepare and transport hand-of
   });
 });
 
+describe('EO-STATE r2-6: idempotent retry of an existing tuple in a locked workspace', () => {
+  it.each(LOCKED)(
+    'a %s workspace refuses the retry with the shared 403 instead of returning the prior view',
+    async (status) => {
+      const { service, emailMessages, sendCalls, stalwart } = setup(status);
+      // A tuple recorded while the workspace was still active.
+      emailMessages.push({
+        id: 'msg-prior',
+        workspaceId: WS,
+        externalSource: 'email-ops-client',
+        externalRef: 'retry-1',
+        status: EmailMessageStatus.SENT,
+        mailboxAccountId: null,
+        threadId: 'thread-1',
+        createdAt: new Date('2026-02-01T00:00:00.000Z'),
+      });
+      await expect(
+        service.composeEmail(WS, UC_UID, composeInput('send', 'retry-1')),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({
+          type: expect.stringContaining('/problems/workspace-inactive'),
+          status: 403,
+          workspace_status: status,
+        }),
+      });
+      expect(stalwart.send).not.toHaveBeenCalled();
+      expect(sendCalls).toHaveLength(0);
+      expect(emailMessages).toHaveLength(1);
+    },
+  );
+});
