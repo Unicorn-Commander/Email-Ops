@@ -459,7 +459,16 @@ export class MailRulesService {
     // locked workspace blocks ONLY the forward — inbound delivery of the
     // original (stored upstream by the watcher) is never touched. Checked
     // BEFORE the engine reads so a blocked forward does no work at all.
-    const block = await this.forwardBlockReason(workspaceId, destination);
+    // EO-FWD-CAPRACE-1: the claim (the mailRuleForward row the cap counts) is
+    // written INSIDE that same per-workspace-locked transaction — the compose
+    // pattern (assert, then create the row, in one transaction) — so two
+    // forwards arriving together at cap - 1 cannot both pass the check. A
+    // later failure after the claim leaves the claim in place on purpose: the
+    // forward was attempted, so it counts against the cap.
+    const markerMessageId = msg.messageId?.trim() || msg.threadId;
+    if (!markerMessageId) return false;
+    const block = await this.forwardBlockReason(workspaceId, destination, ruleId, markerMessageId);
+    if (block === 'already_claimed') return false;
     if (block) {
       await this.recordForwardSkip(workspaceId, mailboxEmail, msg, ruleId, destination, block);
       return false;
@@ -496,11 +505,6 @@ export class MailRulesService {
     ];
     if (attachment.tooLarge) {
       bodyLines.push('', 'The original message was too large to attach.');
-    }
-
-    const markerMessageId = msg.messageId?.trim() || msg.threadId;
-    if (!markerMessageId || !(await this.claimForward(workspaceId, ruleId, markerMessageId))) {
-      return false;
     }
 
     const htmlBody = detail.htmlBody
@@ -563,11 +567,21 @@ export class MailRulesService {
    * deps — no `if (dep)` guards here. If one were ever absent, the throw
    * aborts the forward (the applicator's per-action catch degrades it to
    * "not applied"); nothing is sent.
+   * EO-FWD-CAPRACE-1: the forward's claim (the mailRuleForward create the cap
+   * counts) runs INSIDE this same transaction, after the cap assert, so the
+   * per-workspace lock assertWorkspaceSendCap takes covers check AND claim —
+   * concurrent forwards at cap - 1 serialize, and the loser sees the winner's
+   * claim and skips as send_cap. A duplicate claim (unique ruleId+messageId,
+   * e.g. a repeated watcher poll) returns 'already_claimed': the caller
+   * returns false WITHOUT a skip record, exactly like the old separate
+   * claimForward did.
    */
   private async forwardBlockReason(
     workspaceId: string,
     destination: string,
-  ): Promise<ForwardBlockReason | null> {
+    ruleId: string,
+    markerMessageId: string,
+  ): Promise<ForwardBlockReason | 'already_claimed' | null> {
     try {
       await this.membership.assertWorkspaceActive(workspaceId);
     } catch (err) {
@@ -581,6 +595,14 @@ export class MailRulesService {
         await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
       } catch (err) {
         if (isWorkspaceSendCapError(err) || isSendCapLockTimeoutError(err)) return 'send_cap';
+        throw err;
+      }
+      try {
+        await tx.mailRuleForward.create({
+          data: { workspaceId, ruleId, messageId: markerMessageId },
+        });
+      } catch (err) {
+        if ((err as { code?: string }).code === 'P2002') return 'already_claimed';
         throw err;
       }
       return null;
@@ -708,18 +730,6 @@ export class MailRulesService {
       ...(detail.messageIdHeader ? [`Message-ID: ${detail.messageIdHeader}`] : []),
     ];
     return `${headers.join('\r\n')}\r\n\r\n${detail.textBody ?? detail.htmlBody ?? ''}`;
-  }
-
-  private claimForward(workspaceId: string, ruleId: string, messageId: string): Promise<boolean> {
-    return this.prisma
-      .withWorkspace(workspaceId, APPLICATOR_UC_UID, (tx) =>
-        tx.mailRuleForward.create({ data: { workspaceId, ruleId, messageId } }),
-      )
-      .then(() => true)
-      .catch((err: unknown) => {
-        if ((err as { code?: string }).code === 'P2002') return false;
-        throw err;
-      });
   }
 
   private forwardedHeader(headers?: Record<string, string>): boolean {
