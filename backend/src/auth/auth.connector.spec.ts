@@ -1,8 +1,12 @@
 import { UnauthorizedException, ServiceUnavailableException } from '@nestjs/common';
+import { Membership } from '@prisma/client';
 import { attachMembershipSql } from '../../test/fake-membership-sql';
 import { AuthService, __resetUserinfoCacheForTests } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { NoWorkspaceAccessException, NO_WORKSPACE_ACCESS_RESPONSE } from './no-workspace-access.exception';
+import {
+  NoWorkspaceAccessException,
+  NO_WORKSPACE_ACCESS_RESPONSE,
+} from './no-workspace-access.exception';
 import { clearOrgEntitlementCacheForTests } from './org-entitlements.client';
 import { __resetAccessListCacheForTests } from './access-list';
 
@@ -22,6 +26,10 @@ describe('AuthService connector first touch', () => {
   let fetchMock: jest.Mock;
   let service: AuthService;
   let createdUser: any;
+  let memberships: Array<
+    Pick<Membership, 'userKey' | 'workspaceId' | 'status' | 'role' | 'revokedAt' | 'isDefault'>
+  >;
+  let users: Array<{ id: string; keycloakId: string | null }>;
   let prisma: {
     user: {
       findUnique: jest.Mock;
@@ -31,7 +39,7 @@ describe('AuthService connector first touch', () => {
     };
     invitation: { findFirst: jest.Mock; findMany: jest.Mock };
     systemClient: { invitation: { findFirst: jest.Mock; findMany: jest.Mock } };
-    membership: { findMany: jest.Mock };
+    membership: { findMany: jest.Mock; updateMany: jest.Mock };
   };
 
   beforeEach(() => {
@@ -41,6 +49,8 @@ describe('AuthService connector first touch', () => {
     });
     global.fetch = fetchMock as any;
     createdUser = null;
+    memberships = [];
+    users = [];
 
     prisma = {
       user: {
@@ -71,15 +81,35 @@ describe('AuthService connector first touch', () => {
           .fn()
           .mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: new Date('2026-11-01') }]),
       },
-      membership: { findMany: jest.fn().mockResolvedValue([]) },
-      systemClient: { invitation: {
-        findFirst: jest.fn().mockResolvedValue(null),
-        findMany: jest.fn().mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: new Date('2026-11-01') }]),
-      } },
+      membership: {
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          const moved = memberships.filter((row) => where.userKey.in.includes(row.userKey));
+          const destinations = memberships.map((row) => ({
+            ...row,
+            userKey: moved.includes(row) ? data.userKey : row.userKey,
+          }));
+          const unique = new Set(destinations.map((row) => `${row.userKey}:${row.workspaceId}`));
+          if (unique.size !== destinations.length) throw new Error('Membership key collision');
+          moved.forEach((row) => {
+            row.userKey = data.userKey;
+          });
+          return { count: moved.length };
+        }),
+      },
+      systemClient: {
+        invitation: {
+          findFirst: jest.fn().mockResolvedValue(null),
+          findMany: jest
+            .fn()
+            .mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: new Date('2026-11-01') }]),
+        },
+      },
     };
     // The identity link runs in a transaction that locks the User row and
-    // reads the person's membership rows (round 2); none exist in this spec.
-    attachMembershipSql(prisma, () => ({ membership: [] }));
+    // reads the person's membership rows. Raw removal propagation and the
+    // Prisma re-key write share the same tables, including revoked rows.
+    attachMembershipSql(prisma, () => ({ membership: memberships, user: users }));
 
     service = new AuthService({} as any, prisma as unknown as PrismaService);
 
@@ -332,16 +362,12 @@ describe('AuthService connector first touch', () => {
       email_verified: false,
     };
 
-    await expect(
-      service.validateJwtPayload(brigadePayload, BEARER),
-    ).rejects.toMatchObject({
+    await expect(service.validateJwtPayload(brigadePayload, BEARER)).rejects.toMatchObject({
       status: 403,
       response: NO_WORKSPACE_ACCESS_RESPONSE,
     });
 
-    await expect(
-      service.validateJwtPayload(brigadePayload),
-    ).rejects.toMatchObject({
+    await expect(service.validateJwtPayload(brigadePayload)).rejects.toMatchObject({
       status: 403,
       response: NO_WORKSPACE_ACCESS_RESPONSE,
     });
@@ -405,16 +431,10 @@ describe('AuthService connector first touch', () => {
     // "no account" 403 — and the failure is NOT cached, so the next
     // request re-tries the endpoint instead of inheriting the blip.
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toMatchObject({ status: 503 });
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toMatchObject({ status: 503 });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -428,19 +448,13 @@ describe('AuthService connector first touch', () => {
     // An endpoint 401/403 is a DEFINITIVE refusal of this bearer (cached,
     // answered 403): unlike a blip, the second call must not fetch again.
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toMatchObject({
       status: 403,
       response: NO_WORKSPACE_ACCESS_RESPONSE,
     });
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toMatchObject({
       status: 403,
       response: NO_WORKSPACE_ACCESS_RESPONSE,
@@ -505,10 +519,7 @@ describe('AuthService connector first touch', () => {
     fetchMock.mockRejectedValue(new Error('redirect not allowed'));
 
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toMatchObject({ status: 503 });
 
     expect(fetchMock).toHaveBeenCalledWith(
@@ -603,10 +614,7 @@ describe('AuthService connector first touch', () => {
     });
 
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
@@ -634,10 +642,7 @@ describe('AuthService connector first touch', () => {
     // A definitive no-verified-email verdict on an unlinked sub is a 403
     // "no account" answer (never the 401 invalid_token sign-in loop).
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
 
     // The row must NOT have been linked (no keycloakId write on it) and no
@@ -660,18 +665,44 @@ describe('AuthService connector first touch', () => {
       keycloakId: null,
       isActive: true,
     };
+    users.push(unlinkedRow);
+    memberships.push(
+      {
+        userKey: unlinkedRow.id,
+        workspaceId: 'ws-active',
+        status: 'ACTIVE',
+        role: 'ADMIN',
+        revokedAt: null,
+        isDefault: true,
+      },
+      {
+        userKey: unlinkedRow.id,
+        workspaceId: 'ws-removed',
+        status: 'REVOKED',
+        role: 'VIEWER',
+        revokedAt: new Date('2026-11-01T00:00:00Z'),
+        isDefault: false,
+      },
+      {
+        userKey: 'another-person',
+        workspaceId: 'ws-active',
+        status: 'ACTIVE',
+        role: 'OWNER',
+        revokedAt: null,
+        isDefault: false,
+      },
+    );
+    const before = memberships.map((row) => ({ ...row }));
     prisma.user.findUnique.mockImplementation(async ({ where }: any) => {
       if (where.keycloakId !== undefined) return null;
       if (where.email === 'verified@example.com') return unlinkedRow;
       return null;
     });
-    // The linking update returns the row WITH its keycloakId set (Prisma
-    // returns the updated row).
+    // Model the persisted identity so the later last-login write sees the link.
     prisma.user.update.mockImplementation(async ({ where, data }: any) => {
-      if (where.id === 'local-row-id' && data.keycloakId) {
-        return { ...unlinkedRow, keycloakId: data.keycloakId };
-      }
-      return { ...unlinkedRow, ...data, id: unlinkedRow.id };
+      expect(where.id).toBe(unlinkedRow.id);
+      Object.assign(unlinkedRow, data);
+      return { ...unlinkedRow };
     });
 
     const user = await service.validateJwtPayload(
@@ -682,6 +713,19 @@ describe('AuthService connector first touch', () => {
     expect(user.id).toBe('local-row-id');
     expect(user.email).toBe('verified@example.com');
     expect(user.isActive).toBe(true);
+    expect(user.keycloakId).toBe(KC_SUB);
+    expect(prisma.membership.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.membership.updateMany).toHaveBeenCalledWith({
+      where: { userKey: { in: [unlinkedRow.id] } },
+      data: { userKey: KC_SUB },
+    });
+    expect(memberships).toEqual(
+      before.map((row) => ({
+        ...row,
+        userKey: row.userKey === unlinkedRow.id ? KC_SUB : row.userKey,
+      })),
+    );
+    expect(memberships.some((row) => row.userKey === unlinkedRow.id)).toBe(false);
     // The row was linked: a keycloakId write on exactly that row.
     const linkCall = prisma.user.update.mock.calls.find(
       (call: any[]) => call[0]?.where?.id === 'local-row-id' && call[0]?.data?.keycloakId,
@@ -712,7 +756,9 @@ describe('AuthService connector first touch', () => {
     // sub + new bearer so the (negative) verdict is not served from cache.
     __resetUserinfoCacheForTests();
     prisma.systemClient.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
-    fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', false, 'kc-connector-2'));
+    fetchMock.mockResolvedValue(
+      makeUserinfoResponse('invited@example.com', false, 'kc-connector-2'),
+    );
     // A definitive no-verified-email verdict on an unlinked sub is a 403
     // "no access" answer (never the 401 invalid_token sign-in loop).
     await expect(
@@ -730,7 +776,9 @@ describe('AuthService connector first touch', () => {
     const issued = new Date('2026-11-01T00:00:00Z');
     const token = () => ({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: false });
     prisma.systemClient.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
-    prisma.systemClient.invitation.findMany.mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: issued }]);
+    prisma.systemClient.invitation.findMany.mockResolvedValue([
+      { workspaceId: 'ws-invited', createdAt: issued },
+    ]);
     fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', true));
 
     // Removed AFTER the invitation, at the same instant, or at an unknown
@@ -759,7 +807,9 @@ describe('AuthService connector first touch', () => {
 
     // Removed BEFORE the invitation was issued: it is the way back.
     prisma.user.create.mockClear();
-    prisma.systemClient.invitation.findMany.mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: issued }]);
+    prisma.systemClient.invitation.findMany.mockResolvedValue([
+      { workspaceId: 'ws-invited', createdAt: issued },
+    ]);
     prisma.membership.findMany.mockResolvedValue([
       { workspaceId: 'ws-invited', status: 'REVOKED', revokedAt: new Date(issued.getTime() - 1) },
     ]);
@@ -783,19 +833,13 @@ describe('AuthService connector first touch', () => {
     });
 
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
 
     // The definitive "no email" verdict is cached: the second call does not
     // fetch again and still gets the 403 (not a 503 blip answer).
     await expect(
-      service.validateJwtPayload(
-        { iss: REALM_ISSUER, sub: KC_SUB, email_verified: true },
-        BEARER,
-      ),
+      service.validateJwtPayload({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: true }, BEARER),
     ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(prisma.user.create).not.toHaveBeenCalled();
