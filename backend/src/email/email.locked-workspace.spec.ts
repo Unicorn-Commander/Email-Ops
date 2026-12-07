@@ -21,7 +21,10 @@ const LOCKED = ['suspended', 'archived', 'deleting'] as const;
 
 type Row = Record<string, unknown>;
 
-function makeFakeDb(workspaceStatus: string | undefined) {
+function makeFakeDb(
+  workspaceStatus: string | undefined,
+  opts: { handoffStatus?: string } = {},
+) {
   const emailMessages: Row[] = [];
   const agentInboxItems: Row[] = [];
   let msgSeq = 0;
@@ -108,7 +111,13 @@ function makeFakeDb(workspaceStatus: string | undefined) {
       }),
       update: jest.fn(async ({ where, data }: { where: Row; data: Row }) => {
         const row = emailMessages.find((r) => r.id === where.id);
-        if (row) Object.assign(row, data);
+        if (row) {
+          for (const [key, value] of Object.entries(data)) {
+            const inc = (value as { increment?: number } | null)?.increment;
+            row[key] =
+              typeof inc === 'number' ? ((row[key] as number) ?? 0) + inc : value;
+          }
+        }
         return row;
       }),
     },
@@ -136,7 +145,11 @@ function makeFakeDb(workspaceStatus: string | undefined) {
         if (row) Object.assign(row, data);
         return row ? { ...row, message: { ...(row.message ?? {}) } } : null;
       }),
-      updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      updateMany: jest.fn(async ({ where, data }: { where: Row; data: Row }) => {
+        const hit = agentInboxItems.filter((r) => matches(r, where ?? {}));
+        hit.forEach((row) => Object.assign(row, data));
+        return { count: hit.length };
+      }),
     },
     mailContact: { upsert: jest.fn().mockResolvedValue({}) },
     agentActionEvent: { create: jest.fn().mockResolvedValue({}) },
@@ -146,8 +159,8 @@ function makeFakeDb(workspaceStatus: string | undefined) {
   return { tx, emailMessages, agentInboxItems };
 }
 
-function setup(workspaceStatus: string | undefined) {
-  const { tx, emailMessages, agentInboxItems } = makeFakeDb(workspaceStatus);
+function setup(workspaceStatus: string | undefined, opts: { handoffStatus?: string } = {}) {
+  const { tx, emailMessages, agentInboxItems } = makeFakeDb(workspaceStatus, opts);
   const sendCalls: Row[] = [];
   const stalwart: any = {
     isConfigured: () => true,
@@ -167,6 +180,12 @@ function setup(workspaceStatus: string | undefined) {
     ),
     user: { findFirst: jest.fn().mockResolvedValue(null) },
   };
+  if (opts.handoffStatus !== undefined) {
+    // The EO-STATE r2-1 hand-off re-check seam: the FOR SHARE read answers with
+    // the CURRENT status (the flip: phase 1 saw workspaceStatus, the transport
+    // door now sees handoffStatus).
+    prisma.$queryRaw = jest.fn(async () => [{ status: opts.handoffStatus }]);
+  }
   const mailProvider: any = { handles: () => false };
   const service = new EmailService(prisma, stalwart, {} as never, mailProvider as never);
   return { service, emailMessages, agentInboxItems, sendCalls, stalwart };
@@ -269,3 +288,73 @@ describe('EO-STATE-1 approveAgentInboxItem refuses a locked workspace', () => {
     },
   );
 });
+
+describe('EO-STATE r2-1: a lock that lands between prepare and transport hand-off', () => {
+  it('compose send: status flips to suspended after the prepare tx -> refused, transport never called, row parked FAILED workspace_inactive', async () => {
+    const { service, emailMessages, sendCalls, stalwart } = setup('active', {
+      handoffStatus: 'suspended',
+    });
+    await expect(
+      service.composeEmail(WS, UC_UID, composeInput('send', 'flip-send')),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({
+        type: expect.stringContaining('/problems/workspace-inactive'),
+        status: 403,
+        workspace_status: 'suspended',
+      }),
+    });
+    expect(stalwart.send).not.toHaveBeenCalled();
+    expect(sendCalls).toHaveLength(0);
+    const row = emailMessages.find((r) => r.externalRef === 'flip-send');
+    expect(row?.status).toBe(EmailMessageStatus.FAILED);
+    expect(row?.sendFailureReason).toBe('workspace_inactive');
+  });
+
+  it('approve: status flips to suspended after the claim tx -> refused, transport never called, message parked FAILED, draft released to PENDING', async () => {
+    const { service, emailMessages, agentInboxItems, sendCalls, stalwart } = setup('active', {
+      handoffStatus: 'suspended',
+    });
+    emailMessages.push({
+      id: 'msg-probe',
+      workspaceId: WS,
+      status: EmailMessageStatus.PENDING_APPROVAL,
+      mailboxAccountId: 'mb-1',
+      fromAddress: 'desk@example.test',
+      toAddress: 'reader@example.test',
+      toAddresses: [],
+      ccAddresses: [],
+      bccAddresses: [],
+      subject: 'Fictional',
+      body: 'Fictional',
+      sendAttempts: 0,
+    });
+    agentInboxItems.push({
+      id: 'item-probe',
+      workspaceId: WS,
+      state: AgentInboxState.PENDING,
+      kind: 'EMAIL',
+      draftedBy: null,
+      approvalTier: 'MEMBER',
+      reviewedByUcUid: null,
+      payload: {},
+      message: { ...emailMessages[0] },
+    });
+    await expect(
+      service.approveAgentInboxItem(WS, UC_UID, 'item-probe', { note: 'fictional' }),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({
+        type: expect.stringContaining('/problems/workspace-inactive'),
+        status: 403,
+        workspace_status: 'suspended',
+      }),
+    });
+    expect(stalwart.send).not.toHaveBeenCalled();
+    expect(sendCalls).toHaveLength(0);
+    const msg = emailMessages.find((r) => r.id === 'msg-probe');
+    expect(msg?.status).toBe(EmailMessageStatus.FAILED);
+    expect(msg?.sendFailureReason).toBe('workspace_inactive');
+    const item = agentInboxItems.find((r) => r.id === 'item-probe');
+    expect(item?.state).toBe(AgentInboxState.PENDING);
+  });
+});
+

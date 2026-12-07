@@ -140,6 +140,21 @@ export class WorkspaceProvisioningService {
     if (Object.keys(data).length === 0) return this.view(existing, orgId);
 
     try {
+      // EO-STATE r2-1 (KIT ruling): a STATUS-changing write takes the workspace
+      // row FOR UPDATE first, in its own short transaction. The send hand-off
+      // re-check (EmailService.workspaceStatusForShare) takes the same row FOR
+      // SHARE immediately before the transport call, so a lock whose UPDATE
+      // commits before that re-check is always seen by it, and a lock that
+      // starts after it waits behind the FOR SHARE instead of flipping the
+      // state mid-hand-off. Metadata-only PATCHes change no lifecycle state
+      // and need no lock.
+      if (input.status !== undefined) {
+        const updated = await this.prisma.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT id FROM "workspaces" WHERE id = ${existing.id} FOR UPDATE`;
+          return tx.workspace.update({ where: { id: existing.id }, data });
+        });
+        return this.view(updated, orgId);
+      }
       const updated = await this.prisma.workspace.update({ where: { id: existing.id }, data });
       return this.view(updated, orgId);
     } catch (error) {

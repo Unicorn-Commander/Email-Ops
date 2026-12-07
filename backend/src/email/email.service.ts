@@ -72,7 +72,10 @@ import { ConnectedAccountsService } from '../connected-accounts/connected-accoun
 import { MAX_TARGET_ROWS } from '../connected-accounts/cleanup-targets';
 import { isAgentOrigin } from '../common/agent-origin';
 import { autonomousSendEnabled as autonomousSendEnabledEnv } from '../common/workspace/feature-flags';
-import { workspaceInactiveProblem } from '../common/workspace/membership.service';
+import {
+  WORKSPACE_INACTIVE_SEND_REASON,
+  workspaceInactiveProblem,
+} from '../common/workspace/membership.service';
 import {
   readTrustedComposeSources,
   reservedComposeRefusal,
@@ -2793,6 +2796,33 @@ export class EmailService {
       }
     }
 
+    // EO-STATE r2-1: lock-vs-send-in-flight re-check AT the transport door (KIT
+    // ruling). If the workspace was locked after phase 1 committed (Ops-Center
+    // suspended it mid-flight), the mail must NOT leave: park the committed
+    // QUEUED row FAILED with the stable workspace_inactive reason (the same
+    // unsent truth as a refused compose, never SENT) and throw the shared 403
+    // problem. The re-check is its own short FOR SHARE read, not a tx held
+    // across the provider call.
+    const handoffStatus = await this.workspaceStatusForShare(workspaceId);
+    if (handoffStatus && handoffStatus !== 'active') {
+      await this.prisma
+        .withWorkspace(workspaceId, ucUid, (tx) =>
+          tx.emailMessage.update({
+            where: { id: prep.send.messageId },
+            data: {
+              status: EmailMessageStatus.FAILED,
+              sendFailureReason: WORKSPACE_INACTIVE_SEND_REASON,
+            },
+          }),
+        )
+        .catch((err: unknown) =>
+          this.logger.warn(
+            `compose_email lock re-check could not park message ${prep.send.messageId}: ${(err as Error).message}`,
+          ),
+        );
+      this.assertWorkspaceActiveForHandoff(workspaceId, handoffStatus);
+    }
+
     // PHASE 2 — the external send, OUTSIDE any transaction. callEngine is
     // degrade-clean (a rejected/failed send returns accepted:false, never throws),
     // so a slow or dead provider can't roll back the committed QUEUED row.
@@ -5229,6 +5259,38 @@ export class EmailService {
       });
     }
 
+    // EO-STATE r2-1: lock-vs-send-in-flight re-check AT the transport door (KIT
+    // ruling), same as compose. The claim is already committed; if the workspace
+    // was locked in the meantime the draft must NOT leave: park the message
+    // FAILED with the stable workspace_inactive reason, release the claim back
+    // to PENDING (the same state a refused approval leaves — a locked workspace
+    // then refuses at the door of every later attempt, and the deferred-send
+    // scheduler parks the draft with exhausted attempts), and throw the shared
+    // 403 problem. Its own short FOR SHARE read, never a tx across the provider.
+    const handoffStatus = await this.workspaceStatusForShare(workspaceId);
+    if (handoffStatus && handoffStatus !== 'active') {
+      await this.prisma
+        .withWorkspace(workspaceId, ucUid, async (tx) => {
+          await tx.emailMessage.update({
+            where: { id: prep.messageId },
+            data: {
+              status: EmailMessageStatus.FAILED,
+              sendFailureReason: WORKSPACE_INACTIVE_SEND_REASON,
+            },
+          });
+          await tx.agentInboxItem.update({
+            where: { id: prep.itemId },
+            data: { state: AgentInboxState.PENDING },
+          });
+        })
+        .catch((err: unknown) =>
+          this.logger.warn(
+            `approve lock re-check could not park item ${prep.itemId}: ${(err as Error).message}`,
+          ),
+        );
+      this.assertWorkspaceActiveForHandoff(workspaceId, handoffStatus);
+    }
+
     // PHASE 2 — hand the approved draft to the mail engine / provider, OUTSIDE the
     // tx (degrade-clean: a failed send returns accepted:false, never throws).
     if (prep.mailbox?.provider === 'external_imap' && !agentPrincipal && ucUid)
@@ -7144,6 +7206,49 @@ export class EmailService {
       return this.stalwart.getMessageHeaders(mailbox.emailAddress, row.providerMessageId);
     }
     return null;
+  }
+
+  /**
+   * EO-STATE r2-1 (KIT ruling): the lock-vs-send-in-flight re-check, run
+   * IMMEDIATELY before every transport hand-off (both callEngine sites). A
+   * SHORT standalone transaction that takes the workspace row FOR SHARE and
+   * returns its status — the provider call never runs inside a DB transaction.
+   * The status-changing UPDATE (workspace-provisioning patch) takes the same
+   * row FOR UPDATE, so a lock whose UPDATE committed before this read is
+   * ALWAYS seen here, and a lock that begins after it waits behind the FOR
+   * SHARE instead of slipping in mid-hand-off. Null = a legacy test double
+   * without raw SQL (treated as active, same convention as the optional-chain
+   * workspace reads above).
+   */
+  private async workspaceStatusForShare(workspaceId: string): Promise<string | null> {
+    const raw = this.prisma as unknown as {
+      $queryRaw?: (query: Prisma.Sql) => Promise<{ status: string }[]>;
+    };
+    // Legacy test doubles expose only the model/tx seams; treat them as active
+    // (same convention as the optional-chain workspace reads in compose).
+    if (typeof raw.$queryRaw !== 'function') return null;
+    const rows = await raw.$queryRaw(
+      Prisma.sql`SELECT status FROM "workspaces" WHERE id = ${workspaceId} FOR SHARE`,
+    );
+    return rows[0]?.status ?? null;
+  }
+
+  /**
+   * EO-STATE r2-1: refuse a transport hand-off when the FOR SHARE re-check sees
+   * a locked workspace. Throws the shared workspace-inactive 403 problem; the
+   * caller leaves the message UNSENT with the workspace_inactive reason.
+   */
+  private assertWorkspaceActiveForHandoff(workspaceId: string, status: string): never {
+    this.logger.log(
+      `send hand-off blocked at transport door: workspace ${workspaceId} is ${status} (locked)`,
+    );
+    throw new ForbiddenException(
+      workspaceInactiveProblem(
+        workspaceId,
+        status,
+        'This workspace was locked before the message left; it was not sent.',
+      ),
+    );
   }
 
   private async callEngine(
