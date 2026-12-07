@@ -42,8 +42,10 @@ export function countRecipients(m: {
 
 /**
  * Refuse (429, nothing sent) when `incoming` recipients would take the workspace
- * past the cap over the trailing 24 h. Call inside the staging tx BEFORE the row
- * is created / the approval is claimed, so a refusal leaves no partial state.
+ * past the cap over the trailing 24 h. Usage = emailMessage recipients PLUS
+ * mail-rule FORWARD_COPY claims (one recipient each) — one total for every send
+ * path. Call inside the staging tx BEFORE the row is created / the approval is
+ * claimed, so a refusal leaves no partial state.
  */
 export async function assertWorkspaceSendCap(
   tx: Prisma.TransactionClient,
@@ -92,6 +94,12 @@ export async function assertWorkspaceSendCap(
   // EO-ABUSE-1-NEW5: the wait bound applies to the lock only; put back whatever
   // the caller's transaction had (not a hard 0).
   await tx.$executeRaw`SELECT set_config('lock_timeout', ${previousTimeout}, true)`;
+  // EO-FWD-1 r2: FORWARD_COPY sends are mailRuleForward rows, not emailMessage
+  // rows, but they are sends — count them here, under the same per-workspace
+  // lock, so compose, approval and forward all see ONE total (one recipient
+  // each). claimForward writes { workspaceId, createdAt = now() }, which is
+  // exactly what this read counts, so the next check sees the claim.
+  const forwarded = await countMailRuleForwardSends(tx, workspaceId, since);
   const rows = await tx.emailMessage.findMany({
     where: {
       workspaceId,
@@ -125,7 +133,7 @@ export async function assertWorkspaceSendCap(
     // Every counted row has >= 1 recipient, so cap rows already prove "over".
     take: cap,
   });
-  const used = rows.reduce((total, r) => total + countRecipients(r), 0);
+  const used = rows.reduce((total, r) => total + countRecipients(r), 0) + forwarded;
   if (used + incoming > cap) {
     logger.warn(
       `workspace ${workspaceId} send cap: ${used} recipients in 24h + ${incoming} incoming > ${cap}`,
@@ -134,6 +142,22 @@ export async function assertWorkspaceSendCap(
       `This workspace has reached its daily send limit (${cap} recipients per rolling 24 hours). Nothing was sent.`,
     );
   }
+}
+
+/**
+ * EO-FWD-1 r2: FORWARD_COPY claims (mail_rule_forwards rows) inside the cap
+ * window, one recipient each — the SAME window and the same per-workspace
+ * advisory lock as the emailMessage read above, so every caller of this helper
+ * (compose, approval, forward) sees one total. The `if` only covers legacy
+ * in-memory tx doubles without the model; a real Prisma client always has it.
+ */
+async function countMailRuleForwardSends(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  since: Date,
+): Promise<number> {
+  if (!tx.mailRuleForward) return 0;
+  return tx.mailRuleForward.count({ where: { workspaceId, createdAt: { gte: since } } });
 }
 
 function capExceededError(message: string): HttpException {

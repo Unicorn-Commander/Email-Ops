@@ -43,6 +43,11 @@ describe('MailRulesService', () => {
       membership?: { assertWorkspaceActive: jest.Mock };
     } = {},
   ) {
+    // EO-FWD-1 r2: stateful mail_rule_forwards double — create() appends a row
+    // with createdAt = now (like the real claim), and count() answers the cap
+    // helper's window query, so a forward's own record is what the NEXT cap
+    // check counts.
+    const forwardRows: Array<{ workspaceId: string; createdAt: Date }> = [];
     const tx = opts.tx ?? {
       mailboxAccount: {
         findFirst: jest.fn().mockResolvedValue(mailbox),
@@ -71,7 +76,17 @@ describe('MailRulesService', () => {
         create: jest.fn().mockResolvedValue({ id: 'notice-1' }),
       },
       mailRuleForward: {
-        create: jest.fn().mockResolvedValue({ id: 'forward-1' }),
+        create: jest.fn(async ({ data }: { data: { workspaceId: string } }) => {
+          const row = { workspaceId: data.workspaceId, createdAt: new Date() };
+          forwardRows.push(row);
+          return { id: `forward-${forwardRows.length}` };
+        }),
+        count: jest.fn(
+          async ({ where }: { where: { workspaceId: string; createdAt: { gte: Date } } }) =>
+            forwardRows.filter(
+              (r) => r.workspaceId === where.workspaceId && r.createdAt >= where.createdAt.gte,
+            ).length,
+        ),
       },
       // EO-FWD-1: the forward gate reuses assertWorkspaceSendCap, whose raw
       // lock calls + usage read run against these fakes (cap is env-gated).
@@ -847,9 +862,7 @@ describe('MailRulesService', () => {
           { name: 'X-Email-Ops-Rule', value: 'rule-forward' },
           { name: 'X-Email-Ops-Forwarded-From', value: '<original-1@outside.test>' },
         ],
-        attachments: [
-          { blobId: 'raw-original-1', name: 'original.eml', type: 'message/rfc822' },
-        ],
+        attachments: [{ blobId: 'raw-original-1', name: 'original.eml', type: 'message/rfc822' }],
       },
       false,
     );
@@ -883,7 +896,9 @@ describe('MailRulesService', () => {
     (tx.mailRuleForward.create as jest.Mock)
       .mockResolvedValueOnce({ id: 'forward-2' })
       .mockRejectedValueOnce({ code: 'P2002' });
-    const rules = [ruleRow({ id: 'rule-once', actions: [{ type: 'FORWARD_COPY', value: 'ops@acme.test' }] })];
+    const rules = [
+      ruleRow({ id: 'rule-once', actions: [{ type: 'FORWARD_COPY', value: 'ops@acme.test' }] }),
+    ];
     const inbound = { ...inboundMsg, messageId: 'jmap-message-2' };
     const sovereign = { ...mailbox, emailAddress: 'founder@acme.test', workspaceId: WS } as any;
 
@@ -1304,11 +1319,18 @@ describe('MailRulesService', () => {
       'mb-1',
       'founder@acme.test',
       { ...inboundMsg, threadId: 'thr-3', messageId: 'jmap-message-3' },
-      [ruleRow({ id: 'rule-forward', actions: [{ type: 'FORWARD_COPY', value: 'ops@acme.test' }] })] as any,
+      [
+        ruleRow({
+          id: 'rule-forward',
+          actions: [{ type: 'FORWARD_COPY', value: 'ops@acme.test' }],
+        }),
+      ] as any,
       { ...mailbox, emailAddress: 'founder@acme.test', workspaceId: WS } as any,
     );
     expect(out).toEqual({ matched: 1, applied: 0 });
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('no James sending identity for from-address'));
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('no James sending identity for from-address'),
+    );
   });
 
   it('EO-SW2-2: a hit-counter bump failure logs a WARN naming the mailbox', async () => {
@@ -1403,6 +1425,7 @@ describe('MailRulesService', () => {
   });
 
   it('EO-FWD-1: a FORWARD_COPY over the workspace send cap sends nothing and records the skip', async () => {
+    const priorCap = process.env.EO_WORKSPACE_DAILY_SEND_CAP;
     process.env.EO_WORKSPACE_DAILY_SEND_CAP = '2';
     try {
       const { service, tx, stalwart } = make();
@@ -1434,7 +1457,51 @@ describe('MailRulesService', () => {
         }),
       });
     } finally {
-      process.env.EO_WORKSPACE_DAILY_SEND_CAP = '0';
+      if (priorCap === undefined) delete process.env.EO_WORKSPACE_DAILY_SEND_CAP;
+      else process.env.EO_WORKSPACE_DAILY_SEND_CAP = priorCap;
+    }
+  });
+
+  it('EO-FWD-1 r2: prior forwards count against the cap — recipient + forward fill cap 2, the next forward is skipped', async () => {
+    const priorCap = process.env.EO_WORKSPACE_DAILY_SEND_CAP;
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '2';
+    try {
+      const { service, tx, stalwart } = make();
+      // One emailMessage recipient already in the window: the first forward
+      // (1 + 1 = 2) exactly fills the cap of 2 and its claim row is written.
+      (tx.emailMessage.findMany as jest.Mock).mockResolvedValue([
+        { toAddress: 'a@x.test', toAddresses: [], ccAddresses: [], bccAddresses: [] },
+      ]);
+
+      const first = await runForward({ service, tx, stalwart } as any);
+      expect(first).toEqual({ matched: 1, applied: 1 });
+      expect(stalwart.send).toHaveBeenCalledTimes(1);
+      expect(tx.mailRuleForward.create).toHaveBeenCalledTimes(1);
+
+      // Second forward: 1 recipient + 1 forward claim + 1 incoming > 2 — the
+      // claim the first forward wrote IS what this check counts, so it skips.
+      const second = await runForward({ service, tx, stalwart } as any);
+      expect(stalwart.send).toHaveBeenCalledTimes(1);
+      expect(tx.mailRuleForward.create).toHaveBeenCalledTimes(1);
+      expect(second).toEqual({ matched: 1, applied: 0 });
+      expect(tx.agentInboxItem.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          kind: 'NOTICE',
+          state: 'PENDING',
+          draftedBy: 'mail-rule:rule-forward',
+          summary: 'forward skipped: send cap reached',
+          payload: expect.objectContaining({
+            type: 'mail_rule_forward_skipped',
+            reason: 'send_cap',
+            ruleId: 'rule-forward',
+            threadId: 'thr-1',
+            destination: 'ops@acme.test',
+          }),
+        }),
+      });
+    } finally {
+      if (priorCap === undefined) delete process.env.EO_WORKSPACE_DAILY_SEND_CAP;
+      else process.env.EO_WORKSPACE_DAILY_SEND_CAP = priorCap;
     }
   });
 

@@ -53,6 +53,7 @@ function mailbox(workspaceId: string, id: string, emailAddress: string): FakeMai
 function makeFakeDb(mailboxes: FakeMailbox[]) {
   const emailMessages: Row[] = [];
   const agentInboxItems: Row[] = [];
+  const mailRuleForwards: Row[] = [];
   let msgSeq = 0;
   let itemSeq = 0;
 
@@ -132,9 +133,21 @@ function makeFakeDb(mailboxes: FakeMailbox[]) {
     },
     mailContact: { upsert: jest.fn().mockResolvedValue({}) },
     agentActionEvent: { create: jest.fn().mockResolvedValue({}) },
+    // EO-FWD-1 r2: FORWARD_COPY claims count against the cap too; the compose
+    // path never writes one, so tests seed this array to simulate prior forwards.
+    mailRuleForward: {
+      count: jest.fn(
+        async ({ where }: { where: Row }) =>
+          mailRuleForwards.filter(
+            (r) =>
+              r.workspaceId === where.workspaceId &&
+              (r.createdAt as Date) >= (where.createdAt as { gte: Date }).gte,
+          ).length,
+      ),
+    },
   };
 
-  return { tx, emailMessages, agentInboxItems };
+  return { tx, emailMessages, agentInboxItems, mailRuleForwards };
 }
 
 /** The outbound transport mock: records every engine send. */
@@ -156,7 +169,7 @@ function makeTransport() {
 }
 
 function setup(mailboxes: FakeMailbox[]) {
-  const { tx, emailMessages, agentInboxItems } = makeFakeDb(mailboxes);
+  const { tx, emailMessages, agentInboxItems, mailRuleForwards } = makeFakeDb(mailboxes);
   const { stalwart, sendCalls } = makeTransport();
   const prisma: any = {
     withWorkspace: jest.fn(async (_ws: string, _uid: string | null, fn: (t: unknown) => unknown) =>
@@ -166,7 +179,7 @@ function setup(mailboxes: FakeMailbox[]) {
   };
   const mailProvider: any = { handles: () => false };
   const service = new EmailService(prisma, stalwart, {} as never, mailProvider as never);
-  return { service, tx, emailMessages, agentInboxItems, sendCalls };
+  return { service, tx, emailMessages, agentInboxItems, mailRuleForwards, sendCalls };
 }
 
 const send = {
@@ -213,6 +226,26 @@ describe('EO-ABUSE-1b workspace daily send cap', () => {
       mailbox(WS_A, 'mb-a', 'desk@example.test'),
     ]);
     tx.emailMessage.findMany = jest.fn().mockResolvedValue(SENT_ROWS(9));
+    const err: any = await service.composeEmail(WS_A, UC_UID, send).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(HttpException);
+    expect(err.getStatus()).toBe(429);
+    expect(err.getResponse().code).toBe(WORKSPACE_SEND_CAP_CODE);
+    expect(emailMessages).toHaveLength(0);
+    expect(sendCalls).toHaveLength(0);
+  });
+
+  it('EO-FWD-1 r2: compose is refused when FORWARD_COPY claims alone fill the cap', async () => {
+    process.env.EO_WORKSPACE_DAILY_SEND_CAP = '2';
+    const { service, tx, emailMessages, mailRuleForwards, sendCalls } = setup([
+      mailbox(WS_A, 'mb-a', 'desk@example.test'),
+    ]);
+    tx.emailMessage.findMany = jest.fn().mockResolvedValue([]);
+    // Two mail-rule forward claims in the window (one recipient each) — no
+    // emailMessage rows at all. The cap read must see them; compose is refused.
+    mailRuleForwards.push(
+      { workspaceId: WS_A, createdAt: new Date() },
+      { workspaceId: WS_A, createdAt: new Date() },
+    );
     const err: any = await service.composeEmail(WS_A, UC_UID, send).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(HttpException);
     expect(err.getStatus()).toBe(429);
@@ -326,6 +359,14 @@ describe('EO-ABUSE-1-F5: assertWorkspaceSendCap lock path (cap set)', () => {
         if (lockError) throw lockError;
       }),
       emailMessage: { findMany: jest.fn().mockResolvedValue([]) },
+      // EO-FWD-1 r2: the forward-claim read runs under the same lock; record
+      // when it happens relative to the advisory lock.
+      mailRuleForward: {
+        count: jest.fn(async () => {
+          order.push('forward-count');
+          return 0;
+        }),
+      },
     };
     return { tx, order };
   };
@@ -334,15 +375,28 @@ describe('EO-ABUSE-1-F5: assertWorkspaceSendCap lock path (cap set)', () => {
     process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5';
     const { tx, order } = fakeTx();
     await assertWorkspaceSendCap(tx as never, 'ws', 1);
-    expect(order).toEqual(["SET LOCAL lock_timeout = '5000ms'", 'advisory-lock', 'restore:0']);
+    expect(order).toEqual([
+      "SET LOCAL lock_timeout = '5000ms'",
+      'advisory-lock',
+      'restore:0',
+      'forward-count',
+    ]);
     expect(tx.emailMessage.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.mailRuleForward.count).toHaveBeenCalledTimes(1);
   });
 
   it("NEW5: restores the caller's previous lock_timeout, not a hard 0", async () => {
     process.env.EO_WORKSPACE_DAILY_SEND_CAP = '5';
     const { tx, order } = fakeTx(undefined, '7s');
     await assertWorkspaceSendCap(tx as never, 'ws', 1);
-    expect(order[order.length - 1]).toBe('restore:7s');
+    // The lock block is SET → lock → restore; the usage reads (emailMessage,
+    // EO-FWD-1 r2 forward-count) follow it.
+    expect(order.slice(0, 3)).toEqual([
+      "SET LOCAL lock_timeout = '5000ms'",
+      'advisory-lock',
+      'restore:7s',
+    ]);
+    expect(order).toContain('forward-count');
   });
 
   it('a lock-wait timeout throws its own 503 code, not the cap code, and counts nothing', async () => {
