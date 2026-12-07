@@ -7,6 +7,16 @@ import {
   Prisma,
 } from '@prisma/client';
 import { assertMailboxVisible } from '../common/mailbox/mailbox-scope';
+import {
+  isWorkspaceInactiveError,
+  MembershipService,
+} from '../common/workspace/membership.service';
+import {
+  assertWorkspaceSendCap,
+  isSendCapLockTimeoutError,
+  isWorkspaceSendCapError,
+} from '../email/workspace-send-cap';
+import { SuppressionService } from '../unsubscribe/suppression.service';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { StalwartMessageDetail } from '../stalwart/stalwart.types';
@@ -48,6 +58,15 @@ const MAX_NOTIFY_NOTE_LENGTH = 200;
 const MAX_FORWARD_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// EO-FWD-1: a FORWARD_COPY carries exactly one recipient for cap accounting.
+const FORWARD_RECIPIENT_COUNT = 1;
+type ForwardBlockReason = 'workspace_locked' | 'suppressed' | 'send_cap';
+const FORWARD_SKIP_SUMMARIES: Record<ForwardBlockReason, string> = {
+  workspace_locked: 'forward skipped: workspace locked',
+  suppressed: 'forward skipped: destination suppressed',
+  send_cap: 'forward skipped: send cap reached',
+};
+
 /**
  * Mail-rules CRUD + the inbound APPLICATOR. CRUD is workspace-member surface:
  * every query runs through withWorkspace AND scopes by BOTH workspaceId and
@@ -63,6 +82,13 @@ export class MailRulesService {
     private readonly prisma: PrismaService,
     private readonly stalwart: StalwartPort,
     private readonly mailProvider: MailProviderPort,
+    // EO-FWD-1: the ONE suppression lookup (same service the compose gate
+    // uses); EO-STATE-FU-1: the ONE workspace-lock helper (same as the send
+    // choke point and the inbound-SMS seam). REQUIRED, never @Optional
+    // (EO-FWD-1 r2): a send gate fails CLOSED — a missing dependency is a
+    // Nest startup DI failure, not a silently skipped check.
+    private readonly suppressions: SuppressionService,
+    private readonly membership: MembershipService,
   ) {}
 
   async list(
@@ -426,6 +452,19 @@ export class MailRulesService {
       return false;
     }
 
+    // EO-FWD-1 + EO-STATE-FU-1: the rule IS the human approval, but a forward
+    // is still a SEND — it must respect the suppression list, the workspace
+    // daily send cap and the workspace lifecycle lock before anything leaves.
+    // A blocked forward sends nothing and leaves a visible skip record; a
+    // locked workspace blocks ONLY the forward — inbound delivery of the
+    // original (stored upstream by the watcher) is never touched. Checked
+    // BEFORE the engine reads so a blocked forward does no work at all.
+    const block = await this.forwardBlockReason(workspaceId, destination);
+    if (block) {
+      await this.recordForwardSkip(workspaceId, mailboxEmail, msg, ruleId, destination, block);
+      return false;
+    }
+
     const detail = await this.findForwardDetail(mailboxEmail, msg);
     if (!detail) {
       this.logger.warn(
@@ -505,6 +544,93 @@ export class MailRulesService {
       );
     }
     return sent.accepted;
+  }
+
+  /**
+   * EO-FWD-1 + EO-STATE-FU-1: why a FORWARD_COPY must not be sent, or null
+   * to proceed. REUSES the existing gates, no second copies:
+   *  - workspace lock: MembershipService.assertWorkspaceActive (the EO-STATE
+   *    helper behind the compose/approve choke point) — a locked workspace
+   *    sends nothing, while inbound delivery of the original (upstream of the
+   *    applicator) stays untouched;
+   *  - suppression: SuppressionService.findSuppressedInTx (the same lookup the
+   *    compose gate runs);
+   *  - send cap: assertWorkspaceSendCap with the forward's single recipient —
+   *    a forward counts like any other send and is refused over the cap. A
+   *    cap-lock timeout counts as blocked too: nothing was sent, and the next
+   *    inbound sweep may retry.
+   * EO-FWD-1 r2 (fail closed): both gate services are REQUIRED constructor
+   * deps — no `if (dep)` guards here. If one were ever absent, the throw
+   * aborts the forward (the applicator's per-action catch degrades it to
+   * "not applied"); nothing is sent.
+   */
+  private async forwardBlockReason(
+    workspaceId: string,
+    destination: string,
+  ): Promise<ForwardBlockReason | null> {
+    try {
+      await this.membership.assertWorkspaceActive(workspaceId);
+    } catch (err) {
+      if (!isWorkspaceInactiveError(err)) throw err;
+      return 'workspace_locked';
+    }
+    return this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, async (tx) => {
+      const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [destination]);
+      if (suppressed) return 'suppressed';
+      try {
+        await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
+      } catch (err) {
+        if (isWorkspaceSendCapError(err) || isSendCapLockTimeoutError(err)) return 'send_cap';
+        throw err;
+      }
+      return null;
+    });
+  }
+
+  /** Visible agent-inbox NOTICE for a blocked forward (same record as every skip). */
+  private async recordForwardSkip(
+    workspaceId: string,
+    mailboxEmail: string,
+    msg: InboundRuleMessage,
+    ruleId: string,
+    destination: string,
+    reason: ForwardBlockReason,
+  ): Promise<void> {
+    const summary = FORWARD_SKIP_SUMMARIES[reason];
+    this.logger.warn(
+      `rules: FORWARD_COPY skipped (${reason}) rule=${ruleId} thread=${msg.threadId} mailbox=${mailboxEmail} destination=${destination}`,
+    );
+    try {
+      await this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, (tx) =>
+        tx.agentInboxItem.create({
+          data: {
+            workspaceId,
+            messageId: null,
+            smsMessageId: null,
+            kind: AgentInboxKind.NOTICE,
+            approvalTier: AgentInboxApprovalTier.MAILBOX_OWNER,
+            state: AgentInboxState.PENDING,
+            draftedBy: `mail-rule:${ruleId}`,
+            summary,
+            payload: {
+              type: 'mail_rule_forward_skipped',
+              ruleId,
+              mailboxAddress: mailboxEmail,
+              threadId: msg.threadId,
+              ...(msg.messageId ? { messageId: msg.messageId } : {}),
+              destination,
+              reason,
+              receivedAt: msg.receivedAt ?? null,
+            } as Prisma.InputJsonValue,
+          },
+        }),
+      );
+    } catch (err) {
+      // The skip already holds; a failed record must not turn into a send.
+      this.logger.warn(
+        `rules: FORWARD_COPY skip record failed rule=${ruleId} thread=${msg.threadId}: ${(err as Error).message}`,
+      );
+    }
   }
 
   private async findForwardDetail(
@@ -723,7 +849,7 @@ export class MailRulesService {
   private assertMatchShape(node: MatchNode): void {
     if (node.all && node.any) {
       throw new BadRequestException(
-          'match node must use either "all" or "any", not both: put the other list in a nested group',
+        'match node must use either "all" or "any", not both: put the other list in a nested group',
       );
     }
     const children = node.all ?? node.any ?? [];
@@ -739,7 +865,7 @@ export class MailRulesService {
     for (const group of groups) {
       if (group.all && group.any) {
         throw new BadRequestException(
-        'match node must use either "all" or "any", not both: put the other list in a nested group',
+          'match node must use either "all" or "any", not both: put the other list in a nested group',
         );
       }
       const inner = group.all ?? group.any ?? [];
