@@ -35,6 +35,8 @@ const INTEGRATION_SPECS = [
   'webhooks/engagement-capture.spec.ts',
   'email/email.service.spec.ts',
   'email/workspace-send-cap.integration.spec.ts',
+  // EO-FWD-CAPRACE-1: forward cap check + claim race on the real advisory lock.
+  'mail-rules/mail-rules.forward-cap-race.integration.spec.ts',
   'email/email.cross-tenant.spec.ts',
   'email/email.intra-tenant.spec.ts',
   'email/email.mailbox-scope.spec.ts',
