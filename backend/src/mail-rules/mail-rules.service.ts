@@ -1,10 +1,4 @@
-import {
-  BadRequestException,
-  Injectable,
-  Logger,
-  NotFoundException,
-  Optional,
-} from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import {
   AgentInboxApprovalTier,
   AgentInboxKind,
@@ -90,10 +84,11 @@ export class MailRulesService {
     private readonly mailProvider: MailProviderPort,
     // EO-FWD-1: the ONE suppression lookup (same service the compose gate
     // uses); EO-STATE-FU-1: the ONE workspace-lock helper (same as the send
-    // choke point and the inbound-SMS seam). Optional per the legacy-double
-    // convention.
-    @Optional() private readonly suppressions?: SuppressionService,
-    @Optional() private readonly membership?: MembershipService,
+    // choke point and the inbound-SMS seam). REQUIRED, never @Optional
+    // (EO-FWD-1 r2): a send gate fails CLOSED — a missing dependency is a
+    // Nest startup DI failure, not a silently skipped check.
+    private readonly suppressions: SuppressionService,
+    private readonly membership: MembershipService,
   ) {}
 
   async list(
@@ -564,26 +559,24 @@ export class MailRulesService {
    *    a forward counts like any other send and is refused over the cap. A
    *    cap-lock timeout counts as blocked too: nothing was sent, and the next
    *    inbound sweep may retry.
+   * EO-FWD-1 r2 (fail closed): both gate services are REQUIRED constructor
+   * deps — no `if (dep)` guards here. If one were ever absent, the throw
+   * aborts the forward (the applicator's per-action catch degrades it to
+   * "not applied"); nothing is sent.
    */
   private async forwardBlockReason(
     workspaceId: string,
     destination: string,
   ): Promise<ForwardBlockReason | null> {
-    if (this.membership) {
-      try {
-        await this.membership.assertWorkspaceActive(workspaceId);
-      } catch (err) {
-        if (!isWorkspaceInactiveError(err)) throw err;
-        return 'workspace_locked';
-      }
+    try {
+      await this.membership.assertWorkspaceActive(workspaceId);
+    } catch (err) {
+      if (!isWorkspaceInactiveError(err)) throw err;
+      return 'workspace_locked';
     }
     return this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, async (tx) => {
-      if (this.suppressions) {
-        const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [
-          destination,
-        ]);
-        if (suppressed) return 'suppressed';
-      }
+      const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [destination]);
+      if (suppressed) return 'suppressed';
       try {
         await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
       } catch (err) {
@@ -856,7 +849,7 @@ export class MailRulesService {
   private assertMatchShape(node: MatchNode): void {
     if (node.all && node.any) {
       throw new BadRequestException(
-          'match node must use either "all" or "any", not both: put the other list in a nested group',
+        'match node must use either "all" or "any", not both: put the other list in a nested group',
       );
     }
     const children = node.all ?? node.any ?? [];
@@ -872,7 +865,7 @@ export class MailRulesService {
     for (const group of groups) {
       if (group.all && group.any) {
         throw new BadRequestException(
-        'match node must use either "all" or "any", not both: put the other list in a nested group',
+          'match node must use either "all" or "any", not both: put the other list in a nested group',
         );
       }
       const inner = group.all ?? group.any ?? [];

@@ -41,6 +41,10 @@ describe('MailRulesService', () => {
       systemClient?: Record<string, unknown>;
       suppressions?: { findSuppressedInTx: jest.Mock };
       membership?: { assertWorkspaceActive: jest.Mock };
+      // EO-FWD-1 r2: simulate a gate dependency absent from DI (the fail-
+      // closed case — the forward must NOT be sent).
+      omitSuppressions?: boolean;
+      omitMembership?: boolean;
     } = {},
   ) {
     // EO-FWD-1 r2: stateful mail_rule_forwards double — create() appends a row
@@ -136,15 +140,15 @@ describe('MailRulesService', () => {
       setThreadRead: jest.fn().mockResolvedValue(true),
     } as unknown as MailProviderPort;
     // EO-FWD-1 / EO-STATE-FU-1: the forward gate reuses SuppressionService
-    // (suppression lookup) and MembershipService (workspace lock) — optional
-    // ctor params per the repo legacy-double convention, so doubles that omit
-    // them keep compiling.
-    const suppressions = opts.suppressions ?? {
-      findSuppressedInTx: jest.fn().mockResolvedValue(null),
-    };
-    const membership = opts.membership ?? {
-      assertWorkspaceActive: jest.fn().mockResolvedValue(undefined),
-    };
+    // (suppression lookup) and MembershipService (workspace lock) — REQUIRED
+    // ctor params since EO-FWD-1 r2 (a send gate fails closed), so every
+    // double passes them unless a test omits one on purpose.
+    const suppressions = opts.omitSuppressions
+      ? undefined
+      : (opts.suppressions ?? { findSuppressedInTx: jest.fn().mockResolvedValue(null) });
+    const membership = opts.omitMembership
+      ? undefined
+      : (opts.membership ?? { assertWorkspaceActive: jest.fn().mockResolvedValue(undefined) });
     const Ctor = MailRulesService as unknown as new (...args: unknown[]) => MailRulesService;
     const service = new Ctor(prisma, stalwart, mailProvider, suppressions, membership);
     return {
@@ -1513,6 +1517,21 @@ describe('MailRulesService', () => {
     expect(stalwart.send).toHaveBeenCalledTimes(1);
     expect(tx.agentInboxItem.create).not.toHaveBeenCalled();
     expect(out).toEqual({ matched: 1, applied: 1 });
+  });
+
+  it('EO-FWD-1 r2: with either gate dependency absent the forward fails closed — no stalwart.send', async () => {
+    for (const opts of [{ omitSuppressions: true }, { omitMembership: true }]) {
+      const { service, tx, stalwart } = make(opts);
+
+      const out = await runForward({ service, tx, stalwart } as any);
+
+      // A send gate fails CLOSED: a missing SuppressionService/MembershipService
+      // aborts the forward (applicator degrades it to not-applied), it never
+      // silently skips that check and sends.
+      expect(stalwart.send).not.toHaveBeenCalled();
+      expect(tx.mailRuleForward.create).not.toHaveBeenCalled();
+      expect(out).toEqual({ matched: 1, applied: 0 });
+    }
   });
 
   it('EO-STATE-FU-1: a locked workspace sends no forward, keeps the inbound row, records the skip', async () => {
