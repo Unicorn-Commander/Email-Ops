@@ -19,6 +19,10 @@ import {
   SnoozedThreadState,
 } from '@prisma/client';
 import { EmailService, NO_MAILBOX_TO_SEND_FROM } from '../email/email.service';
+import {
+  isWorkspaceInactiveError,
+  WORKSPACE_INACTIVE_SEND_REASON,
+} from '../common/workspace/membership.service';
 import { ExternalImapProvider } from '../external-imap/external-imap.provider';
 import { businessDayWindow } from '../common/business-time';
 import { ComposeInput } from '../email/email.types';
@@ -928,7 +932,9 @@ export class SchedulingService {
             ? NO_MAILBOX_TO_SEND_FROM
             : isSendExceedsCapError(err)
               ? SEND_EXCEEDS_CAP_CODE
-              : null;
+              : isWorkspaceInactiveError(err)
+                ? WORKSPACE_INACTIVE_SEND_REASON
+                : null;
         if (row.message?.id && permanentReason) {
           // Permanent: a mailbox-less draft, or one larger than the whole daily
           // cap, never becomes sendable by retrying. Park it as FAILED with a

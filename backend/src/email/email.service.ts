@@ -72,6 +72,7 @@ import { ConnectedAccountsService } from '../connected-accounts/connected-accoun
 import { MAX_TARGET_ROWS } from '../connected-accounts/cleanup-targets';
 import { isAgentOrigin } from '../common/agent-origin';
 import { autonomousSendEnabled as autonomousSendEnabledEnv } from '../common/workspace/feature-flags';
+import { workspaceInactiveProblem } from '../common/workspace/membership.service';
 import {
   readTrustedComposeSources,
   reservedComposeRefusal,
@@ -2303,8 +2304,28 @@ export class EmailService {
         const agentInitiated = isAgentOrigin(input.externalSource, input.draftedBy) || !!agent;
         const ws = await tx.workspace.findUnique({
           where: { id: workspaceId },
-          select: { agentsPaused: true, approvalKeywords: true },
+          select: { agentsPaused: true, approvalKeywords: true, status: true },
         });
+        // EO-STATE-1: a suspended / archived / deleting workspace is LOCKED. No
+        // compose leaves it, in EITHER mode: mode=send would put mail on the
+        // wire, mode=draft would stage a draft a later approval could send. This
+        // runs before any SoR row is written and before the phase-2 transport
+        // hand-off, and it is independent of the tenancy flag (unlike
+        // assertWorkspaceWritable, which no-ops when tenancy is off). A missing
+        // status only happens on a legacy test double; the real Workspace.status
+        // column is a non-null enum, so a loaded row always carries one.
+        if (ws?.status && ws.status !== 'active') {
+          this.logger.log(
+            `compose_email blocked: workspace ${workspaceId} is ${ws.status} (locked)`,
+          );
+          throw new ForbiddenException(
+            workspaceInactiveProblem(
+              workspaceId,
+              ws.status,
+              'This workspace is locked; mail cannot be composed or sent from it.',
+            ),
+          );
+        }
         if (ws?.agentsPaused && agentInitiated) {
           this.logger.log(`compose_email blocked: agents paused for workspace ${workspaceId}`);
           throw new ForbiddenException('Agents are paused for this workspace.');
@@ -4493,6 +4514,29 @@ export class EmailService {
       workspaceId,
       ucUid,
       async (tx): Promise<ApprovePrep> => {
+        // EO-STATE-1: the approve path is the OTHER door to the transport (a
+        // queued draft handed to the engine on approval). A locked workspace
+        // refuses here too, before the item is claimed or any row is written,
+        // with the same 403 problem shape as compose. Rejecting a draft is a
+        // separate method and stays available so an operator can still clean up.
+        // The optional chain only covers legacy test doubles whose fake tx has
+        // no workspace model; the real Prisma tx always carries one.
+        const lock = await tx.workspace?.findUnique({
+          where: { id: workspaceId },
+          select: { status: true },
+        });
+        if (lock?.status && lock.status !== 'active') {
+          this.logger.log(
+            `approve_agent_inbox_item blocked: workspace ${workspaceId} is ${lock.status} (locked)`,
+          );
+          throw new ForbiddenException(
+            workspaceInactiveProblem(
+              workspaceId,
+              lock.status,
+              'This workspace is locked; queued drafts cannot be approved or sent from it.',
+            ),
+          );
+        }
         const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
         // Tenant fence: scope by workspaceId so a foreign item id resolves to null
         // (→ 404) and can NEVER be acted on across tenants. RLS is inert under the
