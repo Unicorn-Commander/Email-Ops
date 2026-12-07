@@ -1,0 +1,161 @@
+import { ForbiddenException } from '@nestjs/common';
+import { User } from '@prisma/client';
+import { workspaceInactiveProblem } from '../common/workspace/membership.service';
+import { McpService } from './mcp.service';
+
+/**
+ * EO-STATE-2: the MCP write seam.
+ *
+ * A suspended / archived / deleting workspace must refuse a WRITE tool in the
+ * MCP dispatch BEFORE the tool body runs, while reads and the stop / preview
+ * tools keep working. The SDK is faked so createServerForUser records each
+ * registered handler without a transport; invoking the recorded handler runs the
+ * REAL dispatch wrapper (enforceMcpToolScope + the writable gate + guardToolCall)
+ * and the REAL tool body against fake services, so "refused before the body" is
+ * proven by the fake email/agents method never being called.
+ *
+ * Fictional data only (example.test). No network, no database.
+ */
+
+jest.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
+  McpServer: class FakeMcpServer {
+    registered: Record<string, (...args: any[]) => any> = {};
+    registerTool(name: string, _config: unknown, handler: (...args: any[]) => any): void {
+      this.registered[name] = handler;
+    }
+  },
+}));
+
+const WS_LOCKED = '00000000-0000-4000-8000-00000000000a';
+const USER = { id: 'user-1', keycloakId: 'kc-1', email: 'owner@example.test' } as unknown as User;
+
+function setup(workspaceStatus: string) {
+  const calls: Record<string, number> = {};
+  const bump = (k: string) => {
+    calls[k] = (calls[k] ?? 0) + 1;
+  };
+
+  const membership: any = {
+    resolveAndAuthorize: jest.fn(async () => {
+      bump('resolveAndAuthorize');
+      return WS_LOCKED;
+    }),
+    // The gate: throws the workspace-inactive 403 for a non-active workspace,
+    // exactly like the real assertWorkspaceWritable with tenancy on.
+    assertWorkspaceWritable: jest.fn(async () => {
+      bump('assertWorkspaceWritable');
+      if (workspaceStatus !== 'active') {
+        throw new ForbiddenException(workspaceInactiveProblem(WS_LOCKED, workspaceStatus));
+      }
+    }),
+    resolveWithRole: jest.fn(async () => ({ workspaceId: WS_LOCKED, role: 'OWNER' })),
+  };
+
+  const email: any = {
+    composeEmail: jest.fn(async () => {
+      bump('composeEmail');
+      return { id: 'msg-1', status: 'sent' };
+    }),
+    createMailboxFolder: jest.fn(async () => {
+      bump('createMailboxFolder');
+      return { id: 'folder-1' };
+    }),
+    approveAgentInboxItem: jest.fn(async () => {
+      bump('approveAgentInboxItem');
+      return { inbox: {}, message: null };
+    }),
+    listThreads: jest.fn(async () => {
+      bump('listThreads');
+      return { threads: [] };
+    }),
+    listAggregateInbox: jest.fn(async () => {
+      bump('listThreads');
+      return [];
+    }),
+  };
+  const agents: any = {
+    setPaused: jest.fn(async () => {
+      bump('setPaused');
+      return { id: 'agent-1', paused: true };
+    }),
+  };
+
+  const service = new McpService(
+    membership,
+    email,
+    {} as never, // connectedAccounts
+    agents,
+    {} as never, // health
+    {} as never, // policy
+    {} as never, // mailboxes
+    {} as never, // disposition
+    {} as never, // senderPolicy
+    {} as never, // uiCommands
+    {} as never, // admin
+    {} as never, // mailDomains
+    {} as never, // scheduling
+    {} as never, // agentView
+    {} as never, // mailRules
+    {} as never, // trustedCorrespondents
+    {} as never, // suppressions
+    {} as never, // calendar
+  );
+  return { service, membership, calls, bump };
+}
+
+async function handlers(service: McpService): Promise<Record<string, (a: any) => Promise<unknown>>> {
+  const server: any = await service.createServerForUser(USER);
+  return server.registered;
+}
+
+describe('EO-STATE-2 MCP write seam refuses a locked workspace', () => {
+  const WRITE_TOOLS: Array<[string, string, Record<string, unknown>]> = [
+    ['compose_email', 'composeEmail', { to_address: 'x@example.test', subject: 's', body: 'b', mode: 'send', external_source: 'a', external_ref: 'r' }],
+    ['create_folder', 'createMailboxFolder', { mailbox_id: 'mb-1', name: 'Fictional' }],
+    ['approve_agent_inbox_item', 'approveAgentInboxItem', { item_id: 'item-1' }],
+  ];
+
+  it.each(WRITE_TOOLS)(
+    '%s on a suspended workspace is refused before the tool body runs',
+    async (tool, bodyMethod, args) => {
+      const { service, membership, calls } = setup('suspended');
+      const h = await handlers(service);
+      await expect(h[tool]({ ...args, workspace_id: WS_LOCKED })).rejects.toMatchObject({
+        response: expect.objectContaining({
+          type: expect.stringContaining('/problems/workspace-inactive'),
+          status: 403,
+          workspace_status: 'suspended',
+        }),
+      });
+      // The gate ran (workspace resolved + writability asserted) and the tool
+      // body never executed.
+      expect(membership.assertWorkspaceWritable).toHaveBeenCalledWith(WS_LOCKED);
+      expect(calls[bodyMethod]).toBeUndefined();
+    },
+  );
+
+  it('list_threads (read scope) still runs on a suspended workspace', async () => {
+    const { service, membership, calls } = setup('suspended');
+    const h = await handlers(service);
+    await expect(h['list_threads']({ workspace_id: WS_LOCKED })).resolves.toBeDefined();
+    expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
+    expect(calls['listThreads']).toBe(1);
+  });
+
+  it('pause_agent (exempt stop tool) still runs on a suspended workspace', async () => {
+    const { service, membership, calls } = setup('suspended');
+    const h = await handlers(service);
+    await expect(
+      h['pause_agent']({ workspace_id: WS_LOCKED, agent_id: 'agent-1' }),
+    ).resolves.toBeDefined();
+    expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
+    expect(calls['setPaused']).toBe(1);
+  });
+
+  it('an ACTIVE workspace passes the seam and the write tool body runs', async () => {
+    const { service, calls } = setup('active');
+    const h = await handlers(service);
+    await h['create_folder']({ workspace_id: WS_LOCKED, mailbox_id: 'mb-1', name: 'Fictional' });
+    expect(calls['createMailboxFolder']).toBe(1);
+  });
+});

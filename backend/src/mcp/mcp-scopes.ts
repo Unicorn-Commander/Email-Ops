@@ -102,6 +102,46 @@ export const MCP_TOOL_SCOPES = {
 
 export type McpToolName = keyof typeof MCP_TOOL_SCOPES;
 
+/**
+ * EO-STATE-2: the read scopes. A tool whose MCP_TOOL_SCOPES entry is one of
+ * these only reads, so a locked (suspended / archived / deleting) workspace
+ * still serves it: an operator must be able to see what is there to explain
+ * the lock.
+ */
+export const MCP_READ_SCOPES: ReadonlySet<PatScope> = new Set<PatScope>([
+  'mail:read',
+  'agent-inbox:read',
+]);
+
+/**
+ * EO-STATE-2: tools that keep working in a LOCKED workspace even though their
+ * scope is not a read scope. Stopping things must never be blocked by the lock,
+ * and a read-only preview is not a write to the mail stream:
+ *   - pause_agent: freeze the agent fleet (the opposite of sending).
+ *   - reject_agent_inbox_item: decline a queued draft (never sends).
+ *   - cancel_scheduled_send: stop a pending send.
+ *   - get_inbox_stats / analyze_inbox / plan_cleanup: cleaner:run scope but
+ *     read-only previews (cleaner-engine analysis, no mutation).
+ */
+export const MCP_LOCK_EXEMPT_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
+  'pause_agent',
+  'reject_agent_inbox_item',
+  'cancel_scheduled_send',
+  'get_inbox_stats',
+  'analyze_inbox',
+  'plan_cleanup',
+]);
+
+/**
+ * EO-STATE-2: true for a tool that WRITES in the workspace it acts in, so the
+ * MCP dispatch must assert the workspace is writable before running it. Reads
+ * (MCP_READ_SCOPES) and the stop/preview tools (MCP_LOCK_EXEMPT_TOOLS) are not
+ * writes.
+ */
+export function isMcpWriteTool(name: McpToolName): boolean {
+  return !MCP_READ_SCOPES.has(MCP_TOOL_SCOPES[name]) && !MCP_LOCK_EXEMPT_TOOLS.has(name);
+}
+
 export interface PatTaggedIdentity {
   __patAuth?: PatRecord;
 }
