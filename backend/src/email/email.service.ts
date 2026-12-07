@@ -6112,9 +6112,12 @@ export class EmailService {
    * correspondent subset of the recipients, and the in-thread-reply-to-inbound
    * proof (runtime attestation OR an SoR RECEIVED row from an external
    * recipient). Runs inside the caller's fenced tx (DB reads only — no engine
-   * calls). Lookup failures fall back to a FAIL-SAFE Class-A context (→ the
-   * matrix stages a draft); note a hard mid-tx DB failure still aborts the
-   * whole compose, which is safer still — nothing sends.
+   * calls). NON-database lookup failures fall back to a FAIL-SAFE Class-A
+   * context (→ the matrix stages a draft). DATABASE failures are re-thrown
+   * (EO-TXN-1): Postgres has already aborted the caller's compose tx, so
+   * swallowing one only converts the real cause into a 25P02 on the next
+   * write — the caller must see the true error, and nothing is sent either
+   * way (the tx rolls back).
    */
   private async buildAgentComposeContext(
     tx: WorkspaceTxClient,
@@ -6244,6 +6247,26 @@ export class EmailService {
         autonomousSendEnabled,
       };
     } catch (err) {
+      // EO-TXN-1: a DATABASE failure (timeout, deadlock, lost connection, an
+      // aborted statement) means Postgres has already aborted the caller's
+      // compose transaction — swallowing it here made the NEXT write in the
+      // same tx fail with 25P02 "current transaction is aborted", hiding the
+      // real cause in a warn log while compose_email answered 500. Re-throw
+      // database errors so the caller sees the truth (the tx rolls back —
+      // nothing sends, nothing stages). The Class-A fail-safe stays exactly
+      // where it belongs: non-database bugs in the builder above, which leave
+      // the transaction healthy and must still stage a draft, never block
+      // compose.
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError ||
+        err instanceof Prisma.PrismaClientUnknownRequestError ||
+        err instanceof Prisma.PrismaClientInitializationError
+      ) {
+        this.logger.warn(
+          `agent compose context read failed in the database (workspace ${workspaceId}) — rethrowing, compose tx is aborted: ${err.message}`,
+        );
+        throw err;
+      }
       this.logger.warn(
         `agent compose context build failed (workspace ${workspaceId}) — FAIL-SAFE Class-A context (send will stage): ${(err as Error).message}`,
       );
