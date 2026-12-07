@@ -14,6 +14,10 @@ import {
 } from '@prisma/client';
 import { assertMailboxVisible } from '../common/mailbox/mailbox-scope';
 import {
+  isWorkspaceInactiveError,
+  MembershipService,
+} from '../common/workspace/membership.service';
+import {
   assertWorkspaceSendCap,
   isSendCapLockTimeoutError,
   isWorkspaceSendCapError,
@@ -62,8 +66,9 @@ const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // EO-FWD-1: a FORWARD_COPY carries exactly one recipient for cap accounting.
 const FORWARD_RECIPIENT_COUNT = 1;
-type ForwardBlockReason = 'suppressed' | 'send_cap';
+type ForwardBlockReason = 'workspace_locked' | 'suppressed' | 'send_cap';
 const FORWARD_SKIP_SUMMARIES: Record<ForwardBlockReason, string> = {
+  workspace_locked: 'forward skipped: workspace locked',
   suppressed: 'forward skipped: destination suppressed',
   send_cap: 'forward skipped: send cap reached',
 };
@@ -84,8 +89,11 @@ export class MailRulesService {
     private readonly stalwart: StalwartPort,
     private readonly mailProvider: MailProviderPort,
     // EO-FWD-1: the ONE suppression lookup (same service the compose gate
-    // uses). Optional per the legacy-double convention.
+    // uses); EO-STATE-FU-1: the ONE workspace-lock helper (same as the send
+    // choke point and the inbound-SMS seam). Optional per the legacy-double
+    // convention.
     @Optional() private readonly suppressions?: SuppressionService,
+    @Optional() private readonly membership?: MembershipService,
   ) {}
 
   async list(
@@ -449,11 +457,13 @@ export class MailRulesService {
       return false;
     }
 
-    // EO-FWD-1: the rule IS the human approval, but a forward is still a SEND
-    // — it must respect the suppression list and the workspace daily send cap
-    // before anything leaves. A blocked forward sends nothing and leaves a
-    // visible skip record. Checked BEFORE the engine reads so a blocked
-    // forward does no work at all.
+    // EO-FWD-1 + EO-STATE-FU-1: the rule IS the human approval, but a forward
+    // is still a SEND — it must respect the suppression list, the workspace
+    // daily send cap and the workspace lifecycle lock before anything leaves.
+    // A blocked forward sends nothing and leaves a visible skip record; a
+    // locked workspace blocks ONLY the forward — inbound delivery of the
+    // original (stored upstream by the watcher) is never touched. Checked
+    // BEFORE the engine reads so a blocked forward does no work at all.
     const block = await this.forwardBlockReason(workspaceId, destination);
     if (block) {
       await this.recordForwardSkip(workspaceId, mailboxEmail, msg, ruleId, destination, block);
@@ -542,8 +552,12 @@ export class MailRulesService {
   }
 
   /**
-   * EO-FWD-1: why a FORWARD_COPY must not be sent, or null to proceed.
-   * REUSES the existing gates, no second copies:
+   * EO-FWD-1 + EO-STATE-FU-1: why a FORWARD_COPY must not be sent, or null
+   * to proceed. REUSES the existing gates, no second copies:
+   *  - workspace lock: MembershipService.assertWorkspaceActive (the EO-STATE
+   *    helper behind the compose/approve choke point) — a locked workspace
+   *    sends nothing, while inbound delivery of the original (upstream of the
+   *    applicator) stays untouched;
    *  - suppression: SuppressionService.findSuppressedInTx (the same lookup the
    *    compose gate runs);
    *  - send cap: assertWorkspaceSendCap with the forward's single recipient —
@@ -555,6 +569,14 @@ export class MailRulesService {
     workspaceId: string,
     destination: string,
   ): Promise<ForwardBlockReason | null> {
+    if (this.membership) {
+      try {
+        await this.membership.assertWorkspaceActive(workspaceId);
+      } catch (err) {
+        if (!isWorkspaceInactiveError(err)) throw err;
+        return 'workspace_locked';
+      }
+    }
     return this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, async (tx) => {
       if (this.suppressions) {
         const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [

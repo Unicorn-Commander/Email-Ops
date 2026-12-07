@@ -1448,4 +1448,42 @@ describe('MailRulesService', () => {
     expect(out).toEqual({ matched: 1, applied: 1 });
   });
 
+  it('EO-STATE-FU-1: a locked workspace sends no forward, keeps the inbound row, records the skip', async () => {
+    const { service, tx, stalwart } = make({
+      membership: {
+        assertWorkspaceActive: jest
+          .fn()
+          .mockRejectedValue(new ForbiddenException(workspaceInactiveProblem(WS, 'suspended'))),
+      },
+    });
+
+    const out = await runForward({ service, tx, stalwart } as any);
+
+    // No forward leaves the workspace…
+    expect(stalwart.send).not.toHaveBeenCalled();
+    expect(tx.mailRuleForward.create).not.toHaveBeenCalled();
+    // …but inbound delivery is untouched: the watcher stores the inbound row
+    // BEFORE applyInbound runs, and the lock gate lives inside forwardCopy
+    // only — nothing here deletes or voids the stored message row.
+    expect(tx.emailMessage.delete).not.toHaveBeenCalled();
+    expect(tx.emailMessage.deleteMany).not.toHaveBeenCalled();
+    expect(tx.emailMessage.update).not.toHaveBeenCalled();
+    expect(tx.emailMessage.updateMany).not.toHaveBeenCalled();
+    expect(out).toEqual({ matched: 1, applied: 0 });
+    expect(tx.agentInboxItem.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        kind: 'NOTICE',
+        state: 'PENDING',
+        draftedBy: 'mail-rule:rule-forward',
+        summary: 'forward skipped: workspace locked',
+        payload: expect.objectContaining({
+          type: 'mail_rule_forward_skipped',
+          reason: 'workspace_locked',
+          ruleId: 'rule-forward',
+          threadId: 'thr-1',
+          destination: 'ops@acme.test',
+        }),
+      }),
+    });
+  });
 });
