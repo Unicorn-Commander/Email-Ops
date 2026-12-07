@@ -104,7 +104,7 @@ export function runMembershipSql(
 
   // readDbNow
   if (/SELECT to_char\(/.test(sql)) {
-    return [{ now: new Date().toISOString().replace('Z', '000') }];
+    return [{ now: new Date().toISOString().replace('Z', '') }];
   }
 
   // lockPersonKeys: the User row(s) behind a key.
@@ -142,7 +142,14 @@ export function runMembershipSql(
       Object.assign(row, {
         status: 'REVOKED',
         isDefault: false,
-        revokedAt: latest(row.revokedAt, eventAt, now),
+        revokedAt: latest(
+          row.revokedAt,
+          eventAt,
+          now,
+          time(row.revokedAt) !== null && time(row.revokedAt)! <= now.getTime()
+            ? new Date(time(row.revokedAt)! + 1)
+            : null,
+        ),
       });
     } else {
       tables.membership.push({
@@ -236,13 +243,13 @@ export function runMembershipSql(
     }
     // writeRevokedIfStatus
     if (/SET "status" = 'REVOKED'/.test(sql)) {
-      const [workspaceId, userKey, expected] = values;
+      const [issuedAt, workspaceId, userKey, expected] = values;
       const row = member(userKey, workspaceId);
       if (!row || row.status !== expected) return 0;
       Object.assign(row, {
         status: 'REVOKED',
         isDefault: false,
-        revokedAt: latest(row.revokedAt, new Date()),
+        revokedAt: latest(row.revokedAt, `${issuedAt}Z`),
       });
       return 1;
     }
@@ -256,7 +263,14 @@ export function runMembershipSql(
     const row = member(userKey, workspaceId);
     // The compare is at the column's millisecond precision, as in SQL.
     const moment = Date.parse(`${String(decidedAt).slice(0, 23)}Z`);
-    if (!row || !revivableBefore(row, moment)) return 0;
+    const undoPrune = /m\."revokedAt" = date_trunc\('milliseconds', \?::timestamp\)/.test(sql);
+    if (
+      !row ||
+      (undoPrune
+        ? row.status !== 'REVOKED' || time(row.revokedAt) !== moment
+        : !revivableBefore(row, moment))
+    )
+      return 0;
     if (removedUnderAnyKey(tables, workspaceId, keys, moment)) return 0;
     Object.assign(row, patch, { revokedAt: null });
     return 1;

@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { ForbiddenException, INestApplication } from '@nestjs/common';
+import { ForbiddenException, INestApplication, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
@@ -477,10 +477,10 @@ describe('a removed member cannot sign back in (EOREM-2, EOREM-6)', () => {
       const user = await signIn[path](p);
       expect(user).toMatchObject({ id: local.id, keycloakId: p.sub });
 
-      // No row under the new key, none ACTIVE under either, the record untouched.
-      expect(await h.row(ws, p.sub)).toBeNull();
+      // R1 moves the tombstone to the canonical key without reviving it.
+      expect(await h.row(ws, local.id)).toBeNull();
       expect(await activeUnder(ws, [local.id, p.sub])).toBe(0);
-      expect(await h.row(ws, local.id)).toEqual({
+      expect(await h.row(ws, p.sub)).toEqual({
         status: 'REVOKED',
         role: 'ADMIN',
         isDefault: false,
@@ -496,13 +496,17 @@ describe('a removed member cannot sign back in (EOREM-2, EOREM-6)', () => {
       await signIn[path](p);
       expect(await activeUnder(ws, [local.id, p.sub])).toBe(0);
 
-      // Their other workspace: untouched, no row invented under the new key.
-      expect(await h.row(other, local.id)).toMatchObject({ status: 'ACTIVE', revokedAt: null });
-      expect(await h.row(other, p.sub)).toBeNull();
+      // Their other membership moves too, preserving its access and role.
+      expect(await h.row(other, local.id)).toBeNull();
+      expect(await h.row(other, p.sub)).toMatchObject({
+        status: 'ACTIVE',
+        role: 'MEMBER',
+        revokedAt: null,
+      });
     },
   );
 
-  it('the link applies a removal on record under the Keycloak subject to the legacy ACTIVE row', async () => {
+  it('a subject tombstone colliding with a local ACTIVE row aborts the whole link', async () => {
     // The mirror: the control plane removed the SUBJECT before this app ever
     // saw it, while the same person holds a membership as a local account.
     const org = randomUUID();
@@ -514,21 +518,22 @@ describe('a removed member cannot sign back in (EOREM-2, EOREM-6)', () => {
     const removedAt = (await h.row(ws, p.sub))!.revokedAt;
     expect(await h.row(ws, local.id)).toMatchObject({ status: 'ACTIVE' });
 
-    const user = await signIn['an MCP bearer'](p);
-    expect(user).toMatchObject({ id: local.id, keycloakId: p.sub });
-    expect(await h.row(ws, local.id)).toEqual({
-      status: 'REVOKED',
-      role: 'ADMIN',
-      isDefault: false,
-      revokedAt: removedAt,
-    });
+    const beforeLocal = await h.row(ws, local.id);
+    const beforeSubject = await h.row(ws, p.sub);
+    // R1 refuses to merge independently assigned memberships. Carrying the
+    // removal and updating the identity must both roll back on this collision.
+    await expect(signIn['an MCP bearer'](p)).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(
+      (await h.admin.user.findUniqueOrThrow({ where: { id: local.id } })).keycloakId,
+    ).toBeNull();
+    expect(await h.row(ws, local.id)).toEqual(beforeLocal);
+    expect(await h.row(ws, p.sub)).toEqual(beforeSubject);
     expect(await h.row(ws, p.sub)).toMatchObject({ status: 'REVOKED', revokedAt: removedAt });
-    await expect(membership.resolveAndAuthorize(user, ws)).rejects.toBeInstanceOf(
-      ForbiddenException,
-    );
+    // R4 remains open: removal by an as-yet-unlinked subject cannot discover
+    // this local identity; a failed link must not silently change that identity.
   });
 
-  it('the link carries the LATEST removal, and one with no moment as closed (no moment)', async () => {
+  it('a link collision preserves dated and unknown revocations without partial propagation', async () => {
     const org = randomUUID();
     const [dated, closed, mixed] = [
       await h.workspace({ org }),
@@ -551,14 +556,15 @@ describe('a removed member cannot sign back in (EOREM-2, EOREM-6)', () => {
     await put(mixed, local.id, 'REVOKED', null);
     await put(mixed, p.sub, 'REVOKED', '2026-01-01 10:00:00');
 
-    await signIn['an MCP bearer'](p);
-    const march = Date.UTC(2026, 2, 1, 10);
-    expect(await h.row(dated, local.id)).toMatchObject({ status: 'REVOKED', revokedAt: march });
-    expect(await h.row(dated, p.sub)).toMatchObject({ status: 'REVOKED', revokedAt: march });
-    expect(await h.row(closed, local.id)).toMatchObject({ status: 'REVOKED', revokedAt: null });
-    expect(await h.row(closed, p.sub)).toMatchObject({ status: 'REVOKED', revokedAt: null });
-    expect(await h.row(mixed, local.id)).toMatchObject({ status: 'REVOKED', revokedAt: null });
-    expect(await h.row(mixed, p.sub)).toMatchObject({ status: 'REVOKED', revokedAt: null });
+    const rows = [dated, closed, mixed].flatMap((ws) =>
+      [local.id, p.sub].map((key) => ({ ws, key })),
+    );
+    const before = await Promise.all(rows.map(({ ws, key }) => h.row(ws, key)));
+    await expect(signIn['an MCP bearer'](p)).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(
+      (await h.admin.user.findUniqueOrThrow({ where: { id: local.id } })).keycloakId,
+    ).toBeNull();
+    expect(await Promise.all(rows.map(({ ws, key }) => h.row(ws, key)))).toEqual(before);
   });
 
   it('an entitled sign-in reads EVERY key: REVOKED under the old key refuses the create under the new one', async () => {
@@ -678,8 +684,8 @@ describe('a removed member cannot sign back in (EOREM-2, EOREM-6)', () => {
     );
     expect(removed).toMatchObject({ status: 'fulfilled' });
     expect(linked).toMatchObject({ status: 'fulfilled', value: { keycloakId: p.sub } });
-    expect(await h.row(ws, local.id)).toMatchObject({ status: 'REVOKED' });
-    expect(await h.row(ws, p.sub)).toBeNull();
+    expect(await h.row(ws, local.id)).toBeNull();
+    expect(await h.row(ws, p.sub)).toMatchObject({ status: 'REVOKED' });
     expect(await activeUnder(ws, [local.id, p.sub])).toBe(0);
   });
 

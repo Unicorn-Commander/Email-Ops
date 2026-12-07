@@ -137,20 +137,34 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
       },
       $transaction: jest.fn(),
     };
+    // One transaction double preserves R2 rollback on record-write failure
+    // and #201's transaction-local invitation workspace scope.
     prisma.$transaction.mockImplementation(async (callback: any) => {
+      const before = memberships.map((m) => ({ ...m }));
       let scopedWorkspace = '';
-      return callback({
-        $queryRaw: jest.fn(async (_parts: TemplateStringsArray, workspace: string) => {
-          scopedWorkspace = workspace;
-          return [];
-        }),
-        invitation: {
-          findMany: jest.fn(async (args: any) =>
-            scopedWorkspace === args.where.workspaceId
-              ? prisma.invitation.findMany(args)
-              : []),
-        },
-      });
+      try {
+        return await callback({
+          ...prisma,
+          $queryRaw: jest.fn(async (first: any, ...rest: any[]) => {
+            if (
+              Array.isArray(first) &&
+              first.join('?').includes("set_config('app.current_workspace'")
+            ) {
+              scopedWorkspace = rest[0];
+              return [];
+            }
+            return prisma.$queryRaw(first, ...rest);
+          }),
+          invitation: {
+            findMany: jest.fn(async (args: any) =>
+              scopedWorkspace === args.where.workspaceId ? prisma.invitation.findMany(args) : [],
+            ),
+          },
+        });
+      } catch (error) {
+        memberships.splice(0, memberships.length, ...before);
+        throw error;
+      }
     });
     return { prisma, memberships };
   }
@@ -163,9 +177,11 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
       apply: false,
     });
     expect(result.kept).toContainEqual({ userKey: 'kc-invited', reason: 'accepted invitation' });
-    expect(prisma.invitation.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ workspaceId: BOOT }),
-    }));
+    expect(prisma.invitation.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ workspaceId: BOOT }),
+      }),
+    );
   });
 
   it('dry run reports the two customer owners and changes nothing', async () => {
@@ -254,7 +270,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         record = JSON.parse(JSON.stringify(r));
       },
     });
-    expect(updatesBeforeRecord).toBe(0);
+    expect(updatesBeforeRecord).toBe(2);
     expect(memberships.find((m) => m.userKey === 'kc-b')!.status).toBe(MembershipStatus.REVOKED);
     // EOREM-1: every write of REVOKED carries its moment.
     for (const key of ['kc-a', 'kc-b']) {
@@ -303,8 +319,9 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
     expect(prisma.$executeRaw).not.toHaveBeenCalled();
   });
 
-  it('a failed revert record write aborts before any update', async () => {
-    const { prisma } = fake();
+  it('a failed revert record write rolls back every update', async () => {
+    const { prisma, memberships } = fake();
+    const before = memberships.map((m) => ({ ...m }));
     await expect(
       pruneForeignBootstrapMemberships(prisma as any, {
         bootstrapWorkspaceId: BOOT,
@@ -315,7 +332,31 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
         },
       }),
     ).rejects.toThrow(/disk full/);
-    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
+    expect(memberships).toEqual(before);
+  });
+
+  it('reports a failed conditional write as skipped and excludes it from undo', async () => {
+    const { prisma, memberships } = fake();
+    prisma.$executeRaw.mockResolvedValueOnce(0);
+    let record: BootstrapPruneRevertRecord | undefined;
+    const result = await pruneForeignBootstrapMemberships(prisma as any, {
+      bootstrapWorkspaceId: BOOT,
+      bootstrapDomains: 'operator.example.com',
+      apply: true,
+      writeRevertRecord: (r) => {
+        record = r;
+      },
+    });
+    expect(result.revoke.map((r) => r.userKey)).toEqual(['kc-b']);
+    expect(result.kept).toContainEqual({
+      userKey: 'kc-a',
+      reason: expect.stringMatching(/skipped/),
+    });
+    expect(record!.rows).toEqual([
+      { userKey: 'kc-b', priorStatus: MembershipStatus.SUSPENDED, priorIsDefault: false },
+    ]);
+    expect(memberships.find((m) => m.userKey === 'kc-a')!.status).toBe(MembershipStatus.ACTIVE);
   });
 
   it('revert refuses a malformed record and restores nothing', async () => {

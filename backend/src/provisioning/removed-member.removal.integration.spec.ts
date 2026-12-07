@@ -704,7 +704,7 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       expect(sql.match(/UPDATE "memberships"/g)).toHaveLength(1);
       expect(sql.match(/DELETE FROM "memberships"/g)).toHaveLength(1);
       expect(revoke).toContain(
-        `"revokedAt" = GREATEST("revokedAt", (clock_timestamp() AT TIME ZONE 'UTC'))`,
+        `"revokedAt" = GREATEST("revokedAt", date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC'),`,
       );
       expect(revoke).toContain('"isDefault" = false');
       expect(revoke).toContain('"userKey" = ANY(:revoke_member_keys)');
