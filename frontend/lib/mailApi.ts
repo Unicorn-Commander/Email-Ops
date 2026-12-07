@@ -316,14 +316,14 @@ export interface MailThreadsResponse {
   reason?: string | null;
   /**
    * Additive empty-vs-unavailable discriminator. Absent or `ok` means the read
-   * completed (including a truly empty mailbox). Any other value means the empty
-   * `threads` list is UNAVAILABLE — never treat it as "no mail".
+   * completed (including a truly empty mailbox). Any other value means the live
+   * read failed, even if saved threads can still be shown.
    */
   status?: MailReadStatus;
   /**
    * EO-SILENT-F1b (additive): true when the LIVE mail-engine read FAILED and
-   * the listed threads are only messages saved earlier — status can still be
-   * `ok` while rows merged, so this flag is what marks the page as stale.
+   * the listed threads are only messages saved earlier. This flag lets the UI
+   * label those rows as stale while showing the provider_error status.
    * Absent/false means the live read completed.
    */
   live_unavailable?: boolean;

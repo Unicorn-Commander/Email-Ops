@@ -882,9 +882,8 @@ export class EmailService {
     status: MailReadStatus;
     /**
      * EO-SILENT-F1b: true when the LIVE read FAILED but the page may still be
-     * serving merged mirror rows. Additive honesty flag — the status enum is
-     * untouched: an empty failed read stays provider_error, a non-empty merged
-     * page stays ok, but the caller/reader is told the live side is stale.
+     * serving merged mirror rows. The read status remains provider_error for
+     * every failed live read, including one with saved rows.
      */
     liveUnavailable: boolean;
   }> {
@@ -924,12 +923,9 @@ export class EmailService {
 
       // Sovereign (JMAP) path: reuse listMailboxInbox rows; offset paging.
       // EO-SILENT-F1: a FAILED live JMAP read is honest, not an empty inbox:
-      // when the merged page is empty the status is provider_error, exactly
-      // like the engine provider's unavailable shape (engine-mail-provider
-      // answers the status only when it has no threads to show). Mirror rows
-      // that DID merge keep serving with status ok — but EO-SILENT-F1b: the
-      // page then carries liveUnavailable:true so a merged page never claims
-      // the live mailbox is up to date while the read FAILED.
+      // status is provider_error even when saved mirror rows are available.
+      // The page also carries liveUnavailable so the UI can label those rows
+      // as stale while still showing them.
       const { threads, liveError } = await this.listMailboxInboxWithStatus(
         workspaceId,
         ucUid,
@@ -947,7 +943,7 @@ export class EmailService {
         pagingMode: 'offset' as const,
         searchSupported: true,
         reason: null,
-        status: liveError && threads.length === 0 ? 'provider_error' : 'ok',
+        status: liveError ? 'provider_error' : 'ok',
         liveUnavailable: liveError,
       };
     });

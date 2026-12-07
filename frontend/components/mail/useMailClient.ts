@@ -541,6 +541,8 @@ export function useMailClient(): UseMailClient {
         // A background poll must not wipe a working list into "unavailable" on
         // a transient engine blip — keep what we have; the next tick recovers.
         if (silent && isMailReadUnavailable(status) && threadsRef.current.length > 0) {
+          setThreadsStatus(status);
+          setThreadsLiveUnavailable(res.live_unavailable === true);
           return;
         }
         setThreads((prev) => {
@@ -550,7 +552,7 @@ export function useMailClient(): UseMailClient {
         });
         setThreadsStatus(status);
         // EO-SILENT-F1b: additive honesty flag — the live read failed and the
-        // rows are only messages saved earlier, even when status stayed ok.
+        // rows are only messages saved earlier.
         setThreadsLiveUnavailable(res.live_unavailable === true);
         const mbxMeta = mailboxesRef.current.find((m) => m.id === mailboxId);
         const externalList =
