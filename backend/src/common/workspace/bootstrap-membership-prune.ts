@@ -117,15 +117,15 @@ export async function pruneForeignBootstrapMemberships(
     // The membership key is keycloakId ?? id (MembershipService.membershipKey).
     userByKey.set(u.keycloakId ?? u.id, { email: u.email });
   }
+  const invitedRows = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT set_config('app.current_workspace', ${workspaceId}, true)`;
+    return tx.invitation.findMany({
+      where: { workspaceId, status: InvitationStatus.ACCEPTED, acceptedByKey: { in: keys } },
+      select: { acceptedByKey: true },
+    });
+  });
   const invited = new Set(
-    (
-      await prisma.invitation.findMany({
-        where: { workspaceId, status: InvitationStatus.ACCEPTED, acceptedByKey: { in: keys } },
-        select: { acceptedByKey: true },
-      })
-    )
-      .map((i) => i.acceptedByKey)
-      .filter((k): k is string => typeof k === 'string'),
+    invitedRows.map((i) => i.acceptedByKey).filter((k): k is string => typeof k === 'string'),
   );
 
   const result: BootstrapPruneResult = { revoke: [], kept: [], applied: false };

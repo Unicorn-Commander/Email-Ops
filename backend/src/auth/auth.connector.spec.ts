@@ -30,6 +30,7 @@ describe('AuthService connector first touch', () => {
       update: jest.Mock;
     };
     invitation: { findFirst: jest.Mock; findMany: jest.Mock };
+    systemClient: { invitation: { findFirst: jest.Mock; findMany: jest.Mock } };
     membership: { findMany: jest.Mock };
   };
 
@@ -71,6 +72,10 @@ describe('AuthService connector first touch', () => {
           .mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: new Date('2026-11-01') }]),
       },
       membership: { findMany: jest.fn().mockResolvedValue([]) },
+      systemClient: { invitation: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: new Date('2026-11-01') }]),
+      } },
     };
     // The identity link runs in a transaction that locks the User row and
     // reads the person's membership rows (round 2); none exist in this spec.
@@ -692,7 +697,7 @@ describe('AuthService connector first touch', () => {
 
     // Verified userinfo: the invitation gate (email_verified === true) admits
     // the JIT.
-    prisma.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
+    prisma.systemClient.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
     fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', true));
     const user = await service.validateJwtPayload(
       { iss: REALM_ISSUER, sub: KC_SUB, email_verified: false },
@@ -706,7 +711,7 @@ describe('AuthService connector first touch', () => {
     // invitation gate (email_verified === true) must refuse the JIT. A new
     // sub + new bearer so the (negative) verdict is not served from cache.
     __resetUserinfoCacheForTests();
-    prisma.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
+    prisma.systemClient.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
     fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', false, 'kc-connector-2'));
     // A definitive no-verified-email verdict on an unlinked sub is a 403
     // "no access" answer (never the 401 invalid_token sign-in loop).
@@ -724,8 +729,8 @@ describe('AuthService connector first touch', () => {
     __resetAccessListCacheForTests();
     const issued = new Date('2026-11-01T00:00:00Z');
     const token = () => ({ iss: REALM_ISSUER, sub: KC_SUB, email_verified: false });
-    prisma.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
-    prisma.invitation.findMany.mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: issued }]);
+    prisma.systemClient.invitation.findFirst.mockResolvedValue({ id: 'inv-1' });
+    prisma.systemClient.invitation.findMany.mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: issued }]);
     fetchMock.mockResolvedValue(makeUserinfoResponse('invited@example.com', true));
 
     // Removed AFTER the invitation, at the same instant, or at an unknown
@@ -744,7 +749,7 @@ describe('AuthService connector first touch', () => {
     );
 
     // A second, live invitation into another workspace still admits.
-    prisma.invitation.findMany.mockResolvedValue([
+    prisma.systemClient.invitation.findMany.mockResolvedValue([
       { workspaceId: 'ws-invited', createdAt: issued },
       { workspaceId: 'ws-other', createdAt: issued },
     ]);
@@ -754,7 +759,7 @@ describe('AuthService connector first touch', () => {
 
     // Removed BEFORE the invitation was issued: it is the way back.
     prisma.user.create.mockClear();
-    prisma.invitation.findMany.mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: issued }]);
+    prisma.systemClient.invitation.findMany.mockResolvedValue([{ workspaceId: 'ws-invited', createdAt: issued }]);
     prisma.membership.findMany.mockResolvedValue([
       { workspaceId: 'ws-invited', status: 'REVOKED', revokedAt: new Date(issued.getTime() - 1) },
     ]);

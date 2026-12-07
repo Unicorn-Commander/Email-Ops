@@ -78,6 +78,7 @@ function makeService(row = invitation()) {
     user: { findUnique: jest.fn().mockResolvedValue(null) },
     invitation: {
       findFirst: jest.fn().mockResolvedValue(row),
+      findMany: jest.fn().mockResolvedValue([row]),
       findUnique: jest.fn().mockResolvedValue(row),
       findUniqueOrThrow: jest.fn().mockResolvedValue(row),
       update: jest.fn().mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -123,6 +124,13 @@ function makeService(row = invitation()) {
       })),
     },
     $transaction: jest.fn(async (callback: (client: typeof tx) => unknown) => callback(tx)),
+    withWorkspace: jest.fn(async (_workspace: string, _user: string, callback: (client: typeof tx) => unknown) => callback(tx)),
+    systemClient: {
+      invitation: {
+        findMany: jest.fn().mockResolvedValue([row]),
+      },
+      $transaction: jest.fn(async (callback: (client: typeof tx) => unknown) => callback(tx)),
+    },
   };
   const membership = {
     findWorkspaces: jest
@@ -203,7 +211,7 @@ describe('WorkspacesService invitation capabilities', () => {
     );
     expect(update.values.some((value) => value instanceof Date)).toBe(false);
     expect(refreshed?.can_reissue).toBe(true);
-    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.withWorkspace).toHaveBeenCalledTimes(1);
 
     tx.invitation.findUnique.mockResolvedValueOnce(null);
     await expect(service.acceptInvite(invitee, oldToken)).rejects.toBeInstanceOf(NotFoundException);

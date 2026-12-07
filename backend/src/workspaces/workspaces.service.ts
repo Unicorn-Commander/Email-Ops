@@ -6,11 +6,11 @@
  * missing: minting a new org (the caller becomes its OWNER), listing + managing
  * its members, and the invite → accept flow.
  *
- * Why NOT `withWorkspace` here: `workspaces`, `memberships`, and `invitations`
- * are CONTROL/IDENTITY tables, deliberately NOT RLS-fenced (create-org has no
- * prior workspace context; accept-by-token + list-mine span workspaces). So
- * these are plain Prisma writes, exactly as AuthService/MembershipService write
- * the global tables.
+ * `workspaces` and `memberships` are global control tables. Invitations are
+ * workspace scoped: admin paths use `withWorkspace` ahead of their follow-up
+ * RLS policy. Accept-by-token and
+ * list-mine resolve through the filtered system client, since they have no
+ * workspace context at entry.
  *
  * The fence is enforced HERE, in app code, by resolving the caller's ACTUAL
  * membership role per request (`resolveCallerRole`) — NOT the membership guard's
@@ -543,7 +543,7 @@ export class WorkspacesService {
     const token = randomBytes(24).toString('base64url');
     const tokenHash = sha256Hex(token);
 
-    const invite = await this.prisma.$transaction(async (tx) => {
+    const invite = await this.prisma.withWorkspace(workspaceId, invitedByKey, async (tx) => {
       // Lock order: invitations, then memberships (as accept and removal do).
       await tx.$queryRaw`
         SELECT "id" FROM "invitations"
@@ -588,7 +588,7 @@ export class WorkspacesService {
         invitedByKey,
         ttlDays: INVITE_TTL_DAYS,
       });
-      return tx.invitation.findUniqueOrThrow({ where: { id } });
+      return tx.invitation.findUniqueOrThrow({ where: { id, workspaceId } });
     });
 
     return this.toInviteView(invite, token);
@@ -636,10 +636,15 @@ export class WorkspacesService {
   /** Pending invitations for an org. ADMIN+. Raw tokens are never re-read. */
   async listInvites(workspaceId: string, user: User): Promise<InviteView[]> {
     await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
-    const invites = await this.prisma.invitation.findMany({
-      where: { workspaceId, status: InvitationStatus.PENDING },
-      orderBy: { createdAt: 'desc' },
-    });
+    const invites = await this.prisma.withWorkspace(
+      workspaceId,
+      MembershipService.membershipKey(user),
+      (tx) =>
+        tx.invitation.findMany({
+          where: { workspaceId, status: InvitationStatus.PENDING },
+          orderBy: { createdAt: 'desc' },
+        }),
+    );
     return Promise.all(invites.map((i) => this.toInviteView(i)));
   }
 
@@ -654,31 +659,37 @@ export class WorkspacesService {
   ): Promise<InviteView | null> {
     await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
 
-    const rotated = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`
-        SELECT id FROM invitations
-        WHERE id = ${inviteId} AND "workspaceId" = ${workspaceId}
-        FOR UPDATE`;
-      const invite = await tx.invitation.findFirst({
-        where: { id: inviteId, workspaceId, status: InvitationStatus.PENDING },
-      });
-      if (!invite) return null;
-      await this.assertStillMayIssue(tx, workspaceId, user, invite.role);
+    const rotated = await this.prisma.withWorkspace(
+      workspaceId,
+      MembershipService.membershipKey(user),
+      async (tx) => {
+        await tx.$queryRaw`
+          SELECT id FROM invitations
+          WHERE id = ${inviteId} AND "workspaceId" = ${workspaceId}
+          FOR UPDATE`;
+        const invite = await tx.invitation.findFirst({
+          where: { id: inviteId, workspaceId, status: InvitationStatus.PENDING },
+        });
+        if (!invite) return null;
+        await this.assertStillMayIssue(tx, workspaceId, user, invite.role);
 
-      const token = randomBytes(24).toString('base64url');
-      await issueInvitation(tx, {
-        id: invite.id,
-        existing: true,
-        workspaceId,
-        email: invite.email,
-        role: invite.role,
-        tokenHash: sha256Hex(token),
-        invitedByKey: MembershipService.membershipKey(user),
-        ttlDays: INVITE_TTL_DAYS,
-      });
-      const updated = await tx.invitation.findUniqueOrThrow({ where: { id: invite.id } });
-      return { invite: updated, token };
-    });
+        const token = randomBytes(24).toString('base64url');
+        await issueInvitation(tx, {
+          id: invite.id,
+          existing: true,
+          workspaceId,
+          email: invite.email,
+          role: invite.role,
+          tokenHash: sha256Hex(token),
+          invitedByKey: MembershipService.membershipKey(user),
+          ttlDays: INVITE_TTL_DAYS,
+        });
+        const updated = await tx.invitation.findUniqueOrThrow({
+          where: { id: invite.id, workspaceId },
+        });
+        return { invite: updated, token };
+      },
+    );
 
     return rotated ? this.toInviteView(rotated.invite, rotated.token) : null;
   }
@@ -686,17 +697,21 @@ export class WorkspacesService {
   /** Revoke a pending invitation. ADMIN+. False → 404. */
   async revokeInvite(workspaceId: string, user: User, inviteId: string): Promise<boolean> {
     await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
-    const invite = await this.prisma.invitation.findFirst({
-      where: { id: inviteId, workspaceId },
-    });
-    if (!invite) return false;
-    if (invite.status === InvitationStatus.PENDING) {
-      await this.prisma.invitation.update({
-        where: { id: invite.id },
-        data: { status: InvitationStatus.REVOKED },
-      });
-    }
-    return true;
+    return this.prisma.withWorkspace(
+      workspaceId,
+      MembershipService.membershipKey(user),
+      async (tx) => {
+        const invite = await tx.invitation.findFirst({ where: { id: inviteId, workspaceId } });
+        if (!invite) return false;
+        if (invite.status === InvitationStatus.PENDING) {
+          await tx.invitation.update({
+            where: { id: invite.id, workspaceId },
+            data: { status: InvitationStatus.REVOKED },
+          });
+        }
+        return true;
+      },
+    );
   }
 
   // ── invitations (invitee surface) ────────────────────────────────────────
@@ -705,7 +720,7 @@ export class WorkspacesService {
   async listMyInvites(user: User): Promise<MyInviteView[]> {
     const email = user.email.trim().toLowerCase();
     if (!email) return [];
-    const invites = await this.prisma.invitation.findMany({
+    const invites = await this.prisma.systemClient.invitation.findMany({
       where: { email, status: InvitationStatus.PENDING },
       orderBy: { createdAt: 'desc' },
     });
@@ -756,7 +771,7 @@ export class WorkspacesService {
     if (!t) throw new BadRequestException('An invitation token is required.');
     const tokenHash = sha256Hex(t);
 
-    const outcome = await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.prisma.systemClient.$transaction(async (tx) => {
       // Serialize accept/revoke/reissue on the same invitation. Re-read after
       // the lock; a consumed/rotated capability must not authorize a retry.
       await tx.$queryRaw`SELECT id FROM invitations WHERE "tokenHash" = ${tokenHash} FOR UPDATE`;
@@ -813,6 +828,7 @@ export class WorkspacesService {
         mineKey = userKey;
         stale = !(await reviveByInvitation(tx, {
           invitationId: invite.id,
+          workspaceId: invite.workspaceId,
           userKey,
           keys,
           makeDefault: prior === 0,
@@ -842,6 +858,7 @@ export class WorkspacesService {
           if (mineNow?.status === MembershipStatus.REVOKED) {
             stale = !(await reviveByInvitation(tx, {
               invitationId: invite.id,
+              workspaceId: invite.workspaceId,
               userKey,
               keys,
               makeDefault: prior === 0,
@@ -860,7 +877,7 @@ export class WorkspacesService {
       if (stale) {
         // Issued before the removal (or the removal's moment is unknown).
         await tx.invitation.update({
-          where: { id: invite.id },
+          where: { id: invite.id, workspaceId: invite.workspaceId },
           data: { status: InvitationStatus.REVOKED },
         });
         return { stale: true as const };
@@ -871,7 +888,7 @@ export class WorkspacesService {
         },
       });
       await tx.invitation.update({
-        where: { id: invite.id },
+        where: { id: invite.id, workspaceId: invite.workspaceId },
         data: { status: InvitationStatus.ACCEPTED, acceptedByKey: userKey, acceptedAt: new Date() },
       });
       return {

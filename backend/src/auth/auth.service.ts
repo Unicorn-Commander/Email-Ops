@@ -661,9 +661,12 @@ export class AuthService implements OnModuleInit {
       expiresAt: { gt: new Date() },
     };
     // The common case (no invitation at all) stays the one query it was.
-    const any = await this.prisma.invitation.findFirst({ where, select: { id: true } });
+    const any = await this.prisma.systemClient.invitation.findFirst({
+      where,
+      select: { id: true },
+    });
     if (!any) return false;
-    const pending = await this.prisma.invitation.findMany({
+    const pending = await this.prisma.systemClient.invitation.findMany({
       where,
       select: { workspaceId: true, createdAt: true },
     });

@@ -144,9 +144,38 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
           ),
         ),
       },
+      $transaction: jest.fn(),
     };
+    prisma.$transaction.mockImplementation(async (callback: any) => {
+      let scopedWorkspace = '';
+      return callback({
+        $queryRaw: jest.fn(async (_parts: TemplateStringsArray, workspace: string) => {
+          scopedWorkspace = workspace;
+          return [];
+        }),
+        invitation: {
+          findMany: jest.fn(async (args: any) =>
+            scopedWorkspace === args.where.workspaceId
+              ? prisma.invitation.findMany(args)
+              : []),
+        },
+      });
+    });
     return { prisma, memberships };
   }
+
+  it('sets the bootstrap workspace before reading accepted invitations under RLS', async () => {
+    const { prisma } = fake();
+    const result = await pruneForeignBootstrapMemberships(prisma as any, {
+      bootstrapWorkspaceId: BOOT,
+      bootstrapDomains: 'operator.example.com',
+      apply: false,
+    });
+    expect(result.kept).toContainEqual({ userKey: 'kc-invited', reason: 'accepted invitation' });
+    expect(prisma.invitation.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ workspaceId: BOOT }),
+    }));
+  });
 
   it('dry run reports the two customer owners and changes nothing', async () => {
     const { prisma, memberships } = fake();

@@ -307,13 +307,20 @@ async function clearRevivedGrants(
  */
 export async function reviveByInvitation(
   tx: RawClient,
-  args: { invitationId: string; userKey: string; keys: string[]; makeDefault: boolean },
+  args: {
+    invitationId: string;
+    workspaceId: string;
+    userKey: string;
+    keys: string[];
+    makeDefault: boolean;
+  },
 ): Promise<boolean> {
   const changed = await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
     SET "status" = 'ACTIVE', "role" = i."role", "revokedAt" = NULL, "isDefault" = ${args.makeDefault}
     FROM "invitations" AS i
-    WHERE i."id" = ${args.invitationId} AND i."status" = 'PENDING'
+    WHERE i."id" = ${args.invitationId} AND i."workspaceId" = ${args.workspaceId}
+      AND i."status" = 'PENDING'
       AND m."workspaceId" = i."workspaceId" AND m."userKey" = ${args.userKey}
       AND ${revivableBefore(Prisma.sql`i."createdAt"`)}
       AND NOT ${removedUnderAnyKey(Prisma.sql`i."workspaceId"`, args.keys, Prisma.sql`i."createdAt"`)}`);
@@ -455,7 +462,7 @@ export async function insertActiveMembership(
   },
 ): Promise<boolean> {
   const moment = args.invitationId
-    ? Prisma.sql`(SELECT i."createdAt" FROM "invitations" AS i WHERE i."id" = ${args.invitationId})`
+    ? Prisma.sql`(SELECT i."createdAt" FROM "invitations" AS i WHERE i."id" = ${args.invitationId} AND i."workspaceId" = ${args.workspaceId})`
     : null;
   const inserted = await tx.$executeRaw(Prisma.sql`
     INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt")
