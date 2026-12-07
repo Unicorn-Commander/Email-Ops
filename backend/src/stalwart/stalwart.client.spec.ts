@@ -17,6 +17,21 @@ function jsonResponse(body: unknown, ok = true, status = 200): Response {
 }
 
 describe('StalwartClient', () => {
+  it.each([
+    ['explicit rejection', { notCreated: { sub: { type: 'forbidden' } } }, 'stalwart submission explicitly rejected'],
+    ['submission accepted without Email id', { created: { sub: { id: 'submission-1' } } }, 'UNKNOWN_OUTCOME'],
+  ])('%s is classified before a scheduler retry', async (_label, submission, reason) => {
+    const client = new StalwartClient(makeConfig({ STALWART_JMAP_URL: 'https://mail.example.com/jmap' }));
+    jest.spyOn(client as any, 'jmap').mockResolvedValue([
+      ['Email/set', { created: {} }, '0'],
+      ['EmailSubmission/set', submission, '1'],
+    ]);
+    const result = await client.send('desk@example.com', {
+      fromAddress: 'desk@example.com', toAddress: 'reader@example.com', subject: 'Later', body: 'Hello',
+    }, false);
+    expect(result).toMatchObject({ accepted: false, reason });
+  });
+
   const origFetch = global.fetch;
   afterEach(() => {
     global.fetch = origFetch;

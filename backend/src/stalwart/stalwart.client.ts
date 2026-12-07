@@ -577,19 +577,29 @@ export class StalwartClient extends StalwartPort {
         providerMessageId: null,
         threadId: request.inReplyToThreadId ?? null,
         lane: 'stalwart',
-        reason: 'stalwart submission failed (no response)',
+        reason: 'UNKNOWN_OUTCOME',
       };
     }
     const emailSet = responses.find((r) => Array.isArray(r) && r[0] === 'Email/set');
     const created = Array.isArray(emailSet) ? emailSet[1]?.created?.outbound : undefined;
     const providerMessageId = created?.id ?? null;
     const threadId = created?.threadId ?? request.inReplyToThreadId ?? null;
+    const submission = responses.find((r) => Array.isArray(r) && r[0] === 'EmailSubmission/set');
+    const submitted = Array.isArray(submission) && !!submission[1]?.created?.sub;
+    const explicitRejection =
+      !submitted &&
+      ((Array.isArray(submission) && !!submission[1]?.notCreated?.sub) ||
+        (Array.isArray(emailSet) && !!emailSet[1]?.notCreated?.outbound));
     return {
-      accepted: providerMessageId != null,
+      accepted: providerMessageId != null && submitted,
       providerMessageId,
       threadId,
       lane: 'stalwart',
-      reason: providerMessageId == null ? 'stalwart submission returned no id' : null,
+      reason: explicitRejection
+        ? 'stalwart submission explicitly rejected'
+        : providerMessageId == null || !submitted
+          ? 'UNKNOWN_OUTCOME'
+          : null,
     };
   }
 }

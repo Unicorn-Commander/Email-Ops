@@ -7422,7 +7422,8 @@ export class EmailService {
       reason: r.reason ?? null,
       unknownOutcome:
         !r.accepted &&
-        (r.reason?.includes('no response') === true ||
+        (r.reason === 'UNKNOWN_OUTCOME' ||
+          r.reason?.includes('no response') === true ||
           (r.lane === 'james' && r.reason === 'james submission returned no id') ||
           (r.lane === 'postmark' &&
             !/^HTTP \d+$/.test(r.reason ?? '') &&
