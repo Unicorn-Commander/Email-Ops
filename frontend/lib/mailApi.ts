@@ -1105,7 +1105,7 @@ export async function scheduleSend(
   );
 }
 
-/** Fetch ONE scheduled send in ANY state — the pending list hides sent/failed
+/** Fetch ONE scheduled send in ANY state — the schedule list hides sent/cancelled
  *  rows, so the undo-send bar polls this for a truthful verdict. Null item =
  *  missing/foreign/dormant. */
 export async function getScheduledSend(

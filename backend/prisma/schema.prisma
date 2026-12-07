@@ -1049,6 +1049,8 @@ model ScheduledSend {
   payload     Json
   sendAt      DateTime
   state       ScheduledSendState @default(PENDING)
+  // Incremented on each new claim; a stale CLAIMED replay keeps its attempt.
+  attemptCount Int               @default(0)
   // EO-STATE r2-2: stable machine reason for a TERMINAL FAILED row (today:
   // 'workspace_inactive' when the workspace lock refused the send at fire
   // time). Nullable, no default: every pre-existing row stays NULL.

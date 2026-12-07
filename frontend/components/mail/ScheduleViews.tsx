@@ -360,14 +360,14 @@ export function ScheduledDialog({ open, onClose, workspaceId, mailbox, onChanged
  * EO-SILENT-F2b plain-state label for a listed scheduled send. The list now
  * includes terminal FAILED rows (a failed send must never vanish); the label
  * says what happened in plain words, with no retry affordance and no state
- * change. 'unknown_outcome' is defensive: the backend list only ever yields
- * pending/claimed/failed today (an UNKNOWN_OUTCOME send resets its row to
- * PENDING), but if that state ever surfaces the row must not claim "sends at".
+ * change. Uncertain sends are FAILED with a reason that asks the member to
+ * check Sent before trying again. 'unknown_outcome' remains a defensive case.
  */
 export function scheduledSendStatusLabel(state: string, failureReason?: string | null): string | null {
   if (state === 'failed') {
     // EO-STATE r2-2: a send refused by the workspace lock says so plainly.
     if (failureReason === 'workspace_inactive') return 'Not sent: this workspace is locked';
+    if (failureReason === 'send_outcome_unknown') return 'Outcome unknown, check Sent before retrying';
     return 'Failed, not sent';
   }
   if (state === 'unknown_outcome') return 'Outcome unknown, check Sent before retrying';

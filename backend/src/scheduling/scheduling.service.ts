@@ -98,6 +98,8 @@ export class SchedulingService {
   // is reclaimed on the next sweep. Well above the multi-second send window so a
   // legitimately in-flight send is never reaped; the 30s worker retries after.
   private static readonly CLAIM_TTL_MS = 5 * 60 * 1000;
+  private static readonly MAX_SEND_ATTEMPTS = 3;
+  private static readonly SEND_RETRY_DELAYS_MS = [60_000, 5 * 60_000];
 
   constructor(
     private readonly prisma: PrismaService,
@@ -530,9 +532,8 @@ export class SchedulingService {
     // went FAILED must not vanish from the schedule; the user has to be able
     // to see it did not go out. SENT/CANCELLED stay hidden (they are answered
     // outcomes; the undo-send bar polls getScheduledSend for those verdicts).
-    // UNKNOWN_OUTCOME is NOT a ScheduledSendState (it is an EmailMessageStatus,
-    // and an UNKNOWN_OUTCOME send resets its scheduled row back to PENDING in
-    // email.service.ts withdrawScheduledSend), so there is nothing more to add.
+    // UNKNOWN_OUTCOME is an EmailMessageStatus; a scheduled send with an
+    // uncertain outcome stays FAILED with failureReason send_outcome_unknown.
     const rows = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
       tx.scheduledSend.findMany({
         where: {
@@ -697,10 +698,23 @@ export class SchedulingService {
           where:
             row.state === ScheduledSendState.CLAIMED
               ? { id: row.id, state: ScheduledSendState.CLAIMED, claimedAt: row.claimedAt }
-              : { id: row.id, state: ScheduledSendState.PENDING },
-          data: { state: ScheduledSendState.CLAIMED, claimedAt: now },
+              : {
+                  id: row.id,
+                  state: ScheduledSendState.PENDING,
+                  sendAt: row.sendAt,
+                  attemptCount: row.attemptCount,
+                },
+          data: {
+            state: ScheduledSendState.CLAIMED,
+            claimedAt: now,
+            // A stale claim reuses the same idempotency key and attempt number.
+            ...(row.state === ScheduledSendState.PENDING ? { attemptCount: { increment: 1 } } : {}),
+          },
         });
         if (claimed.count !== 1) continue;
+        // Every later transition must still own this exact claim. A stale
+        // worker must not release a newer worker's claim or open a retry key.
+        row.claimedAt = now;
 
         const payload = this.normalizePayload(row.payload);
         if (!payload) {
@@ -721,7 +735,11 @@ export class SchedulingService {
           continue;
         }
 
-        const compose = this.replayInput(row, payload);
+        const attempt =
+          row.state === ScheduledSendState.CLAIMED
+            ? row.attemptCount || 1
+            : (row.attemptCount || 0) + 1;
+        const compose = this.replayInput(row, payload, attempt);
         if (!compose) {
           await this.markScheduledSend(row, ScheduledSendState.FAILED);
           continue;
@@ -738,16 +756,27 @@ export class SchedulingService {
         }
         const result = await this.email.composeEmail(row.workspaceId, row.createdBy, compose);
         // A hold (pending_approval / draft) is not delivery. Only a real send
-        // marks the row SENT; anything else is terminal so a claimed row is
-        // not retried as if it had left.
-        const delivered =
-          result.status === 'sent' || result.status === 'queued' || result.status === 'delivered';
+        // marks the row SENT; an explicit failed result can be retried.
+        const delivered = result.status === 'sent' || result.status === 'delivered';
         if (delivered) {
           await this.markScheduledSend(row, ScheduledSendState.SENT, new Date());
           sent += 1;
           continue;
         }
-        await this.markScheduledSend(row, ScheduledSendState.FAILED);
+        // Only an explicit FAILED result is a confirmed non-delivery. Its next
+        // attempt uses a new externalRef; UNKNOWN_OUTCOME is never replayed.
+        if (result.status === 'failed' && attempt < SchedulingService.MAX_SEND_ATTEMPTS) {
+          await this.retryScheduledSend(row, now, attempt);
+          continue;
+        }
+        await this.markScheduledSend(
+          row,
+          ScheduledSendState.FAILED,
+          null,
+          result.status === 'unknown_outcome' || result.status === 'queued'
+            ? 'send_outcome_unknown'
+            : null,
+        );
       } catch (err) {
         if (isSendCapLockTimeoutError(err)) {
           // Lock wait timed out: nothing was sent or counted. Release the claim and
@@ -755,7 +784,12 @@ export class SchedulingService {
           // the head of the due queue; the deferral count is not touched.
           lockBusy.add(row.workspaceId);
           this.logger.warn(`scheduled send lock wait timed out row=${row.id}; retry next tick`);
-          await this.nudgeScheduledSend(row, now);
+          await this.nudgeScheduledSend(
+            row,
+            now,
+            [ScheduledSendState.CLAIMED],
+            row.state === ScheduledSendState.PENDING || row.attemptCount > 0,
+          );
           continue;
         }
         if (isWorkspaceSendCapError(err)) {
@@ -763,15 +797,22 @@ export class SchedulingService {
           // and retry in a later window instead of dropping the user's send.
           capped.add(row.workspaceId);
           this.logger.warn(`scheduled send deferred by workspace send cap row=${row.id}`);
-          await this.deferScheduledSendForCap(row, now).catch(() => undefined);
+          await this.deferScheduledSendForCap(
+            row,
+            now,
+            row.state === ScheduledSendState.PENDING || row.attemptCount > 0,
+          ).catch(() => undefined);
           continue;
         }
         // EO-STATE r2-2: a locked workspace keeps its reason on the row, so the
         // schedule view can say "Not sent: this workspace is locked". FAILED is
         // terminal (out of the due query), so there is no retry storm.
         const lockedReason = isWorkspaceInactiveError(err) ? WORKSPACE_INACTIVE_SEND_REASON : null;
+        // A thrown error may have happened after handoff. Unless the mail
+        // service explicitly returned FAILED, retrying could duplicate mail.
+        const reason = lockedReason ?? 'send_outcome_unknown';
         this.logger.warn(`scheduled send failed row=${row.id}: ${(err as Error).message}`);
-        await this.markScheduledSend(row, ScheduledSendState.FAILED, null, lockedReason).catch(
+        await this.markScheduledSend(row, ScheduledSendState.FAILED, null, reason).catch(
           () => undefined,
         );
       }
@@ -997,20 +1038,25 @@ export class SchedulingService {
   }
 
   private async nudgeScheduledSend(
-    row: Pick<ScheduledSend, 'id'>,
+    row: Pick<ScheduledSend, 'id' | 'claimedAt' | 'sendAt' | 'attemptCount'>,
     now: Date,
     states: ScheduledSendState[] = [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED],
+    refundAttempt = false,
   ): Promise<void> {
     await this.prisma.systemClient.scheduledSend
       .updateMany({
         where: {
           id: row.id,
           state: { in: states },
+          ...(states.includes(ScheduledSendState.CLAIMED)
+            ? { claimedAt: row.claimedAt }
+            : { sendAt: row.sendAt, attemptCount: row.attemptCount }),
         },
         data: {
           state: ScheduledSendState.PENDING,
           claimedAt: null,
           sendAt: new Date(now.getTime() + this.lockBusyNudgeMs()),
+          ...(refundAttempt ? { attemptCount: { decrement: 1 } } : {}),
         },
       })
       .catch((e) => this.logger.error(`scheduled send nudge failed row=${row.id}: ${e}`));
@@ -1045,8 +1091,9 @@ export class SchedulingService {
   }
 
   private async deferScheduledSendForCap(
-    row: Pick<ScheduledSend, 'id' | 'payload'>,
+    row: Pick<ScheduledSend, 'id' | 'payload' | 'state' | 'claimedAt' | 'sendAt' | 'attemptCount'>,
     now: Date,
+    refundAttempt = false,
   ): Promise<void> {
     const base =
       row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload)
@@ -1058,12 +1105,19 @@ export class SchedulingService {
       // workspace was already capped) still leaves the due window.
       where: {
         id: row.id,
-        state: { in: [ScheduledSendState.PENDING, ScheduledSendState.CLAIMED] },
+        state:
+          refundAttempt || row.state === ScheduledSendState.CLAIMED
+            ? ScheduledSendState.CLAIMED
+            : ScheduledSendState.PENDING,
+        ...(refundAttempt || row.state === ScheduledSendState.CLAIMED
+          ? { claimedAt: row.claimedAt }
+          : { sendAt: row.sendAt, attemptCount: row.attemptCount }),
       },
       data: {
         state: ScheduledSendState.PENDING,
         claimedAt: null,
         sendAt: new Date(now.getTime() + sendCapDeferralMs(n)),
+        ...(refundAttempt ? { attemptCount: { decrement: 1 } } : {}),
         payload: { ...base, sendCapDeferrals: n + 1 } as Prisma.InputJsonValue,
       },
     });
@@ -1129,7 +1183,7 @@ export class SchedulingService {
   }
 
   private async markScheduledSend(
-    row: Pick<ScheduledSend, 'id'>,
+    row: Pick<ScheduledSend, 'id' | 'claimedAt'>,
     state: ScheduledSendState,
     sentAt: Date | null = null,
     failureReason: string | null = null,
@@ -1138,8 +1192,24 @@ export class SchedulingService {
     // 'workspace_inactive'); every other transition clears it (NULL), so a
     // reason never outlives the failure it explains.
     await this.prisma.systemClient.scheduledSend.updateMany({
-      where: { id: row.id, state: ScheduledSendState.CLAIMED },
+      where: { id: row.id, state: ScheduledSendState.CLAIMED, claimedAt: row.claimedAt },
       data: { state, sentAt, failureReason },
+    });
+  }
+
+  private async retryScheduledSend(
+    row: Pick<ScheduledSend, 'id' | 'claimedAt'>,
+    now: Date,
+    attempt: number,
+  ): Promise<void> {
+    await this.prisma.systemClient.scheduledSend.updateMany({
+      where: { id: row.id, state: ScheduledSendState.CLAIMED, claimedAt: row.claimedAt },
+      data: {
+        state: ScheduledSendState.PENDING,
+        claimedAt: null,
+        sendAt: new Date(now.getTime() + SchedulingService.SEND_RETRY_DELAYS_MS[attempt - 1]),
+        failureReason: null,
+      },
     });
   }
 
@@ -1149,8 +1219,12 @@ export class SchedulingService {
    * compose applies the same fail-safe draft as an immediate unregistered send.
    * A federation row replays as that verified actor.
    */
-  private replayInput(row: ScheduledSend, payload: ScheduledSendPayload): ComposeInput | null {
-    const base = this.composeInput(row, payload);
+  private replayInput(
+    row: ScheduledSend,
+    payload: ScheduledSendPayload,
+    attempt = 1,
+  ): ComposeInput | null {
+    const base = this.composeInput(row, payload, attempt);
     const principal = payload.creatorPrincipal ?? 'human-web';
     if (principal === 'human-web') return base;
     if (principal === 'agent') {
@@ -1170,7 +1244,11 @@ export class SchedulingService {
     };
   }
 
-  private composeInput(row: ScheduledSend, payload: ScheduledSendPayload): ComposeInput {
+  private composeInput(
+    row: ScheduledSend,
+    payload: ScheduledSendPayload,
+    attempt = 1,
+  ): ComposeInput {
     return {
       contactId: null,
       toAddress: payload.toAddress,
@@ -1181,7 +1259,7 @@ export class SchedulingService {
       mode: 'send',
       inReplyToThreadId: payload.inReplyToThreadId ?? null,
       externalSource: SCHEDULER_SOURCE,
-      externalRef: `scheduled-send:${row.id}`,
+      externalRef: `scheduled-send:${row.id}${attempt > 1 ? `:retry:${attempt}` : ''}`,
       draftedBy: null,
       fromMailboxAccountId: row.mailboxId,
       cc: payload.cc,
