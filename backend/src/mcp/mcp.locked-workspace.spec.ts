@@ -37,7 +37,7 @@ const CLIENT_USER = {
   __clientId: 'client-fictional',
 } as unknown as User;
 
-function setup(workspaceStatus: string) {
+function setup(workspaceStatus: string, opts: { resolveThrows?: Error } = {}) {
   const calls: Record<string, number> = {};
   const bump = (k: string) => {
     calls[k] = (calls[k] ?? 0) + 1;
@@ -46,6 +46,7 @@ function setup(workspaceStatus: string) {
   const membership: any = {
     resolveAndAuthorize: jest.fn(async () => {
       bump('resolveAndAuthorize');
+      if (opts.resolveThrows) throw opts.resolveThrows;
       return WS_LOCKED;
     }),
     // The gate: throws the workspace-inactive 403 for a non-active workspace,
@@ -180,6 +181,24 @@ describe('EO-STATE-2 MCP write seam refuses a locked workspace', () => {
     // The write gate never ran; the lookup body did.
     expect(membership.assertWorkspaceWritable).not.toHaveBeenCalled();
     expect(calls['getAgentInboxDraft']).toBe(1);
+  });
+
+  it('EO-STATE r2-4: an internal (non-HTTP) failure of the seam is redacted (ERR-EO-3)', async () => {
+    const secret = new Error('connect ECONNREFUSED db-internal.example.test:5432 secret-token=abc');
+    const { service, calls } = setup('active', { resolveThrows: secret });
+    const h = await handlers(service);
+    await expect(
+      h['compose_email']({
+        to_address: 'x@example.test',
+        subject: 's',
+        body: 'b',
+        mode: 'send',
+        external_source: 'a',
+        external_ref: 'r',
+        workspace_id: WS_LOCKED,
+      }),
+    ).rejects.toThrowError('tool_execution_failed');
+    expect(calls['composeEmail']).toBeUndefined();
   });
 
   it('an ACTIVE workspace passes the seam and the write tool body runs', async () => {

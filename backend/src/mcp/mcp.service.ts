@@ -193,17 +193,24 @@ export class McpService {
     ) =>
       server.registerTool(name, config, async (...args: any[]) => {
         enforceMcpToolScope(identity, name);
-        // EO-STATE-2: the MCP write seam. A tool that WRITES in a workspace is
-        // refused there when the workspace is locked (suspended / archived /
-        // deleting), before its body runs: the same gate the REST
-        // WorkspaceMembershipGuard applies to non-GET. Reads and the stop /
-        // preview tools (isMcpWriteTool) are exempt. resolveAndAuthorize is the
-        // SAME workspace resolution the tool body uses (PAT-bound, membership-
-        // checked), so the gate cannot be steered around a workspace_id arg.
-        await enforceMcpWorkspaceWritable(this.membership, identity, name, args[0]);
         // ERR-EO-3: a handler error must never echo a raw upstream message to a
         // PAT holder; the MCP SDK returns err.message, so throw a fixed category.
-        return guardToolCall(this.logger, name, () => handler(...args));
+        // EO-STATE r2-4: the write seam runs INSIDE that guard, so a non-HTTP
+        // failure out of resolveAndAuthorize / the status read is redacted to
+        // tool_execution_failed like any other internal error; the locked
+        // workspace's 403 problem is an HttpException and passes through.
+        return guardToolCall(this.logger, name, async () => {
+          // EO-STATE-2: the MCP write seam. A tool that WRITES in a workspace
+          // is refused there when the workspace is locked (suspended / archived
+          // / deleting), before its body runs: the same gate the REST
+          // WorkspaceMembershipGuard applies to non-GET. Reads and the stop /
+          // preview tools (isMcpWriteTool) are exempt. resolveAndAuthorize is
+          // the SAME workspace resolution the tool body uses (PAT-bound,
+          // membership-checked), so the gate cannot be steered around a
+          // workspace_id arg.
+          await enforceMcpWorkspaceWritable(this.membership, identity, name, args[0]);
+          return handler(...args);
+        });
       });
 
     const tools = new EmailOpsTools(
