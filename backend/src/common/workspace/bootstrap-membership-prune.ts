@@ -1,6 +1,12 @@
 import { InvitationStatus, MembershipStatus, PrismaClient } from '@prisma/client';
 import { resolveUserAccess } from '../../auth/access-list';
-import { readDbNow, reviveAt, writeRevokedIfStatus } from './membership-revocation';
+import {
+  lockMemberRows,
+  lockPersonKeys,
+  readDbNow,
+  reviveAt,
+  writeRevokedIfStatus,
+} from './membership-revocation';
 
 /**
  * AUD-EO-1 one-time cleanup: before the seed was limited to the operator's
@@ -30,6 +36,8 @@ import { readDbNow, reviveAt, writeRevokedIfStatus } from './membership-revocati
  */
 export interface BootstrapPruneRevertRecord {
   kind: 'bootstrap-membership-prune';
+  /** Database UTC timestamp shared by the record and this prune's revocations. */
+  issuedAt: string;
   workspaceId: string;
   rows: Array<{ userKey: string; priorStatus: MembershipStatus; priorIsDefault: boolean }>;
 }
@@ -56,7 +64,7 @@ export interface BootstrapPruneResult {
 
 type PruneClient = Pick<
   PrismaClient,
-  'membership' | 'user' | 'invitation' | '$executeRaw' | '$queryRaw'
+  'membership' | 'user' | 'invitation' | '$executeRaw' | '$queryRaw' | '$transaction'
 >;
 
 export function parseBootstrapDomains(raw: string | undefined): Set<string> {
@@ -157,21 +165,30 @@ export async function pruneForeignBootstrapMemberships(
     if (!options.writeRevertRecord) {
       throw new Error('Refusing to apply without a revert record writer.');
     }
-    await options.writeRevertRecord({
-      kind: 'bootstrap-membership-prune',
-      workspaceId,
-      rows: result.revoke.map((r) => ({
-        userKey: r.userKey,
-        priorStatus: r.priorStatus,
-        priorIsDefault: r.priorIsDefault,
-      })),
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${workspaceId} FOR KEY SHARE`;
+      const people: string[][] = [];
+      for (const r of [...result.revoke].sort((a, b) => a.userKey.localeCompare(b.userKey))) {
+        people.push(await lockPersonKeys(tx, r.userKey, 'EXCLUSIVE'));
+      }
+      for (const keys of people) await lockMemberRows(tx, workspaceId, keys);
+      // Millisecond precision, exactly as stored in revokedAt. Persist this
+      // before writing, while holding the locks: undo must identify THIS prune.
+      const issuedAt = (await readDbNow(tx)).slice(0, 23);
+      await options.writeRevertRecord!({
+        kind: 'bootstrap-membership-prune',
+        workspaceId,
+        issuedAt,
+        rows: result.revoke.map((r) => ({
+          userKey: r.userKey,
+          priorStatus: r.priorStatus,
+          priorIsDefault: r.priorIsDefault,
+        })),
+      });
+      for (const r of result.revoke) {
+        await writeRevokedIfStatus(tx, workspaceId, r.userKey, r.priorStatus, issuedAt);
+      }
     });
-    for (const r of result.revoke) {
-      // Only a row still in the recorded state changes, so the record stays
-      // exact. EOREM-1: REVOKED is stamped by the database clock in the same
-      // statement, like every other write of it.
-      await writeRevokedIfStatus(prisma, workspaceId, r.userKey, r.priorStatus);
-    }
     result.applied = true;
   }
   return result;
@@ -201,36 +218,44 @@ function parseRevertRecord(raw: unknown): BootstrapPruneRevertRecord {
       throw new Error('Revert record has a malformed row; nothing restored.');
     }
   }
+  if (
+    typeof rec.issuedAt !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}$/.test(rec.issuedAt) ||
+    !Number.isFinite(Date.parse(`${rec.issuedAt}Z`)) ||
+    new Date(`${rec.issuedAt}Z`).toISOString() !== `${rec.issuedAt}Z`
+  ) {
+    throw new Error('Revert record has no valid issue time; nothing restored.');
+  }
   return rec as BootstrapPruneRevertRecord;
 }
 
 /**
- * Restore exactly the rows a prune revoked, from its revert record. A row is
- * restored only if it is still REVOKED (a later deliberate change is left
- * alone and reported as skipped).
- *
- * EOREM-3: this is a REVOKED to ACTIVE (or SUSPENDED) write, so it carries the
- * one revive predicate, decided at the moment the undo starts: a row revoked
- * at an unknown moment, or stamped ahead of that moment, is skipped. Note the
- * limit: a removal no longer deletes the row, so a person who was removed
- * again AFTER the prune is still REVOKED and is restored too. Check the
- * record against the roster before an undo long after the prune.
+ * Undo only this prune's exact revocation, never a later removal. Old records
+ * without a database issue time are refused. The same person/workspace locks
+ * as other writers keep a concurrent removal or identity link from slipping
+ * between the key lookup and the conditional restore.
  */
 export async function revertBootstrapPrune(
-  prisma: Pick<PrismaClient, '$executeRaw' | '$queryRaw'>,
+  prisma: Pick<PrismaClient, '$transaction'>,
   rawRecord: unknown,
 ): Promise<{ restored: string[]; skipped: string[] }> {
   const record = parseRevertRecord(rawRecord);
-  const decidedAt = await readDbNow(prisma);
   const restored: string[] = [];
   const skipped: string[] = [];
   for (const row of record.rows) {
-    const revived = await reviveAt(prisma, {
-      workspaceId: record.workspaceId,
-      userKey: row.userKey,
-      decidedAt,
-      status: row.priorStatus,
-      isDefault: row.priorIsDefault,
+    const revived = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${record.workspaceId} FOR KEY SHARE`;
+      const keys = await lockPersonKeys(tx, row.userKey, 'SHARE');
+      await lockMemberRows(tx, record.workspaceId, keys);
+      return reviveAt(tx, {
+        workspaceId: record.workspaceId,
+        userKey: row.userKey,
+        decidedAt: record.issuedAt,
+        keys,
+        restorePrune: true,
+        status: row.priorStatus,
+        isDefault: row.priorIsDefault,
+      });
     });
     (revived ? restored : skipped).push(row.userKey);
   }

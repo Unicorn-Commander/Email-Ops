@@ -1,14 +1,23 @@
 import { randomUUID } from 'crypto';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { MembershipStatus, WorkspaceRole } from '@prisma/client';
+import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
 import { AuthService } from '../../auth/auth.service';
 import { __resetAccessListCacheForTests } from '../../auth/access-list';
 import { CalendarBridgeClient } from '../../calendar/calendar-bridge.client';
 import { MemberRemovalService } from '../../provisioning/member-removal.service';
 import { WorkspaceProvisioningService } from '../../workspaces/workspace-provisioning.service';
 import { Harness, openHarness, ZONES } from '../../../test/removed-member-harness';
+import { writeRevoked } from './membership-revocation';
 import { MembershipService } from './membership.service';
+import { WorkspacesService } from '../../workspaces/workspaces.service';
+import {
+  BootstrapPruneRevertRecord,
+  pruneForeignBootstrapMemberships,
+  revertBootstrapPrune,
+} from './bootstrap-membership-prune';
 
 /** EO-REBIND-1: real PostgreSQL, runtime role, no HTTP or identity-provider calls. */
 describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
@@ -114,5 +123,123 @@ describe.each(ZONES)('EO-REBIND-1 removal fences (%s)', (zone) => {
     );
     expect((await h.row(ws, user.keycloakId!))?.status).toBe('REVOKED');
     expect((await h.row(ws, newKey))?.status).toBe('ACTIVE');
+  });
+  it('R2: prune, members API removal, undo keeps the later removal', async () => {
+    const { prisma, removal } = await world();
+    const ws = await h.workspace();
+    const owner = await testUser('owner');
+    const removed = await testUser('removed');
+    const untouched = await testUser('untouched');
+    await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+    await h.member(ws, removed.keycloakId!);
+    await h.member(ws, untouched.keycloakId!, WorkspaceRole.MEMBER, MembershipStatus.SUSPENDED);
+    process.env.EMAIL_OPS_ACCESS_LIST = `${owner.email}:OWNER`;
+    __resetAccessListCacheForTests();
+    let record: BootstrapPruneRevertRecord;
+    await pruneForeignBootstrapMemberships(prisma, {
+      bootstrapWorkspaceId: ws,
+      bootstrapDomains: 'operator.example.com',
+      apply: true,
+      writeRevertRecord: (r) => {
+        record = JSON.parse(JSON.stringify(r));
+      },
+    });
+    const service = new WorkspacesService(
+      prisma,
+      new MembershipService(prisma, new ConfigService({ EMAIL_OPS_TENANCY_ENABLED: 'true' })),
+      removal,
+    );
+    await service.removeMember(ws, owner, removed.keycloakId!);
+    const afterRemoval = await h.row(ws, removed.keycloakId!);
+    const result = await revertBootstrapPrune(prisma, record!);
+    expect(result.skipped).toContain(removed.keycloakId!);
+    expect(result.restored).toEqual([untouched.keycloakId!]);
+    expect(await h.row(ws, removed.keycloakId!)).toEqual(afterRemoval);
+    expect((await h.row(ws, untouched.keycloakId!))?.status).toBe('SUSPENDED');
+  });
+  it.each(['members API', 'runbook'])(
+    'R2: %s removal in the prune millisecond advances the undo fence',
+    async (source) => {
+      const { prisma } = await world();
+      const ws = await h.workspace();
+      const user = await testUser('same-millisecond');
+      const issuedAt = '2026-01-01T00:00:00.000';
+      await h.member(ws, user.keycloakId!, WorkspaceRole.MEMBER, MembershipStatus.REVOKED);
+      await h.admin.membership.update({
+        where: { userKey_workspaceId: { userKey: user.keycloakId!, workspaceId: ws } },
+        data: { revokedAt: new Date(`${issuedAt}Z`) },
+      });
+      // Pin only DB_NOW's clock expression; run writeRevoked's actual SQL and
+      // predicate on PostgreSQL to prove timestamp(3) cannot erase the removal.
+      if (source === 'runbook') {
+        const runbook = readFileSync(
+          join(__dirname, '../../../../docs/ops/customer-data-export-and-deletion.md'),
+          'utf8',
+        );
+        const sql = runbook
+          .match(/^UPDATE "memberships" SET "status" = 'REVOKED'[^;]+;/m)![0]
+          .replaceAll('clock_timestamp()', "TIMESTAMPTZ '2026-01-01T00:00:00.000Z'");
+        const parts = sql.split(/:w\b|:revoke_member_keys\b/);
+        expect(parts).toHaveLength(3);
+        await prisma.$executeRaw(Prisma.sql(parts, ws, [user.keycloakId!]));
+      } else {
+        await prisma.$transaction(async (tx) => {
+          await writeRevoked(
+            {
+              $queryRaw: tx.$queryRaw.bind(tx),
+              $executeRaw: ((query: Prisma.Sql) =>
+                tx.$executeRaw(
+                  Prisma.sql(
+                    query.strings.map((part) =>
+                      part.replaceAll(
+                        'clock_timestamp()',
+                        "TIMESTAMPTZ '2026-01-01T00:00:00.000Z'",
+                      ),
+                    ),
+                    ...query.values,
+                  ),
+                )) as typeof tx.$executeRaw,
+            },
+            ws,
+            user.keycloakId!,
+          );
+        });
+      }
+      expect((await h.row(ws, user.keycloakId!))?.revokedAt).toBe(
+        new Date(`${issuedAt}Z`).getTime() + 1,
+      );
+      expect(
+        await revertBootstrapPrune(prisma, {
+          kind: 'bootstrap-membership-prune',
+          workspaceId: ws,
+          issuedAt,
+          rows: [{ userKey: user.keycloakId!, priorStatus: 'ACTIVE', priorIsDefault: false }],
+        }),
+      ).toEqual({ restored: [], skipped: [user.keycloakId!] });
+    },
+  );
+
+  it('R2: another key with a later removal blocks undo; old records are refused', async () => {
+    const { prisma } = await world();
+    const ws = await h.workspace();
+    const user = await testUser('alias');
+    await h.member(ws, user.keycloakId!);
+    let record: BootstrapPruneRevertRecord;
+    await pruneForeignBootstrapMemberships(prisma, {
+      bootstrapWorkspaceId: ws,
+      bootstrapDomains: 'operator.example.com',
+      apply: true,
+      writeRevertRecord: (r) => {
+        record = r;
+      },
+    });
+    await writeRevoked(prisma, ws, user.id);
+    expect(await revertBootstrapPrune(prisma, record!)).toEqual({
+      restored: [],
+      skipped: [user.keycloakId!],
+    });
+    const legacy = { ...record! } as Record<string, unknown>;
+    delete legacy.issuedAt;
+    await expect(revertBootstrapPrune(prisma, legacy)).rejects.toThrow(/issue time/);
   });
 });

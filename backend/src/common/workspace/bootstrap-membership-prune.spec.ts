@@ -102,6 +102,7 @@ describe('pruneForeignBootstrapMemberships (AUD-EO-1)', () => {
       { workspaceId: BOOT, status: InvitationStatus.ACCEPTED, acceptedByKey: 'kc-invited' },
     ];
     const prisma = {
+      $transaction: jest.fn(async (fn: any) => fn(prisma)),
       membership: {
         findMany: jest.fn(async ({ where }: any) =>
           memberships

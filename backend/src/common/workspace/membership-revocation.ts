@@ -165,6 +165,9 @@ export async function lockMemberRows(
  *  - an existing row (any status, REVOKED included) becomes REVOKED and its
  *    moment moves to the LATEST of what it had, the control plane's `eventAt`
  *    and the database clock, so a repeated removal always advances the fence;
+ *    At column precision a repeated removal must still advance an elapsed
+ *    fence, even within the same millisecond, so prune undo cannot mistake it
+ *    for the original prune. A future eventAt fence stays as given.
  *  - no row: a REVOKED row at the lowest role is written, so a sign-in or an
  *    older invitation cannot create the membership the removal just refused;
  *  - a row another transaction is creating right now: the INSERT waits for it
@@ -187,7 +190,9 @@ export async function writeRevoked(
     ON CONFLICT ("userKey", "workspaceId") DO UPDATE
       SET "status" = 'REVOKED',
           "isDefault" = false,
-          "revokedAt" = GREATEST(m."revokedAt", ${event}, ${DB_NOW})`);
+          "revokedAt" = GREATEST(m."revokedAt", ${event}, ${DB_NOW},
+            CASE WHEN m."revokedAt" <= ${DB_NOW}
+                 THEN m."revokedAt" + interval '1 millisecond' END)`);
 }
 
 /**
@@ -248,19 +253,21 @@ export async function carryRemovals(tx: RawClient, keys: string[]): Promise<void
 
 /**
  * Revoke a row only while it still has the status the caller recorded (the
- * operator prune). Same stamp rule as `writeRevoked`. True when it changed.
+ * operator prune). Its database issue time was read after locks were held
+ * and durably recorded before this write. True when it changed.
  */
 export async function writeRevokedIfStatus(
   tx: RawClient,
   workspaceId: string,
   userKey: string,
   expected: MembershipStatus,
+  issuedAt: string,
 ): Promise<boolean> {
   const changed = await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
     SET "status" = 'REVOKED',
         "isDefault" = false,
-        "revokedAt" = GREATEST(m."revokedAt", ${DB_NOW})
+        "revokedAt" = GREATEST(m."revokedAt", ${issuedAt}::timestamp(3))
     WHERE m."workspaceId" = ${workspaceId} AND m."userKey" = ${userKey}
       AND m."status" = ${expected}::"MembershipStatus"`);
   return changed === 1;
@@ -320,6 +327,8 @@ export async function reviveAt(
     decidedAt: string;
     /** Every key of the person: a newer removal under another key refuses too. */
     keys?: string[];
+    /** Undo only the prune stamped exactly at decidedAt; never a later removal. */
+    restorePrune?: boolean;
     status?: MembershipStatus;
     role?: WorkspaceRole;
     mailboxScope?: MailboxScope;
@@ -335,16 +344,23 @@ export async function reviveAt(
     sets.push(Prisma.sql`"mailboxScope" = ${args.mailboxScope}::"MailboxScope"`);
   }
   if (args.isDefault !== undefined) sets.push(Prisma.sql`"isDefault" = ${args.isDefault}`);
+  const moment = Prisma.sql`${args.decidedAt}::timestamp(3)`;
+  const predicate = args.restorePrune
+    ? Prisma.sql`m."status" = 'REVOKED' AND m."revokedAt" = ${moment}`
+    : revivableBefore(moment);
+  const keys = args.keys?.length ? args.keys : [args.userKey];
+  // This row's exact prune stamp is allowed; every other key still uses the
+  // strict fence (an equal, newer or unknown removal refuses the undo).
+  const otherKeys = args.restorePrune ? keys.filter((key) => key !== args.userKey) : keys;
+  const blocked = otherKeys.length
+    ? removedUnderAnyKey(Prisma.sql`${args.workspaceId}`, otherKeys, moment)
+    : Prisma.sql`false`;
   const changed = await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
     SET ${Prisma.join(sets, ', ')}
     WHERE m."workspaceId" = ${args.workspaceId} AND m."userKey" = ${args.userKey}
-      AND ${revivableBefore(Prisma.sql`${args.decidedAt}::timestamp(3)`)}
-      AND NOT ${removedUnderAnyKey(
-        Prisma.sql`${args.workspaceId}`,
-        args.keys?.length ? args.keys : [args.userKey],
-        Prisma.sql`${args.decidedAt}::timestamp(3)`,
-      )}`);
+      AND ${predicate}
+      AND NOT ${blocked}`);
   return changed === 1;
 }
 
