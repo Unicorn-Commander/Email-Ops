@@ -2,9 +2,10 @@ import { EmailMessageCategory, OptOutCategory, SuppressedRecipientReason } from 
 import { isBlocked } from './opt-out-rule';
 
 /**
- * EO-UNSUB-S1: the 3.3 truth table of design EO-UNSUB-CATEGORY-1, one case
- * per cell (18 cells: 6 address states x PRODUCT, UNSPECIFIED, SERVICE).
- * UNSPECIFIED is checked like PRODUCT, so its three rows mirror PRODUCT's.
+ * EO-UNSUB-S1: the 3.3 truth table of design EO-UNSUB-CATEGORY-1. 21 tests:
+ * the 18 cells of the 3.3 table (6 states x 3 categories) plus 3 legacy
+ * UNSUBSCRIBED cells. UNSPECIFIED is checked like PRODUCT, so its three rows
+ * mirror PRODUCT's.
  */
 describe('isBlocked: the 3.3 truth table (EO-UNSUB-CATEGORY-1)', () => {
   const noRows = { optOuts: [], suppressions: [] };
