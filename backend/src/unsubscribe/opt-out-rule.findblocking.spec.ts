@@ -7,7 +7,7 @@ import { findBlockingSuppression } from './opt-out-rule';
  * Bcc addresses together; every one of them is checked. The function is
  * exported and called from nowhere yet (S3 wires it in).
  */
-describe('findBlockingSuppression — To, Cc and Bcc recipients (EO-UNSUB-S1)', () => {
+describe('findBlockingSuppression: To, Cc and Bcc recipients (EO-UNSUB-S1)', () => {
   const workspaceId = 'workspace-fictional-555';
   const TO = 'to-recipient@example.test';
   const CC = 'Cc.Recipient@Example.test';

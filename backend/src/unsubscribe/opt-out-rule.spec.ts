@@ -6,7 +6,7 @@ import { isBlocked } from './opt-out-rule';
  * per cell (18 cells: 6 address states x PRODUCT, UNSPECIFIED, SERVICE).
  * UNSPECIFIED is checked like PRODUCT, so its three rows mirror PRODUCT's.
  */
-describe('isBlocked — the 3.3 truth table (EO-UNSUB-CATEGORY-1)', () => {
+describe('isBlocked: the 3.3 truth table (EO-UNSUB-CATEGORY-1)', () => {
   const noRows = { optOuts: [], suppressions: [] };
   const optOut = {
     optOuts: [{ email: 'reader@example.test', category: OptOutCategory.PRODUCT }],
