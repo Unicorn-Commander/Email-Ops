@@ -236,7 +236,7 @@ All of these, verified in an end to end test against a non-production stack:
 
 ## 5. Rollout (part e)
 
-Each step is one batch lane PR. Order matters. S1 to S3 change no visible behaviour.
+Each step is one batch lane PR. Order matters. S1 to S3 change no visible behaviour for unlabelled mail.
 
 | Step | Scope | Acceptance tests |
 |---|---|---|
@@ -316,7 +316,7 @@ The launch seat ruled on Aaron's questions 1 to 7 per the recommendations above.
 |---|---|
 | N1 migration default PRODUCT | 3.2 item 2 (`DEFAULT 'UNSPECIFIED'`, existing rows `UNSPECIFIED`), S2 replay test |
 | N2 S2 tests contradict | S2 scope and tests (stale phrases removed; kit default stays `PRODUCT`) |
-| N3 "product or nothing" | 2.4 (must pass `product`), 4.1b, 4.6 new item 1b, 5.1 item 5b, S2 test |
+| N3 "product or nothing" | 2.4 (must pass `product`), 4.1b, 4.6 new item 1b, 5.1 item 5, S2 test |
 | N4 stale PRODUCT-default wording | 4.6 item 1, 6 Q1 and Q2, 7 item 1; whole file re-read for 'PRODUCT' and 'default' |
 | N5 stale S5 pointer | 3.3 writers (now S3) |
 | N6 wrong citation | 1.2 SMTP row (`mailbox-accounts.service.ts`) |
