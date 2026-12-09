@@ -103,7 +103,6 @@ Ops-Center and Customer-Ops call `compose_email` over MCP (`src/mcp/mcp.tools.ts
 - Omitted means `UNSPECIFIED` (checked as `PRODUCT`).
 - The verified federation identity (`composeCaller`, `mcp.tools.ts` `verifiedSource`) is what the trusted-source check uses, never an argument.
 - Customer-Ops receipts, Ops-Center security and account notices, and notices of changes pass `service`. Newsletters, plan and product announcements and campaigns MUST pass `product` (or use a kit). Passing nothing is not allowed for them: it means `UNSPECIFIED`, which gets no footer and no headers.
-- Bulk guard: a send with no category that looks like bulk is refused with a clear error telling the caller to pass `category`. Kit sends are explicit `PRODUCT` already. For other sends the test is more than 10 recipients in total (proposed limit; Aaron may change it). This stops a newsletter from slipping out unlabelled.
 - The category and its source are written to the audit feed so Perry can sample them.
 - Mixed mail (a receipt with an upsell) is `PRODUCT`. See open question 3.
 
@@ -180,10 +179,9 @@ Lane gap: Gmail, Graph and IMAP sends drop custom headers (`email.service.ts:733
 
 ### 4.1b Transport door refusals and SMTP submission
 
-Refusals at the transport door (stream and SMTP rules apply to explicit `PRODUCT` and kit sends; the bulk guard applies to unlabelled mail):
+Refusals at the transport door (stream and SMTP rules apply to explicit `PRODUCT` and kit sends):
 
 - While `POSTMARK_PRODUCT_STREAM` is unset, the send is refused with a clear error (section 7 item 3). It is never sent with `transactional: true` and never falls back to the transactional stream. Today every send is stamped `transactional: mailbox?.postmarkLane ?? true` (`email.service.ts:2743,5115`). The build must make the product branch refuse BEFORE that stamp is computed. Mailboxes with `postmarkLane = false` do not use Postmark. An explicit `PRODUCT` send from one of them goes out on its own lane, which is the Gmail, Graph, IMAP or James lane rules above, so the stream setting does not apply but the lane rule does.
-- A non-kit send with no category and more than 10 recipients is refused (2.4).
 - Direct SMTP submission (1.2) is NOT allowed for `PRODUCT` mail in v1. It cannot be blocked at the app layer because it never reaches `composeEmail`. This goes in the policy gate (4.6) and the operator doc (S7): product mail must be sent through Email-Ops compose, MCP or kits, never from a desktop or phone client. Later step S8 (not needed for v1): enforce at the James layer with a mailet or submission hook that checks `recipient_opt_outs`, so the rule is code and not a rule of conduct.
 
 ### 4.2 The URL and the token
@@ -228,12 +226,12 @@ Needs an inbound handler. Nothing exists (1.1). Outline:
 All of these, verified in an end to end test against a non-production stack:
 
 1. Category on every send, default `UNSPECIFIED` (checked as `PRODUCT` for opt-outs), stored and replayed (S2).
-1b. Every existing product sender is named and confirmed to send `category: product` or to use a kit: the outreach compose callers (outreach.magicunicorn.tech is 2,370 of the 3,000 sends in section 7 item 6, only 343 from kits), newsletters, campaigns, plan and product announcements. Any sender not confirmed stays under the manual rule in 5.1, and the policy sentence waits. The bulk guard (2.4) is live.
-2. Every explicit `PRODUCT` and kit send path carries a visible footer link AND both headers: compose, schedule, agent-inbox approve, kits. A `PRODUCT` send that cannot get a token is refused at the transport door (S4). SMTP submission is not allowed for `PRODUCT` mail in v1 (4.1b), stated in the policy gate and the operator doc.
+1b. Every existing product sender is named and confirmed to send `category: product` or to use a kit: the outreach compose callers (outreach.magicunicorn.tech is 2,370 of the 3,000 sends in section 7 item 6, only 343 from kits), newsletters, campaigns, plan and product announcements. Any sender not confirmed stays under the manual rule in 5.1, and the policy sentence waits. This sign-off, with the manual rule in 5.1, is the control for unlabelled product mail. There is no automatic bulk guard: it would refuse ordinary group mail and replayed scheduled sends, which breaks the promise that S1 to S3 change nothing for unlabelled mail.
+2. Every explicit `PRODUCT` and kit send path carries a visible footer link AND both headers: compose, schedule, agent-inbox approve, kits. An explicit `PRODUCT` send that cannot get a token is refused at the transport door (S4). SMTP submission is not allowed for `PRODUCT` mail in v1 (4.1b), stated in the policy gate and the operator doc.
 3. The product opt-out blocks product mail only; service mail still delivers; hard blocks still win (S1, S3, S5).
 4. The public route is reachable on the host written into the link, a real POST returns 204, a replay returns 204, a GET changes nothing (S4).
-5. No `PRODUCT` mail leaves on a lane that drops the headers (4.1).
-5b. While `POSTMARK_PRODUCT_STREAM` is unset, a `PRODUCT` send is refused and nothing is stamped `transactional: true` (S4).
+5. No explicit `PRODUCT` mail leaves on a lane that drops the headers (4.1).
+5b. While `POSTMARK_PRODUCT_STREAM` is unset, an explicit `PRODUCT` send is refused and nothing is stamped `transactional: true` (S4).
 6. For "reply to unsubscribe": S6 shipped. If it has not shipped, the policy and the footer must not offer it.
 
 ## 5. Rollout (part e)
@@ -243,7 +241,7 @@ Each step is one batch lane PR. Order matters. S1 to S3 change no visible behavi
 | Step | Scope | Acceptance tests |
 |---|---|---|
 | S1 | Migration (3.2 items 1 to 4), Prisma models, `OptOutCategory`, pure `isBlocked(category, rows)` and `findBlockingSuppression`. No caller uses it yet. Dogfood only: no step sends mail to a real person, no Postmark account change. | Migration applies on an empty and a populated scratch DB; down migration works; RLS: workspace A cannot read B's opt-outs (copy `suppressions.cross-tenant.spec.ts`); truth table in 3.3 as a unit test, one case per cell. |
-| S2 | `category` on `ComposeInput`, `EmailMessage`, kit, MCP `compose_email` arg and manifest. Kit default is `PRODUCT`; omitted on any other send stores `UNSPECIFIED`. `SERVICE` only from trusted sources and kits cannot be overridden. Reply derivation. Audit entry. Dogfood only: no step sends mail to a real person, no Postmark account change. | `SERVICE` from an untrusted PAT is refused. A kit send with `category: SERVICE` in args stays `PRODUCT`. Omitted category on webmail and PAT compose stores `UNSPECIFIED`. A reply to an inbound message from that recipient, 30 days old or less, stores `SERVICE` for that recipient, `categorySource = reply`. A reply to a message older than 30 days stays `UNSPECIFIED`. An explicit or kit `PRODUCT` is never overridden by derivation. A reply with a Cc who never wrote to us checks that Cc as `PRODUCT`. Scheduled and approved sends keep the stored category. A pre-migration `email_messages` row (including a pending scheduled send) replays as `UNSPECIFIED`, not `PRODUCT`. A non-kit send with no category and more than 10 recipients (To, Cc and Bcc together) is refused (2.4). |
+| S2 | `category` on `ComposeInput`, `EmailMessage`, kit, MCP `compose_email` arg and manifest. Kit default is `PRODUCT`; omitted on any other send stores `UNSPECIFIED`. `SERVICE` only from trusted sources and kits cannot be overridden. Reply derivation. Audit entry. Dogfood only: no step sends mail to a real person, no Postmark account change. | `SERVICE` from an untrusted PAT is refused. A kit send with `category: SERVICE` in args stays `PRODUCT`. Omitted category on webmail and PAT compose stores `UNSPECIFIED`. A reply to an inbound message from that recipient, 30 days old or less, stores `SERVICE` for that recipient, `categorySource = reply`. A reply to a message older than 30 days stays `UNSPECIFIED`. An explicit or kit `PRODUCT` is never overridden by derivation. A reply with a Cc who never wrote to us checks that Cc as `PRODUCT`. Scheduled and approved sends keep the stored category. A pre-migration `email_messages` row (including a pending scheduled send) replays as `UNSPECIFIED`, not `PRODUCT`. |
 | S3 | Replace the five checks with `findBlockingSuppression` using the stored category: `email.service.ts:2249,4188,4699`, `mail-rules.service.ts:612` (`SERVICE`), `agent-reply.service.ts:312` (`SERVICE`). Backfill (3.2 item 5) and legacy `UNSUBSCRIBED` read rule. Also in S3, next to the backfill (moved from S5): consume writes `recipient_opt_outs` only, and weaker reasons never overwrite a stronger `suppressed_recipients` row (`suppression.service.ts:124,217,428`), so no opt-out is erased or downgraded in the window after the backfill. Dogfood only: no step sends mail to a real person, no Postmark account change. | Per path: product opt-out blocks `PRODUCT`, delivers `SERVICE`; `BOUNCED`, `COMPLAINT`, `MANUAL` block both; To, Cc, Bcc all checked; scheduled and bulk approve behave the same; agent-reply answers an opted-out sender; legacy `UNSUBSCRIBED` row blocks `PRODUCT` only. `UNSPECIFIED` is blocked like `PRODUCT`. Click after bounce and bounce after click keep both states. Existing suppression specs still pass. |
 | S4 | Headers and footer on every explicit `PRODUCT` and kit send (not `UNSPECIFIED`); token per recipient with `category`; one recipient per explicit `PRODUCT` message; explicit `PRODUCT` refused on lanes that drop headers; explicit `PRODUCT` refused while `POSTMARK_PRODUCT_STREAM` is unset (4.1b); SMTP submission documented as not allowed for `PRODUCT`; replay returns 204; page copy; drop `mailto:` for now; rate limit split (4.4). Dogfood only: no step sends mail to a real person, no Postmark account change. | Header values exact (RFC 8058 pair); footer present in text and HTML; replayed POST 204 and one row; GET changes nothing; unknown token 404; limit test with a valid token from one IP above 30 per minute; Gmail or IMAP explicit `PRODUCT` send refused. With the stream setting unset, an explicit `PRODUCT` and a kit send are refused and nothing is stamped `transactional: true`. Regression: an `UNSPECIFIED` webmail send with a Cc, from a Gmail mailbox, and on the James lane with the stream unset, is NOT refused, has no footer and no token. |
 | S5 | Postmark `SpamComplaint` writes `COMPLAINT`. Suppressions page and MCP list show opt-outs and `scope`. Dogfood only: no step sends mail to a real person, no Postmark account change. | Complaint webhook (fixture JSON, no network) writes `COMPLAINT`. Human removal of a `BOUNCED` row leaves the opt-out. |
@@ -261,8 +259,8 @@ Until the code enforces categories, the system cannot do the right thing alone. 
 2. Before ANY product send (newsletter, campaign, plan or product announcement, kit), the sender lists contacts with the tag and removes them from the recipient list by hand. Write the check in the send's runbook or task.
 3. Do NOT use `suppress_recipient` for a product opt-out. It blocks every message, including receipts and security notices, so the promise would be false.
 4. One-click links on kit sends already exist and write `UNSUBSCRIBED` rows that block everything. Leave those rows in place: they keep product mail off. When a service mail to such an address is refused with `recipient_suppressed`, a human sends it by hand and tells Aaron. Do not delete the row; it is the only record of the opt-out. Also add the tag, so the record survives S3.
-5b. The manual rule stays in force for any sender not yet labelled `product` (4.6 item 1b), even after S4 is live.
-5. Do not publish the "unsubscribing does not stop service messages" sentence before S3 and S5 are live.
+5. The manual rule stays in force for any sender not yet labelled `product` (4.6 item 1b), even after S4 is live.
+6. Do not publish the "unsubscribing does not stop service messages" sentence before S3 and S5 are live.
 
 ## 6. Open questions (part f)
 
@@ -318,8 +316,17 @@ The launch seat ruled on Aaron's questions 1 to 7 per the recommendations above.
 |---|---|
 | N1 migration default PRODUCT | 3.2 item 2 (`DEFAULT 'UNSPECIFIED'`, existing rows `UNSPECIFIED`), S2 replay test |
 | N2 S2 tests contradict | S2 scope and tests (stale phrases removed; kit default stays `PRODUCT`) |
-| N3 "product or nothing" | 2.4 (must pass `product`, bulk guard), 4.1b, 4.6 new item 1b, 5.1 item 5b, S2 test |
+| N3 "product or nothing" | 2.4 (must pass `product`), 4.1b, 4.6 new item 1b, 5.1 item 5b, S2 test |
 | N4 stale PRODUCT-default wording | 4.6 item 1, 6 Q1 and Q2, 7 item 1; whole file re-read for 'PRODUCT' and 'default' |
 | N5 stale S5 pointer | 3.3 writers (now S3) |
 | N6 wrong citation | 1.2 SMTP row (`mailbox-accounts.service.ts`) |
 | N7 CI not green | Not a doc matter. The push re-runs CI. Merge waits for green. |
+
+## 10. Changes in round 5 (review ec7404e8, head 213af7c)
+
+| Finding | Where changed |
+|---|---|
+| F1 bulk guard breaks unlabelled group mail and replay | Removed from 2.4, 4.1b, S2 scope and tests, 4.6 item 1b (now says sign-off plus 5.1 is the control), 9 N3 row. Option (b). |
+| F2 "slipping out unlabelled" sentence | Removed with the guard. The opt-out is still honoured for unlabelled mail (`UNSPECIFIED` is checked as `PRODUCT`); only footer and headers are missing, and 4.6 item 1b is the control |
+| F3 5.1 numbering | 5.1 items now run 1 to 6 in order |
+| F4 say "explicit PRODUCT" | 4.6 items 2, 5 and 5b |
