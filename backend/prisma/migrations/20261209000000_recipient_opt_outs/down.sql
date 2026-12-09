@@ -1,5 +1,7 @@
 -- Reverts 20261209000000_recipient_opt_outs (run by hand in a maintenance
--- window; Prisma does not apply down.sql).
+-- window; Prisma does not apply down.sql). A manual down leaves the
+-- _prisma_migrations row behind: delete it before `prisma migrate deploy`
+-- re-applies this migration.
 --
 -- No caller writes recipient_opt_outs before S3, so the table holds no
 -- consent state to lose in a dogfood or CI scratch database. On a live
