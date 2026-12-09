@@ -112,6 +112,39 @@ describe('RecipientOptOut RLS + category defaults (EO-UNSUB-S1, Postgres)', () =
     await prisma.$executeRaw`DELETE FROM "recipient_opt_outs" WHERE "id" = ${seeded.id}`;
   });
 
+  it('the normalized-email CHECK refuses untrimmed / upper case inserts (M1)', async () => {
+    // As the NOBYPASSRLS runtime role inside workspace A: a stored opt-out
+    // email must already be normalized (lower case, no surrounding blanks),
+    // so the unique key stays one row per address per workspace.
+    const upper = `Reader@Example.test`;
+    await expect(
+      asRuntime(A, (tx) =>
+        tx.recipientOptOut.create({
+          data: { workspaceId: A, email: upper, category: 'PRODUCT', source: 'one-click' },
+        }),
+      ),
+    ).rejects.toThrow('recipient_opt_outs_email_normalized_check');
+
+    const blanked = `  reader-blank@example.test  `;
+    await expect(
+      asRuntime(A, (tx) =>
+        tx.recipientOptOut.create({
+          data: { workspaceId: A, email: blanked, category: 'PRODUCT', source: 'one-click' },
+        }),
+      ),
+    ).rejects.toThrow('recipient_opt_outs_email_normalized_check');
+
+    // The normalized form is accepted: the S3 writer normalizes before insert.
+    const lower = `reader@example.test`;
+    const own = await asRuntime(A, (tx) =>
+      tx.recipientOptOut.create({
+        data: { workspaceId: A, email: lower, category: 'PRODUCT', source: 'one-click' },
+      }),
+    );
+    expect(own.email).toBe(lower);
+    await asRuntime(A, (tx) => tx.recipientOptOut.delete({ where: { id: own.id } }));
+  });
+
   it('a no-GUC read of recipient_opt_outs returns zero rows (fail-closed)', async () => {
     await asRuntime(null, async (tx) => {
       expect(await tx.$queryRaw`SELECT current_workspace_id() AS workspace`).toEqual([

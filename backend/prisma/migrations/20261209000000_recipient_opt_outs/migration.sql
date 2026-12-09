@@ -23,7 +23,8 @@ CREATE TABLE "recipient_opt_outs" (
   "source" TEXT NOT NULL,
   "note" TEXT,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  CONSTRAINT "recipient_opt_outs_pkey" PRIMARY KEY ("id")
+  CONSTRAINT "recipient_opt_outs_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "recipient_opt_outs_email_normalized_check" CHECK ("email" = lower(btrim("email")))
 );
 
 CREATE UNIQUE INDEX "recipient_opt_outs_workspaceId_email_category_key"
