@@ -390,6 +390,23 @@ enum SuppressedRecipientReason {
   MANUAL
 }
 
+// EO-UNSUB-S1: the per-category opt-out kind. SERVICE is deliberately not a
+// value, so a service opt-out cannot be stored by accident. The enum can grow
+// (for example a newsletter list) without a schema redesign.
+enum OptOutCategory {
+  PRODUCT
+}
+
+// EO-UNSUB-S1: the stored category of a send, kit or unsubscribe token.
+// UNSPECIFIED is what a send carries when nobody said anything; the opt-out
+// check treats it exactly like PRODUCT. A stored category is replayed by
+// scheduled sends and agent-inbox approvals, never recomputed.
+enum EmailMessageCategory {
+  SERVICE
+  PRODUCT
+  UNSPECIFIED
+}
+
 // ── Space visibility (Email-Ops OWNS this — the soft grouping layer) ──
 //
 // A Space is a soft, overlapping grouping of mailboxes + agents INSIDE the
@@ -471,6 +488,7 @@ model Workspace {
   trustedCorrespondents TrustedCorrespondent[]
   suppressedRecipients SuppressedRecipient[]
   unsubscribeTokens UnsubscribeToken[]
+  recipientOptOuts RecipientOptOut[]
   spaces             Space[]
   invitations        Invitation[]
   uiCommands         UiCommand[]
@@ -894,6 +912,11 @@ model EmailMessage {
   sendAt             DateTime?
   kitId              String?
   standingApprovalId String?
+  // EO-UNSUB-S1: the stored category of this send (checked as PRODUCT when
+  // UNSPECIFIED; replayed by the scheduler and agent-inbox approvals).
+  category           EmailMessageCategory @default(UNSPECIFIED)
+  // Who set the category: caller, kit, default or reply (null for pre-S2 rows).
+  categorySource     String?
   // Inbound spam classification stamped by the SpamPort once the mail engine
   // produces a verdict (e.g. an rspamd/SpamAssassin score + a normalized verdict
   // 'clean'|'spam'|'unsure'). NULL until the engine is live (honest — no fiction
@@ -1111,6 +1134,9 @@ model AgentSendKit {
   returnedAt       DateTime?
   supersededByKitId String?
   templateSha256   String
+  // EO-UNSUB-S1: a kit send inherits the kit's category; a caller cannot
+  // override a kit to SERVICE. Kits are product mail by default.
+  category         EmailMessageCategory @default(PRODUCT)
   bodyTemplate     String   @db.Text
   placeholderRules Json
   optionalLines    Json
@@ -1127,6 +1153,28 @@ model AgentSendKit {
   @@index([workspaceId, expiresAt])
   @@index([workspaceId, supersededByKitId])
   @@map("agent_send_kits")
+}
+
+// EO-UNSUB-S1: per-category consent state, kept separate from
+// suppressed_recipients so a hard-bounce, complaint or manual row can never
+// overwrite an opt-out and a human deliverability fix can never erase one.
+// A row here blocks PRODUCT (and UNSPECIFIED) sends to that address only;
+// SERVICE mail still delivers. RLS-fenced on workspaceId (ENABLE + FORCE,
+// identical workspace_isolation policy). A no-GUC read returns zero rows.
+model RecipientOptOut {
+  id          String         @id @default(uuid())
+  workspaceId String
+  email       String
+  category    OptOutCategory
+  source      String
+  note        String?        @db.Text
+  createdAt   DateTime       @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, email, category])
+  @@index([workspaceId])
+  @@map("recipient_opt_outs")
 }
 
 model SuppressedRecipient {
@@ -1152,6 +1200,8 @@ model UnsubscribeToken {
   email      String
   kitId      String?
   messageId  String?
+  // EO-UNSUB-S1: tokens are minted for product and kit mail only.
+  category   EmailMessageCategory @default(PRODUCT)
   createdAt  DateTime  @default(now())
   usedAt     DateTime?
 
