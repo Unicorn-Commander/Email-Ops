@@ -14,9 +14,12 @@ import { TEST_DATABASE_URL } from '../../test/test-db';
  * Guards under test:
  *   - ENABLE + FORCE ROW LEVEL SECURITY + the workspace_isolation policy on
  *     recipient_opt_outs: a workspace A read never contains B's rows and a
- *     workspace A write never lands in B (the WITH CHECK clause rejects it).
+ *     workspace A write never lands in B (the RLS policy rejects it with
+ *     "new row violates row-level security policy"); the positive control is
+ *     an A-scoped create of A's own row, which succeeds.
  *   - A no-GUC read returns zero rows (fail-closed): the policy predicate
  *     current_workspace_id() is NULL outside a workspace context.
+ *   - The normalized-email CHECK (M1) refuses untrimmed / upper case inserts.
  *   - The additive columns read back their defaults: a pre-migration shaped
  *     email_messages row (inserted with no category) comes back UNSPECIFIED,
  *     and an agent_send_kits / unsubscribe_tokens row comes back PRODUCT.
@@ -100,15 +103,26 @@ describe('RecipientOptOut RLS + category defaults (EO-UNSUB-S1, Postgres)', () =
     const listB = await asRuntime(B, (tx) => tx.recipientOptOut.findMany());
     expect(listB.map((v) => v.email)).toContain(onlyInB);
 
-    // A workspace A write of B's address is rejected by the WITH CHECK clause:
-    // the row cannot be written into another workspace.
+    // A workspace A write of B's address is rejected by the RLS policy WITH
+    // CHECK clause: the row cannot be written into another workspace.
     await expect(
       asRuntime(A, (tx) =>
         tx.recipientOptOut.create({
           data: { workspaceId: B, email: onlyInB, category: 'PRODUCT', source: 'one-click' },
         }),
       ),
-    ).rejects.toThrow();
+    ).rejects.toThrow('new row violates row-level security policy');
+
+    // Positive control: an A-scoped create of A's own row succeeds, so the
+    // refusal above is the workspace fence, not a broken insert.
+    const ownEmail = `a-${randomUUID().slice(0, 8)}@uns1.test`;
+    const own = await asRuntime(A, (tx) =>
+      tx.recipientOptOut.create({
+        data: { workspaceId: A, email: ownEmail, category: 'PRODUCT', source: 'one-click' },
+      }),
+    );
+    expect(own.email).toBe(ownEmail);
+    await asRuntime(A, (tx) => tx.recipientOptOut.delete({ where: { id: own.id } }));
     await prisma.$executeRaw`DELETE FROM "recipient_opt_outs" WHERE "id" = ${seeded.id}`;
   });
 
