@@ -21,7 +21,7 @@ Email-Ops is one app of an open-source suite: Unicorn Commander, Unicorn Stable,
 
 ## Run it yourself
 
-Requires Docker with Compose, `curl` and `openssl`.
+Requires Docker with Compose, `curl` and `openssl`. `jq` is also needed for the optional personal access token step below.
 
 ```bash
 git clone https://github.com/Unicorn-Commander/Email-Ops.git
@@ -33,6 +33,9 @@ export APP_DB_PASSWORD="$(openssl rand -hex 24)"
 export JWT_SECRET="$(openssl rand -hex 32)"
 export BOOTSTRAP_ADMIN_EMAIL=admin@example.test
 export BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+
+# Exported shell variables override the CHANGE_ME placeholders in .env.selfhost
+# (shell env wins over --env-file).
 
 docker compose --env-file .env.selfhost -f docker-compose.selfhost.yml up -d --build
 curl -fsS http://127.0.0.1:3231/api/v1/health/ready
@@ -73,7 +76,7 @@ A workspace is the tenancy boundary. Memberships carry roles that rank viewer, m
 
 ## Hosted version
 
-Hosted by Magic Unicorn at https://unicorncommander.ai (a Free account is open now).
+Hosted by Magic Unicorn at https://unicorncommander.ai.
 
 ## Contributing
 
@@ -81,7 +84,7 @@ Development notes, local commands and CI layout live in [CONTRIBUTING.md](CONTRI
 
 ## Security
 
-Report security issues to [support@unicorncommander.ai](mailto:support@unicorncommander.ai). Do not open a public issue with credentials, tokens, private mail content, or an exploit that is still usable. The API applies Helmet and request throttling; the frontend configures content security policy, HSTS and related security headers.
+Report security issues as described in [SECURITY.md](SECURITY.md) (GitHub private vulnerability reporting). Do not open a public issue with credentials, tokens, private mail content, or an exploit that is still usable. The API applies Helmet and request throttling; the frontend configures content security policy, HSTS and related security headers.
 
 ## Licence
 
