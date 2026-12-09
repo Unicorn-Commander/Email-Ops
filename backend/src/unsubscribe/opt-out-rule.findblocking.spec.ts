@@ -32,7 +32,7 @@ describe('findBlockingSuppression: To, Cc and Bcc recipients (EO-UNSUB-S1)', () 
         }),
       },
     };
-    return { tx, seen };
+    return { tx: tx as never, seen };
   }
 
   it('queries both tables in one transaction with the normalized To/Cc/Bcc set', async () => {

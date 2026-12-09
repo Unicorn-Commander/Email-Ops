@@ -1,4 +1,9 @@
-import { EmailMessageCategory, OptOutCategory, SuppressedRecipientReason } from '@prisma/client';
+import {
+  EmailMessageCategory,
+  OptOutCategory,
+  Prisma,
+  SuppressedRecipientReason,
+} from '@prisma/client';
 import { normalizeAddress } from '../email/autonomy';
 
 // EO-UNSUB-S1: the pure block rule of design EO-UNSUB-CATEGORY-1 (3.3), plus
@@ -62,18 +67,15 @@ export function isBlocked(
 }
 
 /**
- * The transaction surface this rule reads from. Structurally satisfied by a
- * Prisma TransactionClient (which S3 will pass in); kept structural so the
- * pure reader is unit-testable with a mock.
+ * The transaction surface this rule reads from: the two delegates of a Prisma
+ * TransactionClient (which S3 will pass in), so the queries below are checked
+ * against the generated client instead of an unknown. Unit specs cast their
+ * mock to this type.
  */
-export interface OptOutLookupTx {
-  recipientOptOut: {
-    findMany(args: unknown): Promise<{ email: string; category: OptOutCategory }[]>;
-  };
-  suppressedRecipient: {
-    findMany(args: unknown): Promise<{ email: string; reason: SuppressedRecipientReason }[]>;
-  };
-}
+export type OptOutLookupTx = Pick<
+  Prisma.TransactionClient,
+  'recipientOptOut' | 'suppressedRecipient'
+>;
 
 /**
  * Read both tables inside the given transaction and return the first blocker
