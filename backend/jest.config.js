@@ -71,6 +71,8 @@ const INTEGRATION_SPECS = [
   'mail/mail.cross-tenant.spec.ts',
   'agents/agents.cross-tenant.spec.ts',
   'unsubscribe/suppressions.cross-tenant.spec.ts',
+  // EO-UNSUB-S1: recipient_opt_outs RLS + the category column defaults.
+  'unsubscribe/opt-out.cross-tenant.spec.ts',
   // EOREM-1..7: a removed member stays removed. Real PostgreSQL, runtime role,
   // three session time zones (every fence is SQL: a predicate, a lock, a clock).
   'provisioning/removed-member.removal.integration.spec.ts',
