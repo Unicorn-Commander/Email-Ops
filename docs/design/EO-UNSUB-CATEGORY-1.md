@@ -1,0 +1,271 @@
+# EO-UNSUB-CATEGORY-1: product opt-out that never stops service mail
+
+Status: design proposal. Docs only. No code, migration, CI or setting changes.
+Task: 771ae9b1. Origin: PO d005275b (Kit, FINISHER-231), found by Perry (General Counsel) while drafting Privacy Policy 1.1.
+All file:line references are at this repo's `main` (ddf7015). Paths are under `backend/` unless noted.
+
+## 0. The problem in three sentences
+
+Perry's draft policy says every product email tells you how to unsubscribe, and that unsubscribing does not stop service messages (receipts, notices of changes, security notices).
+Today there is one kind of block. Any row in `suppressed_recipients` stops every email a workspace sends to that address (`src/unsubscribe/suppression.service.ts:331-349`).
+So a product opt-out would also silence receipts and security notices, and the promise would be false the other way.
+
+## 1. What exists today (part a)
+
+Short version: more exists than the policy needs. The one-click machinery is built, but only for send kits, only on one mail lane, with one global block, no body link, and a reply path that nothing reads.
+
+### 1.1 Where a suppression or opt-out is WRITTEN
+
+All rows live in `suppressed_recipients` (`prisma/schema.prisma:1132-1146`). Key is `(workspaceId, email)` (`:1143`), so one row per address per workspace. Reasons are `UNSUBSCRIBED, BOUNCED, COMPLAINT, MANUAL` (`:386-391`). Table is workspace-scoped with row level security (`prisma/migrations/20261105025800_suppressed_recipients/migration.sql`).
+
+| Writer | file:line | Scope | What it writes | Blocks |
+|---|---|---|---|---|
+| Hard bounce sweep (REST `POST /workspaces/:id/suppressions/sweep-bounces`, MCP sweep tool) | `src/unsubscribe/suppression.service.ts:156`, upsert `:217`; REST `src/unsubscribe/unsubscribe.controller.ts:145`; MCP `src/mcp/mcp.tools.ts:1597` | workspace | `BOUNCED`, source `dsn:<id>`, only for 5.1.x DSNs (`:287,316-321`). Upsert OVERWRITES the reason of an existing row. | everything to that address |
+| `suppress_recipient` (REST `POST /suppressions`, MCP) | `src/unsubscribe/suppression.service.ts:115`, upsert `:124`; REST `unsubscribe.controller.ts:164`; MCP `src/mcp/mcp.service.ts:1282`, `mcp.tools.ts:1583` | workspace | `MANUAL`. Upsert overwrites the reason. | everything |
+| One-click unsubscribe consume | `suppression.service.ts:416`, upsert `:428` | workspace | `UNSUBSCRIBED`, source = kit id or message id. Upsert overwrites an existing `BOUNCED` or `MANUAL` reason with `UNSUBSCRIBED`. | everything (this is the bug the policy would hit) |
+| Remove a suppression (human only) | `suppression.service.ts:143`; REST `unsubscribe.controller.ts:181-182` (`@HumanSessionOnly`) | workspace | deletes the row | n/a |
+| Inbound "unsubscribe" reply | NONE. `src/inbound/`, `src/agent-reply/`, `src/mail-rules/` have no unsubscribe handling. | n/a | n/a | n/a |
+| Postmark `SpamComplaint` / `SubscriptionChange` webhook | `src/webhooks/postmark.types.ts:105,168-180` | n/a | engagement event only. Nothing writes `COMPLAINT`. | nothing |
+| Cleaner "unsubscribe_sender" | `src/email/email.service.ts:3829,3996-4003`; `src/email/native-unsubscribe.ts`; `cleaner-engine/cleanup/unsubscribe.py` | n/a | NOT a suppression. It unsubscribes the user from THIRD PARTY senders by calling their List-Unsubscribe URL or mailto. | nothing in our list |
+
+Note the `mailto:` in our own List-Unsubscribe header (`suppression.service.ts:391`) is advertised, but no code reads an inbound message with subject "unsubscribe". A recipient who uses it gets an ordinary inbound mail.
+
+### 1.2 Where a suppression is CHECKED before a send
+
+All checks call the same lookup, `findSuppressedInTx` (`suppression.service.ts:331`): any row for any recipient in the workspace blocks. No category, no scope.
+
+| Send path | file:line | Check | Result when hit |
+|---|---|---|---|
+| Compose send, draft, reply, scheduled draft, kit send (one front door `composeEmail`) | `src/email/email.service.ts:2249` (`assertRecipientsNotSuppressed`; To, Cc, Bcc) | first outbound decision, phase 1 | 403 `recipient_suppressed` |
+| Scheduled send (replay at send time) | `src/scheduling/scheduling.service.ts:761` calls `composeEmail`, so it hits `:2249` | at send time | refused |
+| Agent-inbox bulk approve | `email.service.ts:4188` | per item; clears `sendAt`, marks the item | item `refused` |
+| Agent-inbox single approve | `email.service.ts:4699` | before body-hash and send | item returned to pending, kind `suppressed` |
+| Send kits | no separate check; kit sends go through `composeEmail` (`:2249`) and approve (`:4699`) | same as above | same |
+| Agent auto-reply | `src/agent-reply/agent-reply.service.ts:312` (reads the table directly) | before the LLM turn | `skipped`, reason `recipient_suppressed` |
+| Mail rule FORWARD_COPY | `src/mail-rules/mail-rules.service.ts:612` | destination only | `forward skipped: destination suppressed` |
+| Cleaner native unsubscribe mailto/HTTP | `src/email/native-unsubscribe.ts` | none (grep: no suppression use) | sends |
+| Cleaner (cleaner-engine) | `cleaner-engine/` | none; it sends no workspace mail | n/a |
+
+Two side effects to carry into the design:
+
+- Agent auto-reply to a sender who opted out is skipped (`agent-reply.service.ts:311-367`). A person who unsubscribes from product mail and then writes to support would get no automatic reply. That reply is service mail.
+- Mail rule forwards to a suppressed destination are skipped (`mail-rules.service.ts:612`).
+
+### 1.3 What a send carries today
+
+- `ComposeInput` has `kitId` but no category (`src/email/email.types.ts:153,203`).
+- List-Unsubscribe and List-Unsubscribe-Post headers are built ONLY when `kitId` is set (`email.service.ts:2708`, approve path `:4993`; headers attached `:2757-2761`, `:5115-5120`). Non-kit mail never carries them.
+- Header content: `<https URL>, <mailto:sender?subject=unsubscribe>` and `List-Unsubscribe=One-Click` (`suppression.service.ts:390-393`).
+- The headers ride the James/Stalwart lane only. The Gmail, Graph and external IMAP lane forwards only the `Message-ID` header (`email.service.ts:7316-7335`). Product mail from a connected Gmail or M365 mailbox gets no unsubscribe headers.
+- No visible unsubscribe link is added to the body. The transparency footer is even skipped for kit sends (`email.service.ts:2644`).
+- Every send is stamped `transactional: mailbox?.postmarkLane ?? true` (`email.service.ts:2743,5115`). There is no per-category mail stream.
+- Token: 32 random bytes, base64url, only the SHA-256 is stored (`suppression.service.ts:382-383`; table `unsubscribe_tokens`, `schema.prisma:1148-1166`). No expiry column. Single use (`usedAt`).
+- Public route: `@Public() @Controller('u')` with `@Throttle` short 5/min, long 30/hr, ip 30/min (`unsubscribe.controller.ts:71-77`). `GET /u/:token` shows a confirm page and does not consume (`:81-94`). `POST /u/:token` with `List-Unsubscribe=One-Click` consumes and returns 204 (`:96-116`; 204 at `:108`). A second use gets 404 (`suppression.service.ts:416-419`). The confirm page says "stop future campaign email" (`unsubscribe.controller.ts:63-68`).
+- The route is listed in the default-deny guard spec (`src/auth/guards/default-deny.guard.spec.ts:99-100`) and sits under the global prefix (`src/main.ts:94`). The link host is `FRONTEND_URL` (`suppression.service.ts:373-381`).
+
+## 2. Category on every send (part b)
+
+### 2.1 Smallest change
+
+Add one field, `category: 'SERVICE' | 'PRODUCT'`, to the compose path and store it on the message.
+
+1. `ComposeInput` gets `category?: 'SERVICE' | 'PRODUCT'` (next to `kitId`, `email.types.ts:203`).
+2. `EmailMessage` gets a column `category` (additive, NOT NULL, default `PRODUCT`) and `categorySource` text (`caller`, `kit`, `default`, `reply`). The category is persisted because scheduled sends and agent-inbox approvals replay a STORED message (`scheduling.service.ts:761`, `email.service.ts:4188,4699`). They must read the stored category, never recompute it.
+3. One new function replaces the five lookups in 1.2: `findBlockingSuppression(tx, workspaceId, recipients, category)` in `suppression.service.ts`. `findSuppressedInTx` stays as a thin wrapper that calls it with `PRODUCT` so nothing else changes meaning.
+
+### 2.2 Who sets it
+
+| Source | Category | Rule |
+|---|---|---|
+| Send kit (`AgentSendKit`, `schema.prisma:1094`) | kit column `category`, default `PRODUCT` | A kit send inherits the kit's category. A caller cannot override a kit to `SERVICE`. |
+| Caller via `compose_email` | the `category` argument | `SERVICE` is accepted only from trusted sources (the same allow list as `trustedComposeSources`, `email.service.ts:518,2207`). From any other caller `SERVICE` is refused with a clear error, not downgraded silently. |
+| Webmail, new compose | `PRODUCT` | Safe default. Staff can mark a one-off service notice. |
+| Webmail or agent reply in a thread where the recipient wrote to us | `SERVICE`, derived server side (`categorySource = reply`) | The recipient started the conversation. Derived from `inReplyToThreadId` plus an inbound message from that recipient in the thread. A caller cannot claim it. |
+| Mail rule forward to the user's own destination | `SERVICE` | User-configured forwarding of their own mail. Hard blocks still apply. |
+| Mailbox default | none in v1 | A mailbox mixes both kinds of mail. Rejected as too coarse. |
+
+### 2.3 The safe default
+
+A missing category is `PRODUCT`. Argument:
+
+- The two mistakes are not equal. Product labelled as service gets through a product opt-out silently: a CAN-SPAM problem and a false policy promise, and nobody sees it. Service labelled as product is refused with a visible 403 `recipient_suppressed`, and the caller fixes it by sending `category: SERVICE`. The loud failure is the safe one.
+- It changes nothing today. Every existing caller sends no category. Today any suppression blocks it. With default `PRODUCT` it is blocked by exactly the same rows as now (hard bounce, complaint, manual, and legacy unsubscribe rows).
+- It forces the receipt and security senders (Ops-Center, Customer-Ops) to opt in to `SERVICE`, which is the point: someone has to say "this is a receipt".
+- Stored and validated at the single door (`composeEmail`), so MCP, REST, scheduler and agent-reply all inherit it.
+
+### 2.4 Cross-app callers
+
+Ops-Center and Customer-Ops call `compose_email` over MCP (`src/mcp/mcp.tools.ts:433-456`, wired at `src/mcp/mcp.service.ts:531`, schema in `src/mcp/mcp-manifest.catalog.ts`). Add an optional `category` argument (`"service" | "product"`, case-insensitive, stored upper case) next to `kit_id` (`mcp.tools.ts:451,548`).
+
+- Omitted means `PRODUCT`.
+- The verified federation identity (`composeCaller`, `mcp.tools.ts` `verifiedSource`) is what the trusted-source check uses, never an argument.
+- Customer-Ops receipts, Ops-Center security and account notices, and notices of changes pass `service`. Newsletters, plan and product announcements and campaigns pass `product` or nothing.
+- The category and its source are written to the audit feed so Perry can sample them.
+- Mixed mail (a receipt with an upsell) is `PRODUCT`. See open question 3.
+
+## 3. Opt-out per category (part c)
+
+### 3.1 Data shape: a new table, not a column
+
+Recommendation: new table `recipient_opt_outs`. Leave `suppressed_recipients` as the "block everything" list.
+
+Why not a `scope` column on the existing row:
+
+1. The key is `(workspaceId, email)`. A person can be bounced and unsubscribed. One row cannot hold both.
+2. Every writer today upserts and overwrites `reason` (`suppression.service.ts:124,217,428`). A late unsubscribe would downgrade a `BOUNCED` row to a product-only row and let service mail through to a dead address. A late bounce would erase the record of an opt-out.
+3. A human removing a `MANUAL` or `BOUNCED` row (`:143`) would also erase someone's unsubscribe. An opt-out is consent state and must outlive a deliverability fix.
+
+Shape (mirrors `20261105025800_suppressed_recipients`):
+
+```
+enum OptOutCategory { PRODUCT }          -- SERVICE is deliberately not a value
+table recipient_opt_outs (
+  id, workspaceId, email (normalized lower case),
+  category OptOutCategory, source text, note text, createdAt,
+  unique (workspaceId, email, category)
+)
+```
+
+`SERVICE` is not an enum value, so service opt-out cannot be stored by accident. The enum can grow (for example a newsletter list) without a schema redesign.
+
+### 3.2 Migration outline (additive only)
+
+1. `CREATE TYPE "OptOutCategory"`; `CREATE TABLE "recipient_opt_outs"` with the unique index, a `workspaceId` index, the FK to `workspaces` (cascade), grants guarded by `pg_roles` checks, `ENABLE` + `FORCE ROW LEVEL SECURITY`, and the `workspace_isolation` policy. Copy the pattern from the 20261105025800 migration.
+2. `ALTER TABLE "email_messages" ADD COLUMN "category" ... NOT NULL DEFAULT 'PRODUCT'` and `"categorySource" TEXT`. Add a `down.sql`.
+3. `ALTER TABLE "agent_send_kits" ADD COLUMN "category" ... NOT NULL DEFAULT 'PRODUCT'`.
+4. `ALTER TABLE "unsubscribe_tokens" ADD COLUMN "category" ... NOT NULL DEFAULT 'PRODUCT'`.
+5. Backfill (separate data step, idempotent): `INSERT INTO recipient_opt_outs ... SELECT ... FROM suppressed_recipients WHERE reason = 'UNSUBSCRIBED' ON CONFLICT DO NOTHING`. Originals are kept.
+6. Reads treat a legacy `suppressed_recipients` row with reason `UNSUBSCRIBED` as a product opt-out only. No row is deleted or altered. Nothing is dropped.
+
+No existing column, index or constraint changes.
+
+### 3.3 The rule
+
+`findBlockingSuppression(tx, ws, recipients, category)` returns the first blocker:
+
+| State of the address | PRODUCT send | SERVICE send |
+|---|---|---|
+| no rows | delivered | delivered |
+| `recipient_opt_outs` PRODUCT row (or legacy `UNSUBSCRIBED` row) | blocked | DELIVERED |
+| `suppressed_recipients` `BOUNCED` | blocked | blocked |
+| `suppressed_recipients` `COMPLAINT` | blocked | blocked |
+| `suppressed_recipients` `MANUAL` | blocked | blocked |
+| opt-out AND hard block | blocked | blocked (the hard block wins) |
+
+Writers after the change:
+
+- One-click and reply-unsubscribe write ONLY `recipient_opt_outs`, with `ON CONFLICT DO NOTHING` (idempotent, never touches `suppressed_recipients`).
+- Hard bounce sweep and manual suppress keep writing `suppressed_recipients`. They no longer lose to, or overwrite, an opt-out, because opt-outs are in another table. Their own overwrite behaviour is left alone in this design, but a `BOUNCED` row must never be downgraded: keep the existing `MANUAL`/`BOUNCED`/`COMPLAINT` as-is when the new reason is weaker (small follow-up, step S5).
+- `COMPLAINT` has no writer today (1.1). Step S5 adds one from the Postmark `SpamComplaint` webhook so the rule "a complaint blocks everything" is real, not just an enum value. This is new behaviour and needs Aaron's yes (question 7).
+- The agent auto-reply check (`agent-reply.service.ts:312`) becomes category-aware: replies are `SERVICE`, so a product opt-out no longer silences a support reply.
+
+## 4. One-click unsubscribe (part d)
+
+### 4.1 Headers
+
+On every `PRODUCT` send (not only kit sends), add:
+
+```
+List-Unsubscribe: <https://<FRONTEND_URL host>/api/v1/u/<token>>
+List-Unsubscribe-Post: List-Unsubscribe=One-Click
+```
+
+The `mailto:` entry is added only after the reply handler (4.5) ships. Until then it is advertised and dead (1.1), so drop it. RFC 8058 needs only the https URL. Both headers must be covered by DKIM; confirm the signing config lists them before the policy publishes (checked at rollout, not in this PR).
+
+Lane gap: Gmail, Graph and IMAP sends drop custom headers (`email.service.ts:7335`). Either pass the two headers through those providers, or refuse a `PRODUCT` send on those lanes with a clear error. Recommendation: refuse in v1 (small, safe), pass through later.
+
+### 4.2 The URL and the token
+
+What exists is good: an unguessable 256 bit random token, hashed at rest, looked up by hash (`suppression.service.ts:382-383,477-478`). Recommendation: keep this DB-backed opaque token. It is "signed" in the sense that matters: only we can mint one, a guess is infeasible, and it can be revoked. An HMAC token would add key rotation for no gain.
+
+What the token binds (columns on `unsubscribe_tokens`): `workspaceId`, normalized `email`, `messageId`, `kitId`, and the new `category` (always `PRODUCT`). One token per message per recipient (existing unique index, `schema.prisma:1162`). Cc and Bcc recipients get their own tokens too (today only `toAddress` gets one, `email.service.ts:2708-2716`). Each recipient must get a separate send or a per-recipient header, because one header cannot carry several tokens. Recommendation: product mail is one recipient per message, enforced at compose.
+
+Rules:
+
+- No login. The token is the credential. The route is `@Public()` (`unsubscribe.controller.ts:71`).
+- Expiry: none. The link works as long as the token row exists (CAN-SPAM needs 30 days minimum; an old email must still work). Question 8.
+- Idempotent and replay safe. Change `consumeOneClick` so a used token still resolves: first call writes the opt-out and sets `usedAt`; every later call returns 204 and writes nothing. Today a replay returns 404 and the confirm page says "link no longer available" (`suppression.service.ts:416-419`), which tells a person who clicked twice that it failed.
+- `GET` never changes state (mail scanners prefetch links). Keep that (`unsubscribe.controller.ts:81-94`). Change the page copy: "stop product and marketing email from this sender. You will still get receipts, security notices and notices of changes."
+- The page and the 204 reveal nothing about whether an address exists (existing generic 404, keep).
+- Writes only `recipient_opt_outs` (3.3), plus the existing engagement event (`suppression.service.ts:440-470`).
+
+### 4.3 Visible link in the body
+
+Headers are not enough for the policy sentence "every such email tells you how to unsubscribe". Add a footer to text and HTML bodies of every `PRODUCT` send: one line with the same https URL and the sentence about service mail. The kit path currently skips footers (`email.service.ts:2644`); the new footer is appended at the same place the transparency footer is, for all product mail. A postal address line is also required by CAN-SPAM (question 5).
+
+### 4.4 Public route and rate limits
+
+Route exists: `GET|POST /api/v1/u/:token`. Today: 5/min and 30/hr per credential tracker, 30/min per IP (`unsubscribe.controller.ts:73-77`).
+
+Risk to test before relying on it: large mailbox providers send one-click POSTs from shared IPs. 30 per minute per IP could return 429 to real unsubscribes during a campaign. Recommendation: keep the strict limits for unknown or used tokens (404 path), and give a valid token a separate, generous per-IP ceiling. The per-token limit stays low (a real token needs one call). I have not measured how `credentialTracker` keys anonymous requests; the first build step must read it and write a test.
+
+### 4.5 Reply with "unsubscribe" (Perry's draft notice, section 13)
+
+Needs an inbound handler. Nothing exists (1.1). Outline:
+
+- Where: the inbound watcher (`src/inbound/inbound-watcher.service.ts`, 60 second sweep, `:61`) classifies new mail. Add a step before triage and before agent-reply drafting.
+- Match (strict): subject or first non-quoted line, trimmed and lower cased, equals `unsubscribe`, `stop`, `remove me`, `opt out`. A message that only mentions the word is not a match.
+- Bind to the sender: the From address must be an address we have sent `PRODUCT` mail to from this workspace (a row in `email_messages` with that recipient and `category = PRODUCT`). Otherwise do nothing.
+- Spoofing: anyone can forge From to unsubscribe someone else. Harm is small (fewer promos), so v1 accepts it when SPF or DKIM passes in the Authentication-Results header if present, and records `source = reply:<messageId>`.
+- Write `recipient_opt_outs` (idempotent), mark the message handled so agent-reply does not draft an answer, and send no confirmation mail in v1 (avoids backscatter to a forged sender).
+- Target time: the next sweep (about a minute). The legal limit is 10 business days.
+- The watcher is dormant unless enabled (`inbound-watcher.service.ts:72` and `INBOUND_WATCHER_ENABLED`). The `mailto:` is advertised only for workspaces where it is on.
+
+### 4.6 What must exist before the policy may say "has an unsubscribe link"
+
+All of these, verified in an end to end test against a non-production stack:
+
+1. Category on every send, default `PRODUCT`, stored and replayed (S2).
+2. Every `PRODUCT` send path carries a visible footer link AND both headers: compose, schedule, agent-inbox approve, kits. A `PRODUCT` send that cannot get a token is refused at the transport door (S4).
+3. The product opt-out blocks product mail only; service mail still delivers; hard blocks still win (S1, S3, S5).
+4. The public route is reachable on the host written into the link, a real POST returns 204, a replay returns 204, a GET changes nothing (S4).
+5. No `PRODUCT` mail leaves on a lane that drops the headers (4.1).
+6. For "reply to unsubscribe": S6 shipped. If it has not shipped, the policy and the footer must not offer it.
+
+## 5. Rollout (part e)
+
+Each step is one batch lane PR. Order matters. S1 to S3 change no visible behaviour.
+
+| Step | Scope | Acceptance tests |
+|---|---|---|
+| S1 | Migration (3.2 items 1 to 4), Prisma models, `OptOutCategory`, pure `isBlocked(category, rows)` and `findBlockingSuppression`. No caller uses it yet. | Migration applies on an empty and a populated scratch DB; down migration works; RLS: workspace A cannot read B's opt-outs (copy `suppressions.cross-tenant.spec.ts`); truth table in 3.3 as a unit test, one case per cell. |
+| S2 | `category` on `ComposeInput`, `EmailMessage`, kit, MCP `compose_email` arg and manifest. Default `PRODUCT`. `SERVICE` only from trusted sources and kits cannot be overridden. Reply derivation. Audit entry. | Omitted category stores `PRODUCT`. `SERVICE` from an untrusted PAT is refused. A kit send with `category: SERVICE` in args stays `PRODUCT`. A reply to a thread the recipient started stores `SERVICE`, `categorySource = reply`. Scheduled and approved sends keep the stored category. |
+| S3 | Replace the five checks with `findBlockingSuppression` using the stored category: `email.service.ts:2249,4188,4699`, `mail-rules.service.ts:612` (`SERVICE`), `agent-reply.service.ts:312` (`SERVICE`). Backfill (3.2 item 5) and legacy `UNSUBSCRIBED` read rule. | Per path: product opt-out blocks `PRODUCT`, delivers `SERVICE`; `BOUNCED`, `COMPLAINT`, `MANUAL` block both; To, Cc, Bcc all checked; scheduled and bulk approve behave the same; agent-reply answers an opted-out sender; legacy `UNSUBSCRIBED` row blocks `PRODUCT` only. Existing suppression specs still pass. |
+| S4 | Headers and footer on every `PRODUCT` send; token per recipient with `category`; `PRODUCT` refused on lanes that drop headers; replay returns 204; page copy; drop `mailto:` for now; rate limit split (4.4). | Header values exact (RFC 8058 pair); footer present in text and HTML; replayed POST 204 and one row; GET changes nothing; unknown token 404; limit test with a valid token from one IP above 30 per minute; Gmail or IMAP `PRODUCT` send refused. |
+| S5 | Consume writes `recipient_opt_outs` only. Weaker reasons never overwrite a stronger row. Postmark `SpamComplaint` writes `COMPLAINT`. Suppressions page and MCP list show opt-outs and `scope`. | Click then bounce: both states stored, service blocked. Bounce then click: opt-out stored, row stays `BOUNCED`. Complaint webhook (fixture JSON, no network) writes `COMPLAINT`. Human removal of a `BOUNCED` row leaves the opt-out. |
+| S6 | Inbound unsubscribe reply handler (4.5), then add `mailto:` back to the header for enabled workspaces. | Strict match table (positive and negative phrases); only recipients we sent product mail to; idempotent; no agent draft is created; From not in our sends does nothing. |
+| S7 | Policy gate: end to end run (no real mail) of 4.6 and a short operator doc. | Checklist 4.6 signed off by Aaron. |
+
+What can ship before the policy publishes: S1 to S6 all can. None needs the policy. The policy sentence needs S1 to S5 live (S6 only if the policy mentions replying). Publish after S7.
+
+### 5.1 Interim manual rule (until S3 and S5 are live)
+
+Until the code enforces categories, the system cannot do the right thing alone. Until then:
+
+1. A product opt-out is recorded as a Contact-Ops tag `no-product-email` on the contact (tag name is a proposal; Contact-Ops is outside this repo and I did not inspect it). Source: a reply, a support message, or a person's request. Record within 2 business days (the legal limit is 10).
+2. Before ANY product send (newsletter, campaign, plan or product announcement, kit), the sender lists contacts with the tag and removes them from the recipient list by hand. Write the check in the send's runbook or task.
+3. Do NOT use `suppress_recipient` for a product opt-out. It blocks every message, including receipts and security notices, so the promise would be false.
+4. One-click links on kit sends already exist and write `UNSUBSCRIBED` rows that block everything. Leave those rows in place: they keep product mail off. When a service mail to such an address is refused with `recipient_suppressed`, a human sends it by hand and tells Aaron. Do not delete the row; it is the only record of the opt-out. Also add the tag, so the record survives S3.
+5. Do not publish the "unsubscribing does not stop service messages" sentence before S3 and S5 are live.
+
+## 6. Open questions (part f)
+
+For Aaron:
+
+1. Default category `PRODUCT` when none is given (2.3). Recommendation: yes. It is today's behaviour and fails loudly.
+2. Who may set `SERVICE` (2.2). Recommendation: trusted compose sources and kits only; replies derived server side; webmail new compose is `PRODUCT` unless staff mark it.
+3. Postmark stream per category. Today everything is sent with `transactional` true (`email.service.ts:2743,5115`). Product mail on the transactional stream risks the stream's reputation, and the provider's own suppression could then block service mail. Recommendation: route `PRODUCT` to a broadcast stream. I did not verify provider behaviour; check before S4.
+4. Lanes that drop headers (4.1). Recommendation: refuse `PRODUCT` on Gmail, Graph and IMAP in v1.
+5. Add a `COMPLAINT` writer from the `SpamComplaint` webhook (3.3). Recommendation: yes, in S5.
+6. Scope of an opt-out: per workspace (as every suppression is today) or per address across workspaces. Recommendation: per workspace. A cross workspace list would leak across tenants and break the isolation model. This needs all Magic Unicorn product mail to send from one workspace; please confirm that is true.
+7. Who may remove an opt-out and how a person re-subscribes. Recommendation: only a signed-in human with a note, never an agent; re-subscribe only when the person asks.
+
+For Perry:
+
+1. Definition lists. Recommendation: `SERVICE` = receipts and invoices, security and sign-in notices, account and billing notices, notices of changes to terms, privacy or service, replies to a message the person sent us. `PRODUCT` = newsletters, campaigns, announcements of products or plans, upsell.
+2. Mixed mail (a receipt with an upsell line). Recommendation: treat as `PRODUCT` (CAN-SPAM looks at primary purpose; the safe label is the stricter one), or keep the upsell out of service mail.
+3. Token expiry. Recommendation: never expire.
+4. Postal address in the footer (CAN-SPAM). Recommendation: put one in the product footer; please give the text.
+5. Reply-to-unsubscribe in the notice (section 13). Recommendation: say it only after S6 ships. Until then say "use the unsubscribe link".
+6. Timing. Recommendation: promise "within 2 business days"; the build does it in about a minute, the manual rule in 2 business days.
+7. Confirmation email after a reply unsubscribe. Recommendation: none in v1 (backscatter to forged senders). The one-click page is the confirmation.
