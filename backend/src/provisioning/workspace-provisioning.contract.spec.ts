@@ -1330,14 +1330,22 @@ describe('provisioning routes with the flag ON', () => {
     const before = w.db.snapshot();
     const res = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
     expect(res.status).toBe(409);
-    expect(res.body).toMatchObject({ code: 'LAST_ADMIN' });
+    expect(res.body).toMatchObject({
+      statusCode: 409,
+      code: 'LAST_ADMIN',
+      message: 'An organization must keep at least one active owner.',
+    });
     expect(w.db.snapshot()).toBe(before);
     expect(w.db.member('sub-grace', WS_A)).toMatchObject({ role: 'OWNER', status: 'ACTIVE' });
     expect(w.davis.authenticate('davis-app-a')).toBe(true);
     // A repeat is the same refusal, never a quiet 204.
     expect(await started.call('DELETE', `/${WS_A}/members/sub-grace`)).toMatchObject({
       status: 409,
-      body: { code: 'LAST_ADMIN' },
+      body: {
+        statusCode: 409,
+        code: 'LAST_ADMIN',
+        message: 'An organization must keep at least one active owner.',
+      },
     });
   });
 

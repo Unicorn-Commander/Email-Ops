@@ -228,7 +228,11 @@ export class MemberRemovalService {
         })) <= ownerRows
       ) {
         if (options.lastOwnerConflict409) {
-          throw new ConflictException({ code: 'LAST_ADMIN' });
+          throw new ConflictException({
+            statusCode: 409,
+            code: 'LAST_ADMIN',
+            message: 'An organization must keep at least one active owner.',
+          });
         }
         throw new BadRequestException('An organization must keep at least one active owner.');
       }
@@ -386,7 +390,11 @@ export class MemberRemovalService {
     );
     if (subjectOwnerRows === 0 || totalOwnerRows > subjectOwnerRows) return;
     if (options.lastOwnerConflict409) {
-      throw new ConflictException({ code: 'LAST_ADMIN' });
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'LAST_ADMIN',
+        message: 'An organization must keep at least one active owner.',
+      });
     }
     throw new BadRequestException('An organization must keep at least one active owner.');
   }
