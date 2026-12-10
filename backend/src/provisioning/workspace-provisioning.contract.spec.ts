@@ -1324,9 +1324,12 @@ describe('provisioning routes with the flag ON', () => {
   });
 
   // C11: an orphaned workspace answers 409 with code LAST_ADMIN, and nothing
-  // moves. In this world sub-grace is the only active OWNER of WS_A.
+  // moves. In this world sub-grace is the only active OWNER of WS_A, and the
+  // Davis key below belongs to GRACE, so a revoked key cannot hide behind a
+  // key owned by someone else.
   it('DELETE member: the sole active owner is a 409 with code LAST_ADMIN and state unchanged', async () => {
     const { w } = started;
+    seedDeviceKey(w.db, w.davis, WS_A, 'davis-app-grace', 'user-grace');
     const before = w.db.snapshot();
     const res = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
     expect(res.status).toBe(409);
@@ -1337,7 +1340,7 @@ describe('provisioning routes with the flag ON', () => {
     });
     expect(w.db.snapshot()).toBe(before);
     expect(w.db.member('sub-grace', WS_A)).toMatchObject({ role: 'OWNER', status: 'ACTIVE' });
-    expect(w.davis.authenticate('davis-app-a')).toBe(true);
+    expect(w.davis.authenticate('davis-app-grace')).toBe(true);
     // A repeat is the same refusal, never a quiet 204.
     expect(await started.call('DELETE', `/${WS_A}/members/sub-grace`)).toMatchObject({
       status: 409,
@@ -1347,6 +1350,11 @@ describe('provisioning routes with the flag ON', () => {
         message: 'An organization must keep at least one active owner.',
       },
     });
+    // Leave the world exactly as the tests after this one seeded it.
+    w.davis.live.delete('davis-app-grace');
+    w.db.tables.calendarDeviceKey = w.db.tables.calendarDeviceKey.filter(
+      (k) => k.id !== 'key-davis-app-grace',
+    );
   });
 
   // Review fix 1: the last-owner refusal happens before the Davis revoke, so
