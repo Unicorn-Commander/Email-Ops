@@ -306,6 +306,10 @@ export class WorkspaceProvisioningController {
   })
   @ApiResponse({ status: 400, description: 'eventAt is malformed or more than 5 seconds ahead.' })
   @ApiResponse({ status: 404, description: 'Unknown workspace.' })
+  @ApiResponse({
+    status: 409,
+    description: 'The subject is the last active owner: code LAST_ADMIN, and nothing was removed.',
+  })
   @ApiResponse({ status: 502, description: 'Davis could not confirm a device-key revoke.' })
   async removeMember(
     @Param('workspaceId') workspaceId: string,
@@ -319,6 +323,8 @@ export class WorkspaceProvisioningController {
     const workspace = await this.provisioning.findMappedById(workspaceId);
     const key = subject?.trim();
     if (!key || key.length > 255) return;
-    await this.removal.remove(workspace.id, key, { eventAt });
+    // C11: removing the last active owner is a 409 whose body carries code
+    // LAST_ADMIN; a workspace is never orphaned.
+    await this.removal.remove(workspace.id, key, { eventAt, lastOwnerConflict409: true });
   }
 }

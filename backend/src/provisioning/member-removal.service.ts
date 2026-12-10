@@ -1,6 +1,7 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   Optional,
@@ -51,10 +52,16 @@ export interface MemberRemovalResult {
 
 export interface MemberRemovalOptions {
   /**
-   * Refuse to remove the last active OWNER. The app's own member screen sets
-   * this; the control plane owns membership and is not second-guessed.
+   * Refuse to remove the last active OWNER with a 400. The app's own member
+   * screen sets this.
    */
   protectLastOwner?: boolean;
+  /**
+   * The same protection as `protectLastOwner`, but the refusal is a 409 whose
+   * body carries code LAST_ADMIN (C11: an orphaned workspace answers 409, not
+   * 400). The control-plane DELETE member hook sets this.
+   */
+  lastOwnerConflict409?: boolean;
   /**
    * When the control plane decided the removal. The row is stamped with the
    * LATER of this and the database clock: never earlier than now, so a late
@@ -190,7 +197,7 @@ export class MemberRemovalService {
       // and no identity link (which would give them a new key) can run until
       // this commits. Their keys are read under that lock.
       const personKeys = await lockPersonKeys(tx, subject, 'EXCLUSIVE');
-      if (options.protectLastOwner) {
+      if (options.protectLastOwner || options.lastOwnerConflict409) {
         await tx.$executeRaw`
           SELECT 1 FROM "memberships"
           WHERE "workspaceId" = ${workspaceId} AND "role"::text = 'OWNER' AND "status"::text = 'ACTIVE'
@@ -209,12 +216,15 @@ export class MemberRemovalService {
         (row) => row.role === WorkspaceRole.OWNER && row.status === MembershipStatus.ACTIVE,
       ).length;
       if (
-        options.protectLastOwner &&
+        (options.protectLastOwner || options.lastOwnerConflict409) &&
         ownerRows > 0 &&
         (await tx.membership.count({
           where: { workspaceId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
         })) <= ownerRows
       ) {
+        if (options.lastOwnerConflict409) {
+          throw new ConflictException({ code: 'LAST_ADMIN' });
+        }
         throw new BadRequestException('An organization must keep at least one active owner.');
       }
 
