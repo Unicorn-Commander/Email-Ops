@@ -77,6 +77,8 @@ const NOTHING: RevocationPlan = {
   personal_access_tokens: 0,
 };
 
+class LastOwnerRefusal extends Error {}
+
 /**
  * THE member-removal function. Both the control plane's
  * DELETE /provisioning/workspaces/:id/members/:subject and the app's own
@@ -189,154 +191,153 @@ export class MemberRemovalService {
 
     const captured: { id: string; encrypted: string }[] = [];
     const pendingClears: string[] = [];
-    const result = await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
-      // EOREM-4: invitations FIRST (the accept locks its invitation, then the
-      // membership), in this transaction, on every removal. A throw below
-      // (last owner, a changed device key) rolls this back with the rest.
-      await revokePendingInvitationsOf(tx, workspaceId, subject);
-      // The workspace row BEFORE the User row: an entitled sign-in holds it
-      // (its workspace upsert) while it waits for the User row, and the
-      // REVOKED row written below needs it (the foreign key).
-      await tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${workspaceId} FOR KEY SHARE`;
-      // The User row, exclusively: no sign-in, accept or re-add of this person
-      // and no identity link (which would give them a new key) can run until
-      // this commits. Their keys are read under that lock.
-      const personKeys = await lockPersonKeys(tx, subject, 'EXCLUSIVE');
-      if (options.protectLastOwner || options.lastOwnerConflict409) {
-        await tx.$executeRaw`
+    const runRemoval = async (): Promise<MemberRemovalResult> =>
+      this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+        // EOREM-4: invitations FIRST (the accept locks its invitation, then the
+        // membership), in this transaction, on every removal. A throw below
+        // (last owner, a changed device key) rolls this back with the rest.
+        await revokePendingInvitationsOf(tx, workspaceId, subject);
+        // The workspace row BEFORE the User row: an entitled sign-in holds it
+        // (its workspace upsert) while it waits for the User row, and the
+        // REVOKED row written below needs it (the foreign key).
+        await tx.$queryRaw`SELECT 1 FROM "workspaces" WHERE "id" = ${workspaceId} FOR KEY SHARE`;
+        // The User row, exclusively: no sign-in, accept or re-add of this person
+        // and no identity link (which would give them a new key) can run until
+        // this commits. Their keys are read under that lock.
+        const personKeys = await lockPersonKeys(tx, subject, 'EXCLUSIVE');
+        if (options.protectLastOwner || options.lastOwnerConflict409) {
+          await tx.$executeRaw`
           SELECT 1 FROM "memberships"
           WHERE "workspaceId" = ${workspaceId} AND "role"::text = 'OWNER' AND "status"::text = 'ACTIVE'
           FOR UPDATE`;
-      }
-      // The person's rows under every key, FOR UPDATE: from here no status
-      // change and no invitation issued BY this person can slip in before the
-      // stamp below, which is therefore read after every lock is held.
-      const locked = await lockMemberRows(tx, workspaceId, personKeys);
-      // Second pass, now that the rows are held: an invitation committed since
-      // the first pass (for example by an issuing transaction this removal
-      // just waited behind). It skips, never waits for, one an accept holds.
-      await revokePendingInvitationsOf(tx, workspaceId, subject, { skipLocked: true });
-      const wasMember = locked.some((row) => row.status !== MembershipStatus.REVOKED);
-      const ownerRows = locked.filter(
-        (row) => row.role === WorkspaceRole.OWNER && row.status === MembershipStatus.ACTIVE,
-      ).length;
-      if (
-        (options.protectLastOwner || options.lastOwnerConflict409) &&
-        ownerRows > 0 &&
-        (await tx.membership.count({
-          where: { workspaceId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
-        })) <= ownerRows
-      ) {
-        if (options.lastOwnerConflict409) {
-          throw new ConflictException({
-            statusCode: 409,
-            code: 'LAST_ADMIN',
-            message: 'An organization must keep at least one active owner.',
-          });
         }
-        throw new BadRequestException('An organization must keep at least one active owner.');
-      }
-
-      const revokedAt = new Date();
-      const keys = confirmedAtDavis.length
-        ? await tx.calendarDeviceKey.updateMany({
-            where: { workspaceId, id: { in: confirmedAtDavis }, revokedAt: null },
-            data: { revokedAt },
-          })
-        : { count: 0 };
-      // A key created between the Davis call and this transaction was not
-      // revoked at Davis; roll back rather than report a removal that leaks it.
-      const leftover = await tx.calendarDeviceKey.count({
-        where: this.boundKeyWhere(workspaceId, userIds, revokedAt),
-      });
-      if (leftover > 0) {
-        throw new ServiceUnavailableException(
-          'A calendar device key changed during removal. Retry the removal.',
-        );
-      }
-
-      const sessions = await tx.approvalSession.updateMany({
-        where: this.boundSessionWhere(workspaceId, userIds),
-        data: { revokedAt },
-      });
-
-      // EOREM-6: a token minted for THIS workspace always goes with the
-      // membership (it must not start working again if the person is added
-      // back); the person's other tokens follow the last-membership rule.
-      const revokesPats = await this.revokesUnbound(tx, workspaceId, personKeys);
-      const pats = await tx.personalAccessToken.updateMany({
-        where: this.patWhere(workspaceId, userIds, revokesPats),
-        data: { revokedAt },
-      });
-
-      const users = await tx.user.findMany({
-        where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } },
-        select: { id: true, kcRefreshTokenEnc: true, kcRefreshUpdatedAt: true },
-      });
-      let cleared = 0;
-      for (const user of users) {
-        let current: (typeof users)[number] | null = user;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          if (!current || current.kcRefreshTokenEnc === null) break;
-          const updated = await tx.user.updateMany({
-            where: {
-              id: current.id,
-              kcRefreshTokenEnc: current.kcRefreshTokenEnc,
-              kcRefreshUpdatedAt: current.kcRefreshUpdatedAt,
-            },
-            data: {
-              kcRefreshTokenEnc: null,
-              kcRefreshUpdatedAt: new Date(
-                Math.max(Date.now(), (current.kcRefreshUpdatedAt?.getTime() ?? 0) + 1),
-              ),
-            },
-          });
-          if (updated.count === 1) {
-            captured.push({ id: current.id, encrypted: current.kcRefreshTokenEnc });
-            cleared += 1;
-            break;
+        // The person's rows under every key, FOR UPDATE: from here no status
+        // change and no invitation issued BY this person can slip in before the
+        // stamp below, which is therefore read after every lock is held.
+        const locked = await lockMemberRows(tx, workspaceId, personKeys);
+        // Second pass, now that the rows are held: an invitation committed since
+        // the first pass (for example by an issuing transaction this removal
+        // just waited behind). It skips, never waits for, one an accept holds.
+        await revokePendingInvitationsOf(tx, workspaceId, subject, { skipLocked: true });
+        const wasMember = locked.some((row) => row.status !== MembershipStatus.REVOKED);
+        if (options.protectLastOwner || options.lastOwnerConflict409) {
+          const owners = await this.countUsableOwners(tx, workspaceId, personKeys);
+          if (owners.subject > 0 && owners.total <= owners.subject) {
+            throw new LastOwnerRefusal();
           }
-          // A refresh rotated the token. Retry once with the current value,
-          // and never revoke a token whose conditional clear did not succeed.
-          if (attempt === 0) {
-            current = await tx.user.findUnique({
-              where: { id: user.id },
-              select: { id: true, kcRefreshTokenEnc: true, kcRefreshUpdatedAt: true },
+        }
+
+        const revokedAt = new Date();
+        const keys = confirmedAtDavis.length
+          ? await tx.calendarDeviceKey.updateMany({
+              where: { workspaceId, id: { in: confirmedAtDavis }, revokedAt: null },
+              data: { revokedAt },
+            })
+          : { count: 0 };
+        // A key created between the Davis call and this transaction was not
+        // revoked at Davis; roll back rather than report a removal that leaks it.
+        const leftover = await tx.calendarDeviceKey.count({
+          where: this.boundKeyWhere(workspaceId, userIds, revokedAt),
+        });
+        if (leftover > 0) {
+          throw new ServiceUnavailableException(
+            'A calendar device key changed during removal. Retry the removal.',
+          );
+        }
+
+        const sessions = await tx.approvalSession.updateMany({
+          where: this.boundSessionWhere(workspaceId, userIds),
+          data: { revokedAt },
+        });
+
+        // EOREM-6: a token minted for THIS workspace always goes with the
+        // membership (it must not start working again if the person is added
+        // back); the person's other tokens follow the last-membership rule.
+        const revokesPats = await this.revokesUnbound(tx, workspaceId, personKeys);
+        const pats = await tx.personalAccessToken.updateMany({
+          where: this.patWhere(workspaceId, userIds, revokesPats),
+          data: { revokedAt },
+        });
+
+        const users = await tx.user.findMany({
+          where: { id: { in: userIds }, kcRefreshTokenEnc: { not: null } },
+          select: { id: true, kcRefreshTokenEnc: true, kcRefreshUpdatedAt: true },
+        });
+        let cleared = 0;
+        for (const user of users) {
+          let current: (typeof users)[number] | null = user;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (!current || current.kcRefreshTokenEnc === null) break;
+            const updated = await tx.user.updateMany({
+              where: {
+                id: current.id,
+                kcRefreshTokenEnc: current.kcRefreshTokenEnc,
+                kcRefreshUpdatedAt: current.kcRefreshUpdatedAt,
+              },
+              data: {
+                kcRefreshTokenEnc: null,
+                kcRefreshUpdatedAt: new Date(
+                  Math.max(Date.now(), (current.kcRefreshUpdatedAt?.getTime() ?? 0) + 1),
+                ),
+              },
             });
-          } else {
-            pendingClears.push(user.id);
+            if (updated.count === 1) {
+              captured.push({ id: current.id, encrypted: current.kcRefreshTokenEnc });
+              cleared += 1;
+              break;
+            }
+            // A refresh rotated the token. Retry once with the current value,
+            // and never revoke a token whose conditional clear did not succeed.
+            if (attempt === 0) {
+              current = await tx.user.findUnique({
+                where: { id: user.id },
+                select: { id: true, kcRefreshTokenEnc: true, kcRefreshUpdatedAt: true },
+              });
+            } else {
+              pendingClears.push(user.id);
+            }
           }
         }
-      }
 
-      // EOREM-1: the row stays, REVOKED, stamped by the database clock in this
-      // one statement (after the locks above). Never a delete.
-      await writeRevoked(tx, workspaceId, subject, options.eventAt ?? null);
-      await writeRevokedUnderKeys(
-        tx,
-        workspaceId,
-        subject,
-        personKeys.filter((key) => key !== subject),
-      );
-      // The grants hung off the row through ON DELETE CASCADE; the row no
-      // longer goes, so they are deleted here. A re-added member starts with
-      // no grant nobody chose.
-      await tx.mailboxGrant.deleteMany({
-        where: { workspaceId, memberKey: { in: personKeys } },
+        // EOREM-1: the row stays, REVOKED, stamped by the database clock in this
+        // one statement (after the locks above). Never a delete.
+        await writeRevoked(tx, workspaceId, subject, options.eventAt ?? null);
+        await writeRevokedUnderKeys(
+          tx,
+          workspaceId,
+          subject,
+          personKeys.filter((key) => key !== subject),
+        );
+        // The grants hung off the row through ON DELETE CASCADE; the row no
+        // longer goes, so they are deleted here. A re-added member starts with
+        // no grant nobody chose.
+        await tx.mailboxGrant.deleteMany({
+          where: { workspaceId, memberKey: { in: personKeys } },
+        });
+        await tx.agentGrant.deleteMany({ where: { workspaceId, memberKey: { in: personKeys } } });
+
+        return {
+          removed: wasMember,
+          revoked: {
+            calendar_device_keys: keys.count,
+            approval_sessions: sessions.count,
+            personal_access_tokens: pats.count,
+            refresh_token: cleared > 0 ? 1 : 0,
+            revocation_pending: pendingClears.length > 0 ? 1 : 0,
+          },
+        };
       });
-      await tx.agentGrant.deleteMany({ where: { workspaceId, memberKey: { in: personKeys } } });
 
-      return {
-        removed: wasMember,
-        revoked: {
-          calendar_device_keys: keys.count,
-          approval_sessions: sessions.count,
-          personal_access_tokens: pats.count,
-          refresh_token: cleared > 0 ? 1 : 0,
-          revocation_pending: pendingClears.length > 0 ? 1 : 0,
-        },
-      };
-    });
+    let result: MemberRemovalResult;
+    try {
+      result = await runRemoval();
+    } catch (error) {
+      if (error instanceof LastOwnerRefusal) {
+        await this.stampDavisConfirmedKeysAfterRefusal(workspaceId, confirmedAtDavis);
+        throw this.lastOwnerError(options);
+      }
+      throw error;
+    }
 
     // The transaction has committed. A realm failure must not undo removal.
     for (const userId of pendingClears) this.logRevocationPending(userId, null);
@@ -360,8 +361,10 @@ export class MemberRemovalService {
 
   /**
    * Read-only last-owner check, before any external side effect. Mirrors the
-   * locked condition inside `remove`: the subject holds an active OWNER row
-   * and every active OWNER row in the workspace is theirs.
+   * locked condition inside `remove`: the subject holds at least one usable
+   * active OWNER row, and every usable active OWNER row in the workspace is
+   * theirs. An OWNER membership is usable only when its `userKey` matches an
+   * active User row by User.keycloakId or User.id.
    */
   private async refuseIfLastOwner(
     workspaceId: string,
@@ -370,33 +373,79 @@ export class MemberRemovalService {
   ): Promise<void> {
     if (!(options.protectLastOwner || options.lastOwnerConflict409)) return;
     const keys = await this.keysOf(subject);
-    const [subjectOwnerRows, totalOwnerRows] = await this.prisma.withWorkspace(
-      workspaceId,
-      null,
-      async (tx) =>
-        Promise.all([
-          tx.membership.count({
-            where: {
-              workspaceId,
-              userKey: { in: keys },
-              role: WorkspaceRole.OWNER,
-              status: MembershipStatus.ACTIVE,
-            },
-          }),
-          tx.membership.count({
-            where: { workspaceId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
-          }),
-        ]),
+    const owners = await this.prisma.withWorkspace(workspaceId, null, async (tx) =>
+      this.countUsableOwners(tx, workspaceId, keys),
     );
-    if (subjectOwnerRows === 0 || totalOwnerRows > subjectOwnerRows) return;
+    if (owners.subject === 0 || owners.total > owners.subject) return;
+    throw this.lastOwnerError(options);
+  }
+
+  /**
+   * Counts active OWNER memberships in the workspace whose `userKey` resolves
+   * to an active User row. `subject` counts the rows belonging to `subjectKeys`,
+   * i.e. the rows a removal would take with it.
+   */
+  private async countUsableOwners(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    subjectKeys: string[],
+  ): Promise<{ total: number; subject: number }> {
+    const ownerRows = await tx.membership.findMany({
+      where: { workspaceId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
+      select: { userKey: true },
+    });
+    if (ownerRows.length === 0) return { total: 0, subject: 0 };
+
+    const ownerKeys = [...new Set(ownerRows.map((row) => row.userKey))];
+    const usableUsers = await tx.user.findMany({
+      where: {
+        isActive: true,
+        OR: [{ id: { in: ownerKeys } }, { keycloakId: { in: ownerKeys } }],
+      },
+      select: { id: true, keycloakId: true },
+    });
+    const usableKeys = new Set(
+      usableUsers.flatMap((user) => [user.id, user.keycloakId ?? '']).filter(Boolean),
+    );
+    const subject = new Set(subjectKeys);
+
+    let total = 0;
+    let subjectCount = 0;
+    for (const row of ownerRows) {
+      if (!usableKeys.has(row.userKey)) continue;
+      total += 1;
+      if (subject.has(row.userKey)) subjectCount += 1;
+    }
+    return { total, subject: subjectCount };
+  }
+
+  private lastOwnerError(options: MemberRemovalOptions): ConflictException | BadRequestException {
     if (options.lastOwnerConflict409) {
-      throw new ConflictException({
+      return new ConflictException({
         statusCode: 409,
         code: 'LAST_ADMIN',
         message: 'An organization must keep at least one active owner.',
       });
     }
-    throw new BadRequestException('An organization must keep at least one active owner.');
+    return new BadRequestException('An organization must keep at least one active owner.');
+  }
+
+  /**
+   * The Davis key revoke happened before the transaction that refused the
+   * removal. After that transaction rolls back, stamp the same rows Davis has
+   * already revoked so the database does not keep offering a dead key.
+   */
+  private async stampDavisConfirmedKeysAfterRefusal(
+    workspaceId: string,
+    keyIds: string[],
+  ): Promise<void> {
+    if (keyIds.length === 0) return;
+    await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+      await tx.calendarDeviceKey.updateMany({
+        where: { id: { in: keyIds }, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+    });
   }
 
   /** Davis is authoritative for device keys: confirm every revoke first. */

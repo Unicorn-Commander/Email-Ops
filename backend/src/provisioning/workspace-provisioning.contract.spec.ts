@@ -7,6 +7,7 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   INestApplication,
   Logger,
@@ -293,6 +294,33 @@ function seedDeviceKey(
     expiresAt: new Date(Date.now() + 86_400_000),
     revokedAt: null,
   });
+}
+
+function pushUserRow(db: FakeDb, userKey: string, isActive = true) {
+  const id = `user-${userKey}`;
+  db.tables.user.push({
+    id,
+    keycloakId: userKey,
+    email: `${userKey}@example.com`,
+    username: userKey.replace(/^sub-/, ''),
+    isActive,
+  });
+  return id;
+}
+
+function pushMembership(db: FakeDb, workspaceId: string, userKey: string, role = 'MEMBER') {
+  db.tables.membership.push({
+    userKey,
+    workspaceId,
+    role,
+    status: 'ACTIVE',
+    createdAt: new Date(),
+  });
+}
+
+function pushOwner(db: FakeDb, workspaceId: string, userKey: string, isActive = true) {
+  pushUserRow(db, userKey, isActive);
+  pushMembership(db, workspaceId, userKey, 'OWNER');
 }
 
 function world(env: Record<string, string> = {}) {
@@ -716,6 +744,103 @@ describe('MemberRemovalService (the one removal function)', () => {
     expect(w.db.member('sub-grace', WS_A)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
     await expect(w.removal.remove(WS_A, 'sub-grace')).resolves.toMatchObject({ removed: true });
     expect(w.db.member('sub-grace', WS_A)).toMatchObject({ status: 'REVOKED' });
+  });
+
+  it('leaves the last usable owner only; an admin alone is removable', async () => {
+    const w = world();
+    pushUserRow(w.db, 'sub-solo-admin');
+    pushMembership(w.db, WS_B, 'sub-solo-admin', 'ADMIN');
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-solo-admin', { protectLastOwner: true }),
+    ).resolves.toMatchObject({ removed: true });
+    expect(w.db.member('sub-solo-admin', WS_B)).toMatchObject({ status: 'REVOKED', role: 'ADMIN' });
+  });
+
+  it('does not protect a last owner whose user account is deactivated', async () => {
+    const w = world();
+    pushOwner(w.db, WS_B, 'sub-inactive-owner', false);
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-inactive-owner', { protectLastOwner: true }),
+    ).resolves.toMatchObject({ removed: true });
+    expect(w.db.member('sub-inactive-owner', WS_B)).toMatchObject({
+      status: 'REVOKED',
+      role: 'OWNER',
+    });
+  });
+
+  it('does not protect a last owner membership with no matching user', async () => {
+    const w = world();
+    pushMembership(w.db, WS_B, 'sub-no-user-owner', 'OWNER');
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-no-user-owner', { protectLastOwner: true }),
+    ).resolves.toMatchObject({ removed: true });
+    expect(w.db.member('sub-no-user-owner', WS_B)).toMatchObject({
+      status: 'REVOKED',
+      role: 'OWNER',
+    });
+  });
+
+  it('protects a usable owner when the only other owner is deactivated', async () => {
+    const w = world();
+    pushOwner(w.db, WS_B, 'sub-usable-owner');
+    pushOwner(w.db, WS_B, 'sub-retired-owner', false);
+    const before = w.db.snapshot();
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-usable-owner', { protectLastOwner: true }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(w.db.snapshot()).toBe(before);
+    expect(w.db.member('sub-usable-owner', WS_B)).toMatchObject({
+      status: 'ACTIVE',
+      role: 'OWNER',
+    });
+  });
+
+  it('protects a usable owner when the only other owner has no user row', async () => {
+    const w = world();
+    pushOwner(w.db, WS_B, 'sub-usable-owner');
+    pushMembership(w.db, WS_B, 'sub-orphan-owner', 'OWNER');
+    const before = w.db.snapshot();
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-usable-owner', { lastOwnerConflict409: true }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(w.db.snapshot()).toBe(before);
+    expect(w.db.member('sub-usable-owner', WS_B)).toMatchObject({
+      status: 'ACTIVE',
+      role: 'OWNER',
+    });
+  });
+
+  it('stamps a Davis-confirmed key when the locked last-owner re-check refuses', async () => {
+    const w = world();
+    w.db.tables.calendarDeviceKey = [];
+    w.davis.live.clear();
+    pushOwner(w.db, WS_B, 'sub-p8-owner');
+    pushOwner(w.db, WS_B, 'sub-p8-second');
+    seedDeviceKey(w.db, w.davis, WS_B, 'davis-p8', 'user-sub-p8-owner');
+
+    const originalRevoke = w.davis.revokeKey.bind(w.davis);
+    w.davis.revokeKey = async (appId: string) => {
+      const result = await originalRevoke(appId);
+      const second = w.db.tables.user.find((row) => row.keycloakId === 'sub-p8-second')!;
+      second.isActive = false;
+      return result;
+    };
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-p8-owner', { lastOwnerConflict409: true }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(w.db.member('sub-p8-owner', WS_B)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
+    expect(w.db.tables.user.find((row) => row.keycloakId === 'sub-p8-second')!.isActive).toBe(
+      false,
+    );
+    expect(w.davis.authenticate('davis-p8')).toBe(false);
+    const key = w.db.tables.calendarDeviceKey.find((row) => row.davisAppId === 'davis-p8')!;
+    expect(key.revokedAt).toBeInstanceOf(Date);
   });
 
   it('the app’s own member screen uses the same function and rule', async () => {
@@ -1379,13 +1504,7 @@ describe('provisioning routes with the flag ON', () => {
 
   it('DELETE member: an owner goes when another active owner remains', async () => {
     const { w } = started;
-    w.db.tables.membership.push({
-      userKey: 'sub-harbor-owner',
-      workspaceId: WS_A,
-      role: 'OWNER',
-      status: 'ACTIVE',
-      createdAt: new Date(),
-    });
+    pushOwner(w.db, WS_A, 'sub-harbor-owner');
     const removed = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
     expect(removed.status).toBe(204);
     expect(w.db.member('sub-grace', WS_A)).toMatchObject({
@@ -1429,13 +1548,7 @@ describe('provisioning routes with the flag ON', () => {
     // A field this app does not know never turns a removal into a 400. Grace
     // is the only active OWNER; C11 would refuse her removal, so give the
     // workspace a second owner first.
-    w.db.tables.membership.push({
-      userKey: 'sub-harbor-owner',
-      workspaceId: WS_A,
-      role: 'OWNER',
-      status: 'ACTIVE',
-      createdAt: new Date(),
-    });
+    pushOwner(w.db, WS_A, 'sub-harbor-owner');
     const withExtra = await started.call('DELETE', `/${WS_A}/members/sub-grace`, {
       eventAt: new Date().toISOString().replace('Z', '+00:00'),
       email: 'grace@example.com',
