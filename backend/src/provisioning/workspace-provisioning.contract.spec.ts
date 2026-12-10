@@ -1317,6 +1317,50 @@ describe('provisioning routes with the flag ON', () => {
     expect((await started.call('DELETE', '/ws-unknown/members/sub-ada')).status).toBe(404);
   });
 
+  // C11: an orphaned workspace answers 409 with code LAST_ADMIN, and nothing
+  // moves. In this world sub-grace is the only active OWNER of WS_A.
+  it('DELETE member: the sole active owner is a 409 with code LAST_ADMIN and state unchanged', async () => {
+    const { w } = started;
+    const before = w.db.snapshot();
+    const res = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'LAST_ADMIN' });
+    expect(w.db.snapshot()).toBe(before);
+    expect(w.db.member('sub-grace', WS_A)).toMatchObject({ role: 'OWNER', status: 'ACTIVE' });
+    expect(w.davis.authenticate('davis-app-a')).toBe(true);
+    // A repeat is the same refusal, never a quiet 204.
+    expect(await started.call('DELETE', `/${WS_A}/members/sub-grace`)).toMatchObject({
+      status: 409,
+      body: { code: 'LAST_ADMIN' },
+    });
+  });
+
+  it('DELETE member: an owner goes when another active owner remains', async () => {
+    const { w } = started;
+    w.db.tables.membership.push({
+      userKey: 'sub-harbor-owner',
+      workspaceId: WS_A,
+      role: 'OWNER',
+      status: 'ACTIVE',
+      createdAt: new Date(),
+    });
+    const removed = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
+    expect(removed.status).toBe(204);
+    expect(w.db.member('sub-grace', WS_A)).toMatchObject({
+      role: 'OWNER',
+      status: 'REVOKED',
+      isDefault: false,
+    });
+    expect(w.db.member('sub-grace', WS_A)!.revokedAt).toBeInstanceOf(Date);
+    expect(w.db.member('sub-harbor-owner', WS_A)).toMatchObject({
+      role: 'OWNER',
+      status: 'ACTIVE',
+    });
+    expect(w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'ACTIVE' });
+    expect(w.db.member('sub-ada', WS_B)).toMatchObject({ status: 'ACTIVE' });
+    expect(w.davis.authenticate('davis-app-a')).toBe(true);
+  });
+
   it('DELETE member: an optional eventAt stamps the later of it and now', async () => {
     const { w } = started;
     const stamp = (key: string) => (w.db.member(key, WS_A)!.revokedAt as Date).getTime();
@@ -1340,7 +1384,16 @@ describe('provisioning routes with the flag ON', () => {
       (await started.call('DELETE', `/${WS_A}/members/sub-ada`, { eventAt: ahead })).status,
     ).toBe(204);
     expect(stamp('sub-ada')).toBe(new Date(ahead).getTime());
-    // A field this app does not know never turns a removal into a 400.
+    // A field this app does not know never turns a removal into a 400. Grace
+    // is the only active OWNER; C11 would refuse her removal, so give the
+    // workspace a second owner first.
+    w.db.tables.membership.push({
+      userKey: 'sub-harbor-owner',
+      workspaceId: WS_A,
+      role: 'OWNER',
+      status: 'ACTIVE',
+      createdAt: new Date(),
+    });
     const withExtra = await started.call('DELETE', `/${WS_A}/members/sub-grace`, {
       eventAt: new Date().toISOString().replace('Z', '+00:00'),
       email: 'grace@example.com',
