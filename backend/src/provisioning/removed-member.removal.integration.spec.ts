@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MembershipStatus, WorkspaceRole } from '@prisma/client';
 import { readFileSync } from 'fs';
@@ -281,6 +281,39 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       await h.member(here, second.keycloakId!, WorkspaceRole.OWNER);
       await expect(
         removal.remove(here, owner.keycloakId!, { protectLastOwner: true }),
+      ).resolves.toMatchObject({ removed: true });
+      expect(await h.row(here, owner.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+    });
+
+    // C11 on PostgreSQL: the hook's refusal is 409 LAST_ADMIN and no row moves.
+    it('the hook refuses the sole owner with 409 LAST_ADMIN and changes no row', async () => {
+      const here = await h.workspace();
+      const owner = await h.user('owner409');
+      await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+      const invite = await pendingInvitation(here, owner.email.toLowerCase());
+
+      const err = await removal
+        .remove(here, owner.keycloakId!, { lastOwnerConflict409: true })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.getStatus()).toBe(409);
+      expect(err.getResponse()).toMatchObject({
+        statusCode: 409,
+        code: 'LAST_ADMIN',
+        message: 'An organization must keep at least one active owner.',
+      });
+      expect(await h.row(here, owner.keycloakId!)).toMatchObject({
+        status: 'ACTIVE',
+        role: 'OWNER',
+        revokedAt: null,
+      });
+      expect(await invitationStatus(invite)).toBe('PENDING');
+
+      // With a second owner the same hook option goes through.
+      const second = await h.user('owner2');
+      await h.member(here, second.keycloakId!, WorkspaceRole.OWNER);
+      await expect(
+        removal.remove(here, owner.keycloakId!, { lastOwnerConflict409: true }),
       ).resolves.toMatchObject({ removed: true });
       expect(await h.row(here, owner.keycloakId!)).toMatchObject({ status: 'REVOKED' });
     });
