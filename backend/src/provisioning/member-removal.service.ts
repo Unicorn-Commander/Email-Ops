@@ -434,18 +434,35 @@ export class MemberRemovalService {
    * The Davis key revoke happened before the transaction that refused the
    * removal. After that transaction rolls back, stamp the same rows Davis has
    * already revoked so the database does not keep offering a dead key.
+   *
+   * Never throws: a failed stamp must not turn the refusal into a 500. It is
+   * logged (workspace, key count and error kind only; never the error message,
+   * which can carry query parameters) and the caller still answers the
+   * refusal. The keys are then revoked at Davis but unstamped here, the same
+   * state any other rollback after the Davis revoke leaves (see the class doc).
    */
   private async stampDavisConfirmedKeysAfterRefusal(
     workspaceId: string,
     keyIds: string[],
   ): Promise<void> {
     if (keyIds.length === 0) return;
-    await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
-      await tx.calendarDeviceKey.updateMany({
-        where: { id: { in: keyIds }, revokedAt: null },
-        data: { revokedAt: new Date() },
+    try {
+      await this.prisma.withWorkspace(workspaceId, null, async (tx) => {
+        await tx.calendarDeviceKey.updateMany({
+          where: { id: { in: keyIds }, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
       });
-    });
+    } catch (error) {
+      const kind = error instanceof Error ? error.name : typeof error;
+      const code = (error as { code?: unknown } | null)?.code;
+      const safeCode =
+        typeof code === 'string' && /^[A-Za-z0-9_]{1,16}$/.test(code) ? code : 'none';
+      this.logger.warn(
+        `Davis-revoked key stamp failed after a last-owner refusal: workspace=${workspaceId} ` +
+          `keys=${keyIds.length} error=${kind} code=${safeCode}`,
+      );
+    }
   }
 
   /** Davis is authoritative for device keys: confirm every revoke first. */

@@ -843,6 +843,53 @@ describe('MemberRemovalService (the one removal function)', () => {
     expect(key.revokedAt).toBeInstanceOf(Date);
   });
 
+  it('a failed stamp after the locked refusal still answers 409 LAST_ADMIN and logs no secret', async () => {
+    const w = world();
+    w.db.tables.calendarDeviceKey = [];
+    w.davis.live.clear();
+    pushOwner(w.db, WS_B, 'sub-p8-owner');
+    pushOwner(w.db, WS_B, 'sub-p8-second');
+    seedDeviceKey(w.db, w.davis, WS_B, 'davis-p8', 'user-sub-p8-owner');
+
+    const originalRevoke = w.davis.revokeKey.bind(w.davis);
+    w.davis.revokeKey = async (appId: string) => {
+      const result = await originalRevoke(appId);
+      w.db.tables.user.find((row) => row.keycloakId === 'sub-p8-second')!.isActive = false;
+      return result;
+    };
+    // The stamp is the only device-key write on the refusal path: make it fail,
+    // with a message that must never reach the log.
+    const fixtureSecret = randomUUID();
+    (w.prisma as any).calendarDeviceKey.updateMany = async () => {
+      throw Object.assign(new Error(`connection lost password=${fixtureSecret}`), {
+        code: 'P1017',
+      });
+    };
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const err = await w.removal
+        .remove(WS_B, 'sub-p8-owner', { lastOwnerConflict409: true })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.getStatus()).toBe(409);
+      expect(err.getResponse()).toMatchObject({ statusCode: 409, code: 'LAST_ADMIN' });
+      expect(w.db.member('sub-p8-owner', WS_B)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
+      expect(w.davis.authenticate('davis-p8')).toBe(false);
+      // The stamp did not land; its failure is logged by kind, never by message.
+      const key = w.db.tables.calendarDeviceKey.find((row) => row.davisAppId === 'davis-p8')!;
+      expect(key.revokedAt).toBeNull();
+      const stampLogs = warn.mock.calls.filter(([line]) => String(line).includes('stamp failed'));
+      expect(stampLogs).toHaveLength(1);
+      expect(String(stampLogs[0][0])).toContain(`workspace=${WS_B} keys=1 error=Error code=P1017`);
+      const logged = JSON.stringify(warn.mock.calls);
+      // Boolean assertions: even a failing test must not print the fixture secret.
+      expect(logged.includes(fixtureSecret)).toBe(false);
+      expect(logged.includes('davis-p8')).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('the app’s own member screen uses the same function and rule', async () => {
     const w = world();
     const c = await credentials(w);
