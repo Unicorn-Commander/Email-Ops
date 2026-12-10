@@ -401,6 +401,66 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
       expect(revokedAt(gone)).not.toBeNull();
     });
 
+    // EO-HOOK-LAST-OWNER-1 on PostgreSQL: only a USABLE owner (an ACTIVE OWNER
+    // row whose user is active) counts, for protection and for relief. An
+    // ADMIN is never an owner, so it is no relief and it is not protected.
+    it('only a usable owner counts: a deactivated owner or an active admin is no relief; an admin is removable', async () => {
+      const hook = { lastOwnerConflict409: true };
+      const expectRefused409 = async (workspaceId: string, subject: string) => {
+        const err = await removal.remove(workspaceId, subject, hook).catch((e) => e);
+        expect(err).toBeInstanceOf(ConflictException);
+        expect(err.getStatus()).toBe(409);
+        expect(err.getResponse()).toMatchObject({ statusCode: 409, code: 'LAST_ADMIN' });
+        expect(await h.row(workspaceId, subject)).toMatchObject({
+          status: 'ACTIVE',
+          role: 'OWNER',
+          revokedAt: null,
+        });
+      };
+
+      // The only other owner is deactivated: the usable owner is refused 409.
+      const retiredHere = await h.workspace();
+      const usable = await h.user('owner-usable');
+      const retired = await h.user('owner-retired');
+      await h.admin.user.update({ where: { id: retired.id }, data: { isActive: false } });
+      await h.member(retiredHere, usable.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(retiredHere, retired.keycloakId!, WorkspaceRole.OWNER);
+      await expectRefused409(retiredHere, usable.keycloakId!);
+      // The deactivated owner itself is not protected, and its removal is no relief.
+      await expect(removal.remove(retiredHere, retired.keycloakId!, hook)).resolves.toMatchObject({
+        removed: true,
+      });
+      await expectRefused409(retiredHere, usable.keycloakId!);
+
+      // An owner and an ACTIVE ADMIN: the admin is no relief, the owner is refused 409.
+      const adminHere = await h.workspace();
+      const owner = await h.user('owner');
+      const admin = await h.user('admin');
+      await h.member(adminHere, owner.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(adminHere, admin.keycloakId!, WorkspaceRole.ADMIN);
+      await expectRefused409(adminHere, owner.keycloakId!);
+      // That workspace's only ADMIN is removable.
+      await expect(removal.remove(adminHere, admin.keycloakId!, hook)).resolves.toMatchObject({
+        removed: true,
+      });
+      expect(await h.row(adminHere, admin.keycloakId!)).toMatchObject({
+        status: 'REVOKED',
+        role: 'ADMIN',
+      });
+
+      // A sole ADMIN with no owner at all is removable too (LAST_ADMIN guards owners).
+      const soloHere = await h.workspace();
+      const solo = await h.user('solo-admin');
+      await h.member(soloHere, solo.keycloakId!, WorkspaceRole.ADMIN);
+      await expect(removal.remove(soloHere, solo.keycloakId!, hook)).resolves.toMatchObject({
+        removed: true,
+      });
+      expect(await h.row(soloHere, solo.keycloakId!)).toMatchObject({
+        status: 'REVOKED',
+        role: 'ADMIN',
+      });
+    });
+
     // EOREM-4: one transaction with the membership write.
     it('a refused removal rolls its invitation revoke back with everything else', async () => {
       const here = await h.workspace();
