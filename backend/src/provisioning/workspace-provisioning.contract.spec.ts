@@ -274,7 +274,13 @@ function seedPeople(db: FakeDb) {
   return { ada, grace };
 }
 
-function seedDeviceKey(db: FakeDb, davis: FakeDavis, workspaceId: string, appId: string) {
+function seedDeviceKey(
+  db: FakeDb,
+  davis: FakeDavis,
+  workspaceId: string,
+  appId: string,
+  createdById = 'user-ada',
+) {
   davis.live.add(appId);
   db.tables.calendarDeviceKey.push({
     id: `key-${appId}`,
@@ -282,7 +288,7 @@ function seedDeviceKey(db: FakeDb, davis: FakeDavis, workspaceId: string, appId:
     mailboxId: `mbx-${workspaceId}`,
     label: 'Phone',
     davisAppId: appId,
-    createdById: 'user-ada',
+    createdById,
     createdAt: new Date(),
     expiresAt: new Date(Date.now() + 86_400_000),
     revokedAt: null,
@@ -1333,6 +1339,26 @@ describe('provisioning routes with the flag ON', () => {
       status: 409,
       body: { code: 'LAST_ADMIN' },
     });
+  });
+
+  // Review fix 1: the last-owner refusal happens before the Davis revoke, so
+  // a refused DELETE revokes nothing anywhere and the owner's own key lives.
+  it('DELETE member: the last-owner refusal performs no Davis revoke at all', async () => {
+    const { w } = started;
+    seedDeviceKey(w.db, w.davis, WS_A, 'davis-app-grace', 'user-grace');
+    const revokedCalls = w.davis.revoked.length;
+    const res = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
+    expect(res.status).toBe(409);
+    expect(w.davis.revoked.length).toBe(revokedCalls);
+    expect(w.davis.authenticate('davis-app-grace')).toBe(true);
+    expect(
+      w.db.tables.calendarDeviceKey.find((k) => k.id === 'key-davis-app-grace')?.revokedAt,
+    ).toBeNull();
+    // Leave the world exactly as the tests after this one seeded it.
+    w.davis.live.delete('davis-app-grace');
+    w.db.tables.calendarDeviceKey = w.db.tables.calendarDeviceKey.filter(
+      (k) => k.id !== 'key-davis-app-grace',
+    );
   });
 
   it('DELETE member: an owner goes when another active owner remains', async () => {

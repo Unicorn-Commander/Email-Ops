@@ -178,6 +178,11 @@ export class MemberRemovalService {
     if (options.eventAt && (await eventAtIsTooFarAhead(this.prisma, options.eventAt))) {
       throw new BadRequestException('eventAt is more than 5 seconds in the future.');
     }
+    // The last-owner refusal happens BEFORE the Davis revoke: a refused
+    // removal must not revoke anything anywhere. The same check runs locked
+    // inside the transaction below and stays authoritative; this read-only
+    // pass only keeps a doomed removal from reaching Davis.
+    await this.refuseIfLastOwner(workspaceId, subject, options);
     const people = await this.people(subject);
     const userIds = people.map((user) => user.id);
     const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);
@@ -347,6 +352,43 @@ export class MemberRemovalService {
   /** Keep credential-bearing objects out of the logging scope entirely. */
   private logRevocationPending(userId: string, status: number | null): void {
     this.logger.warn(`Keycloak revocation pending: user=${userId} status=${status ?? 0}`);
+  }
+
+  /**
+   * Read-only last-owner check, before any external side effect. Mirrors the
+   * locked condition inside `remove`: the subject holds an active OWNER row
+   * and every active OWNER row in the workspace is theirs.
+   */
+  private async refuseIfLastOwner(
+    workspaceId: string,
+    subject: string,
+    options: MemberRemovalOptions,
+  ): Promise<void> {
+    if (!(options.protectLastOwner || options.lastOwnerConflict409)) return;
+    const keys = await this.keysOf(subject);
+    const [subjectOwnerRows, totalOwnerRows] = await this.prisma.withWorkspace(
+      workspaceId,
+      null,
+      async (tx) =>
+        Promise.all([
+          tx.membership.count({
+            where: {
+              workspaceId,
+              userKey: { in: keys },
+              role: WorkspaceRole.OWNER,
+              status: MembershipStatus.ACTIVE,
+            },
+          }),
+          tx.membership.count({
+            where: { workspaceId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
+          }),
+        ]),
+    );
+    if (subjectOwnerRows === 0 || totalOwnerRows > subjectOwnerRows) return;
+    if (options.lastOwnerConflict409) {
+      throw new ConflictException({ code: 'LAST_ADMIN' });
+    }
+    throw new BadRequestException('An organization must keep at least one active owner.');
   }
 
   /** Davis is authoritative for device keys: confirm every revoke first. */
