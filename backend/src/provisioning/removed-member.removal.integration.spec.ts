@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MembershipStatus, WorkspaceRole } from '@prisma/client';
 import { readFileSync } from 'fs';
@@ -283,6 +283,182 @@ describe('a removal leaves a REVOKED row (EOREM-1, EOREM-4, EOREM-6)', () => {
         removal.remove(here, owner.keycloakId!, { protectLastOwner: true }),
       ).resolves.toMatchObject({ removed: true });
       expect(await h.row(here, owner.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+    });
+
+    // C11 on PostgreSQL: the hook's refusal is 409 LAST_ADMIN and no row moves.
+    it('the hook refuses the sole owner with 409 LAST_ADMIN and changes no row', async () => {
+      const here = await h.workspace();
+      const owner = await h.user('owner409');
+      await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+      const invite = await pendingInvitation(here, owner.email.toLowerCase());
+
+      const err = await removal
+        .remove(here, owner.keycloakId!, { lastOwnerConflict409: true })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.getStatus()).toBe(409);
+      expect(err.getResponse()).toMatchObject({
+        statusCode: 409,
+        code: 'LAST_ADMIN',
+        message: 'An organization must keep at least one active owner.',
+      });
+      expect(await h.row(here, owner.keycloakId!)).toMatchObject({
+        status: 'ACTIVE',
+        role: 'OWNER',
+        revokedAt: null,
+      });
+      expect(await invitationStatus(invite)).toBe('PENDING');
+
+      // With a second owner the same hook option goes through.
+      const second = await h.user('owner2');
+      await h.member(here, second.keycloakId!, WorkspaceRole.OWNER);
+      await expect(
+        removal.remove(here, owner.keycloakId!, { lastOwnerConflict409: true }),
+      ).resolves.toMatchObject({ removed: true });
+      expect(await h.row(here, owner.keycloakId!)).toMatchObject({ status: 'REVOKED' });
+    });
+
+    // EO-HOOK-LAST-OWNER-1: two removals of the last two usable owners overlap
+    // AFTER the read-only pre-check (both pass it and both reach Davis). The
+    // locked re-check inside the transaction decides: one goes through, the
+    // other is refused 409 LAST_ADMIN, and the workspace keeps an owner.
+    it('two overlapping removals of the last two owners: one is refused 409, one owner stays', async () => {
+      const here = await h.workspace();
+      const mailboxId = await sharedMailbox(here);
+      const owners = [await h.user('owner-a'), await h.user('owner-b')];
+      const subjects = owners.map((owner) => owner.keycloakId!);
+      const keyOf = new Map<string, string>(); // subject -> its device key id
+      for (const owner of owners) {
+        await h.member(here, owner.keycloakId!, WorkspaceRole.OWNER);
+        const key = await h.admin.calendarDeviceKey.create({
+          data: {
+            workspaceId: here,
+            mailboxId,
+            label: 'Phone',
+            davisAppId: `davis-${randomUUID().slice(0, 8)}`,
+            createdById: owner.id,
+            expiresAt: new Date(Date.now() + 86_400_000),
+          },
+        });
+        keyOf.set(owner.keycloakId!, key.id);
+      }
+      // Davis confirms every revoke and records who got past the pre-check.
+      const atDavis: string[] = [];
+      const davis = {
+        revokeKey: jest.fn(async (appId: string) => {
+          atDavis.push(appId);
+        }),
+      } as unknown as CalendarBridgeClient;
+      const racing = new MemberRemovalService(prisma, davis, config);
+
+      // A second session holds both device-key rows. A removal stamps its
+      // Davis-confirmed key only AFTER its locked owner re-check, so the first
+      // removal stops there, past the re-check and not committed. Without the
+      // owner-row lock the second one stops there too, its re-check having seen
+      // two owners, and both commit: zero owners. With the lock the second one
+      // waits behind the first at the owner rows and counts again after it.
+      const settled = await whileHolding(
+        h.admin,
+        (tx) =>
+          tx.$queryRaw`SELECT 1 FROM "calendar_device_keys" WHERE "workspaceId" = ${here} FOR UPDATE`,
+        async (held) => {
+          const removals = subjects.map((subject) =>
+            background(racing.remove(here, subject, { lastOwnerConflict409: true })),
+          );
+          await waitUntilBlockedBy(h.admin, held.pid, 2);
+          // Both are inside their transactions, so both passed the pre-check and Davis.
+          expect(atDavis).toHaveLength(2);
+          await held.release();
+          return Promise.allSettled(removals);
+        },
+      );
+
+      expect(settled.map((outcome) => outcome.status).sort()).toEqual(['fulfilled', 'rejected']);
+      const refused = settled.findIndex((outcome) => outcome.status === 'rejected');
+      const err = (settled[refused] as PromiseRejectedResult).reason;
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.getStatus()).toBe(409);
+      expect(err.getResponse()).toMatchObject({ statusCode: 409, code: 'LAST_ADMIN' });
+      const [kept, gone] = [subjects[refused], subjects[1 - refused]];
+      expect(await h.row(here, gone)).toMatchObject({ status: 'REVOKED', role: 'OWNER' });
+      expect(await h.row(here, kept)).toMatchObject({
+        status: 'ACTIVE',
+        role: 'OWNER',
+        revokedAt: null,
+      });
+      // Exactly one usable owner remains: active membership, active user.
+      const ownerRows = await h.admin.membership.findMany({
+        where: { workspaceId: here, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
+      });
+      expect(ownerRows.map((row) => row.userKey)).toEqual([kept]);
+      expect(await h.admin.user.count({ where: { keycloakId: kept, isActive: true } })).toBe(1);
+      // Both keys were revoked at Davis. The refused side's key is stamped
+      // after its transaction rolled back, so the database offers no dead key.
+      const keys = await h.admin.calendarDeviceKey.findMany({ where: { workspaceId: here } });
+      const revokedAt = (subject: string) =>
+        keys.find((k) => k.id === keyOf.get(subject))!.revokedAt;
+      expect(revokedAt(kept)).not.toBeNull();
+      expect(revokedAt(gone)).not.toBeNull();
+    });
+
+    // EO-HOOK-LAST-OWNER-1 on PostgreSQL: only a USABLE owner (an ACTIVE OWNER
+    // row whose user is active) counts, for protection and for relief. An
+    // ADMIN is never an owner, so it is no relief and it is not protected.
+    it('only a usable owner counts: a deactivated owner or an active admin is no relief; an admin is removable', async () => {
+      const hook = { lastOwnerConflict409: true };
+      const expectRefused409 = async (workspaceId: string, subject: string) => {
+        const err = await removal.remove(workspaceId, subject, hook).catch((e) => e);
+        expect(err).toBeInstanceOf(ConflictException);
+        expect(err.getStatus()).toBe(409);
+        expect(err.getResponse()).toMatchObject({ statusCode: 409, code: 'LAST_ADMIN' });
+        expect(await h.row(workspaceId, subject)).toMatchObject({
+          status: 'ACTIVE',
+          role: 'OWNER',
+          revokedAt: null,
+        });
+      };
+
+      // The only other owner is deactivated: the usable owner is refused 409.
+      const retiredHere = await h.workspace();
+      const usable = await h.user('owner-usable');
+      const retired = await h.user('owner-retired');
+      await h.admin.user.update({ where: { id: retired.id }, data: { isActive: false } });
+      await h.member(retiredHere, usable.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(retiredHere, retired.keycloakId!, WorkspaceRole.OWNER);
+      await expectRefused409(retiredHere, usable.keycloakId!);
+      // The deactivated owner itself is not protected, and its removal is no relief.
+      await expect(removal.remove(retiredHere, retired.keycloakId!, hook)).resolves.toMatchObject({
+        removed: true,
+      });
+      await expectRefused409(retiredHere, usable.keycloakId!);
+
+      // An owner and an ACTIVE ADMIN: the admin is no relief, the owner is refused 409.
+      const adminHere = await h.workspace();
+      const owner = await h.user('owner');
+      const admin = await h.user('admin');
+      await h.member(adminHere, owner.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(adminHere, admin.keycloakId!, WorkspaceRole.ADMIN);
+      await expectRefused409(adminHere, owner.keycloakId!);
+      // That workspace's only ADMIN is removable.
+      await expect(removal.remove(adminHere, admin.keycloakId!, hook)).resolves.toMatchObject({
+        removed: true,
+      });
+      expect(await h.row(adminHere, admin.keycloakId!)).toMatchObject({
+        status: 'REVOKED',
+        role: 'ADMIN',
+      });
+
+      // A sole ADMIN with no owner at all is removable too (LAST_ADMIN guards owners).
+      const soloHere = await h.workspace();
+      const solo = await h.user('solo-admin');
+      await h.member(soloHere, solo.keycloakId!, WorkspaceRole.ADMIN);
+      await expect(removal.remove(soloHere, solo.keycloakId!, hook)).resolves.toMatchObject({
+        removed: true,
+      });
+      expect(await h.row(soloHere, solo.keycloakId!)).toMatchObject({
+        status: 'REVOKED',
+        role: 'ADMIN',
+      });
     });
 
     // EOREM-4: one transaction with the membership write.

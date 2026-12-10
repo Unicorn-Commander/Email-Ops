@@ -7,6 +7,7 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   INestApplication,
   Logger,
@@ -274,7 +275,13 @@ function seedPeople(db: FakeDb) {
   return { ada, grace };
 }
 
-function seedDeviceKey(db: FakeDb, davis: FakeDavis, workspaceId: string, appId: string) {
+function seedDeviceKey(
+  db: FakeDb,
+  davis: FakeDavis,
+  workspaceId: string,
+  appId: string,
+  createdById = 'user-ada',
+) {
   davis.live.add(appId);
   db.tables.calendarDeviceKey.push({
     id: `key-${appId}`,
@@ -282,11 +289,38 @@ function seedDeviceKey(db: FakeDb, davis: FakeDavis, workspaceId: string, appId:
     mailboxId: `mbx-${workspaceId}`,
     label: 'Phone',
     davisAppId: appId,
-    createdById: 'user-ada',
+    createdById,
     createdAt: new Date(),
     expiresAt: new Date(Date.now() + 86_400_000),
     revokedAt: null,
   });
+}
+
+function pushUserRow(db: FakeDb, userKey: string, isActive = true) {
+  const id = `user-${userKey}`;
+  db.tables.user.push({
+    id,
+    keycloakId: userKey,
+    email: `${userKey}@example.com`,
+    username: userKey.replace(/^sub-/, ''),
+    isActive,
+  });
+  return id;
+}
+
+function pushMembership(db: FakeDb, workspaceId: string, userKey: string, role = 'MEMBER') {
+  db.tables.membership.push({
+    userKey,
+    workspaceId,
+    role,
+    status: 'ACTIVE',
+    createdAt: new Date(),
+  });
+}
+
+function pushOwner(db: FakeDb, workspaceId: string, userKey: string, isActive = true) {
+  pushUserRow(db, userKey, isActive);
+  pushMembership(db, workspaceId, userKey, 'OWNER');
 }
 
 function world(env: Record<string, string> = {}) {
@@ -710,6 +744,150 @@ describe('MemberRemovalService (the one removal function)', () => {
     expect(w.db.member('sub-grace', WS_A)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
     await expect(w.removal.remove(WS_A, 'sub-grace')).resolves.toMatchObject({ removed: true });
     expect(w.db.member('sub-grace', WS_A)).toMatchObject({ status: 'REVOKED' });
+  });
+
+  it('leaves the last usable owner only; an admin alone is removable', async () => {
+    const w = world();
+    pushUserRow(w.db, 'sub-solo-admin');
+    pushMembership(w.db, WS_B, 'sub-solo-admin', 'ADMIN');
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-solo-admin', { protectLastOwner: true }),
+    ).resolves.toMatchObject({ removed: true });
+    expect(w.db.member('sub-solo-admin', WS_B)).toMatchObject({ status: 'REVOKED', role: 'ADMIN' });
+  });
+
+  it('does not protect a last owner whose user account is deactivated', async () => {
+    const w = world();
+    pushOwner(w.db, WS_B, 'sub-inactive-owner', false);
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-inactive-owner', { protectLastOwner: true }),
+    ).resolves.toMatchObject({ removed: true });
+    expect(w.db.member('sub-inactive-owner', WS_B)).toMatchObject({
+      status: 'REVOKED',
+      role: 'OWNER',
+    });
+  });
+
+  it('does not protect a last owner membership with no matching user', async () => {
+    const w = world();
+    pushMembership(w.db, WS_B, 'sub-no-user-owner', 'OWNER');
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-no-user-owner', { protectLastOwner: true }),
+    ).resolves.toMatchObject({ removed: true });
+    expect(w.db.member('sub-no-user-owner', WS_B)).toMatchObject({
+      status: 'REVOKED',
+      role: 'OWNER',
+    });
+  });
+
+  it('protects a usable owner when the only other owner is deactivated', async () => {
+    const w = world();
+    pushOwner(w.db, WS_B, 'sub-usable-owner');
+    pushOwner(w.db, WS_B, 'sub-retired-owner', false);
+    const before = w.db.snapshot();
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-usable-owner', { protectLastOwner: true }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(w.db.snapshot()).toBe(before);
+    expect(w.db.member('sub-usable-owner', WS_B)).toMatchObject({
+      status: 'ACTIVE',
+      role: 'OWNER',
+    });
+  });
+
+  it('protects a usable owner when the only other owner has no user row', async () => {
+    const w = world();
+    pushOwner(w.db, WS_B, 'sub-usable-owner');
+    pushMembership(w.db, WS_B, 'sub-orphan-owner', 'OWNER');
+    const before = w.db.snapshot();
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-usable-owner', { lastOwnerConflict409: true }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(w.db.snapshot()).toBe(before);
+    expect(w.db.member('sub-usable-owner', WS_B)).toMatchObject({
+      status: 'ACTIVE',
+      role: 'OWNER',
+    });
+  });
+
+  it('stamps a Davis-confirmed key when the locked last-owner re-check refuses', async () => {
+    const w = world();
+    w.db.tables.calendarDeviceKey = [];
+    w.davis.live.clear();
+    pushOwner(w.db, WS_B, 'sub-p8-owner');
+    pushOwner(w.db, WS_B, 'sub-p8-second');
+    seedDeviceKey(w.db, w.davis, WS_B, 'davis-p8', 'user-sub-p8-owner');
+
+    const originalRevoke = w.davis.revokeKey.bind(w.davis);
+    w.davis.revokeKey = async (appId: string) => {
+      const result = await originalRevoke(appId);
+      const second = w.db.tables.user.find((row) => row.keycloakId === 'sub-p8-second')!;
+      second.isActive = false;
+      return result;
+    };
+
+    await expect(
+      w.removal.remove(WS_B, 'sub-p8-owner', { lastOwnerConflict409: true }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(w.db.member('sub-p8-owner', WS_B)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
+    expect(w.db.tables.user.find((row) => row.keycloakId === 'sub-p8-second')!.isActive).toBe(
+      false,
+    );
+    expect(w.davis.authenticate('davis-p8')).toBe(false);
+    const key = w.db.tables.calendarDeviceKey.find((row) => row.davisAppId === 'davis-p8')!;
+    expect(key.revokedAt).toBeInstanceOf(Date);
+  });
+
+  it('a failed stamp after the locked refusal still answers 409 LAST_ADMIN and logs no secret', async () => {
+    const w = world();
+    w.db.tables.calendarDeviceKey = [];
+    w.davis.live.clear();
+    pushOwner(w.db, WS_B, 'sub-p8-owner');
+    pushOwner(w.db, WS_B, 'sub-p8-second');
+    seedDeviceKey(w.db, w.davis, WS_B, 'davis-p8', 'user-sub-p8-owner');
+
+    const originalRevoke = w.davis.revokeKey.bind(w.davis);
+    w.davis.revokeKey = async (appId: string) => {
+      const result = await originalRevoke(appId);
+      w.db.tables.user.find((row) => row.keycloakId === 'sub-p8-second')!.isActive = false;
+      return result;
+    };
+    // The stamp is the only device-key write on the refusal path: make it fail,
+    // with a message that must never reach the log.
+    const fixtureSecret = randomUUID();
+    (w.prisma as any).calendarDeviceKey.updateMany = async () => {
+      throw Object.assign(new Error(`connection lost password=${fixtureSecret}`), {
+        code: 'P1017',
+      });
+    };
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const err = await w.removal
+        .remove(WS_B, 'sub-p8-owner', { lastOwnerConflict409: true })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.getStatus()).toBe(409);
+      expect(err.getResponse()).toMatchObject({ statusCode: 409, code: 'LAST_ADMIN' });
+      expect(w.db.member('sub-p8-owner', WS_B)).toMatchObject({ status: 'ACTIVE', role: 'OWNER' });
+      expect(w.davis.authenticate('davis-p8')).toBe(false);
+      // The stamp did not land; its failure is logged by kind, never by message.
+      const key = w.db.tables.calendarDeviceKey.find((row) => row.davisAppId === 'davis-p8')!;
+      expect(key.revokedAt).toBeNull();
+      const stampLogs = warn.mock.calls.filter(([line]) => String(line).includes('stamp failed'));
+      expect(stampLogs).toHaveLength(1);
+      expect(String(stampLogs[0][0])).toContain(`workspace=${WS_B} keys=1 error=Error code=P1017`);
+      const logged = JSON.stringify(warn.mock.calls);
+      // Boolean assertions: even a failing test must not print the fixture secret.
+      expect(logged.includes(fixtureSecret)).toBe(false);
+      expect(logged.includes('davis-p8')).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('the app’s own member screen uses the same function and rule', async () => {
@@ -1317,6 +1495,80 @@ describe('provisioning routes with the flag ON', () => {
     expect((await started.call('DELETE', '/ws-unknown/members/sub-ada')).status).toBe(404);
   });
 
+  // C11: an orphaned workspace answers 409 with code LAST_ADMIN, and nothing
+  // moves. In this world sub-grace is the only active OWNER of WS_A, and the
+  // Davis key below belongs to GRACE, so a revoked key cannot hide behind a
+  // key owned by someone else.
+  it('DELETE member: the sole active owner is a 409 with code LAST_ADMIN and state unchanged', async () => {
+    const { w } = started;
+    seedDeviceKey(w.db, w.davis, WS_A, 'davis-app-grace', 'user-grace');
+    const before = w.db.snapshot();
+    const res = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({
+      statusCode: 409,
+      code: 'LAST_ADMIN',
+      message: 'An organization must keep at least one active owner.',
+    });
+    expect(w.db.snapshot()).toBe(before);
+    expect(w.db.member('sub-grace', WS_A)).toMatchObject({ role: 'OWNER', status: 'ACTIVE' });
+    expect(w.davis.authenticate('davis-app-grace')).toBe(true);
+    // A repeat is the same refusal, never a quiet 204.
+    expect(await started.call('DELETE', `/${WS_A}/members/sub-grace`)).toMatchObject({
+      status: 409,
+      body: {
+        statusCode: 409,
+        code: 'LAST_ADMIN',
+        message: 'An organization must keep at least one active owner.',
+      },
+    });
+    // Leave the world exactly as the tests after this one seeded it.
+    w.davis.live.delete('davis-app-grace');
+    w.db.tables.calendarDeviceKey = w.db.tables.calendarDeviceKey.filter(
+      (k) => k.id !== 'key-davis-app-grace',
+    );
+  });
+
+  // Review fix 1: the last-owner refusal happens before the Davis revoke, so
+  // a refused DELETE revokes nothing anywhere and the owner's own key lives.
+  it('DELETE member: the last-owner refusal performs no Davis revoke at all', async () => {
+    const { w } = started;
+    seedDeviceKey(w.db, w.davis, WS_A, 'davis-app-grace', 'user-grace');
+    const revokedCalls = w.davis.revoked.length;
+    const res = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
+    expect(res.status).toBe(409);
+    expect(w.davis.revoked.length).toBe(revokedCalls);
+    expect(w.davis.authenticate('davis-app-grace')).toBe(true);
+    expect(
+      w.db.tables.calendarDeviceKey.find((k) => k.id === 'key-davis-app-grace')?.revokedAt,
+    ).toBeNull();
+    // Leave the world exactly as the tests after this one seeded it.
+    w.davis.live.delete('davis-app-grace');
+    w.db.tables.calendarDeviceKey = w.db.tables.calendarDeviceKey.filter(
+      (k) => k.id !== 'key-davis-app-grace',
+    );
+  });
+
+  it('DELETE member: an owner goes when another active owner remains', async () => {
+    const { w } = started;
+    pushOwner(w.db, WS_A, 'sub-harbor-owner');
+    const removed = await started.call('DELETE', `/${WS_A}/members/sub-grace`);
+    expect(removed.status).toBe(204);
+    expect(w.db.member('sub-grace', WS_A)).toMatchObject({
+      role: 'OWNER',
+      status: 'REVOKED',
+      isDefault: false,
+    });
+    expect(w.db.member('sub-grace', WS_A)!.revokedAt).toBeInstanceOf(Date);
+    expect(w.db.member('sub-harbor-owner', WS_A)).toMatchObject({
+      role: 'OWNER',
+      status: 'ACTIVE',
+    });
+    expect(w.db.member('sub-ada', WS_A)).toMatchObject({ status: 'ACTIVE' });
+    expect(w.db.member('sub-ada', WS_B)).toMatchObject({ status: 'ACTIVE' });
+    expect(w.davis.authenticate('davis-app-a')).toBe(true);
+  });
+
   it('DELETE member: an optional eventAt stamps the later of it and now', async () => {
     const { w } = started;
     const stamp = (key: string) => (w.db.member(key, WS_A)!.revokedAt as Date).getTime();
@@ -1340,7 +1592,10 @@ describe('provisioning routes with the flag ON', () => {
       (await started.call('DELETE', `/${WS_A}/members/sub-ada`, { eventAt: ahead })).status,
     ).toBe(204);
     expect(stamp('sub-ada')).toBe(new Date(ahead).getTime());
-    // A field this app does not know never turns a removal into a 400.
+    // A field this app does not know never turns a removal into a 400. Grace
+    // is the only active OWNER; C11 would refuse her removal, so give the
+    // workspace a second owner first.
+    pushOwner(w.db, WS_A, 'sub-harbor-owner');
     const withExtra = await started.call('DELETE', `/${WS_A}/members/sub-grace`, {
       eventAt: new Date().toISOString().replace('Z', '+00:00'),
       email: 'grace@example.com',
