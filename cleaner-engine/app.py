@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ai.llm_analyzer import LLMAnalyzer, RecommendationsUnavailableError
-from backup.manager import BackupManager
+from backup.manager import BackupManager, BackupPathError, confine_backup_path
 from cleanup.analyzer import InboxAnalyzer
 from cleanup.executor import CleanupExecutor
 from cleanup.planner import CleanupPlanner
@@ -1005,6 +1005,12 @@ def ai_models() -> AiModelsResponse:
 
 @app.post("/backup/create", dependencies=[Depends(_require_engine_token)])
 def backup_create(request: BackupCreateRequest) -> dict[str, Any]:
+    # EO-PATH-1: a request.path outside BACKUP_ROOT 400s BEFORE the provider is
+    # touched; the manager re-checks on its own (defense in depth).
+    try:
+        confine_backup_path(request.path)
+    except BackupPathError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     provider = _create_authenticated_provider(request.provider, request.credentials.model_dump())
     manager = BackupManager()
     manifest = manager.create_backup(provider=provider, query=request.query, path=request.path)

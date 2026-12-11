@@ -297,8 +297,10 @@ def fake_provider_factory(monkeypatch):
 
 
 @pytest.fixture
-def client(monkeypatch, fake_provider_factory):
+def client(monkeypatch, fake_provider_factory, tmp_path):
     monkeypatch.setenv("ENGINE_SHARED_SECRET", "test-secret")
+    # EO-PATH-1: backup writes are confined to BACKUP_ROOT; tests live in tmp.
+    monkeypatch.setenv("BACKUP_ROOT", str(tmp_path))
     return TestClient(app.app)
 
 
@@ -528,6 +530,31 @@ def test_backup_create_and_verify(client, tmp_path):
     verify = client.post("/backup/verify", headers=_auth_headers(), json={"path": str(backup_path)})
     assert verify.status_code == 200
     assert verify.json()["success"] is True
+
+
+def test_backup_create_rejects_path_outside_root(client, tmp_path):
+    """EO-PATH-1: a POST /backup/create path outside BACKUP_ROOT 400s and writes nothing."""
+    escape = tmp_path.parent / "eo-path-1-escape"
+    response = client.post(
+        "/backup/create",
+        headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}, "query": "", "path": str(escape)},
+    )
+    assert response.status_code == 400
+    assert not escape.exists()
+    assert not (escape / "messages").exists()
+
+
+def test_backup_create_accepts_path_inside_root(client, tmp_path):
+    inside = tmp_path / "root-inside" / "backup-1"
+    response = client.post(
+        "/backup/create",
+        headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}, "query": "", "path": str(inside)},
+    )
+    assert response.status_code == 200
+    assert response.json()["total_messages"] == 3
+    assert (inside / "messages").is_dir()
 
 
 def test_archive_create_verify_restore_round_trip(client, fake_s3, fake_provider_factory):

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import hashlib
+import os
 import time
 import zipfile
 from dataclasses import asdict
@@ -20,6 +21,35 @@ logger = logging.getLogger(__name__)
 
 # Fetch messages in pages of this size
 PAGE_SIZE = 100
+
+# EO-PATH-1: local backup writes are confined to this root (env BACKUP_ROOT,
+# defaulting to the historical backup dir). Anything outside is refused.
+DEFAULT_BACKUP_ROOT = Path.home() / ".email-cleaner" / "data" / "backups"
+
+
+class BackupPathError(ValueError):
+    """A requested backup path resolves outside the configured BACKUP_ROOT."""
+
+
+def backup_root() -> Path:
+    raw = (os.environ.get("BACKUP_ROOT") or "").strip()
+    return (Path(raw).expanduser() if raw else DEFAULT_BACKUP_ROOT).resolve()
+
+
+def confine_backup_path(path: str) -> Path:
+    """Resolve ``path`` and require it inside BACKUP_ROOT (itself included).
+
+    Relative paths resolve under the root; ``..`` segments and symlinks are
+    resolved first, so the containment check cannot be walked out of.
+    """
+    root = backup_root()
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    candidate = candidate.resolve()
+    if not candidate.is_relative_to(root):
+        raise BackupPathError(f"backup path is outside BACKUP_ROOT: {path}")
+    return candidate
 
 
 class BackupManager:
@@ -38,15 +68,18 @@ class BackupManager:
             provider: An authenticated EmailProvider instance.
             query: Optional search query to filter which messages to back up.
             path: Directory to store the backup. Created if it doesn't exist.
+                Must resolve inside BACKUP_ROOT (EO-PATH-1); outside raises
+                :class:`BackupPathError`.
             progress_callback: Optional callback(completed, total, message).
 
         Returns:
             Manifest dict with backup metadata.
         """
         if not path:
-            path = str(Path.home() / ".email-cleaner" / "data" / "backups" / f"backup-{int(time.time())}")
+            backup_dir = backup_root() / f"backup-{int(time.time())}"
+        else:
+            backup_dir = confine_backup_path(path)
 
-        backup_dir = Path(path)
         messages_dir = backup_dir / "messages"
         messages_dir.mkdir(parents=True, exist_ok=True)
 
