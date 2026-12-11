@@ -88,6 +88,8 @@ const INTEGRATION_SPECS = [
   'agent-controls/agent-controls.http-door.integration.spec.ts',
   // EO-ROLE-FLOOR-1: the VIEWER read-only mail door (real guards + memberships).
   'mail/mail.role-floor.integration.spec.ts',
+  // EO-ROLE-FLOOR-1 send-back B1: the mailbox vacation door carries the floor.
+  'mailbox-accounts/mailbox-accounts.role-floor.integration.spec.ts',
 ];
 
 const base = {

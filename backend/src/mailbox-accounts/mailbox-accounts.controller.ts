@@ -47,6 +47,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator';
 import { roleAtLeast } from '../common/workspace/role-rank';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { ProvisionDecision } from '../provisioning/provisioning-policy';
@@ -262,6 +263,7 @@ export class MailboxAccountsController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put(':id/vacation')
   @ApiOperation({ summary: 'Enable or disable the mailbox out-of-office auto-responder.' })
   async setVacation(
