@@ -58,7 +58,9 @@ describe('EO-ROLE-FLOOR-1 mail door: viewers are read-only (integration)', () =>
       bump('setThreadReadState');
       return { thread_id: 't1', read: true, updated: true };
     }),
-    listMailboxInboxPage: jest.fn(async () => ({
+    listMailboxInboxPage: jest.fn(async () => {
+      bump('listMailboxInboxPage');
+      return {
       threads: [],
       nextPageToken: null,
       hasMore: false,
@@ -67,7 +69,8 @@ describe('EO-ROLE-FLOOR-1 mail door: viewers are read-only (integration)', () =>
       reason: null,
       status: 'ok',
       liveUnavailable: false,
-    })),
+      };
+    }),
   } as unknown as EmailService;
 
   beforeAll(async () => {

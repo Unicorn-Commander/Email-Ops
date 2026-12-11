@@ -92,11 +92,12 @@ export class WorkspaceMembershipGuard implements CanActivate {
     const targets = [
       context.getHandler?.(),
       (context as unknown as { getClass?: () => unknown }).getClass?.(),
-    ].filter((t): t is Function => typeof t === 'function');
+    ].filter((t) => typeof t === 'function');
     if (targets.length === 0) return undefined;
     return this.reflector.getAllAndOverride<WorkspaceRole | undefined>(
       WORKSPACE_ROLE_FLOOR_KEY,
-      targets,
+      // Nest's signature wants (Function | Type)[]; the filter above is exactly that.
+      targets as unknown as (new (...args: never[]) => unknown)[],
     );
   }
 }
