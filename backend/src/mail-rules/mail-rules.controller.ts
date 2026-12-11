@@ -19,11 +19,12 @@ import {
   IsString,
   MaxLength,
 } from 'class-validator';
-import { User } from '@prisma/client';
+import { User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { MailRulesService } from './mail-rules.service';
 
@@ -68,6 +69,7 @@ export class MailRulesController {
     return { rules };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post()
   @ApiOperation({ summary: 'Create an inbound mail rule on one mailbox.' })
   @ApiResponse({ status: 201, description: 'The created MailRuleView.' })
@@ -86,6 +88,7 @@ export class MailRulesController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Patch(':ruleId')
   @ApiOperation({ summary: "Update any subset of an inbound mail rule's fields." })
   @ApiResponse({ status: 200, description: 'The updated MailRuleView.' })
@@ -113,6 +116,7 @@ export class MailRulesController {
     return view;
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':ruleId')
   @ApiOperation({ summary: 'Delete an inbound mail rule.' })
   @ApiResponse({ status: 200, description: '{ ok: true }' })

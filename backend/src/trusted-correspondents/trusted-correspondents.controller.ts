@@ -24,11 +24,12 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
-import { User } from '@prisma/client';
+import { User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { TrustedCorrespondentsService } from './trusted-correspondents.service';
 
@@ -59,6 +60,7 @@ export class TrustedCorrespondentsController {
     return { items };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post()
   @ApiOperation({ summary: 'Manually trust a correspondent address (source MANUAL; idempotent).' })
   @ApiResponse({ status: 201, description: 'The created/updated TrustedCorrespondentView.' })
@@ -74,6 +76,7 @@ export class TrustedCorrespondentsController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':rowId')
   @ApiOperation({ summary: 'Untrust a correspondent (delete by row id).' })
   @ApiResponse({ status: 200, description: '{ ok: true }' })
