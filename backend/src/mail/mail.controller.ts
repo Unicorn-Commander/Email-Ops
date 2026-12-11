@@ -35,6 +35,7 @@ import {
   Get,
   NotFoundException,
   NotImplementedException,
+  PayloadTooLargeException,
   Param,
   Patch,
   Post,
@@ -687,16 +688,27 @@ export class MailController {
     } catch {
       throw new BadRequestException('Invalid attachment filename.');
     }
+    // EO-PATH-5: cap the buffered bytes. The sovereign engine refuses an
+    // over-size blob on its size metadata BEFORE buffering (tooBig, EO-UP-1);
+    // a cap-less call buffered the whole blob in RAM first.
+    const maxBytes = composeAttachmentPolicy().maxFileBytes;
     const blob = await this.email.downloadAttachment(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       mailboxId,
       blobId,
+      maxBytes,
     );
     if (!blob)
       throw new NotFoundException(
         'Attachment blob not found (or the mail engine cannot serve it).',
       );
+    if (blob.tooBig || blob.data.length > maxBytes) {
+      const size = blob.size ?? blob.data.length;
+      throw new PayloadTooLargeException(
+        `Attachment is ${size} bytes, over the ${maxBytes}-byte cap.`,
+      );
+    }
     void _ignoredType; // accepted for old clients, deliberately unused
     // The type comes from the STORED message part and only when it is on the
     // safe list; anything else (text/html, image/svg+xml, unknown) is served

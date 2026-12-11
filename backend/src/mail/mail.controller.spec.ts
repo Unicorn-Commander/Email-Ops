@@ -1,4 +1,10 @@
-import { BadRequestException, NotFoundException, NotImplementedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  NotFoundException,
+  NotImplementedException,
+  PayloadTooLargeException,
+} from '@nestjs/common';
+import { composeAttachmentPolicy } from '../email/compose-attachments';
 import { MessageDisposition, User } from '@prisma/client';
 import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { EmailService } from '../email/email.service';
@@ -282,7 +288,14 @@ describe('MailController (webmail wave)', () => {
         .mockResolvedValue({ data, contentType: 'Application/PDF; name="x"' });
       const res = fakeRes();
       await make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'report q3.pdf', 'image/png');
-      expect(downloadAttachment).toHaveBeenCalledWith(WS, 'kc-aaron', 'mb-1', 'blob-1');
+      // EO-PATH-5: the download carries the compose policy per-file cap.
+      expect(downloadAttachment).toHaveBeenCalledWith(
+        WS,
+        'kc-aaron',
+        'mb-1',
+        'blob-1',
+        composeAttachmentPolicy().maxFileBytes,
+      );
       expect(res.set).toHaveBeenCalledWith(
         expect.objectContaining({
           'Content-Type': 'application/pdf',
@@ -293,6 +306,34 @@ describe('MailController (webmail wave)', () => {
         }),
       );
       expect(res.send).toHaveBeenCalledWith(data);
+    });
+
+    // EO-PATH-5: the cap is passed, and an over-size blob never gets buffered
+    // whole into the response - the engine's tooBig refusal answers 413.
+    it('413s on a tooBig engine refusal and sends no bytes', async () => {
+      const downloadAttachment = jest.fn().mockResolvedValue({
+        data: Buffer.alloc(0),
+        contentType: null,
+        tooBig: true,
+        size: 999_999_999,
+      });
+      const res = fakeRes();
+      await expect(
+        make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'big.zip', undefined),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+      expect(res.send).not.toHaveBeenCalled();
+    });
+
+    it('413s when bytes returned anyway exceed the cap (external lane has no metadata refusal)', async () => {
+      const downloadAttachment = jest.fn().mockResolvedValue({
+        data: Buffer.alloc(composeAttachmentPolicy().maxFileBytes + 1),
+        contentType: 'application/zip',
+      });
+      const res = fakeRes();
+      await expect(
+        make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'big.zip', undefined),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+      expect(res.send).not.toHaveBeenCalled();
     });
 
     it('defaults Content-Type to application/octet-stream when the part has no stored type', async () => {
