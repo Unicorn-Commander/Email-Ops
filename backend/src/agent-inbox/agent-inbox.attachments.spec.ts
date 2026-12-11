@@ -36,7 +36,9 @@ function serviceWith(attachments: unknown[], mailboxAccountId: string | null = '
 }
 
 describe('agent inbox attachment read', () => {
-  it('serves an inline base64 row with safe headers and hides bytes from detail JSON', async () => {
+  // EO-PATH-4: text/plain left the inline allow-list; the bytes still serve,
+  // but as an octet-stream attachment the browser will not render.
+  it('serves a base64 row as a safe octet-stream attachment and hides bytes from detail JSON', async () => {
     const { service } = serviceWith([{ filename: 'report.txt', content_type: 'text/plain', content_base64: 'SGVsbG8=' }]);
     const detail = await service.getAgentInboxItemDetail(WS, 'user-1', 'item-1');
     expect(JSON.stringify(detail)).not.toMatch(/content_base64|contentBase64|SGVsbG8=/);
@@ -46,9 +48,10 @@ describe('agent inbox attachment read', () => {
     await controller.attachment(WS, USER, 'item-1', '0', res);
     expect(res.send.mock.calls[0][0]).toEqual(Buffer.from('Hello'));
     expect(res.set.mock.calls[0][0]).toMatchObject({
-      'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff',
+      'Content-Type': 'application/octet-stream', 'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "sandbox; default-src 'none'", 'Cache-Control': 'private, no-store',
     });
+    expect(res.set.mock.calls[0][0]['Content-Disposition']).toMatch(/^attachment;/);
   });
 
   it('reads a blob through the existing mailbox download path', async () => {
