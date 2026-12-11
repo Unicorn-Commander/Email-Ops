@@ -861,6 +861,63 @@ def test_mail_send_forwards_to_addresses_cc_bcc(client, fake_provider_factory, p
     assert sent_call[2]["bcc"] == ["d@example.com"]
 
 
+def test_mail_send_rejects_oversize_attachment(client, fake_provider_factory):
+    """EO-PATH-8: a base64 part decoding over the 25 MiB per-file cap 413s; no send."""
+    import base64
+
+    payload = base64.b64encode(b"0" * (25 * 1024 * 1024 + 1)).decode("ascii")
+    response = client.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "big",
+            "body": "x",
+            "attachments": [
+                {"filename": "big.bin", "mime_type": "application/octet-stream", "content_base64": payload}
+            ],
+        },
+    )
+    assert response.status_code == 413
+    provider = fake_provider_factory.instances[-1]
+    assert not [c for c in provider.calls if c[0] == "send_message"]
+
+
+def test_mail_draft_rejects_oversize_attachment(monkeypatch):
+    """EO-PATH-8: /mail/draft shares the cap; the provider draft call never runs."""
+    import base64
+
+    from providers.mail_client import DraftResult
+
+    class DraftingProvider(FakeProvider):
+        def create_draft(self, **kwargs):
+            self.calls.append(("create_draft", (), kwargs))
+            return DraftResult(created=True, draft_id="d1", thread_id="t1", web_link=None)
+
+    client, factory = _client_with_factory(monkeypatch, DraftingProvider)
+    payload = base64.b64encode(b"0" * (app.MAX_OUTBOUND_ATTACHMENT_BYTES + 1)).decode("ascii")
+    response = client.post(
+        "/mail/draft",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "big",
+            "body": "x",
+            "attachments": [
+                {"filename": "big.bin", "mime_type": "application/octet-stream", "content_base64": payload}
+            ],
+        },
+    )
+    assert response.status_code == 413
+    assert not [c for c in factory.instances[-1].calls if c[0] == "create_draft"]
+
+
 def test_mail_routes_require_auth(client):
     for path, payload in [
         ("/mail/threads", {"provider": "gmail", "credentials": {"token": "abc"}}),

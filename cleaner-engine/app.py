@@ -305,9 +305,22 @@ def _mail_message_to_dict(message: Any) -> dict[str, Any]:
     return data
 
 
+# EO-PATH-8: per-file cap on DECODED outbound attachment bytes, matching the
+# SMTP lane's 25 MiB message cap. Over it the send/draft request 413s before
+# any message is built or sent.
+MAX_OUTBOUND_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+
+class AttachmentTooLargeError(ValueError):
+    """A base64 attachment part decodes over MAX_OUTBOUND_ATTACHMENT_BYTES."""
+
+
 def _decode_attachments(attachments: Any) -> list[dict[str, Any]]:
     """Decode base64 outbound-attachment inputs to provider-ready dicts
-    ``{filename, mime_type, data(bytes)}``. Empty list when none."""
+    ``{filename, mime_type, data(bytes)}``. Empty list when none.
+
+    Raises :class:`AttachmentTooLargeError` when a part decodes over the cap
+    (EO-PATH-8) - the routes map that to 413 and never attempt the send."""
     out: list[dict[str, Any]] = []
     for att in (attachments or []):
         try:
@@ -315,6 +328,11 @@ def _decode_attachments(attachments: Any) -> list[dict[str, Any]]:
         except Exception:  # noqa: BLE001 - skip a corrupt part, never fail the send
             logger.warning("skipping un-decodable attachment %s", getattr(att, "filename", "?"))
             continue
+        if len(data) > MAX_OUTBOUND_ATTACHMENT_BYTES:
+            raise AttachmentTooLargeError(
+                f"attachment {getattr(att, 'filename', '?')!r} decodes to {len(data)} bytes, "
+                f"over the {MAX_OUTBOUND_ATTACHMENT_BYTES}-byte per-file cap"
+            )
         out.append({
             "filename": att.filename,
             "mime_type": att.mime_type or "application/octet-stream",
@@ -705,6 +723,12 @@ def mail_send(request: MailSendRequest) -> dict[str, Any]:
     provider = _try_authenticated_provider(request.provider, request.credentials.model_dump())
     if provider is None:
         return {"accepted": False, "provider_message_id": None, "thread_id": None, "reason": "provider_unavailable"}
+    # EO-PATH-8: decode + cap BEFORE the message is built; over the cap 413s
+    # and the provider send is never attempted.
+    try:
+        attachments = _decode_attachments(request.attachments)
+    except AttachmentTooLargeError as exc:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc))
     try:
         result = provider.send_message(
             from_addr=request.from_,
@@ -715,7 +739,7 @@ def mail_send(request: MailSendRequest) -> dict[str, Any]:
             cc=request.cc,
             bcc=request.bcc,
             body_html=request.body_html,
-            attachments=_decode_attachments(request.attachments),
+            attachments=attachments,
             to_addrs=request.to_addresses,
         )
         return _dataclass_to_dict(result)
@@ -740,6 +764,11 @@ def mail_draft(request: MailDraftRequest) -> dict[str, Any]:
     if not hasattr(provider, "create_draft"):
         # Honest, not silent: this provider has no draft lane yet.
         return {"created": False, "draft_id": None, "thread_id": None, "web_link": None, "reason": "drafts_unsupported_for_provider"}
+    # EO-PATH-8: same decoded-bytes cap as /mail/send; over it 413 before draft.
+    try:
+        attachments = _decode_attachments(request.attachments)
+    except AttachmentTooLargeError as exc:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc))
     try:
         result = provider.create_draft(
             from_addr=request.from_,
@@ -750,7 +779,7 @@ def mail_draft(request: MailDraftRequest) -> dict[str, Any]:
             cc=request.cc,
             bcc=request.bcc,
             body_html=request.body_html,
-            attachments=_decode_attachments(request.attachments),
+            attachments=attachments,
             to_addrs=request.to_addresses,
         )
         return _dataclass_to_dict(result)
