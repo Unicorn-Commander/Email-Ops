@@ -32,10 +32,18 @@ import { Body, Controller, Post, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import type { Response } from 'express';
-import { AgentInboxState, CleanupActionKind, MessageDisposition, User } from '@prisma/client';
+import {
+  AgentInboxState,
+  CleanupActionKind,
+  MessageDisposition,
+  User,
+  WorkspaceRole,
+} from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { MembershipService } from '../common/workspace/membership.service';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
+import { roleAtLeast } from '../common/workspace/role-rank';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ConnectedAccountsEnginePort } from '../connected-accounts/connected-accounts.port';
@@ -130,7 +138,25 @@ export class AssistantStreamController {
     private readonly engine: ConnectedAccountsEnginePort,
     private readonly email: EmailService,
     private readonly connectedAccounts: ConnectedAccountsService,
+    // EO-ROLE-FLOOR-1 send-back B4: same resolution the guard uses, so the
+    // staging lane and the REST floor can never disagree on the role.
+    private readonly membership: MembershipService,
   ) {}
+
+  /**
+   * EO-ROLE-FLOOR-1 (B4): chat is open to a VIEWER, staging is not. The role is
+   * resolved exactly like WorkspaceMembershipGuard does (resolveWithRole,
+   * fail-closed VIEWER); anything below MEMBER stages NOTHING. A resolution
+   * failure is treated as below the floor (fail closed).
+   */
+  private async mayStageMailActions(user: User, workspaceId: string): Promise<boolean> {
+    try {
+      const { role } = await this.membership.resolveWithRole(user, workspaceId);
+      return roleAtLeast(role, WorkspaceRole.MEMBER);
+    } catch {
+      return false;
+    }
+  }
 
   @Post('chat/stream')
   @ApiOperation({
@@ -150,6 +176,10 @@ export class AssistantStreamController {
     // sweep): an oversize context gets a 400 from the ValidationPipe's
     // assertContextSize, not a streamed error.
     assertContextSize(context);
+
+    // EO-ROLE-FLOOR-1 (B4): a VIEWER may chat; a VIEWER may NOT stage. Decide
+    // once, before the stream opens; the engine reply still streams either way.
+    const mayStage = await this.mayStageMailActions(user, workspaceId);
 
     res.set({
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -206,6 +236,14 @@ export class AssistantStreamController {
             sse('token', evt.data);
           } else if (evt.event === 'actions') {
             const raw = Array.isArray(evt.data.actions) ? (evt.data.actions as RawAction[]) : [];
+            if (!mayStage) {
+              sse('token', {
+                delta:
+                  '\n\nYour workspace role is VIEWER: mail is read-only for you, so I staged ' +
+                  'no mail actions. Ask a MEMBER or above to run drafts or cleanup.',
+              });
+              continue;
+            }
             const staged = await this.stageActions(workspaceId, user, raw);
             if (staged.length > 0) sse('actions', { actions: staged });
           }
