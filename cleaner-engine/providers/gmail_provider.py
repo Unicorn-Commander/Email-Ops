@@ -117,6 +117,19 @@ def _poll_result(refs: List[dict], since_iso: Optional[str]) -> dict:
 REFRESH_TIMEOUT_S = 30
 
 
+def _safe_attachment_filename(value: object) -> str:
+    """EO-PATH-7: strip CR, LF and double quotes from an attachment filename.
+
+    A caller-supplied name reaches a MIME Content-Disposition header; a raw
+    CR/LF would inject header lines (and the stdlib raises on it, failing the
+    whole send), a quote would close the parameter early.
+    """
+    name = str(value or 'attachment')
+    for ch in ('\r', '\n', '"'):
+        name = name.replace(ch, '')
+    return name.strip() or 'attachment'
+
+
 class BoundedRequest(Request):
     """google-auth transport whose calls default to REFRESH_TIMEOUT_S.
 
@@ -622,13 +635,16 @@ class GmailProvider(EmailProvider):
 
         # add_attachment restructures the message into multipart/mixed as needed;
         # each attachment carries its bytes + a Content-Disposition filename.
+        # EO-PATH-7: the filename is attacker-influenced; CR, LF and double
+        # quotes are stripped before it can touch a header value (injection or
+        # an early quote close in Content-Disposition).
         for att in (attachments or []):
             maintype, _, subtype = (att.get('mime_type') or 'application/octet-stream').partition('/')
             mime.add_attachment(
                 att.get('data') or b'',
                 maintype=maintype or 'application',
                 subtype=subtype or 'octet-stream',
-                filename=att.get('filename') or 'attachment',
+                filename=_safe_attachment_filename(att.get('filename')),
             )
 
         send_body: dict = {}

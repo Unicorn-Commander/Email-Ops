@@ -314,6 +314,32 @@ def test_gmail_send_includes_attachment_part():
     assert att.get_content().strip() == "hi there"
 
 
+def test_gmail_send_scrubs_crlf_from_attachment_filename():
+    """EO-PATH-7: filename 'a\\r\\nBcc: x' adds NO extra header and the send survives."""
+    provider, sink = _make_gmail(send_result={"id": "s7", "threadId": "t7"})
+    result = provider.send_message(
+        from_addr="me@example.com",
+        to_addr="you@example.com",
+        subject="Files",
+        body="see attached",
+        attachments=[
+            {
+                "filename": 'a\r\nBcc: evil@example.com',
+                "mime_type": "text/plain",
+                "data": b"hi",
+            }
+        ],
+    )
+    assert result.accepted is True
+    send_call = next(c for c in sink if c[0] == "messages.send")
+    decoded = base64.urlsafe_b64decode(send_call[1]["body"]["raw"].encode("ascii"))
+    assert b"\r\nBcc:" not in decoded
+    parsed = email.message_from_bytes(decoded, policy=policy.default)
+    assert parsed["Bcc"] is None
+    att = next(p for p in parsed.walk() if p.get_filename())
+    assert "\r" not in att.get_filename() and "\n" not in att.get_filename()
+
+
 def test_gmail_batch_spam_adds_spam_and_drops_inbox():
     """Spam is a LABEL edit: add SPAM, remove INBOX (batchModify, one call/100)."""
     provider, sink = _make_gmail()
