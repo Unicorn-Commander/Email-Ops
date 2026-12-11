@@ -545,6 +545,12 @@ def test_backup_create_rejects_path_outside_root(client, tmp_path):
     assert not (escape / "messages").exists()
 
 
+def test_backup_verify_rejects_path_outside_root(client):
+    """EO-PATH-2: POST /backup/verify path=/etc is 400, not a probe of /etc."""
+    response = client.post("/backup/verify", headers=_auth_headers(), json={"path": "/etc"})
+    assert response.status_code == 400
+
+
 def test_backup_create_accepts_path_inside_root(client, tmp_path):
     inside = tmp_path / "root-inside" / "backup-1"
     response = client.post(

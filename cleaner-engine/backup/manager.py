@@ -178,12 +178,14 @@ class BackupManager:
         """Verify a backup directory is intact.
 
         Args:
-            path: Path to the backup directory.
+            path: Path to the backup directory. Must resolve inside
+                BACKUP_ROOT (EO-PATH-1/2); outside raises
+                :class:`BackupPathError`.
 
         Returns:
             Dict with 'success', 'message', and 'total_messages'.
         """
-        backup_dir = Path(path)
+        backup_dir = confine_backup_path(path)
 
         if not backup_dir.exists():
             return {

@@ -1020,4 +1020,8 @@ def backup_create(request: BackupCreateRequest) -> dict[str, Any]:
 @app.post("/backup/verify", dependencies=[Depends(_require_engine_token)])
 def backup_verify(request: BackupVerifyRequest) -> dict[str, Any]:
     manager = BackupManager()
-    return manager.verify_backup(request.path)
+    # EO-PATH-2: same BACKUP_ROOT confinement as /backup/create.
+    try:
+        return manager.verify_backup(request.path)
+    except BackupPathError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
