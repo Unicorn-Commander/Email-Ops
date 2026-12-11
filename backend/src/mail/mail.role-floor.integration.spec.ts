@@ -137,7 +137,13 @@ describe('EO-ROLE-FLOOR-1 mail door: viewers are read-only (integration)', () =>
     }
   });
 
-  beforeEach(() => jest.clearAllMocks());
+  // EO-ROLE-FLOOR-1 send-back B5: fresh counter per case, so the MEMBER
+  // compose assertion is independent of the VIEWER cases (a removed decorator
+  // turns the VIEWER tests red on their OWN counter, and never skews this one).
+  beforeEach(() => {
+    jest.clearAllMocks();
+    for (const k of Object.keys(calls)) delete calls[k];
+  });
 
   async function call(user: any, method: string, path: string, body?: unknown) {
     const token = (await auth.generateTokenForUser(user)).access_token;

@@ -180,6 +180,22 @@ describe('MembershipService', () => {
         },
       );
 
+      // EO-ROLE-FLOOR-1 send-back B5: the WORKSPACE lifecycle lock does not
+      // depend on the tenancy flag (EO-STATE r2-5). With the flag OFF, even a
+      // full MEMBER membership on a SUSPENDED workspace is refused - the
+      // membership row exists, so the bootstrap early-return cannot apply.
+      it.each(['suspended', 'archived'])(
+        'a MEMBER on a %s WORKSPACE is refused with the flag off',
+        async (workspaceStatus) => {
+          await expect(
+            make(
+              OFF2,
+              membershipRow(WorkspaceRole.MEMBER, workspaceStatus),
+            ).assertCanReviewInbox(aaron, BOOTSTRAP),
+          ).rejects.toThrow('An active MEMBER or higher workspace role is required to approve or reject drafts.');
+        },
+      );
+
       it('no membership row at all keeps the single-tenant bootstrap path allowed', async () => {
         const none = { membership: { findUnique: jest.fn().mockResolvedValue(null) }, workspace: {} };
         await expect(make(OFF2, none).assertCanReviewInbox(stranger, BOOTSTRAP)).resolves.toBe(BOOTSTRAP);
