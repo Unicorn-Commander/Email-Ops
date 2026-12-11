@@ -133,7 +133,9 @@ class BackupManager:
                 # Remove raw binary data that doesn't serialize well
                 msg_data.pop("raw_data", None)
 
-                msg_file = messages_dir / f"{msg_id}.json"
+                # EO-PATH-3: the id comes from the provider and is NOT trusted
+                # to be a single path segment; scrub it like archive ids.
+                msg_file = messages_dir / f"{self._safe_filename(msg_id)}.json"
                 with open(msg_file, "w", encoding="utf-8") as f:
                     json.dump(msg_data, f, ensure_ascii=False, default=str, indent=2)
 

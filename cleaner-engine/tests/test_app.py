@@ -545,6 +545,31 @@ def test_backup_create_rejects_path_outside_root(client, tmp_path):
     assert not (escape / "messages").exists()
 
 
+def test_backup_create_keeps_provider_msg_id_under_messages(client, tmp_path, monkeypatch):
+    """EO-PATH-3: a provider msg_id '../../pwn' cannot escape messages/."""
+
+    class TraversingProvider(FakeProvider):
+        def list_messages(self, query="", max_results=100, page_token=None, folder=None):
+            if page_token is not None:
+                return [], None
+            return [EmailMessage(id="../../pwn", subject="s", sender="a@example.com", snippet="")], None
+
+    factory = FakeProviderFactory(provider_cls=TraversingProvider)
+    monkeypatch.setattr(app.provider_factory, "create_provider", factory.create_provider)
+
+    backup_path = tmp_path / "b-sanitize"
+    response = client.post(
+        "/backup/create",
+        headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}, "query": "", "path": str(backup_path)},
+    )
+    assert response.status_code == 200
+    assert response.json()["total_messages"] == 1
+    messages_dir = backup_path / "messages"
+    assert sorted(p.name for p in messages_dir.iterdir()) == [".._.._pwn.json"]
+    assert not (tmp_path / "pwn.json").exists()
+
+
 def test_backup_verify_rejects_path_outside_root(client):
     """EO-PATH-2: POST /backup/verify path=/etc is 400, not a probe of /etc."""
     response = client.post("/backup/verify", headers=_auth_headers(), json={"path": "/etc"})
