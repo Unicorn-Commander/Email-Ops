@@ -222,6 +222,7 @@ export class MailboxAccountsController {
     return { items, count: items.length };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':id/signatures')
   @ApiOperation({ summary: 'Create a compose signature for one mailbox.' })
   async createSignature(
@@ -238,6 +239,7 @@ export class MailboxAccountsController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Patch(':id/signatures/:signatureId')
   @ApiOperation({ summary: 'Update a compose signature for one mailbox.' })
   async updateSignature(
@@ -296,6 +298,7 @@ export class MailboxAccountsController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':id/signatures/:signatureId/default')
   @ApiOperation({ summary: 'Make one mailbox signature the default.' })
   async setDefaultSignature(
@@ -312,6 +315,7 @@ export class MailboxAccountsController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':id/signatures/:signatureId')
   @ApiOperation({ summary: 'Delete a compose signature.' })
   async deleteSignature(

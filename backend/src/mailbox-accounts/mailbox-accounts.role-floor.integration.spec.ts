@@ -186,6 +186,31 @@ describe('EO-ROLE-FLOOR-1 mailbox settings: viewers are read-only (integration)'
     expect(calls['vacationUpsert']).toBe(1);
   });
 
+  it.each([
+    ['POST', `${mailboxId}/signatures`, 'createSignature', 'signatureCreate', { name: 'work', html: '<p>hi</p>' }],
+    ['PATCH', `${mailboxId}/signatures/sig-1`, 'updateSignature', 'signatureUpdate', { name: 'work2' }],
+    ['POST', `${mailboxId}/signatures/sig-1/default`, 'setDefaultSignature', 'signatureSetDefault', undefined],
+    ['DELETE', `${mailboxId}/signatures/sig-1`, 'deleteSignature', 'signatureDelete', undefined],
+  ] as const)(
+    'VIEWER %s signatures route (%s) = 403 before the signature service',
+    async (method, path, _handler, counter, body) => {
+      const res = await call(viewer, method, path, body);
+      expect(res.status).toBe(403);
+      expect((await res.json()).message).toBe(WORKSPACE_ROLE_FLOOR_MESSAGE);
+      expect(calls[counter]).toBeUndefined();
+    },
+  );
+
+  it('MEMBER POST signatures (create) still reaches the service = 201', async () => {
+    const res = await call(member, 'POST', `${mailboxId}/signatures`, {
+      name: 'work',
+      html: '<p>hi</p>',
+    });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ id: 'sig-1' });
+    expect(calls['signatureCreate']).toBe(1);
+  });
+
   it('VIEWER GET vacation + signatures = 200 (reads stay open)', async () => {
     const vac = await call(viewer, 'GET', `${mailboxId}/vacation`);
     expect(vac.status).toBe(200);
