@@ -152,6 +152,59 @@ export interface PatTaggedIdentity {
   __patAuth?: PatRecord;
 }
 
+/**
+ * EO-ROLE-FLOOR-1: the MCP tools that MUTATE mail (send, draft, move, flags,
+ * folders, rules, triage/sender-policy, trusted correspondents, snooze,
+ * schedule). A HUMAN session or a PAT holder acting through these must hold the
+ * workspace's MEMBER floor, exactly like the REST routes decorated with
+ * @RequireWorkspaceRole(WorkspaceRole.MEMBER). An AGENT-originated principal
+ * (client credentials / federation, no PAT) keeps its current path: mode=draft
+ * stages into the agent inbox for a human approver — that flow and
+ * resolveSendMailbox are deliberately untouched here.
+ */
+export const MCP_MAIL_MUTATING_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
+  'compose_email',
+  'set_disposition',
+  'set_sender_policy',
+  'set_read',
+  'bulk_disposition',
+  'create_folder',
+  'rename_folder',
+  'delete_folder',
+  'move_to_folder',
+  'snooze_thread',
+  'unsnooze_thread',
+  'schedule_send',
+  'cancel_scheduled_send',
+  'create_mail_rule',
+  'update_mail_rule',
+  'delete_mail_rule',
+  'trust_correspondent',
+  'untrust_correspondent',
+]);
+
+/**
+ * True for a machine principal that reached MCP WITHOUT a personal access
+ * token: a federation actor/auth or an OAuth client-credentials call. Those
+ * keep the agent-inbox autonomy path. A PAT always returns false: the token is
+ * a person's credential and its OWNER's workspace role decides (the PAT scopes
+ * in enforceMcpToolScope stay the additional fence).
+ */
+export function isAgentOriginatedMcpPrincipal(user: object | null | undefined): boolean {
+  if (!user) return false;
+  const identity = user as PatTaggedIdentity & {
+    __isFederationActor?: unknown;
+    __isFederationAuth?: unknown;
+    __clientId?: unknown;
+  };
+  if (identity.__patAuth) return false;
+  return !!(
+    identity.__isFederationActor ||
+    identity.__isFederationAuth ||
+    (typeof identity.__clientId === 'string' && identity.__clientId.trim() !== '')
+  );
+}
+
 /** Single PAT authorization decision used by the MCP registration wrapper. */
 export function enforceMcpToolScope(
   identity: PatTaggedIdentity,

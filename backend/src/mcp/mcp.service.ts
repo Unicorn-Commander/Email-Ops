@@ -16,11 +16,13 @@
  * cleanly.
  */
 
-import { HttpException, Injectable, Logger, Optional } from '@nestjs/common';
-import { User } from '@prisma/client';
+import { ForbiddenException, HttpException, Injectable, Logger, Optional } from '@nestjs/common';
+import { User, WorkspaceRole } from '@prisma/client';
 import { z } from 'zod';
 import { StandingApprovalsService } from '../approvals/standing-approvals.service';
 import { MembershipService } from '../common/workspace/membership.service';
+import { roleAtLeast } from '../common/workspace/role-rank';
+import { WORKSPACE_ROLE_FLOOR_MESSAGE } from '../common/workspace/workspace-role-floor.decorator';
 import { EmailService } from '../email/email.service';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
 import {
@@ -52,7 +54,14 @@ import {
   AGENT_SEND_KIT_MAX_ALT_RULE_CHARS,
   assertPlaceholderRulesSize,
 } from '../email/agent-send-kit';
-import { enforceMcpToolScope, isMcpWriteTool, McpToolName, PatTaggedIdentity } from './mcp-scopes';
+import {
+  enforceMcpToolScope,
+  isAgentOriginatedMcpPrincipal,
+  isMcpWriteTool,
+  MCP_MAIL_MUTATING_TOOLS,
+  McpToolName,
+  PatTaggedIdentity,
+} from './mcp-scopes';
 
 // EO-ABUSE-1-R6-1 / EO-ABUSE-2 F2: edge size limits on a new rule map. A source is
 // capped at 1024 here and assertPlaceholderRulesSize applies the exact rule (64
@@ -209,6 +218,13 @@ export class McpService {
           // membership-checked), so the gate cannot be steered around a
           // workspace_id arg.
           await enforceMcpWorkspaceWritable(this.membership, identity, name, args[0]);
+          // EO-ROLE-FLOOR-1: the mail role floor for human/PAT principals,
+          // right after the workspace seam and before any tool body. A
+          // VIEWER's compose_email (mode=send AND mode=draft), drafts, move,
+          // flags, rules, snooze or schedule_send is refused with the fixed
+          // 403 before a row is written; agent-origin callers keep the
+          // agent-inbox path (see isAgentOriginatedMcpPrincipal).
+          await enforceMcpMailRoleFloor(this.membership, identity, name, args[0]);
           return handler(...args);
         });
       });
@@ -1973,6 +1989,35 @@ export async function enforceMcpWorkspaceWritable(
   const requested = (args as { workspace_id?: string } | undefined)?.workspace_id;
   const workspaceId = await membership.resolveAndAuthorize(identity, requested ?? null);
   await membership.assertWorkspaceActive(workspaceId);
+}
+
+/**
+ * EO-ROLE-FLOOR-1: the MCP mail role floor, run in the dispatch wrapper right
+ * after the workspace seam and before any tool body. A HUMAN session or a PAT
+ * holder that mutates mail (MCP_MAIL_MUTATING_TOOLS: compose_email in BOTH
+ * modes, drafts, move, flags, folders, rules, triage, snooze, schedule_send)
+ * must hold an ACTIVE MEMBER-or-above membership in the workspace the tool
+ * acts in — the same floor the REST routes enforce via
+ * @RequireWorkspaceRole(WorkspaceRole.MEMBER). resolveWithRole is the SAME
+ * resolution the tool body and the REST guard use (PAT-bound, membership-
+ * checked, fail-closed VIEWER), so the floor cannot be steered around a
+ * workspace_id arg. An AGENT-originated principal (client credentials /
+ * federation, no PAT) is skipped: its send path stays the agent-inbox flow
+ * (mode=draft staged for a human approver), which this change does not touch.
+ */
+export async function enforceMcpMailRoleFloor(
+  membership: Pick<MembershipService, 'resolveWithRole'>,
+  identity: User,
+  name: McpToolName,
+  args: unknown,
+): Promise<void> {
+  if (!MCP_MAIL_MUTATING_TOOLS.has(name)) return;
+  if (isAgentOriginatedMcpPrincipal(identity)) return;
+  const requested = (args as { workspace_id?: string } | undefined)?.workspace_id;
+  const { role } = await membership.resolveWithRole(identity, requested ?? null);
+  if (!roleAtLeast(role, WorkspaceRole.MEMBER)) {
+    throw new ForbiddenException(WORKSPACE_ROLE_FLOOR_MESSAGE);
+  }
 }
 
 function wrap(payload: unknown) {
