@@ -181,6 +181,11 @@ export const MCP_MAIL_MUTATING_TOOLS: ReadonlySet<McpToolName> = new Set<McpTool
   'delete_mail_rule',
   'trust_correspondent',
   'untrust_correspondent',
+  // EO-ROLE-FLOOR-1 send-back B3: staging a send kit or a standing-approval
+  // request is a mail-campaign write; a VIEWER human/PAT is refused the same
+  // fixed 403. Agent-originated principals keep the agent-inbox path.
+  'propose_send_kit',
+  'request_standing_approval',
 ]);
 
 /**

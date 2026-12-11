@@ -66,6 +66,7 @@ function setup(role: WorkspaceRole) {
     resolveAndAuthorize: jest.fn(async () => WS),
     assertWorkspaceActive: jest.fn(async () => undefined),
     resolveWithRole: jest.fn(async () => ({ workspaceId: WS, role })),
+    assertCanReviewInbox: jest.fn(async () => WS),
   };
   const email: any = {
     composeEmail: jest.fn(async () => {
@@ -79,6 +80,10 @@ function setup(role: WorkspaceRole) {
     createMailboxFolder: jest.fn(async () => {
       bump('createMailboxFolder');
       return { id: 'folder-1' };
+    }),
+    proposeSendKit: jest.fn(async () => {
+      bump('proposeSendKit');
+      return { id: 'kit-1', state: 'PROPOSED' };
     }),
   };
   const service = new McpService(
@@ -167,6 +172,56 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
     ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
     expect(calls['setThreadReadState']).toBeUndefined();
     expect(calls['createMailboxFolder']).toBeUndefined();
+  });
+
+  const kitArgs = {
+    workspace_id: WS,
+    kit_id: 'kit-1',
+    title: 'Q1 outreach',
+    body_template: 'Hello {{name}}',
+    subjects: ['Hello'],
+    recipients: ['someone@example.test'],
+    from_address: 'team@example.test',
+    cap_per_day: 10,
+    expires_at: '2027-01-01T00:00:00.000Z',
+  };
+
+  it.each(['human', 'pat'] as const)(
+    'a VIEWER %s principal calling propose_send_kit is refused before the body',
+    async (kind) => {
+      const { service, calls } = setup(WorkspaceRole.VIEWER);
+      const h = await handlers(service, kind === 'pat' ? patUser('viewer-kit-pat') : humanUser('viewer-kit'));
+      await expect(h['propose_send_kit'](kitArgs)).rejects.toMatchObject({
+        status: 403,
+        message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+      });
+      expect(calls['proposeSendKit']).toBeUndefined();
+    },
+  );
+
+  it('a VIEWER calling request_standing_approval is refused before the body', async () => {
+    const { service, membership } = setup(WorkspaceRole.VIEWER);
+    const h = await handlers(service, humanUser('viewer-standing'));
+    await expect(
+      h['request_standing_approval']({
+        workspace_id: WS,
+        campaign_key: 'q1',
+        mailbox_id: 'mb-1',
+        body_template: 'Hi',
+        subject: 'Hi',
+        cap_per_day: 5,
+        expires_at: '2027-01-01T00:00:00.000Z',
+      }),
+    ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
+    // The tool body (assertCanReviewInbox -> standing.request) never ran.
+    expect(membership.assertCanReviewInbox).not.toHaveBeenCalled();
+  });
+
+  it('an agent-originated propose_send_kit still reaches the tool body (agent path kept)', async () => {
+    const { service, calls } = setup(WorkspaceRole.VIEWER);
+    const h = await handlers(service, clientUser());
+    await expect(h['propose_send_kit'](kitArgs)).resolves.toBeDefined();
+    expect(calls['proposeSendKit']).toBe(1);
   });
 
   it('a MEMBER human compose_email (mode=send) still reaches the tool body', async () => {
