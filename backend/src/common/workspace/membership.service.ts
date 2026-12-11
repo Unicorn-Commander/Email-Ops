@@ -262,16 +262,35 @@ export class MembershipService implements OnModuleInit {
     }
   }
 
-  /** Fresh member-or-higher authority for a human inbox decision. */
+  /**
+   * Fresh member-or-higher authority for a human inbox decision.
+   *
+   * EO-ROLE-FLOOR-1: the MEMBER floor no longer short-circuits when
+   * EMAIL_OPS_TENANCY_ENABLED is off. Approving an agent-inbox draft is a SEND
+   * decision, and an explicit VIEWER membership means VIEWER whatever the flag
+   * (EO171-R2-3 made the role flag-independent; onModuleInit:88-92 already
+   * warns "no membership means VIEWER"). With the flag off, the legacy
+   * bootstrap path (resolveAndAuthorize:180) still serves the single bootstrap
+   * workspace to a caller with NO membership row at all — that stays allowed
+   * (dev/dogfood single-tenant); production cannot reach the flag-off state
+   * because main.ts:38 refuses to boot prod without tenancy
+   * ('tenancy-required-in-production'). An explicit non-MEMBER membership is
+   * refused either way.
+   */
   async assertCanReviewInbox(user: User, requestedWorkspaceId?: string): Promise<string> {
     const workspaceId = await this.resolveAndAuthorize(user, requestedWorkspaceId);
-    if (!this.enabled) return workspaceId;
     const member = await this.prisma.membership.findUnique({
       where: {
         userKey_workspaceId: { userKey: MembershipService.membershipKey(user), workspaceId },
       },
       include: { workspace: { select: { status: true } } },
     });
+    if (!member && !this.enabled) {
+      // Flag-off bootstrap path only: a caller with no membership row at all
+      // (unreachable in production, see the docblock). Anything with a
+      // membership row falls through to the full check below.
+      return workspaceId;
+    }
     if (
       !member ||
       member.status !== MembershipStatus.ACTIVE ||

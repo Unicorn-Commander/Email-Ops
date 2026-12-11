@@ -127,9 +127,16 @@ describe('agent inbox decision workspace roles', () => {
   for(const t of [strong,person]){expect((await call(t,`/${ITEM_A}/approve`)).status).toBe(201);expect((await call(t,`/${ITEM_A}/reject`)).status).toBe(201);}
   await prisma.personalAccessToken.deleteMany({where:{userId}});
  });
- it('inactive workspace and unknown target refuse; explicit legacy flag-off preserves old behavior',async()=>{
-  await patch({status:MembershipStatus.ACTIVE,role:WorkspaceRole.OWNER});await prisma.workspace.update({where:{id:ws},data:{status:'suspended'}});
-  expect((await request('reject')).status).toBe(403);await expect(membership.assertCanReviewInbox(user,randomUUID())).rejects.toThrow();
-  const legacy=new MembershipService(prisma,new ConfigService({EMAIL_OPS_TENANCY_ENABLED:'false'}));expect(await legacy.assertCanReviewInbox(user,ws)).toBe(ws);
- });
+  it('inactive workspace and unknown target refuse; flag-off now enforces the MEMBER floor (EO-ROLE-FLOOR-1)',async()=>{
+   await patch({status:MembershipStatus.ACTIVE,role:WorkspaceRole.OWNER});await prisma.workspace.update({where:{id:ws},data:{status:'suspended'}});
+   expect((await request('reject')).status).toBe(403);await expect(membership.assertCanReviewInbox(user,randomUUID())).rejects.toThrow();
+   const legacy=new MembershipService(prisma,new ConfigService({EMAIL_OPS_TENANCY_ENABLED:'false'}));
+   // EO-ROLE-FLOOR-1: with tenancy OFF the MEMBER floor is no longer skipped: an
+   // ACTIVE VIEWER is refused (previously the flag early-returned at old :268),
+   // while MEMBER-or-above still passes on an active workspace. Production
+   // cannot reach flag-off at all (main.ts refuses boot).
+   await prisma.workspace.update({where:{id:ws},data:{status:'active'}});
+   await patch({role:WorkspaceRole.VIEWER});await expect(legacy.assertCanReviewInbox(user,ws)).rejects.toThrow('MEMBER');
+   await patch({role:WorkspaceRole.MEMBER});expect(await legacy.assertCanReviewInbox(user,ws)).toBe(ws);
+  });
 });
