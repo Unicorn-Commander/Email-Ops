@@ -130,6 +130,77 @@ describe('MembershipService', () => {
       expect(tenancyEnabled(() => undefined)).toBe(true);
       expect(tenancyEnabled(() => 'false')).toBe(false);
     });
+
+    // EO-ROLE-FLOOR-1: approving an agent-inbox draft is a SEND decision. The
+    // MEMBER floor no longer short-circuits when the flag is off: an explicit
+    // ACTIVE VIEWER membership is refused either way (the old code early-
+    // returned before the membership read). Production cannot even reach the
+    // flag-off state (main.ts refuses prod boot without tenancy); the only
+    // flag-off path that stays allowed is the bootstrap workspace with NO
+    // membership row at all (single-tenant dev/dogfood).
+    describe('assertCanReviewInbox with the flag OFF (EO-ROLE-FLOOR-1)', () => {
+      const OFF2 = { DEFAULT_WORKSPACE_ID: BOOTSTRAP, EMAIL_OPS_TENANCY_ENABLED: 'false' };
+      const membershipRow = (role: WorkspaceRole, workspaceStatus = 'active') => ({
+        membership: {
+          findUnique: jest
+            .fn()
+            .mockResolvedValue({ status: MembershipStatus.ACTIVE, role, workspace: { status: workspaceStatus } }),
+        },
+        workspace: {},
+      });
+
+      it('an ACTIVE VIEWER membership is refused with the MEMBER message', async () => {
+        await expect(
+          make(OFF2, membershipRow(WorkspaceRole.VIEWER)).assertCanReviewInbox(aaron, BOOTSTRAP),
+        ).rejects.toThrow('MEMBER');
+      });
+
+      it('a SUSPENDED membership is refused too', async () => {
+        const prisma = {
+          membership: {
+            findUnique: jest.fn().mockResolvedValue({
+              status: MembershipStatus.SUSPENDED,
+              role: WorkspaceRole.OWNER,
+              workspace: { status: 'active' },
+            }),
+          },
+          workspace: {},
+        };
+        await expect(make(OFF2, prisma).assertCanReviewInbox(aaron, BOOTSTRAP)).rejects.toBeInstanceOf(
+          ForbiddenException,
+        );
+      });
+
+      it.each([WorkspaceRole.MEMBER, WorkspaceRole.MANAGER, WorkspaceRole.ADMIN, WorkspaceRole.OWNER])(
+        '%s still passes on an active workspace',
+        async (role) => {
+          await expect(
+            make(OFF2, membershipRow(role)).assertCanReviewInbox(aaron, BOOTSTRAP),
+          ).resolves.toBe(BOOTSTRAP);
+        },
+      );
+
+      // EO-ROLE-FLOOR-1 send-back B5: the WORKSPACE lifecycle lock does not
+      // depend on the tenancy flag (EO-STATE r2-5). With the flag OFF, even a
+      // full MEMBER membership on a SUSPENDED workspace is refused - the
+      // membership row exists, so the bootstrap early-return cannot apply.
+      it.each(['suspended', 'archived'])(
+        'a MEMBER on a %s WORKSPACE is refused with the flag off',
+        async (workspaceStatus) => {
+          await expect(
+            make(
+              OFF2,
+              membershipRow(WorkspaceRole.MEMBER, workspaceStatus),
+            ).assertCanReviewInbox(aaron, BOOTSTRAP),
+          ).rejects.toThrow('An active MEMBER or higher workspace role is required to approve or reject drafts.');
+        },
+      );
+
+      it('no membership row at all keeps the single-tenant bootstrap path allowed', async () => {
+        const none = { membership: { findUnique: jest.fn().mockResolvedValue(null) }, workspace: {} };
+        await expect(make(OFF2, none).assertCanReviewInbox(stranger, BOOTSTRAP)).resolves.toBe(BOOTSTRAP);
+      });
+    });
   });
 
   describe('flag ON', () => {

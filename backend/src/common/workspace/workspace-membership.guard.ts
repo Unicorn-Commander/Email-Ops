@@ -1,8 +1,14 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
-import { User } from '@prisma/client';
+import { Reflector } from '@nestjs/core';
+import { User, WorkspaceRole } from '@prisma/client';
 import { MembershipService } from './membership.service';
 import { resolveWorkspaceId, defaultWorkspaceId, WithWorkspaceClaim } from './workspace.util';
 import { NoWorkspaceAccessException } from '../../auth/no-workspace-access.exception';
+import { roleAtLeast } from './role-rank';
+import {
+  WORKSPACE_ROLE_FLOOR_KEY,
+  WORKSPACE_ROLE_FLOOR_MESSAGE,
+} from './workspace-role-floor.decorator';
 
 /**
  * Gate for workspace-scoped routes (SUITE-IDENTITY §D4/§D5).
@@ -24,7 +30,12 @@ import { NoWorkspaceAccessException } from '../../auth/no-workspace-access.excep
  */
 @Injectable()
 export class WorkspaceMembershipGuard implements CanActivate {
-  constructor(private readonly membership: MembershipService) {}
+  constructor(
+    private readonly membership: MembershipService,
+    // EO-ROLE-FLOOR-1: reads the @RequireWorkspaceRole() floor off the handler.
+    // Defaulted so the existing direct-construction specs stay unchanged.
+    private readonly reflector: Reflector = new Reflector(),
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest();
@@ -53,6 +64,17 @@ export class WorkspaceMembershipGuard implements CanActivate {
       throw error;
     }
     const { workspaceId, role } = resolved;
+    // EO-ROLE-FLOOR-1: a handler can declare a role floor with
+    // @RequireWorkspaceRole(MEMBER) (e.g. every mutating mail route). The floor
+    // is compared against the membership's REAL role (resolveWithRole already
+    // fails closed to VIEWER when there is no active membership) and fires
+    // BEFORE the handler runs, so a VIEWER never reaches a row write. This is
+    // independent of EMAIL_OPS_TENANCY_ENABLED, same as assertWorkspaceActive
+    // (EO-STATE r2-5): the role, not the flag, decides.
+    const floor = this.readFloor(context);
+    if (floor !== undefined && !roleAtLeast(role, floor)) {
+      throw new ForbiddenException(WORKSPACE_ROLE_FLOOR_MESSAGE);
+    }
     if (!['GET', 'HEAD', 'OPTIONS'].includes(String(req?.method ?? '').toUpperCase())) {
       await this.membership.assertWorkspaceWritable(workspaceId);
     }
@@ -61,5 +83,21 @@ export class WorkspaceMembershipGuard implements CanActivate {
     req.workspaceId = workspaceId;
     req.workspaceRole = role;
     return true;
+  }
+
+  /** The @RequireWorkspaceRole floor declared on the handler (or its class). */
+  private readFloor(context: ExecutionContext): WorkspaceRole | undefined {
+    // getHandler/getClass are absent on the hand-rolled ExecutionContext fakes
+    // the direct-guard specs pass; no metadata means no floor.
+    const targets = [
+      context.getHandler?.(),
+      (context as unknown as { getClass?: () => unknown }).getClass?.(),
+    ].filter((t) => typeof t === 'function');
+    if (targets.length === 0) return undefined;
+    return this.reflector.getAllAndOverride<WorkspaceRole | undefined>(
+      WORKSPACE_ROLE_FLOOR_KEY,
+      // Nest's signature wants (Function | Type)[]; the filter above is exactly that.
+      targets as unknown as (new (...args: never[]) => unknown)[],
+    );
   }
 }

@@ -1,0 +1,242 @@
+import { User } from '@prisma/client';
+import { WorkspaceRole } from '@prisma/client';
+import { WORKSPACE_ROLE_FLOOR_MESSAGE } from '../common/workspace/workspace-role-floor.decorator';
+import { McpService } from './mcp.service';
+
+/**
+ * EO-ROLE-FLOOR-1 (MCP half): a VIEWER must not mutate mail through the MCP
+ * surface, while an agent-originated caller keeps its current path into the
+ * agent inbox.
+ *
+ * Same fake-SDK harness as mcp.locked-workspace.spec.ts: createServerForUser
+ * records each registered handler and invoking one runs the REAL dispatch
+ * wrapper (PAT scope -> workspace seam -> role floor -> body). "Refused before
+ * any row is written" is proven by the fake email/scheduling method never
+ * being called.
+ *
+ * Fictional data only (example.test). No network, no database.
+ */
+
+jest.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
+  McpServer: class FakeMcpServer {
+    registered: Record<string, (...args: any[]) => any> = {};
+    registerTool(name: string, _config: unknown, handler: (...args: any[]) => any): void {
+      this.registered[name] = handler;
+    }
+  },
+}));
+
+const WS = '00000000-0000-4000-8000-00000000000b';
+
+function humanUser(roleTag: string): User {
+  return { id: `u-${roleTag}`, keycloakId: `kc-${roleTag}`, email: `${roleTag}@example.test` } as unknown as User;
+}
+// A person's PAT (EO-TOK-2): carries the row + scopes; the FLOOR keys off the
+// owner's workspace role, not the scopes.
+function patUser(roleTag: string): User {
+  return {
+    id: `u-${roleTag}`,
+    keycloakId: `kc-${roleTag}`,
+    email: `${roleTag}@example.test`,
+    __patAuth: {
+      id: `pat-${roleTag}`,
+      scopes: ['mail:read', 'mail:write', 'agent-inbox:approve'],
+      workspaceId: null,
+      expiresAt: null,
+      revokedAt: null,
+    },
+  } as unknown as User;
+}
+// An OAuth client-credentials principal: agent-originated, floor does NOT apply.
+function clientUser(): User {
+  return {
+    id: 'u-app',
+    keycloakId: 'kc-app',
+    email: 'app@example.test',
+    __clientId: 'fictional-agent',
+  } as unknown as User;
+}
+
+function setup(role: WorkspaceRole) {
+  const calls: Record<string, number> = {};
+  const bump = (k: string) => {
+    calls[k] = (calls[k] ?? 0) + 1;
+  };
+  const membership: any = {
+    resolveAndAuthorize: jest.fn(async () => WS),
+    assertWorkspaceActive: jest.fn(async () => undefined),
+    resolveWithRole: jest.fn(async () => ({ workspaceId: WS, role })),
+    assertCanReviewInbox: jest.fn(async () => WS),
+  };
+  const email: any = {
+    composeEmail: jest.fn(async () => {
+      bump('composeEmail');
+      return { id: 'msg-1', status: 'pending_approval', mode: 'draft' };
+    }),
+    setThreadReadState: jest.fn(async () => {
+      bump('setThreadReadState');
+      return { thread_id: 't1', read: true, updated: true };
+    }),
+    createMailboxFolder: jest.fn(async () => {
+      bump('createMailboxFolder');
+      return { id: 'folder-1' };
+    }),
+    proposeSendKit: jest.fn(async () => {
+      bump('proposeSendKit');
+      return { id: 'kit-1', state: 'PROPOSED' };
+    }),
+  };
+  const service = new McpService(
+    membership,
+    email,
+    {} as never, // connectedAccounts
+    {} as never, // agents
+    {} as never, // health
+    {} as never, // policy
+    {} as never, // mailboxes
+    {} as never, // disposition
+    {} as never, // senderPolicy
+    {} as never, // uiCommands
+    {} as never, // admin
+    {} as never, // mailDomains
+    {} as never, // scheduling
+    {} as never, // agentView
+    {} as never, // mailRules
+    {} as never, // trustedCorrespondents
+    {} as never, // suppressions
+    {} as never, // calendar
+  );
+  return { service, membership, calls };
+}
+
+async function handlers(service: McpService, user: User) {
+  const server: any = await service.createServerForUser(user);
+  return server.registered as Record<string, (a: any) => Promise<unknown>>;
+}
+
+const composeArgs = (mode: 'send' | 'draft') => ({
+  workspace_id: WS,
+  to_address: 'someone@example.test',
+  subject: 'floor probe',
+  body: 'b',
+  mode,
+  external_source: 'fictional-app',
+  external_ref: `ref-${mode}`,
+});
+
+describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
+  const prevEnt = process.env.UC_ENTITLEMENT_MODE;
+  beforeAll(() => {
+    process.env.UC_ENTITLEMENT_MODE = 'open';
+  });
+  afterAll(() => {
+    if (prevEnt === undefined) delete process.env.UC_ENTITLEMENT_MODE;
+    else process.env.UC_ENTITLEMENT_MODE = prevEnt;
+  });
+
+  it.each([
+    ['VIEWER human, mode=send', WorkspaceRole.VIEWER, 'send'],
+    ['VIEWER human, mode=draft', WorkspaceRole.VIEWER, 'draft'],
+  ] as const)('%s compose_email is refused with the fixed 403 before the body', async (_label, role, mode) => {
+    const { service, calls } = setup(role);
+    const h = await handlers(service, humanUser(`human-${role}-${mode}`));
+    const before = calls['composeEmail'] ?? 0;
+    await expect(h['compose_email'](composeArgs(mode))).rejects.toMatchObject({
+      status: 403,
+      message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+    });
+    expect(calls['composeEmail'] ?? 0).toBe(before);
+  });
+
+  it('a VIEWER PAT calling compose_email is refused (scopes pass, the role floor does not)', async () => {
+    const { service, calls } = setup(WorkspaceRole.VIEWER);
+    const h = await handlers(service, patUser('viewer-pat'));
+    await expect(h['compose_email'](composeArgs('send'))).rejects.toMatchObject({
+      status: 403,
+      message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+    });
+    expect(calls['composeEmail']).toBeUndefined();
+  });
+
+  it('a VIEWER cannot move/flag/create folders either (same floor, before any body)', async () => {
+    const { service, calls } = setup(WorkspaceRole.VIEWER);
+    const h = await handlers(service, humanUser('viewer-2'));
+    await expect(
+      h['move_to_folder']({ workspace_id: WS, mailbox_id: 'mb-1', thread_id: 't1', folder: 'archive' }),
+    ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
+    await expect(
+      h['set_read']({ workspace_id: WS, mailbox_id: 'mb-1', thread_id: 't1', read: true }),
+    ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
+    await expect(
+      h['create_folder']({ workspace_id: WS, mailbox_id: 'mb-1', name: 'Nope' }),
+    ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
+    expect(calls['setThreadReadState']).toBeUndefined();
+    expect(calls['createMailboxFolder']).toBeUndefined();
+  });
+
+  const kitArgs = {
+    workspace_id: WS,
+    kit_id: 'kit-1',
+    title: 'Q1 outreach',
+    body_template: 'Hello {{name}}',
+    subjects: ['Hello'],
+    recipients: ['someone@example.test'],
+    from_address: 'team@example.test',
+    cap_per_day: 10,
+    expires_at: '2027-01-01T00:00:00.000Z',
+  };
+
+  it.each(['human', 'pat'] as const)(
+    'a VIEWER %s principal calling propose_send_kit is refused before the body',
+    async (kind) => {
+      const { service, calls } = setup(WorkspaceRole.VIEWER);
+      const h = await handlers(service, kind === 'pat' ? patUser('viewer-kit-pat') : humanUser('viewer-kit'));
+      await expect(h['propose_send_kit'](kitArgs)).rejects.toMatchObject({
+        status: 403,
+        message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+      });
+      expect(calls['proposeSendKit']).toBeUndefined();
+    },
+  );
+
+  it('a VIEWER calling request_standing_approval is refused before the body', async () => {
+    const { service, membership } = setup(WorkspaceRole.VIEWER);
+    const h = await handlers(service, humanUser('viewer-standing'));
+    await expect(
+      h['request_standing_approval']({
+        workspace_id: WS,
+        campaign_key: 'q1',
+        mailbox_id: 'mb-1',
+        body_template: 'Hi',
+        subject: 'Hi',
+        cap_per_day: 5,
+        expires_at: '2027-01-01T00:00:00.000Z',
+      }),
+    ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
+    // The tool body (assertCanReviewInbox -> standing.request) never ran.
+    expect(membership.assertCanReviewInbox).not.toHaveBeenCalled();
+  });
+
+  it('an agent-originated propose_send_kit still reaches the tool body (agent path kept)', async () => {
+    const { service, calls } = setup(WorkspaceRole.VIEWER);
+    const h = await handlers(service, clientUser());
+    await expect(h['propose_send_kit'](kitArgs)).resolves.toBeDefined();
+    expect(calls['proposeSendKit']).toBe(1);
+  });
+
+  it('a MEMBER human compose_email (mode=send) still reaches the tool body', async () => {
+    const { service, calls } = setup(WorkspaceRole.MEMBER);
+    const h = await handlers(service, humanUser('member-1'));
+    await expect(h['compose_email'](composeArgs('send'))).resolves.toBeDefined();
+    expect(calls['composeEmail']).toBe(1);
+  });
+
+  it('an agent-originated (client credentials) mode=draft compose still lands via the tool body', async () => {
+    // The floor skips machine principals: the agent-inbox staging path is
+    // unchanged (resolveSendMailbox / the approval queue are not touched).
+    const { service, calls } = setup(WorkspaceRole.VIEWER);
+    const h = await handlers(service, clientUser());
+    await expect(h['compose_email'](composeArgs('draft'))).resolves.toBeDefined();
+    expect(calls['composeEmail']).toBe(1);
+  });
+});

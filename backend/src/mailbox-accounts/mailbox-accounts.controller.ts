@@ -47,6 +47,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator';
 import { roleAtLeast } from '../common/workspace/role-rank';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { ProvisionDecision } from '../provisioning/provisioning-policy';
@@ -221,6 +222,7 @@ export class MailboxAccountsController {
     return { items, count: items.length };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':id/signatures')
   @ApiOperation({ summary: 'Create a compose signature for one mailbox.' })
   async createSignature(
@@ -237,6 +239,7 @@ export class MailboxAccountsController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Patch(':id/signatures/:signatureId')
   @ApiOperation({ summary: 'Update a compose signature for one mailbox.' })
   async updateSignature(
@@ -262,6 +265,7 @@ export class MailboxAccountsController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put(':id/vacation')
   @ApiOperation({ summary: 'Enable or disable the mailbox out-of-office auto-responder.' })
   async setVacation(
@@ -294,6 +298,7 @@ export class MailboxAccountsController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':id/signatures/:signatureId/default')
   @ApiOperation({ summary: 'Make one mailbox signature the default.' })
   async setDefaultSignature(
@@ -310,6 +315,7 @@ export class MailboxAccountsController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':id/signatures/:signatureId')
   @ApiOperation({ summary: 'Delete a compose signature.' })
   async deleteSignature(

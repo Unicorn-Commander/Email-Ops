@@ -86,6 +86,12 @@ const INTEGRATION_SPECS = [
   'provisioning/provisioning.cross-tenant.spec.ts',
   'agent-controls/agent-controls.cross-tenant.spec.ts',
   'agent-controls/agent-controls.http-door.integration.spec.ts',
+  // EO-ROLE-FLOOR-1: the VIEWER read-only mail door (real guards + memberships).
+  'mail/mail.role-floor.integration.spec.ts',
+  // EO-ROLE-FLOOR-1 send-back B1/B2: the mailbox vacation + signature doors.
+  'mailbox-accounts/mailbox-accounts.role-floor.integration.spec.ts',
+  // EO-ROLE-FLOOR-1 send-back B3: the send-kit proposal door.
+  'agent-inbox/agent-inbox.role-floor.integration.spec.ts',
 ];
 
 const base = {

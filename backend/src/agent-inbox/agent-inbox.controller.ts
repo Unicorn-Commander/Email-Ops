@@ -61,6 +61,7 @@ import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membersh
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { EmailService, type ApproveAgentInboxItemOptions } from '../email/email.service';
 import { checkComposeEntitlement } from '../email/entitlement';
@@ -288,6 +289,7 @@ export class AgentInboxController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('send-kits')
   @ApiOperation({ summary: 'Propose a personalised agent send kit for human review.' })
   async proposeSendKit(

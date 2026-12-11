@@ -11,11 +11,12 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsISO8601, IsOptional, IsString, MaxLength } from 'class-validator';
-import { User } from '@prisma/client';
+import { User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { SchedulingService } from './scheduling.service';
 import { ScheduledSendPayload } from './scheduling.types';
 
@@ -90,6 +91,7 @@ function schedulePayload(body: ScheduleSendDto): ScheduledSendPayload {
 export class SchedulingController {
   constructor(private readonly scheduling: SchedulingService) {}
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put(':mailboxId/threads/:threadId/snooze')
   @ApiOperation({ summary: 'Snooze a sovereign mailbox thread until a chosen time.' })
   @ApiResponse({
@@ -112,6 +114,7 @@ export class SchedulingController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':mailboxId/threads/:threadId/snooze')
   @ApiOperation({ summary: 'Cancel an active snooze and restore the thread to Inbox.' })
   async unsnoozeThread(
@@ -134,6 +137,7 @@ export class SchedulingController {
     return { snoozed, count: snoozed.length };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':mailboxId/scheduled-sends')
   @ApiOperation({ summary: 'Schedule an outbound email to send later from one sovereign mailbox.' })
   @ApiResponse({
@@ -154,6 +158,7 @@ export class SchedulingController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':mailboxId/scheduled-sends/:id')
   @ApiOperation({ summary: 'Cancel a pending scheduled send.' })
   async cancelScheduledSend(

@@ -25,9 +25,10 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
 import { IsBoolean, IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
-import { MessageDisposition, SenderPolicyKind, SenderPolicyScope, User } from '@prisma/client';
+import { MessageDisposition, SenderPolicyKind, SenderPolicyScope, User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
@@ -61,6 +62,7 @@ export class MailTriageController {
     private readonly email: EmailService,
   ) {}
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put('threads/:threadId/disposition')
   @ApiOperation({
     summary:
@@ -102,6 +104,7 @@ export class MailTriageController {
     return { items, count: items.length };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('sender-policies')
   @ApiOperation({ summary: 'Add or update a sender block/allow rule (upsert on scope+pattern).' })
   @ApiResponse({ status: 201, description: 'The rule.' })
@@ -118,6 +121,7 @@ export class MailTriageController {
     });
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete('sender-policies/:id')
   @ApiOperation({ summary: 'Remove a sender rule.' })
   @ApiResponse({ status: 404, description: 'No such rule in this workspace.' })

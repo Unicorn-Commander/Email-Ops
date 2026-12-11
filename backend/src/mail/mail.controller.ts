@@ -58,9 +58,10 @@ import {
   MaxLength,
 } from 'class-validator';
 import { Response } from 'express';
-import { MessageDisposition, User } from '@prisma/client';
+import { MessageDisposition, User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
@@ -294,6 +295,7 @@ export class MailController {
     return { mailboxes };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('threads/bulk')
   @ApiOperation({
     summary: 'Bulk thread actions: archive/trash/spam/inbox (disposition) or read/unread ($seen).',
@@ -423,6 +425,7 @@ export class MailController {
     return { messages: page.messages, count: page.messages.length, status: page.status };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put(':mailboxId/threads/:threadId/read')
   @ApiOperation({ summary: 'Set/clear the $seen keyword on every message in the thread.' })
   @ApiResponse({
@@ -445,6 +448,7 @@ export class MailController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put(':mailboxId/threads/:threadId/move')
   @ApiOperation({
     summary: 'Move a thread INTO a custom folder (by folder_id from GET .../folders).',
@@ -472,6 +476,7 @@ export class MailController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Patch(':mailboxId/threads/:threadId/flags')
   @ApiOperation({ summary: 'Set/clear IMAP keywords on a thread: \\Flagged and/or \\Seen.' })
   @ApiResponse({ status: 200, description: '{ thread_id, flagged?, seen?, updated }.' })
@@ -494,6 +499,7 @@ export class MailController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':mailboxId/folders/:folder/empty')
   @ApiOperation({ summary: 'Permanently empty Trash or Spam/Junk after explicit confirmation.' })
   @ApiResponse({ status: 201, description: '{ folder, purged, updated }.' })
@@ -539,6 +545,7 @@ export class MailController {
     return { folders, count: folders.length };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':mailboxId/folders')
   @ApiOperation({ summary: 'Create a custom folder (optionally nested under parent_id).' })
   @ApiResponse({ status: 201, description: '{ id } of the new folder.' })
@@ -598,6 +605,7 @@ export class MailController {
     return { threads, count: threads.length };
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Patch(':mailboxId/folders/:folderId')
   @ApiOperation({ summary: 'Rename a custom folder.' })
   @ApiResponse({
@@ -622,6 +630,7 @@ export class MailController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':mailboxId/folders/:folderId')
   @ApiOperation({
     summary:
@@ -708,6 +717,7 @@ export class MailController {
     res.send(blob.data);
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':mailboxId/attachments')
   @ApiOperation({
     summary:
@@ -766,6 +776,7 @@ export class MailController {
     return result;
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':mailboxId/drafts')
   @ApiOperation({ summary: 'Create a persistent draft in the mailbox Drafts folder.' })
   async createDraft(
@@ -802,6 +813,7 @@ export class MailController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put(':mailboxId/drafts/:draftId')
   @ApiOperation({ summary: 'Update a persistent draft in the mailbox Drafts folder.' })
   async updateDraft(
@@ -839,6 +851,7 @@ export class MailController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':mailboxId/drafts/:draftId')
   @ApiOperation({ summary: 'Delete a persistent draft from the mailbox Drafts folder.' })
   async deleteDraft(
@@ -855,6 +868,7 @@ export class MailController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post(':mailboxId/compose')
   @ApiOperation({
     summary:

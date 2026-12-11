@@ -48,7 +48,12 @@ describe('EO167-F-15: an oversize context is a 400 before any engine call', () =
   it('POST /assistant/chat/stream: refused before the SSE headers are sent', async () => {
     const engine = { chatStream: jest.fn() };
     const res = { set: jest.fn(), flushHeaders: jest.fn(), write: jest.fn(), end: jest.fn(), on: jest.fn() };
-    const ctrl = new AssistantStreamController(engine as never, {} as never, {} as never);
+    const ctrl = new AssistantStreamController(
+      engine as never,
+      {} as never,
+      {} as never,
+      { resolveWithRole: async () => ({ workspaceId: 'ws1', role: 'MEMBER' }) } as never,
+    );
     await expect(
       ctrl.chatStream('ws1', {} as never, { message: 'hi', context: big }, res as never),
     ).rejects.toBeInstanceOf(BadRequestException);
