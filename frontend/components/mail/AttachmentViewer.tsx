@@ -79,7 +79,16 @@ export function AttachmentViewer({ attachment, onClose }: {
       {loading && <p>Loading attachment…</p>}
       {error && <p role="alert" className="text-danger">{error}</p>}
       {url && IMAGE_TYPES.has(type) && <img src={url} alt={name} className="max-h-[65vh] max-w-full object-contain" />}
-      {url && type === 'application/pdf' && <iframe src={url} title={name} className="h-[65vh] w-full rounded-token bg-white" />}
+      {/* EO-PATH-6: the preview frame runs with scripts, same-origin, forms,
+          popups and top navigation all disabled. */}
+      {url && type === 'application/pdf' && (
+        <iframe
+          src={url}
+          title={name}
+          sandbox=""
+          className="h-[65vh] w-full rounded-token bg-white"
+        />
+      )}
       {url && TEXT_TYPES.has(type) && text !== null && <>
         <pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-words rounded-token bg-surface-base p-3 text-xs">{text}</pre>
         {truncated && <p className="mt-2 text-xs text-tertiary">Preview truncated at 1 MB.</p>}
