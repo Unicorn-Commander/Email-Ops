@@ -75,14 +75,16 @@ import { PlaceholderRulesSizeConstraint } from '../approvals/standing-approvals.
 import { assertPersonSignedIn, isAgentPrincipal } from '../approvals/human-approval';
 import type { Request, Response } from 'express';
 
+// EO-PATH-4: text/plain and text/csv are deliberately NOT inline-able. They
+// ride as attachments (octet-stream): a staged message's own body text served
+// inline from the API origin is a sniffing/downgrade surface the preview UI
+// already covers client-side.
 const SAFE_INLINE_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/gif',
   'image/webp',
   'application/pdf',
-  'text/plain',
-  'text/csv',
 ]);
 
 function safeFilename(value: string | null): string {
