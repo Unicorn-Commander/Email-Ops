@@ -333,11 +333,17 @@ def _decode_attachments(attachments: Any) -> list[dict[str, Any]]:
     total_bytes = 0
     for att in (attachments or []):
         encoded = getattr(att, "content_base64", "") or ""
-        if len(encoded) > MAX_ENCODED_ATTACHMENT_LEN:
+        # EO-PATH R4.3: measure the ENCODING, not the MIME line-wrapping: a
+        # 76-char-wrapped base64 carries \r\n every line (~5% padding) and a
+        # file exactly at the cap would otherwise precheck over-cap. Whitespace
+        # is not part of the base64 value (b64decode ignores it), so the
+        # precheck runs on the compact form.
+        compact_len = len("".join(encoded.split()))
+        if compact_len > MAX_ENCODED_ATTACHMENT_LEN:
             raise AttachmentTooLargeError(
-                f"attachment {getattr(att, 'filename', '?')!r} base64 is {len(encoded)} "
-                f"chars, over the {MAX_ENCODED_ATTACHMENT_LEN}-char encoding cap "
-                f"for {MAX_OUTBOUND_ATTACHMENT_BYTES}-byte files"
+                f"attachment {getattr(att, 'filename', '?')!r} base64 is {compact_len} "
+                f"chars (whitespace-stripped), over the {MAX_ENCODED_ATTACHMENT_LEN}-char "
+                f"encoding cap for {MAX_OUTBOUND_ATTACHMENT_BYTES}-byte files"
             )
         try:
             data = base64.b64decode(encoded)

@@ -951,6 +951,70 @@ def test_mail_send_rejects_oversize_by_encoded_length_before_decoding(client, mo
     assert decode_calls == []
 
 
+def test_mail_send_accepts_mime_wrapped_base64_just_under_cap(monkeypatch):
+    """EO-PATH R4.3: a 76-char MIME-wrapped base64 just under the cap must
+    pass the precheck - the cap measures the ENCODING, not the \\r\\n padding."""
+    import base64
+
+    cli, factory = _client_with_factory(monkeypatch, FakeProvider)
+    raw = b"0" * (app.MAX_OUTBOUND_ATTACHMENT_BYTES - 1)
+    compact = base64.b64encode(raw).decode("ascii")
+    wrapped = "\r\n".join(compact[i : i + 76] for i in range(0, len(compact), 76))
+    # The WRAPPED string is longer than the encoded cap; only the compact
+    # length is legal. Reverting the fix makes the precheck reject this.
+    assert len(wrapped) > app.MAX_ENCODED_ATTACHMENT_LEN
+    assert len(compact) <= app.MAX_ENCODED_ATTACHMENT_LEN
+    response = cli.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "wrapped",
+            "body": "x",
+            "attachments": [
+                {
+                    "filename": "wrapped.bin",
+                    "mime_type": "application/octet-stream",
+                    "content_base64": wrapped,
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert [c for c in factory.instances[-1].calls if c[0] == "send_message"]
+
+
+def test_mail_send_rejects_mime_wrapped_base64_over_the_compact_cap(client):
+    """EO-PATH R4.3: whitespace-stripping must not loosen the cap - a wrapped
+    part whose COMPACT length is over the encoded cap still 413s."""
+    encoded_cap = ((app.MAX_OUTBOUND_ATTACHMENT_BYTES + 2) // 3) * 4
+    dirty = "A" * (encoded_cap + 4)
+    wrapped = "\r\n".join(dirty[i : i + 76] for i in range(0, len(dirty), 76))
+    response = client.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "wrapped big",
+            "body": "x",
+            "attachments": [
+                {
+                    "filename": "wrapped-big.bin",
+                    "mime_type": "application/octet-stream",
+                    "content_base64": wrapped,
+                }
+            ],
+        },
+    )
+    assert response.status_code == 413
+
+
 def test_mail_send_caps_total_across_all_attachments(monkeypatch):
     """EO-PATH R2.5: three under-cap parts over the TOTAL cap 413; no send."""
     import base64
