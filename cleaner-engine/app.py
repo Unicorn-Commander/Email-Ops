@@ -309,6 +309,9 @@ def _mail_message_to_dict(message: Any) -> dict[str, Any]:
 # SMTP lane's 25 MiB message cap. Over it the send/draft request 413s before
 # any message is built or sent.
 MAX_OUTBOUND_ATTACHMENT_BYTES = 25 * 1024 * 1024
+# EO-PATH R3.1: the base64 ENCODING length that corresponds to the decoded cap
+# (ceil(cap/3)*4). A longer string cannot fit; refuse it before decoding runs.
+MAX_ENCODED_ATTACHMENT_LEN = ((MAX_OUTBOUND_ATTACHMENT_BYTES + 2) // 3) * 4
 
 
 class AttachmentTooLargeError(ValueError):
@@ -319,12 +322,21 @@ def _decode_attachments(attachments: Any) -> list[dict[str, Any]]:
     """Decode base64 outbound-attachment inputs to provider-ready dicts
     ``{filename, mime_type, data(bytes)}``. Empty list when none.
 
-    Raises :class:`AttachmentTooLargeError` when a part decodes over the cap
-    (EO-PATH-8) - the routes map that to 413 and never attempt the send."""
+    Raises :class:`AttachmentTooLargeError` when a part's base64 ENCODING is
+    over the cap's encoded length (EO-PATH R3.1, checked BEFORE b64decode, so
+    an oversize part is never buffered) or decodes over the cap (EO-PATH-8) -
+    the routes map that to 413 and never attempt the send."""
     out: list[dict[str, Any]] = []
     for att in (attachments or []):
+        encoded = getattr(att, "content_base64", "") or ""
+        if len(encoded) > MAX_ENCODED_ATTACHMENT_LEN:
+            raise AttachmentTooLargeError(
+                f"attachment {getattr(att, 'filename', '?')!r} base64 is {len(encoded)} "
+                f"chars, over the {MAX_ENCODED_ATTACHMENT_LEN}-char encoding cap "
+                f"for {MAX_OUTBOUND_ATTACHMENT_BYTES}-byte files"
+            )
         try:
-            data = base64.b64decode(att.content_base64)
+            data = base64.b64decode(encoded)
         except Exception:  # noqa: BLE001 - skip a corrupt part, never fail the send
             logger.warning("skipping un-decodable attachment %s", getattr(att, "filename", "?"))
             continue
