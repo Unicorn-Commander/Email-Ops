@@ -340,6 +340,41 @@ def test_gmail_send_scrubs_crlf_from_attachment_filename():
     assert "\r" not in att.get_filename() and "\n" not in att.get_filename()
 
 
+def test_gmail_send_strips_all_control_chars_from_attachment_filename():
+    """EO-PATH R2.4: C0, DEL and C1 controls all vanish from the filename."""
+    from providers.gmail_provider import _safe_attachment_filename
+
+    dirty = 'a\x00\x07\x09\x0b\x0c\r\n\x1b\x7f\x85\x9fn\r\nBcc: evil@example.com'
+    clean = _safe_attachment_filename(dirty)
+    assert not any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in clean
+    )
+    assert clean == 'anBcc: evil@example.com'
+    # A name that empties out falls back, quotes are gone, spaces survive.
+    assert _safe_attachment_filename('\x01\x80') == 'attachment'
+    assert _safe_attachment_filename('"rep ort.pdf"') == 'rep ort.pdf'
+
+    provider, sink = _make_gmail(send_result={"id": "s7b", "threadId": "t7b"})
+    result = provider.send_message(
+        from_addr="me@example.com",
+        to_addr="you@example.com",
+        subject="Files",
+        body="see attached",
+        attachments=[{"filename": dirty, "mime_type": "text/plain", "data": b"hi"}],
+    )
+    assert result.accepted is True
+    send_call = next(c for c in sink if c[0] == "messages.send")
+    decoded = base64.urlsafe_b64decode(send_call[1]["body"]["raw"].encode("ascii"))
+    assert b"\r\nBcc:" not in decoded
+    parsed = email.message_from_bytes(decoded, policy=policy.default)
+    assert parsed["Bcc"] is None
+    att = next(p for p in parsed.walk() if p.get_filename())
+    name = att.get_filename()
+    assert not any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in name
+    )
+
+
 def test_gmail_batch_spam_adds_spam_and_drops_inbox():
     """Spam is a LABEL edit: add SPAM, remove INBOX (batchModify, one call/100)."""
     provider, sink = _make_gmail()
