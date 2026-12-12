@@ -688,25 +688,26 @@ export class MailController {
     } catch {
       throw new BadRequestException('Invalid attachment filename.');
     }
-    // EO-PATH-5: cap the buffered bytes. The sovereign engine refuses an
-    // over-size blob on its size metadata BEFORE buffering (tooBig, EO-UP-1);
-    // a cap-less call buffered the whole blob in RAM first.
-    const maxBytes = composeAttachmentPolicy().maxFileBytes;
+    // EO-PATH R2.2: RECEIVED attachments download uncapped by the compose
+    // policy - the 10 MiB per-file limit belongs to OUTBOUND compose (the
+    // upload route above) only; charging a download with it would hold a
+    // user's own 11 MiB mail attachment hostage. The bytes stream out as the
+    // engine returns them. A provider that refuses on its own size metadata
+    // (tooBig, EO-UP-1) still answers 413 with no bytes sent.
     const blob = await this.email.downloadAttachment(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       mailboxId,
       blobId,
-      maxBytes,
     );
     if (!blob)
       throw new NotFoundException(
         'Attachment blob not found (or the mail engine cannot serve it).',
       );
-    if (blob.tooBig || blob.data.length > maxBytes) {
+    if (blob.tooBig) {
       const size = blob.size ?? blob.data.length;
       throw new PayloadTooLargeException(
-        `Attachment is ${size} bytes, over the ${maxBytes}-byte cap.`,
+        `Attachment is ${size} bytes, over the engine's serving cap.`,
       );
     }
     void _ignoredType; // accepted for old clients, deliberately unused
