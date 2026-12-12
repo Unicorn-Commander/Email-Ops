@@ -312,6 +312,9 @@ MAX_OUTBOUND_ATTACHMENT_BYTES = 25 * 1024 * 1024
 # EO-PATH R3.1: the base64 ENCODING length that corresponds to the decoded cap
 # (ceil(cap/3)*4). A longer string cannot fit; refuse it before decoding runs.
 MAX_ENCODED_ATTACHMENT_LEN = ((MAX_OUTBOUND_ATTACHMENT_BYTES + 2) // 3) * 4
+# EO-PATH R3.2: DECODED total across ALL parts, 2x the per-file cap; many
+# individually-legal parts must not add up to an unbounded message.
+MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES = 2 * MAX_OUTBOUND_ATTACHMENT_BYTES
 
 
 class AttachmentTooLargeError(ValueError):
@@ -327,6 +330,7 @@ def _decode_attachments(attachments: Any) -> list[dict[str, Any]]:
     an oversize part is never buffered) or decodes over the cap (EO-PATH-8) -
     the routes map that to 413 and never attempt the send."""
     out: list[dict[str, Any]] = []
+    total_bytes = 0
     for att in (attachments or []):
         encoded = getattr(att, "content_base64", "") or ""
         if len(encoded) > MAX_ENCODED_ATTACHMENT_LEN:
@@ -344,6 +348,12 @@ def _decode_attachments(attachments: Any) -> list[dict[str, Any]]:
             raise AttachmentTooLargeError(
                 f"attachment {getattr(att, 'filename', '?')!r} decodes to {len(data)} bytes, "
                 f"over the {MAX_OUTBOUND_ATTACHMENT_BYTES}-byte per-file cap"
+            )
+        total_bytes += len(data)
+        if total_bytes > MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES:
+            raise AttachmentTooLargeError(
+                f"attachments decode to a {total_bytes}-byte total, over the "
+                f"{MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES}-byte total cap"
             )
         out.append({
             "filename": att.filename,
