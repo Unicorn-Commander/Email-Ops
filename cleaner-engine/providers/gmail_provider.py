@@ -117,6 +117,11 @@ def _poll_result(refs: List[dict], since_iso: Optional[str]) -> dict:
 REFRESH_TIMEOUT_S = 30
 
 
+# EO-PATH R4.2: the sanitizer is SHARED with the Microsoft Graph send path
+# (providers/attachment_names.py); the Gmail lane keeps its local binding.
+from providers.attachment_names import safe_attachment_filename as _safe_attachment_filename
+
+
 class BoundedRequest(Request):
     """google-auth transport whose calls default to REFRESH_TIMEOUT_S.
 
@@ -622,13 +627,16 @@ class GmailProvider(EmailProvider):
 
         # add_attachment restructures the message into multipart/mixed as needed;
         # each attachment carries its bytes + a Content-Disposition filename.
+        # EO-PATH-7 / R3.3: the filename is attacker-influenced; all C0/DEL/C1
+        # controls and double quotes are stripped before it can touch a header
+        # value (injection or an early quote close in Content-Disposition).
         for att in (attachments or []):
             maintype, _, subtype = (att.get('mime_type') or 'application/octet-stream').partition('/')
             mime.add_attachment(
                 att.get('data') or b'',
                 maintype=maintype or 'application',
                 subtype=subtype or 'octet-stream',
-                filename=att.get('filename') or 'attachment',
+                filename=_safe_attachment_filename(att.get('filename')),
             )
 
         send_body: dict = {}

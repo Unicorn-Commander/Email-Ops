@@ -35,6 +35,7 @@ import {
   Get,
   NotFoundException,
   NotImplementedException,
+  PayloadTooLargeException,
   Param,
   Patch,
   Post,
@@ -72,6 +73,7 @@ import { EmailService } from '../email/email.service';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
 import {
   assertAttachmentContent,
+  attachmentDownloadMaxBytes,
   composeAttachmentPolicy,
   validateComposeAttachments,
 } from '../email/compose-attachments';
@@ -687,16 +689,32 @@ export class MailController {
     } catch {
       throw new BadRequestException('Invalid attachment filename.');
     }
+    // EO-PATH R2.2 + R4.1: RECEIVED attachments are NOT capped by the compose
+    // policy - the 10 MiB per-file limit belongs to OUTBOUND compose (the
+    // upload route above) only; charging a download with it would hold a
+    // user's own 11 MiB mail attachment hostage. The DOWNLOAD cap is its own
+    // policy (EMAIL_OPS_ATTACHMENT_DOWNLOAD_MAX_BYTES, default 50 MiB) and is
+    // passed as maxBytes so every provider refuses an over-cap blob (413)
+    // instead of serving it whole. NOTE: the response is BUFFERED, not
+    // streamed - res.send(blob.data) writes the whole engine result at once,
+    // which is exactly why the cap must be enforced before the fetch.
     const blob = await this.email.downloadAttachment(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       mailboxId,
       blobId,
+      attachmentDownloadMaxBytes(),
     );
     if (!blob)
       throw new NotFoundException(
         'Attachment blob not found (or the mail engine cannot serve it).',
       );
+    if (blob.tooBig) {
+      const size = blob.size ?? blob.data.length;
+      throw new PayloadTooLargeException(
+        `Attachment is ${size} bytes, over the engine's serving cap.`,
+      );
+    }
     void _ignoredType; // accepted for old clients, deliberately unused
     // The type comes from the STORED message part and only when it is on the
     // safe list; anything else (text/html, image/svg+xml, unknown) is served

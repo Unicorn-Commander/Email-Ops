@@ -10,6 +10,10 @@
 export const DEFAULT_ATTACHMENT_MAX_FILES = 5;
 export const DEFAULT_ATTACHMENT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_ATTACHMENT_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+// EO-PATH R4.1: the DOWNLOAD cap is its own policy, NOT the compose cap:
+// received attachments must stay downloadable (an 11 MiB received file is
+// legal) while an unbounded download lets one reader buffer a giant blob.
+export const DEFAULT_ATTACHMENT_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_ATTACHMENT_TYPES = [
   'pdf',
   'png',
@@ -97,6 +101,20 @@ export function composeAttachmentPolicy(
     ),
     allowedTypes,
   };
+}
+
+/**
+ * EO-PATH R4.1: per-blob cap for ATTACHMENT DOWNLOADS (mail BFF
+ * GET .../blobs/:blobId). Separate from the compose policy; env
+ * EMAIL_OPS_ATTACHMENT_DOWNLOAD_MAX_BYTES, default 50 MiB. The cap flows to
+ * every provider download path as `maxBytes` so an over-cap blob is refused
+ * (413) instead of being served whole.
+ */
+export function attachmentDownloadMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  return positiveInt(
+    env.EMAIL_OPS_ATTACHMENT_DOWNLOAD_MAX_BYTES,
+    DEFAULT_ATTACHMENT_DOWNLOAD_MAX_BYTES,
+  );
 }
 
 function asNonEmptyString(value: unknown): string | undefined {

@@ -340,7 +340,14 @@ export class StalwartClient extends StalwartPort {
     return null;
   }
 
-  /** NOT SUPPORTED on Stalwart (webmail-wave attachment download) — degrade-clean null. */
+  /**
+   * NOT SUPPORTED on Stalwart (webmail-wave attachment download) — degrade-clean null.
+   * EO-PATH R4.1: the caller's `maxBytes` download cap is honoured here by
+   * construction: this engine never serves blob bytes at all (null maps to a
+   * 404 at every route), so no blob - over cap or not - is ever fetched or
+   * buffered. If this lane ever grows a real blob store, the cap MUST be
+   * enforced before buffering, exactly as JamesClient.fetchBlob does.
+   */
   async downloadBlob(
     _mailbox: string,
     _blobId: string,

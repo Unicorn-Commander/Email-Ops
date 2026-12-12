@@ -37,9 +37,13 @@ export function AttachmentViewer({ attachment, onClose }: {
       if (!active) return;
       // Use the declared type only for the fixed preview allowlist.
       const type = attachment.type?.toLowerCase().trim() ?? '';
-      // A PDF is shown by Chrome's own viewer, which a sandboxed frame refuses to load. Re-type the
-      // bytes as application/pdf so the frame can only ever render them as a PDF, never as a page
-      // running in this origin, whatever Content-Type the server sent.
+      // EO-PATH R2.1: a fully sandboxed frame (sandbox="") makes Chrome refuse its built-in
+      // PDF viewer, so the frame stays unsandboxed. The containment is the object URL itself:
+      // PDF bytes are re-typed as application/pdf, which the browser can only hand to the
+      // out-of-process PDF viewer (PDFium's own JS sandbox), never render as HTML scripting
+      // against this origin, whatever Content-Type the server sent. Non-PDF types never get
+      // an iframe here (images use <img>, text is extracted to a <pre>, anything else shows
+      // a download notice).
       objectUrl = URL.createObjectURL(
         type === 'application/pdf' ? new Blob([blob], { type: 'application/pdf' }) : blob,
       );
@@ -79,7 +83,18 @@ export function AttachmentViewer({ attachment, onClose }: {
       {loading && <p>Loading attachment…</p>}
       {error && <p role="alert" className="text-danger">{error}</p>}
       {url && IMAGE_TYPES.has(type) && <img src={url} alt={name} className="max-h-[65vh] max-w-full object-contain" />}
-      {url && type === 'application/pdf' && <iframe src={url} title={name} className="h-[65vh] w-full rounded-token bg-white" />}
+      {/* EO-PATH R2.1: no sandbox attribute here on purpose. Chrome will not run
+          its PDF viewer inside a frame with sandbox="" (measured: error page), and
+          the frame's only source is the object URL above, whose PDF bytes are
+          force-typed application/pdf, so they can never execute as HTML in this
+          origin. */}
+      {url && type === 'application/pdf' && (
+        <iframe
+          src={url}
+          title={name}
+          className="h-[65vh] w-full rounded-token bg-white"
+        />
+      )}
       {url && TEXT_TYPES.has(type) && text !== null && <>
         <pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-words rounded-token bg-surface-base p-3 text-xs">{text}</pre>
         {truncated && <p className="mt-2 text-xs text-tertiary">Preview truncated at 1 MB.</p>}

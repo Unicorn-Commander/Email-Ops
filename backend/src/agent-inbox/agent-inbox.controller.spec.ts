@@ -406,6 +406,35 @@ describe('AgentInboxController (delegation)', () => {
     );
   });
 
+  // EO-PATH-4: text/plain and text/csv left the inline allow-list; a staged
+  // message's own text must arrive as a download, never rendered by the browser.
+  it.each(['text/plain', 'text/csv'])(
+    'GET :id/attachments/:index serves a %s part as an octet-stream attachment',
+    async (contentType) => {
+      const getAgentInboxAttachment = jest
+        .fn()
+        .mockResolvedValue({ data: Buffer.from('hi'), contentType, filename: 'note.txt' });
+      const res = { set: jest.fn(), send: jest.fn() } as any;
+      await make({ getAgentInboxAttachment }).attachment(WS, userWith(bothSkus), 'item-1', '0', res);
+
+      const headers = res.set.mock.calls[0][0];
+      expect(headers['Content-Type']).toBe('application/octet-stream');
+      expect(headers['Content-Disposition']).toMatch(/^attachment; filename="note\.txt"/);
+    },
+  );
+
+  it('GET :id/attachments/:index still serves application/pdf inline', async () => {
+    const getAgentInboxAttachment = jest
+      .fn()
+      .mockResolvedValue({ data: Buffer.from('%PDF'), contentType: 'application/pdf', filename: 'a.pdf' });
+    const res = { set: jest.fn(), send: jest.fn() } as any;
+    await make({ getAgentInboxAttachment }).attachment(WS, userWith(bothSkus), 'item-1', '0', res);
+
+    const headers = res.set.mock.calls[0][0];
+    expect(headers['Content-Type']).toBe('application/pdf');
+    expect(headers['Content-Disposition']).toMatch(/^inline;/);
+  });
+
   it('GET send-kits returns the list and human-session signal', async () => {
     const listSendKits = jest.fn().mockResolvedValue([{ kit_id: 'kit-1', state: 'PROPOSED' }]);
     const ctrl = make({ listSendKits });

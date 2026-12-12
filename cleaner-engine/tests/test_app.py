@@ -297,8 +297,10 @@ def fake_provider_factory(monkeypatch):
 
 
 @pytest.fixture
-def client(monkeypatch, fake_provider_factory):
+def client(monkeypatch, fake_provider_factory, tmp_path):
     monkeypatch.setenv("ENGINE_SHARED_SECRET", "test-secret")
+    # EO-PATH-1: backup writes are confined to BACKUP_ROOT; tests live in tmp.
+    monkeypatch.setenv("BACKUP_ROOT", str(tmp_path))
     return TestClient(app.app)
 
 
@@ -528,6 +530,62 @@ def test_backup_create_and_verify(client, tmp_path):
     verify = client.post("/backup/verify", headers=_auth_headers(), json={"path": str(backup_path)})
     assert verify.status_code == 200
     assert verify.json()["success"] is True
+
+
+def test_backup_create_rejects_path_outside_root(client, tmp_path):
+    """EO-PATH-1: a POST /backup/create path outside BACKUP_ROOT 400s and writes nothing."""
+    escape = tmp_path.parent / "eo-path-1-escape"
+    response = client.post(
+        "/backup/create",
+        headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}, "query": "", "path": str(escape)},
+    )
+    assert response.status_code == 400
+    assert not escape.exists()
+    assert not (escape / "messages").exists()
+
+
+def test_backup_create_keeps_provider_msg_id_under_messages(client, tmp_path, monkeypatch):
+    """EO-PATH-3: a provider msg_id '../../pwn' cannot escape messages/."""
+
+    class TraversingProvider(FakeProvider):
+        def list_messages(self, query="", max_results=100, page_token=None, folder=None):
+            if page_token is not None:
+                return [], None
+            return [EmailMessage(id="../../pwn", subject="s", sender="a@example.com", snippet="")], None
+
+    factory = FakeProviderFactory(provider_cls=TraversingProvider)
+    monkeypatch.setattr(app.provider_factory, "create_provider", factory.create_provider)
+
+    backup_path = tmp_path / "b-sanitize"
+    response = client.post(
+        "/backup/create",
+        headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}, "query": "", "path": str(backup_path)},
+    )
+    assert response.status_code == 200
+    assert response.json()["total_messages"] == 1
+    messages_dir = backup_path / "messages"
+    assert sorted(p.name for p in messages_dir.iterdir()) == [".._.._pwn.json"]
+    assert not (tmp_path / "pwn.json").exists()
+
+
+def test_backup_verify_rejects_path_outside_root(client):
+    """EO-PATH-2: POST /backup/verify path=/etc is 400, not a probe of /etc."""
+    response = client.post("/backup/verify", headers=_auth_headers(), json={"path": "/etc"})
+    assert response.status_code == 400
+
+
+def test_backup_create_accepts_path_inside_root(client, tmp_path):
+    inside = tmp_path / "root-inside" / "backup-1"
+    response = client.post(
+        "/backup/create",
+        headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}, "query": "", "path": str(inside)},
+    )
+    assert response.status_code == 200
+    assert response.json()["total_messages"] == 3
+    assert (inside / "messages").is_dir()
 
 
 def test_archive_create_verify_restore_round_trip(client, fake_s3, fake_provider_factory):
@@ -801,6 +859,215 @@ def test_mail_send_forwards_to_addresses_cc_bcc(client, fake_provider_factory, p
     assert sent_call[2]["to_addrs"] == ["a@example.com", "b@example.com"]
     assert sent_call[2]["cc"] == ["c@example.com"]
     assert sent_call[2]["bcc"] == ["d@example.com"]
+
+
+def test_mail_send_rejects_oversize_attachment(client, fake_provider_factory):
+    """EO-PATH-8: a base64 part decoding over the 25 MiB per-file cap 413s; no send."""
+    import base64
+
+    payload = base64.b64encode(b"0" * (25 * 1024 * 1024 + 1)).decode("ascii")
+    response = client.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "big",
+            "body": "x",
+            "attachments": [
+                {"filename": "big.bin", "mime_type": "application/octet-stream", "content_base64": payload}
+            ],
+        },
+    )
+    assert response.status_code == 413
+    provider = fake_provider_factory.instances[-1]
+    assert not [c for c in provider.calls if c[0] == "send_message"]
+
+
+def test_mail_draft_rejects_oversize_attachment(monkeypatch):
+    """EO-PATH-8: /mail/draft shares the cap; the provider draft call never runs."""
+    import base64
+
+    from providers.mail_client import DraftResult
+
+    class DraftingProvider(FakeProvider):
+        def create_draft(self, **kwargs):
+            self.calls.append(("create_draft", (), kwargs))
+            return DraftResult(created=True, draft_id="d1", thread_id="t1", web_link=None)
+
+    client, factory = _client_with_factory(monkeypatch, DraftingProvider)
+    payload = base64.b64encode(b"0" * (app.MAX_OUTBOUND_ATTACHMENT_BYTES + 1)).decode("ascii")
+    response = client.post(
+        "/mail/draft",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "big",
+            "body": "x",
+            "attachments": [
+                {"filename": "big.bin", "mime_type": "application/octet-stream", "content_base64": payload}
+            ],
+        },
+    )
+    assert response.status_code == 413
+    assert not [c for c in factory.instances[-1].calls if c[0] == "create_draft"]
+
+
+def test_mail_send_rejects_oversize_by_encoded_length_before_decoding(client, monkeypatch):
+    """EO-PATH R2.5: an over-cap ENCODING is refused before b64decode runs."""
+    encoded_cap = ((app.MAX_OUTBOUND_ATTACHMENT_BYTES + 2) // 3) * 4
+    decode_calls: list[int] = []
+    monkeypatch.setattr(
+        app.base64,
+        "b64decode",
+        lambda *a, **k: (decode_calls.append(1), b"")[1],
+    )
+    response = client.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "big",
+            "body": "x",
+            "attachments": [
+                {
+                    "filename": "big.bin",
+                    "mime_type": "application/octet-stream",
+                    "content_base64": "A" * (encoded_cap + 4),
+                }
+            ],
+        },
+    )
+    assert response.status_code == 413
+    # The fix is the PRE-CHECK: the oversize part never reaches the decoder.
+    assert decode_calls == []
+
+
+def test_mail_send_accepts_mime_wrapped_base64_just_under_cap(monkeypatch):
+    """EO-PATH R4.3: a 76-char MIME-wrapped base64 just under the cap must
+    pass the precheck - the cap measures the ENCODING, not the \\r\\n padding."""
+    import base64
+
+    cli, factory = _client_with_factory(monkeypatch, FakeProvider)
+    raw = b"0" * (app.MAX_OUTBOUND_ATTACHMENT_BYTES - 1)
+    compact = base64.b64encode(raw).decode("ascii")
+    wrapped = "\r\n".join(compact[i : i + 76] for i in range(0, len(compact), 76))
+    # The WRAPPED string is longer than the encoded cap; only the compact
+    # length is legal. Reverting the fix makes the precheck reject this.
+    assert len(wrapped) > app.MAX_ENCODED_ATTACHMENT_LEN
+    assert len(compact) <= app.MAX_ENCODED_ATTACHMENT_LEN
+    response = cli.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "wrapped",
+            "body": "x",
+            "attachments": [
+                {
+                    "filename": "wrapped.bin",
+                    "mime_type": "application/octet-stream",
+                    "content_base64": wrapped,
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert [c for c in factory.instances[-1].calls if c[0] == "send_message"]
+
+
+def test_mail_send_rejects_mime_wrapped_base64_over_the_compact_cap(client):
+    """EO-PATH R4.3: whitespace-stripping must not loosen the cap - a wrapped
+    part whose COMPACT length is over the encoded cap still 413s."""
+    encoded_cap = ((app.MAX_OUTBOUND_ATTACHMENT_BYTES + 2) // 3) * 4
+    dirty = "A" * (encoded_cap + 4)
+    wrapped = "\r\n".join(dirty[i : i + 76] for i in range(0, len(dirty), 76))
+    response = client.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "wrapped big",
+            "body": "x",
+            "attachments": [
+                {
+                    "filename": "wrapped-big.bin",
+                    "mime_type": "application/octet-stream",
+                    "content_base64": wrapped,
+                }
+            ],
+        },
+    )
+    assert response.status_code == 413
+
+
+def test_mail_send_caps_total_across_all_attachments(monkeypatch):
+    """EO-PATH R2.5: three under-cap parts over the TOTAL cap 413; no send."""
+    import base64
+
+    cli, factory = _client_with_factory(monkeypatch, FakeProvider)
+    assert app.MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES == 2 * app.MAX_OUTBOUND_ATTACHMENT_BYTES
+    per_file = app.MAX_OUTBOUND_ATTACHMENT_BYTES
+    part = base64.b64encode(b"0" * per_file).decode("ascii")
+    response = cli.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "many",
+            "body": "x",
+            "attachments": [
+                {"filename": f"p{i}.bin", "mime_type": "application/octet-stream", "content_base64": part}
+                for i in range(3)
+            ],
+        },
+    )
+    assert response.status_code == 413
+    assert "total" in response.json()["detail"]
+    assert not [c for c in factory.instances[-1].calls if c[0] == "send_message"]
+
+
+def test_mail_send_allows_total_at_the_cap(monkeypatch):
+    """EO-PATH R2.5: two 25 MiB parts (exactly the 2x total cap) still send."""
+    import base64
+
+    cli, factory = _client_with_factory(monkeypatch, FakeProvider)
+    part = base64.b64encode(b"0" * app.MAX_OUTBOUND_ATTACHMENT_BYTES).decode("ascii")
+    response = cli.post(
+        "/mail/send",
+        headers=_auth_headers(),
+        json={
+            "provider": "gmail",
+            "credentials": {"token": "abc"},
+            "from": "me@example.com",
+            "to": "you@example.com",
+            "subject": "many",
+            "body": "x",
+            "attachments": [
+                {"filename": f"p{i}.bin", "mime_type": "application/octet-stream", "content_base64": part}
+                for i in range(2)
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert [c for c in factory.instances[-1].calls if c[0] == "send_message"]
 
 
 def test_mail_routes_require_auth(client):

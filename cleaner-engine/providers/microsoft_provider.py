@@ -27,6 +27,7 @@ from providers.base import (
     InvalidPageToken,
     ProviderType,
 )
+from providers.attachment_names import safe_attachment_filename
 from providers.strict_url import UnsafeURL, strict_parse
 from providers.mail_client import (
     Address,
@@ -688,7 +689,9 @@ class MicrosoftGraphProvider(EmailProvider):
         for att in (attachments or []):
             out.append({
                 '@odata.type': '#microsoft.graph.fileAttachment',
-                'name': att.get('filename') or 'attachment',
+                # EO-PATH R4.2: Graph re-serialises `name` into the message's
+                # Content-Disposition header; scrub it like the Gmail lane.
+                'name': safe_attachment_filename(att.get('filename')),
                 'contentType': att.get('mime_type') or 'application/octet-stream',
                 'contentBytes': base64.b64encode(att.get('data') or b'').decode('ascii'),
             })
