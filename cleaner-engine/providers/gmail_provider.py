@@ -117,25 +117,9 @@ def _poll_result(refs: List[dict], since_iso: Optional[str]) -> dict:
 REFRESH_TIMEOUT_S = 30
 
 
-def _safe_attachment_filename(value: object) -> str:
-    """EO-PATH-7 / R3.3: strip control characters and double quotes from an
-    attachment filename.
-
-    A caller-supplied name reaches a MIME Content-Disposition header. All C0
-    controls (0x00-0x1F, includes the CR/LF pair), DEL (0x7F) and C1 controls
-    (0x80-0x9F, includes NEL which some stacks fold to a line break) would
-    inject header lines (and the stdlib raises on some of them, failing the
-    whole send); a double quote would close the parameter early.
-    """
-    name = str(value or 'attachment')
-    name = ''.join(
-        ch for ch in name
-        if ord(ch) >= 0x20
-        and ord(ch) != 0x7F
-        and not (0x80 <= ord(ch) <= 0x9F)
-        and ch != '"'
-    )
-    return name.strip() or 'attachment'
+# EO-PATH R4.2: the sanitizer is SHARED with the Microsoft Graph send path
+# (providers/attachment_names.py); the Gmail lane keeps its local binding.
+from providers.attachment_names import safe_attachment_filename as _safe_attachment_filename
 
 
 class BoundedRequest(Request):

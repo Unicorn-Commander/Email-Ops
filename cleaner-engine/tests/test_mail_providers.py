@@ -375,6 +375,48 @@ def test_gmail_send_strips_all_control_chars_from_attachment_filename():
     )
 
 
+def test_attachment_filename_sanitizer_is_one_shared_helper():
+    """EO-PATH R4.2: Gmail and Graph share ONE sanitizer (providers.attachment_names)."""
+    from providers.attachment_names import safe_attachment_filename
+    from providers.gmail_provider import _safe_attachment_filename as gmail_fn
+    from providers.microsoft_provider import safe_attachment_filename as ms_fn
+
+    assert gmail_fn is safe_attachment_filename
+    assert ms_fn is safe_attachment_filename
+
+
+def test_ms_send_sanitizes_graph_attachment_filename(monkeypatch):
+    """EO-PATH R4.2: the Graph fileAttachment `name` goes through the shared
+    sanitizer too - Graph re-serialises it into Content-Disposition."""
+    captured = {}
+
+    def post_router(url, body):
+        captured["url"] = url
+        captured["body"] = body
+        return _FakeResp(status_code=202)
+
+    provider, _ = _make_ms(monkeypatch, post_router=post_router)
+    result = provider.send_message(
+        from_addr="me@example.com",
+        to_addr="you@example.com",
+        subject="Files",
+        body="see attached",
+        attachments=[
+            {
+                "filename": 'a\r\nBcc: evil@example.com',
+                "mime_type": "text/plain",
+                "data": b"hi",
+            }
+        ],
+    )
+    assert result.accepted is True
+    assert captured["url"].endswith("/me/sendMail")
+    att = captured["body"]["message"]["attachments"][0]
+    assert att["name"] == "aBcc: evil@example.com"
+    assert "\r" not in att["name"] and "\n" not in att["name"]
+    assert not any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in att["name"])
+
+
 def test_gmail_batch_spam_adds_spam_and_drops_inbox():
     """Spam is a LABEL edit: add SPAM, remove INBOX (batchModify, one call/100)."""
     provider, sink = _make_gmail()
