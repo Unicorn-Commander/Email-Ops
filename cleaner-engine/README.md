@@ -214,27 +214,33 @@ Response:
 ```
 
 ### `POST /backup/create`
-Creates a JSON backup at the supplied path.
+Creates a JSON backup at the supplied path. The path must resolve inside the
+configured `BACKUP_ROOT` (env `BACKUP_ROOT`, default `~/.email-cleaner/data/backups`);
+anything outside is refused with 400 and nothing is written (EO-PATH-1). A
+relative path resolves under `BACKUP_ROOT`, and an empty/omitted path backs up
+into a fresh timestamped directory inside it.
 
 Request:
 
 ```json
-{"provider":"gmail","credentials":{"token":"..."},"query":"","path":"/tmp/backup"}
+{"provider":"gmail","credentials":{"token":"..."},"query":"","path":"2026-03-run"}
 ```
 
 Response:
 
 ```json
-{"version":"1.0","created_at":"...","query":"","total_messages":10,"errors":0,"path":"/tmp/backup","provider":"gmail"}
+{"version":"1.0","created_at":"...","query":"","total_messages":10,"errors":0,"path":"/home/app/.email-cleaner/data/backups/2026-03-run","provider":"gmail"}
 ```
 
 ### `POST /backup/verify`
-Verifies a backup directory.
+Verifies a backup directory. Same `BACKUP_ROOT` confinement as
+`/backup/create`: a path outside the root (e.g. `/etc`) answers 400
+(EO-PATH-2).
 
 Request:
 
 ```json
-{"path":"/tmp/backup"}
+{"path":"2026-03-run"}
 ```
 
 Response:
