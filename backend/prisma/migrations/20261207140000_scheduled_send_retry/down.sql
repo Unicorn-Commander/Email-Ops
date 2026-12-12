@@ -1,0 +1,13 @@
+-- Reverts 20261207140000_scheduled_send_retry (run by hand in a maintenance
+-- window; Prisma does not apply down.sql). A manual down leaves the
+-- _prisma_migrations row behind: delete it before `prisma migrate deploy`
+-- re-applies this migration.
+--
+-- The previous backend does not know "attemptCount" and runs unchanged WITH
+-- the column in place, so rolling the application back does not need this
+-- file. Dropping the column throws away every per-send attempt tally.
+--
+-- NOTE: the UPDATE in the up (stamp attemptCount = 1 on CLAIMED rows) has no
+-- inverse: rows it touched cannot be told from rows the retry worker advanced
+-- on its own, so this file only drops the column.
+ALTER TABLE "scheduled_sends" DROP COLUMN IF EXISTS "attemptCount";
