@@ -20,10 +20,14 @@ Object.assign(globalThis, {
 });
 Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true, writable: true });
 
-// jsdom has no object-URL store; the viewer only needs a stable URL string.
+// jsdom has no object-URL store; the viewer only needs a stable URL string,
+// and the test inspects the Blob handed to createObjectURL.
 let objectUrlSeq = 0;
-(URL as unknown as { createObjectURL: () => string }).createObjectURL = () =>
-  `blob:https://example.com/${++objectUrlSeq}`;
+let lastObjectBlob: Blob | null = null;
+(URL as unknown as { createObjectURL: (b: Blob) => string }).createObjectURL = (b: Blob) => {
+  lastObjectBlob = b;
+  return `blob:https://example.com/${++objectUrlSeq}`;
+};
 (URL as unknown as { revokeObjectURL: () => void }).revokeObjectURL = () => undefined;
 
 let testing: typeof import('@testing-library/react');
@@ -34,7 +38,7 @@ before(async () => {
 });
 
 describe('AttachmentViewer preview iframe', () => {
-  it('EO-PATH-6: the PDF preview iframe carries sandbox=""', async () => {
+  it('EO-PATH R2.1: PDF previews in a plain frame and the object blob is force-typed application/pdf', async () => {
     const { render, waitFor, cleanup } = testing;
     render(
       <AttachmentViewer
@@ -52,8 +56,14 @@ describe('AttachmentViewer preview iframe', () => {
         () => {
           const frame = document.querySelector('iframe');
           assert.ok(frame, 'preview iframe rendered');
-          // EO-PATH-6: no scripts, no same-origin, no top navigation.
-          assert.equal(frame.getAttribute('sandbox'), '');
+          // EO-PATH R2.1: sandbox="" makes Chrome refuse its own PDF viewer
+          // (measured: error page), so the frame must stay plain.
+          assert.equal(frame.getAttribute('sandbox'), null);
+          assert.match(frame.getAttribute('src') ?? '', /^blob:/);
+          // Containment: the bytes are re-typed application/pdf, so the frame can
+          // only ever show a PDF, never HTML scripting against this origin.
+          assert.ok(lastObjectBlob, 'createObjectURL received a Blob');
+          assert.equal(lastObjectBlob.type, 'application/pdf');
         },
         { timeout: 5_000 },
       );
