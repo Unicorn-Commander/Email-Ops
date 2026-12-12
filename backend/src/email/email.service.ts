@@ -461,7 +461,11 @@ export interface AgentSendKitListView {
 }
 
 export type BulkApproveAgentInboxItemStatus =
-  'scheduled' | 'approved' | 'already_approved' | 'already_rejected' | 'refused';
+  | 'scheduled'
+  | 'approved'
+  | 'already_approved'
+  | 'already_rejected'
+  | 'refused';
 
 export interface BulkApproveAgentInboxItemResult {
   item_id: string;
@@ -1559,6 +1563,20 @@ export class EmailService {
       const res = await this.mailProvider.downloadAttachment(mailbox, messageId, attachmentId);
       // filename is ADDITIVE (Graph carries it; Gmail's attachments.get does not) —
       // callers that need a name when it's null backfill from thread metadata.
+      // EO-PATH R4.1: honour the caller's download cap on this lane too. The
+      // provider API hands us the whole part (no size metadata to precheck),
+      // so the cap is applied to the fetched bytes: over-cap answers the same
+      // `tooBig` shape the sovereign lane uses (empty data + size) and the
+      // route maps it to 413 / a capped MCP error instead of serving it whole.
+      if (res && maxBytes !== undefined && res.data.length > maxBytes) {
+        return {
+          data: Buffer.alloc(0),
+          contentType: null,
+          filename: res.filename ?? null,
+          tooBig: true,
+          size: res.data.length,
+        };
+      }
       return res ? { data: res.data, contentType: res.contentType, filename: res.filename } : null;
     }
     // Sovereign blob store: pass the cap so an over-size blob is refused on its
@@ -6438,7 +6456,8 @@ export class EmailService {
       if (!message || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
       const attachment = raw as Record<string, unknown>;
       const filename = [attachment.name, attachment.filename].find((v) => typeof v === 'string') as
-        string | undefined;
+        | string
+        | undefined;
       const contentType = [attachment.type, attachment.content_type, attachment.contentType].find(
         (v) => typeof v === 'string',
       ) as string | undefined;
@@ -7726,7 +7745,8 @@ export class EmailService {
       send_failure_reason: msg?.sendFailureReason ?? null,
       kind: it.kind ?? 'EMAIL',
       approval_tier: (it.approvalTier ?? AgentInboxApprovalTier.MAILBOX_OWNER).toLowerCase() as
-        'owner_admin' | 'mailbox_owner',
+        | 'owner_admin'
+        | 'mailbox_owner',
       approval_reason: it.approvalReason ?? null,
       state: it.state.toLowerCase(),
       drafted_by: it.draftedBy ?? null,

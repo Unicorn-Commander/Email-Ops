@@ -73,6 +73,7 @@ import { EmailService } from '../email/email.service';
 import { composeCallerFromUser } from '../email/reserved-compose-source';
 import {
   assertAttachmentContent,
+  attachmentDownloadMaxBytes,
   composeAttachmentPolicy,
   validateComposeAttachments,
 } from '../email/compose-attachments';
@@ -688,17 +689,21 @@ export class MailController {
     } catch {
       throw new BadRequestException('Invalid attachment filename.');
     }
-    // EO-PATH R2.2: RECEIVED attachments download uncapped by the compose
+    // EO-PATH R2.2 + R4.1: RECEIVED attachments are NOT capped by the compose
     // policy - the 10 MiB per-file limit belongs to OUTBOUND compose (the
     // upload route above) only; charging a download with it would hold a
-    // user's own 11 MiB mail attachment hostage. The bytes stream out as the
-    // engine returns them. A provider that refuses on its own size metadata
-    // (tooBig, EO-UP-1) still answers 413 with no bytes sent.
+    // user's own 11 MiB mail attachment hostage. The DOWNLOAD cap is its own
+    // policy (EMAIL_OPS_ATTACHMENT_DOWNLOAD_MAX_BYTES, default 50 MiB) and is
+    // passed as maxBytes so every provider refuses an over-cap blob (413)
+    // instead of serving it whole. NOTE: the response is BUFFERED, not
+    // streamed - res.send(blob.data) writes the whole engine result at once,
+    // which is exactly why the cap must be enforced before the fetch.
     const blob = await this.email.downloadAttachment(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       mailboxId,
       blobId,
+      attachmentDownloadMaxBytes(),
     );
     if (!blob)
       throw new NotFoundException(

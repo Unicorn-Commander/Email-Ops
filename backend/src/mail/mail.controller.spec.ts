@@ -4,7 +4,8 @@ import {
   NotImplementedException,
   PayloadTooLargeException,
 } from '@nestjs/common';
-import { composeAttachmentPolicy } from '../email/compose-attachments';
+import { attachmentDownloadMaxBytes, composeAttachmentPolicy } from '../email/compose-attachments';
+import { JamesClient } from '../stalwart/james.client';
 import { MessageDisposition, User } from '@prisma/client';
 import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { EmailService } from '../email/email.service';
@@ -288,9 +289,16 @@ describe('MailController (webmail wave)', () => {
         .mockResolvedValue({ data, contentType: 'Application/PDF; name="x"' });
       const res = fakeRes();
       await make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'report q3.pdf', 'image/png');
-      // EO-PATH R2.2: the download carries NO compose cap (received attachments
-      // are not hostage to the outbound 10 MiB limit).
-      expect(downloadAttachment).toHaveBeenCalledWith(WS, 'kc-aaron', 'mb-1', 'blob-1');
+      // EO-PATH R2.2 + R4.1: the download carries the SEPARATE download cap
+      // (default 50 MiB), never the 10 MiB compose cap.
+      expect(downloadAttachment).toHaveBeenCalledWith(
+        WS,
+        'kc-aaron',
+        'mb-1',
+        'blob-1',
+        attachmentDownloadMaxBytes(),
+      );
+      expect(attachmentDownloadMaxBytes()).toBeGreaterThan(composeAttachmentPolicy().maxFileBytes);
       expect(res.set).toHaveBeenCalledWith(
         expect.objectContaining({
           'Content-Type': 'application/pdf',
@@ -303,20 +311,75 @@ describe('MailController (webmail wave)', () => {
       expect(res.send).toHaveBeenCalledWith(data);
     });
 
-    // EO-PATH R2.2: the compose per-file cap never caps a DOWNLOAD; a provider
-    // that refuses on its own size metadata (tooBig) still answers 413.
-    it('413s on a tooBig engine refusal and sends no bytes', async () => {
-      const downloadAttachment = jest.fn().mockResolvedValue({
-        data: Buffer.alloc(0),
-        contentType: null,
-        tooBig: true,
-        size: 999_999_999,
-      });
-      const res = fakeRes();
-      await expect(
-        make({ downloadAttachment }).downloadBlob(WS, user(), 'mb-1', 'blob-1', res, 'big.zip', undefined),
-      ).rejects.toBeInstanceOf(PayloadTooLargeException);
-      expect(res.send).not.toHaveBeenCalled();
+    // EO-PATH R4.1: the 413 is produced by the REAL client code refusing an
+    // over-cap blob on its size metadata (not a hand-mocked tooBig): the
+    // controller passes the download cap, JamesClient.downloadBlob refuses,
+    // the body is never buffered and no bytes are sent.
+    it('413s a real over-cap blob through the real James client and sends no bytes', async () => {
+      const prevCap = process.env.EMAIL_OPS_ATTACHMENT_DOWNLOAD_MAX_BYTES;
+      const prevFetch = global.fetch;
+      process.env.EMAIL_OPS_ATTACHMENT_DOWNLOAD_MAX_BYTES = '1024';
+      let buffered = false;
+      const session = {
+        primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct-a' },
+        accounts: { 'acct-a': { name: 'aaron@example.test' } },
+        downloadUrl: 'https://james.example.test/download/{accountId}/{blobId}/{name}?accept={type}',
+        uploadUrl: 'https://james.example.test/upload/{accountId}/{blobId}/{name}?accept={type}',
+      };
+      global.fetch = jest.fn().mockImplementation(async (url: string) => {
+        const u = String(url);
+        if (u.endsWith('/session') || u.includes('/session')) {
+          return { ok: true, status: 200, json: async () => session } as unknown as Response;
+        }
+        if (u.includes('/download/')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: {
+              get: (n: string) =>
+                n.toLowerCase() === 'content-length'
+                  ? '1025'
+                  : n.toLowerCase() === 'content-type'
+                    ? 'application/zip'
+                    : null,
+            },
+            arrayBuffer: async () => {
+              buffered = true;
+              return new ArrayBuffer(1025);
+            },
+          } as unknown as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ methodResponses: [] }) } as unknown as Response;
+      }) as any;
+      try {
+        const james = new JamesClient({
+          get: (k: string) => (k === 'JAMES_JMAP_URL' ? 'https://james.example.test/jmap/' : undefined),
+        } as any);
+        // The controller's cap must reach the real client: delegate verbatim.
+        const downloadAttachment = jest.fn(
+          (_ws: string, _uid: string | null, _mb: string, blobId: string, maxBytes?: number) =>
+            james.downloadBlob('aaron@example.test', blobId, maxBytes),
+        );
+        const res = fakeRes();
+        await expect(
+          make({ downloadAttachment }).downloadBlob(
+            WS,
+            user(),
+            'mb-1',
+            'blob-1',
+            res,
+            'big.zip',
+            undefined,
+          ),
+        ).rejects.toBeInstanceOf(PayloadTooLargeException);
+        expect(downloadAttachment).toHaveBeenCalledWith(WS, 'kc-aaron', 'mb-1', 'blob-1', 1024);
+        expect(res.send).not.toHaveBeenCalled();
+        expect(buffered).toBe(false);
+      } finally {
+        global.fetch = prevFetch;
+        if (prevCap === undefined) delete process.env.EMAIL_OPS_ATTACHMENT_DOWNLOAD_MAX_BYTES;
+        else process.env.EMAIL_OPS_ATTACHMENT_DOWNLOAD_MAX_BYTES = prevCap;
+      }
     });
 
     it('EO-PATH R2.2: downloads an 11 MiB received attachment (over the 10 MiB compose cap)', async () => {
