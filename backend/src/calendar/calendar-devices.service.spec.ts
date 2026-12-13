@@ -11,6 +11,8 @@ function secret(): string {
   return ['runtime', 'secret'].join('-');
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 function row(overrides: Record<string, unknown> = {}) {
   return {
     id: 'device-row-1',
@@ -19,8 +21,10 @@ function row(overrides: Record<string, unknown> = {}) {
     label: 'Phone',
     davisAppId: appId(),
     createdById: 'human-1',
-    createdAt: new Date('2026-10-25T12:00:00.000Z'),
-    expiresAt: new Date('2027-10-25T12:00:00.000Z'),
+    // EO-TIMEBOMB-1b: expiry is relative to the real clock; toView compares
+    // expiresAt to Date.now(), so a pinned date would flip status on its own.
+    createdAt: new Date(Date.now() - 365 * DAY_MS),
+    expiresAt: new Date(Date.now() + 365 * DAY_MS),
     revokedAt: null,
     ...overrides,
   };
@@ -59,7 +63,7 @@ function harness() {
       app_id: appId(),
       secret: secret(),
       username: 'person@example.test*runtime-device',
-      expires_at: '2027-10-25T12:00:00.000Z',
+      expires_at: new Date(Date.now() + 365 * DAY_MS).toISOString(),
     }),
     revokeKey: jest.fn().mockResolvedValue({ confirmed: true }),
   };
@@ -111,9 +115,21 @@ describe('CalendarDevicesService', () => {
   it('lists device metadata without a credential field', async () => {
     const { service } = harness();
     const result = await service.list('workspace-1', 'human-1', 'mailbox-1');
-    expect(result[0]).toEqual(expect.objectContaining({ label: 'Phone', davis_app_id: appId() }));
+    expect(result[0]).toEqual(
+      expect.objectContaining({ label: 'Phone', davis_app_id: appId(), status: 'active' }),
+    );
     expect(result[0]).not.toHaveProperty('secret');
     expect(result[0]).not.toHaveProperty('secret_hash');
+  });
+
+  it('marks a device expired once its expiry is in the past', async () => {
+    const { service, tx } = harness();
+    tx.calendarDeviceKey.findMany.mockResolvedValue([
+      row({ expiresAt: new Date(Date.now() - DAY_MS) }),
+    ]);
+
+    const result = await service.list('workspace-1', 'human-1', 'mailbox-1');
+    expect(result[0]).toEqual(expect.objectContaining({ id: 'device-row-1', status: 'expired' }));
   });
 
   it('reuses a local row when a retried bridge request already committed it', async () => {
