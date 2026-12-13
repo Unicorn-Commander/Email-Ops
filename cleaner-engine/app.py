@@ -593,7 +593,7 @@ def _cleanup_failed(verb: str, provider_name: str, exc: Exception) -> HTTPExcept
     logger.warning("cleanup/%s failed for %s: %s", verb, provider_name, exc)
     return HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
-        detail=f"cleanup {verb} failed: {exc}",
+        detail=f"cleanup {verb} failed",
     )
 
 

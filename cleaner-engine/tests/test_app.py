@@ -519,6 +519,25 @@ def test_cleanup_trash_surfaces_provider_failure_as_502(client, monkeypatch):
     assert response.status_code == 502
 
 
+@pytest.mark.parametrize("verb", ["trash", "delete", "organize", "unsubscribe"])
+def test_cleanup_failure_hides_provider_error(client, monkeypatch, verb):
+    sentinel = "secret-provider-error.example.com"
+
+    def fail_provider(*args, **kwargs):
+        raise RuntimeError(sentinel)
+
+    monkeypatch.setattr(app, "_create_authenticated_provider", fail_provider)
+    payload = {"provider": "gmail", "credentials": {"token": "abc"}, "message_ids": ["a"]}
+    if verb == "organize":
+        payload["label"] = "Receipts"
+    if verb == "unsubscribe":
+        payload = {"provider": "gmail", "credentials": {"token": "abc"}, "sender_group": []}
+    response = client.post(f"/cleanup/{verb}", headers=_auth_headers(), json=payload)
+    assert response.status_code == 502
+    assert response.json()["detail"] == f"cleanup {verb} failed"
+    assert sentinel not in response.text
+
+
 def test_backup_create_and_verify(client, tmp_path):
     backup_path = tmp_path / "backup"
     response = client.post(
