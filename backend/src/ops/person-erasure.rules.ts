@@ -1,0 +1,124 @@
+import { Prisma } from '@prisma/client';
+
+export interface ErasureIdentity {
+  id: string;
+  keys: string[];
+  hash: string;
+  credentials: string[];
+}
+export interface ErasureRule {
+  table: string;
+  column: string;
+  action: string;
+  where: Prisma.Sql;
+  set?: Prisma.Sql;
+  remaining?: Prisma.Sql;
+}
+
+// Identifiers only come from this module, never from CLI arguments.
+export const identifier = (name: string) => Prisma.raw(`"${name}"`);
+export const matches = (column: string, keys: string[]) =>
+  Prisma.sql`${identifier(column)} IN (${Prisma.join(keys)})`;
+
+export function erasureRules(person: ErasureIdentity): ErasureRule[] {
+  const { keys, hash } = person;
+  const rules: ErasureRule[] = [];
+  const clear = (table: string, columns: string[]) => {
+    for (const column of columns) {
+      rules.push({
+        table,
+        column,
+        action: 'NULL',
+        where: matches(column, keys),
+        set: Prisma.sql`${identifier(column)} = NULL`,
+      });
+    }
+  };
+  const remove = (table: string, column: string) => {
+    rules.push({ table, column, action: 'DELETE', where: matches(column, keys) });
+  };
+  const pseudonym = (table: string, column: string) => {
+    rules.push({
+      table,
+      column,
+      action: 'SHA256 placeholder',
+      where: matches(column, keys),
+      set: Prisma.sql`${identifier(column)} = ${`erased:${hash}`}`,
+    });
+  };
+  rules.push({
+    table: 'users',
+    column: 'identity',
+    action: 'KEEP id; disable; anonymize profile and credentials',
+    where: Prisma.sql`id = ${person.id}`,
+    set: Prisma.sql`email = ${`${hash}@erased.invalid`}, username = ${`erased-${hash}`}, "firstName" = '', "lastName" = '', "avatarUrl" = NULL, "keycloakId" = NULL, "passwordHash" = NULL, "kcRefreshTokenEnc" = NULL, "kcRefreshUpdatedAt" = NULL, "lastLoginAt" = NULL, "isActive" = false, "updatedAt" = CURRENT_TIMESTAMP`,
+    remaining: Prisma.sql`id = ${person.id} AND (email <> ${`${hash}@erased.invalid`} OR username <> ${`erased-${hash}`} OR "firstName" <> '' OR "lastName" <> '' OR "avatarUrl" IS NOT NULL OR "keycloakId" IS NOT NULL OR "passwordHash" IS NOT NULL OR "kcRefreshTokenEnc" IS NOT NULL OR "kcRefreshUpdatedAt" IS NOT NULL OR "lastLoginAt" IS NOT NULL OR "isActive")`,
+  });
+  rules.push({
+    table: 'memberships',
+    column: 'userKey,status,revokedAt,isDefault',
+    action: 'KEEP key; REVOKED tombstone',
+    where: matches('userKey', keys),
+    set: Prisma.sql`status = 'REVOKED', "revokedAt" = COALESCE("revokedAt", CURRENT_TIMESTAMP), "isDefault" = false`,
+    remaining: Prisma.sql`${matches('userKey', keys)} AND (status <> 'REVOKED' OR "revokedAt" IS NULL OR "isDefault")`,
+  });
+  remove('personal_access_tokens', 'userId');
+  remove('approval_sessions', 'userId');
+  remove('calendar_device_keys', 'createdById');
+  remove('ui_commands', 'ucUid');
+  remove('spaces', 'ownerKey');
+  for (const table of ['mailbox_grants', 'agent_grants']) {
+    remove(table, 'memberKey');
+    clear(table, ['grantedByKey']);
+  }
+  for (const table of ['mailbox_accounts', 'sms_accounts']) {
+    rules.push({
+      table,
+      column: 'ownerKey,ownerKind',
+      action: 'NULL owner; SHARED',
+      where: matches('ownerKey', keys),
+      set: Prisma.sql`"ownerKey" = NULL, "ownerKind" = 'SHARED'${table === 'mailbox_accounts' ? Prisma.sql`, kind = 'shared'` : Prisma.empty}`,
+    });
+  }
+  for (const column of ['email', 'invitedByKey', 'acceptedByKey']) {
+    rules.push({
+      table: 'invitations',
+      column,
+      action: 'SHA256 placeholder; REVOKED',
+      where: matches(column, keys),
+      set: Prisma.sql`${identifier(column)} = ${column === 'email' ? `${hash}@erased.invalid` : `erased:${hash}`}, status = 'REVOKED'`,
+    });
+  }
+  clear('email_messages', ['actorUcUid']);
+  clear('sms_messages', ['actorUcUid']);
+  clear('thread_dispositions', ['setByUcUid']);
+  clear('sender_policies', ['setByUcUid']);
+  clear('snoozed_threads', ['createdBy']);
+  clear('scheduled_sends', ['createdBy']);
+  clear('mail_rules', ['createdBy']);
+  remove('trusted_correspondents', 'address');
+  clear('trusted_correspondents', ['addedByUcUid']);
+  clear('agent_inbox_items', ['reviewedByUcUid', 'draftedBy']);
+  rules.push({
+    table: 'agent_inbox_items',
+    column: 'stagedByCredential',
+    action: 'NULL',
+    where: matches('stagedByCredential', [...keys, ...person.credentials]),
+    set: Prisma.sql`"stagedByCredential" = NULL`,
+  });
+  clear('agent_send_kits', ['proposedBy', 'approvedBy', 'rejectedBy', 'returnedBy']);
+  rules.push({
+    table: 'agent_send_kits',
+    column: 'recipients,recipientHashes,state',
+    action: 'remove person recipients; SUPERSEDED (cannot extend)',
+    where: Prisma.sql`EXISTS (SELECT 1 FROM unnest(recipients) AS recipient WHERE lower(recipient) IN (${Prisma.join(keys.map((k) => k.toLowerCase()))}))`,
+    set: Prisma.sql`recipients = ARRAY(SELECT recipient FROM unnest(recipients) AS recipient WHERE lower(recipient) NOT IN (${Prisma.join(keys.map((k) => k.toLowerCase()))})), "recipientHashes" = '{}', state = 'SUPERSEDED', "expiredFromState" = NULL`,
+  });
+  pseudonym('agent_action_events', 'actorUcUid');
+  clear('provisioning_policies', ['updatedByUcUid']);
+  clear('mailbox_provisioning_requests', ['requestedByUcUid', 'reviewedByUcUid']);
+  clear('cleanup_batches', ['requestedByUcUid', 'approvedByUcUid']);
+  pseudonym('standing_approvals', 'createdBy');
+  clear('standing_approvals', ['requestedBy', 'approvedBy', 'revokedBy']);
+  return rules;
+}
