@@ -651,6 +651,25 @@ def _make_ms(monkeypatch, get_router=None, post_router=None, patch_router=None, 
     return provider, sink
 
 
+def test_ms_redirected_mime_cannot_be_archived_or_deleted(monkeypatch):
+    from backup.manager import BackupManager
+
+    provider, sink = _make_ms(
+        monkeypatch, get_router=lambda _url, _params: _FakeResp(status_code=302)
+    )
+    uploaded = []
+    deleted = []
+    manager = BackupManager()
+    monkeypatch.setattr(manager, '_s3_client', lambda _config: uploaded.append('client'))
+    monkeypatch.setattr(provider, 'batch_delete', lambda ids: deleted.extend(ids))
+
+    with pytest.raises(ValueError, match='Graph redirect refused'):
+        manager.create_archive(provider, ['m-1'], 'archives', 'archive.zip', {})
+    assert sink == [('GET', 'https://graph.microsoft.com/v1.0/me/messages/m-1/$value', None)]
+    assert uploaded == []
+    assert deleted == []
+
+
 def test_ms_list_threads_groups_by_conversation(monkeypatch):
     messages_page = {
         "value": [
@@ -1518,7 +1537,8 @@ def test_ms_graph_get_does_not_follow_redirect_with_bearer(monkeypatch):
         return _FakeResp(status_code=302, json_data={"location": "http://169.254.169.254/"})
 
     monkeypatch.setattr("providers.microsoft_provider.requests.get", fake_get)
-    provider._graph_get("/me/messages")
+    with pytest.raises(ValueError, match="Graph redirect refused"):
+        provider._graph_get("/me/messages")
     assert len(calls) == 1
     assert calls[0][1]["allow_redirects"] is False
     assert calls[0][1]["headers"]["Authorization"] == "Bearer fictional-token"

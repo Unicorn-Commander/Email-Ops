@@ -333,6 +333,24 @@ describe('ConnectedAccountsService', () => {
     expect(engine.batchDelete).not.toHaveBeenCalled();
   });
 
+  it('does not delete Microsoft mail when MIME archive creation rejects a redirect', async () => {
+    (engine.listMessages as jest.Mock).mockResolvedValue({
+      messages: [{ id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100, is_starred: false }],
+      next_token: null,
+    });
+    (engine.archiveCreate as jest.Mock).mockRejectedValue(new Error('Graph redirect refused (status 302)'));
+
+    const plan = await service().planCleanup(user, 'microsoft', { query: 'category:promotions' });
+    await expect(
+      service().executeCleanup(user, 'microsoft', plan, 'delete', {
+        confirm: true,
+        confirmToken: 'ARCHIVE',
+      }),
+    ).rejects.toThrow('Graph redirect refused');
+    expect(engine.archiveVerify).not.toHaveBeenCalled();
+    expect(engine.batchDelete).not.toHaveBeenCalled();
+  });
+
   it('records a fixed reason when approved cleanup fails', async () => {
     const sentinel = 'engine-secret.example.com';
     (tx.cleanupBatch.findFirst as jest.Mock).mockResolvedValue({

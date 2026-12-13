@@ -193,6 +193,8 @@ class MicrosoftGraphProvider(EmailProvider):
 
     def _handle_throttle(self, resp: requests.Response):
         """Handle 429 throttling with Retry-After."""
+        if 300 <= resp.status_code < 400:
+            raise ValueError(f'Graph redirect refused (status {resp.status_code})')
         if resp.status_code == 429:
             retry_after = int(resp.headers.get('Retry-After', 5))
             time.sleep(retry_after)
@@ -362,6 +364,7 @@ class MicrosoftGraphProvider(EmailProvider):
             # options, so filter/search mode is preserved across pages).
             url = _validated_page_token(page_token)
             resp = requests.get(url, headers=self._headers(), timeout=30, allow_redirects=False)
+            self._handle_throttle(resp)
             resp.raise_for_status()
             data = resp.json()
         else:
@@ -499,6 +502,7 @@ class MicrosoftGraphProvider(EmailProvider):
         if page_token:
             url = _validated_page_token(page_token)
             resp = requests.get(url, headers=self._headers(), timeout=30, allow_redirects=False)
+            self._handle_throttle(resp)
             resp.raise_for_status()
             data = resp.json()
         else:
