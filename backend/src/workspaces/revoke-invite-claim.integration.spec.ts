@@ -6,16 +6,21 @@
  *     status. The accept claims PENDING → ACCEPTED (acceptedByKey/acceptedAt);
  *     the revoke's claim (updateMany on status PENDING) then matches 0 rows and
  *     leaves the accepted invite intact. The unguarded bare update would flip
- *     the accepted invite to REVOKED.
+ *     the accepted invite to REVOKED. And since revocation is an access
+ *     decision, the loser of the race reports the conflict (409) instead of a
+ *     success (reviewer P2-3) — it no longer claims the invite was revoked
+ *     when the accept already granted access.
  *
  *   - a revoke of a still-PENDING invite revokes it (and returns true); a
- *     revoke of a missing invite returns false (→ 404).
+ *     revoke of a missing invite returns false (→ 404); a revoke of an
+ *     already-REVOKED invite is idempotent (returns true).
  *
  * Deterministic: a SELECT ... FOR UPDATE barrier pins the invite row while the
  * revoke's claim UPDATE parks on the lock; the barrier then commits the
  * competing accept and releases. Fictional example.com data only.
  */
 import { randomUUID } from 'crypto';
+import { ConflictException } from '@nestjs/common';
 import { InvitationStatus, MembershipStatus, User, WorkspaceRole } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { TEST_DATABASE_URL } from '../../test/test-db';
@@ -107,10 +112,7 @@ describe('revokeInvite conditional claim (EO-STATUS-GUARD-1 S7, real Postgres)',
     })();
 
     await barrier;
-    const revoked = await revokePromise;
-
-    // The invite existed, so the revoke still reports success (false is 404).
-    expect(revoked).toBe(true);
+    await expect(revokePromise).rejects.toBeInstanceOf(ConflictException);
 
     // The accept's result is intact: the invite is ACCEPTED, not clobbered to
     // REVOKED, and its acceptance metadata survived.
@@ -118,6 +120,41 @@ describe('revokeInvite conditional claim (EO-STATUS-GUARD-1 S7, real Postgres)',
     expect(invite?.status).toBe(InvitationStatus.ACCEPTED);
     expect(invite?.acceptedByKey).toBe(acceptKey);
     expect(invite?.acceptedAt).not.toBeNull();
+  });
+
+  it('a revoke that lost its claim to a concurrent revocation is idempotent (true), never 409', async () => {
+    const inviteId = await pendingInvite();
+
+    // Mirror of the accept race, but the loser lost to a REVOCATION (an admin
+    // revoke, or a member removal revoking its invites): the invite ends REVOKED,
+    // which is the state this revoke wanted — so it reports success, not a
+    // conflict. Barrier: pin the invite row; while the revoke's claim UPDATE is
+    // parked on this lock, commit the competing revocation and release.
+    let lockHeld!: () => void;
+    const lockHeldAt = new Promise<void>((resolve) => (lockHeld = resolve));
+    const barrier = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "invitations" WHERE id = ${inviteId} FOR UPDATE`;
+        lockHeld();
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await tx.invitation.update({
+          where: { id: inviteId },
+          data: { status: InvitationStatus.REVOKED },
+        });
+      },
+      { timeout: 15_000 },
+    );
+
+    const revokePromise = (async () => {
+      await lockHeldAt; // the barrier owns the invite row lock before the revoke starts
+      return service.revokeInvite(workspaceId, user, inviteId);
+    })();
+
+    await barrier;
+    await expect(revokePromise).resolves.toBe(true);
+    expect((await prisma.invitation.findUnique({ where: { id: inviteId } }))?.status).toBe(
+      InvitationStatus.REVOKED,
+    );
   });
 
   it('revokes a still-PENDING invite and 404s a missing one', async () => {
@@ -129,6 +166,33 @@ describe('revokeInvite conditional claim (EO-STATUS-GUARD-1 S7, real Postgres)',
 
     const missing = await service.revokeInvite(workspaceId, user, randomUUID());
     expect(missing).toBe(false);
+  });
+
+  it('re-revoking an already-REVOKED invite is idempotent (true)', async () => {
+    const id = await pendingInvite();
+    await service.revokeInvite(workspaceId, user, id);
+    await expect(service.revokeInvite(workspaceId, user, id)).resolves.toBe(true);
+    expect((await prisma.invitation.findUnique({ where: { id } }))?.status).toBe(
+      InvitationStatus.REVOKED,
+    );
+  });
+
+  it('revoking an already-ACCEPTED invite reports the conflict (409), never success', async () => {
+    const id = await pendingInvite();
+    const acceptKey = `acceptor-${randomUUID()}`;
+    await prisma.invitation.update({
+      where: { id },
+      data: { status: InvitationStatus.ACCEPTED, acceptedByKey: acceptKey, acceptedAt: new Date() },
+    });
+
+    // Access was already granted: a success here would falsely claim the
+    // invite is revoked.
+    await expect(service.revokeInvite(workspaceId, user, id)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect((await prisma.invitation.findUnique({ where: { id } }))?.status).toBe(
+      InvitationStatus.ACCEPTED,
+    );
   });
 });
 
