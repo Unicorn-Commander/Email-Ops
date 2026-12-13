@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
 
 export interface ErasureIdentity {
@@ -17,8 +18,10 @@ export interface ErasureRule {
 
 // Identifiers only come from this module, never from CLI arguments.
 export const identifier = (name: string) => Prisma.raw(`"${name}"`);
-export const matches = (column: string, keys: string[]) =>
-  Prisma.sql`${identifier(column)} IN (${Prisma.join(keys)})`;
+export const matches = (column: string, keys: string[]) => {
+  const emails = keys.filter((key) => key.includes('@')).map((key) => key.toLowerCase());
+  return Prisma.sql`(${identifier(column)} IN (${Prisma.join(keys)})${emails.length ? Prisma.sql` OR lower(${identifier(column)}) IN (${Prisma.join(emails)})` : Prisma.empty})`;
+};
 
 export function erasureRules(person: ErasureIdentity): ErasureRule[] {
   const { keys, hash } = person;
@@ -48,7 +51,8 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
   };
   rules.push({
     table: 'users',
-    column: 'identity',
+    column:
+      'id,email,username,firstName,lastName,avatarUrl,keycloakId,passwordHash,kcRefreshTokenEnc,kcRefreshUpdatedAt,lastLoginAt,isActive,updatedAt',
     action: 'KEEP id; disable; anonymize profile and credentials',
     where: Prisma.sql`id = ${person.id}`,
     set: Prisma.sql`email = ${`${hash}@erased.invalid`}, username = ${`erased-${hash}`}, "firstName" = '', "lastName" = '', "avatarUrl" = NULL, "keycloakId" = NULL, "passwordHash" = NULL, "kcRefreshTokenEnc" = NULL, "kcRefreshUpdatedAt" = NULL, "lastLoginAt" = NULL, "isActive" = false, "updatedAt" = CURRENT_TIMESTAMP`,
@@ -112,7 +116,7 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
     column: 'recipients,recipientHashes,state',
     action: 'remove person recipients; SUPERSEDED (cannot extend)',
     where: Prisma.sql`EXISTS (SELECT 1 FROM unnest(recipients) AS recipient WHERE lower(recipient) IN (${Prisma.join(keys.map((k) => k.toLowerCase()))}))`,
-    set: Prisma.sql`recipients = ARRAY(SELECT recipient FROM unnest(recipients) AS recipient WHERE lower(recipient) NOT IN (${Prisma.join(keys.map((k) => k.toLowerCase()))})), "recipientHashes" = '{}', state = 'SUPERSEDED', "expiredFromState" = NULL`,
+    set: Prisma.sql`recipients = ARRAY(SELECT recipient FROM unnest(recipients) AS recipient WHERE lower(recipient) NOT IN (${Prisma.join(keys.map((k) => k.toLowerCase()))})), "recipientHashes" = ARRAY(SELECT h FROM unnest("recipientHashes") h WHERE h NOT IN (${Prisma.join(keys.map((key) => createHash('sha256').update(key.toLowerCase()).digest('hex')))})), state = 'SUPERSEDED', "expiredFromState" = NULL`,
   });
   pseudonym('agent_action_events', 'actorUcUid');
   clear('provisioning_policies', ['updatedByUcUid']);

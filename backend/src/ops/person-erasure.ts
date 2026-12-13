@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { pendingRules } from './person-erasure.pending';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { SCHEDULER_ADVISORY_LOCK_KEY } from '../scheduling/scheduling.worker';
 import { erasureRules, identifier, ErasureRule } from './person-erasure.rules';
@@ -121,12 +122,13 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
         where: { userId: user.id },
         select: { id: true },
       });
-      const rules = erasureRules({
+      const person = {
         id: user.id,
         keys,
         hash,
         credentials: tokens.map((token) => `pat:${token.id}`),
-      });
+      };
+      const rules = [...(await pendingRules(tx, person)), ...erasureRules(person)];
       const columns: { table: string; column: string; action: string; count: number }[] = [];
       const counts: Record<string, number> = {};
       for (const table of new Set(rules.map((rule) => rule.table))) {
