@@ -1,0 +1,160 @@
+# EO-ERASE-1: operator person erasure
+
+Run inside the backend container as an authorized operations administrator.
+There is no HTTP or MCP erasure endpoint. The CLI requires `ADMIN_DATABASE_URL`
+from the operator environment and verifies that its PostgreSQL role is a
+superuser or has BYPASSRLS. Do not put a database URL or credentials on the
+command line. The normal application role is refused, even for dry-run.
+
+```sh
+node dist/ops/erase-person.js erase-person \
+  --user fictional-user-id --workspace fictional-workspace-id \
+  --hold-check none-found
+
+node dist/ops/erase-person.js erase-person \
+  --user fictional-user-id --workspace fictional-workspace-id \
+  --hold-check REVIEW-123 --all-workspaces --apply
+```
+
+`--user` is the exact `users.id`, not the email or Keycloak subject. Only
+`--apply` enables writes. Unknown, duplicate, or malformed flags are refused.
+Build the backend with `npm run build` before using the compiled command.
+
+## Before apply
+
+1. Obtain the reviewed erasure request and complete the external hold search.
+   Email-Ops has no hold store. Use an opaque ticket reference or `none-found`.
+   Do not supply names, email addresses, identifiers, or request content as the
+   hold reference. The command rejects missing apply references and references
+   containing the subject's known keys; it cannot validate an external hold search.
+2. Confirm the anchor workspace is one where the person has or had membership.
+   This is global person erasure, including historical inactive workspaces.
+   Other ACTIVE memberships require explicit `--all-workspaces`.
+3. Run the dry-run and review its distinct per-table matched-row counts, column
+   actions, kept-content notice, and external steps. Column counts can overlap;
+   do not add them to obtain a table count. The one newly inserted ledger row
+   is additional to the matched existing audit rows.
+4. Save the dry-run output securely with the operator request. It includes
+   mailbox IDs and Davis application IDs needed after database deletion.
+   These references are deliberately not retained in the content-free ledger.
+5. Quiesce requests and outbound workers for the affected person/workspaces
+   using the established operations procedure. The command takes the scheduler
+   advisory lock, but cannot recall a send already handed to an external
+   provider or an HTTP request that has already passed authorization.
+   Keep the maintenance window through external credential invalidation.
+
+## Transaction and retry behavior
+
+Dry-run opens one Serializable transaction and sets `SET TRANSACTION READ ONLY`
+before any application query. PostgreSQL rejects accidental writes; rollback
+alone is not the protection. Apply opens one Serializable transaction, sets a
+five-second `lock_timeout`, acquires the existing scheduler advisory lock, and
+locks the person and membership rows. Transaction runtime is bounded at 60
+seconds. A lock timeout, serialization conflict, SQL error, or failed read-back
+aborts all work. No SQL error is swallowed inside the transaction.
+
+Apply reconstructs the plan from its own snapshot; it does not replay an old
+saved plan. Re-run dry-run after a failure or material change, then retry apply.
+Do not bypass the hold, membership, privilege, or read-back guards.
+
+Before commit, every rule is queried again. Erased fields must have zero
+matches against the original id, Keycloak subject, email, or captured PAT
+credential references. Captured pending rows must be gone or terminal.
+Two required identity exceptions remain: `users.id` anchors the disabled,
+anonymized user tombstone, and `memberships.userKey` anchors the REVOKED
+anti-resurrection tombstone. Their safe final states are checked instead of
+claiming zero literal key matches in those tables. Correspondence fields are
+also explicitly kept. This command does not claim to remove every occurrence
+of a name or address from arbitrary text, JSON, archives, backups, or providers.
+
+One `agent_action_events` row uses the existing `MAILBOX_ACCESS_REVOKED` enum.
+Its JSON-encoded `detail` contains only `kind: "person-erasure-v1"`, the full
+SHA-256 of the user ID, per-table counts, and the hold reference. Its primary
+key is `person-erasure-v1:<full hash>`; actor is NULL. There is no raw ID, ID
+prefix, email, or message content in the ledger. The existing primary key
+provides uniqueness without a migration. Repeating with the same user ID and
+original anchor workspace returns `no-op`, even after identity fields were
+cleared. Repeat apply still requires a hold reference. It does not repeat
+external work or rebuild deleted device references.
+
+## After commit
+
+The result lists the external steps. No durable Davis/James revocation queue
+exists in this revision, so these are operator tasks, not automatic calls:
+
+- Revoke every listed Davis application/device key; confirm absence. The
+  existing calendar bridge revoke is retry-safe (confirmed revoke or absence).
+- Rotate the owned mailbox passwords and invalidate provider sessions using
+  the listed mailbox IDs. HUMAN mailboxes are now SHARED with a NULL owner;
+  the workspace keeps their contents and external IMAP credentials until the
+  operator rotates them. Do not delete the mailbox account.
+- Revoke the person's identity-provider sessions/refresh tokens using the
+  original operator request. The local encrypted refresh token is already gone.
+
+Record completion in the operator request and only then resume affected
+traffic. A successful database apply does not mean these external actions
+completed. If the process loses output after commit, use the saved dry-run
+references; repeat apply preserves the ledger and returns no-op.
+
+## Verified map at main 8a8e4903b27f
+
+These are current schema locations, checked before implementation. All paths
+below are relative to `backend/`; no migration or sign-in flow changes were
+needed. The original map's inbox cascade direction was incorrect: deleting an
+inbox item does not delete its message. Both pending records are deleted
+explicitly, with dependent rows included in the plan.
+
+| Source in `prisma/schema.prisma` | Erasure behavior |
+| --- | --- |
+| User :582 | Keep id; disable; synthetic unique email/username; clear profile, passwords, refresh token and login timestamps |
+| Membership :504 | Keep original key; REVOKED with database timestamp; clear default flag |
+| Invitation :534 | Hash placeholders in matched email/inviter/accepter columns; REVOKED |
+| PersonalAccessToken :617; ApprovalSession :2061 | Delete credentials/sessions |
+| MailboxAccount :656, owner :697; ExternalImapAccount :733 | NULL person owner; SHARED; content and mailbox credentials KEPT: `workspace mailbox content` |
+| EmailMessage :873, actor :939; SmsMessage :1503, actor :1526 | Clear matched actor; keep correspondence addressing/body; delete person's drafts |
+| AgentInboxItem :1362 | Delete pending items identified by drafter, PAT, linked actor or cleanup requester; clear matched terminal attribution |
+| TrustedCorrespondent :1309 | Delete matched address; otherwise clear matched addedByUcUid |
+| MailRule :1223; MailRuleForward :1249 | Clear creator; remove matched FORWARD_COPY targets and disable affected rule; keep forward history |
+| SnoozedThread :1036 | Clear creator |
+| ScheduledSend :1065 | CANCELLED and clear payload/claim for PENDING or CLAIMED; clear creator on all matched states |
+| ThreadDisposition :977; SenderPolicy :1007 | Clear setter attribution; keep workspace policy/content |
+| AgentSendKit :1117 | Clear matched attribution; remove person recipients and hashes; SUPERSEDED affected active/revivable kits, preventing extension |
+| AgentActionEvent :1658 | Replace matched actor with full SHA-256 placeholder; keep event history; add one ledger |
+| CalendarDeviceKey :760 | Capture Davis references for operator output; delete local metadata |
+| SmsAccount :1470 | NULL person owner; SHARED |
+| UiCommand :560; Space :1891 | Delete person commands and owned spaces, including space links |
+| MailboxGrant :1925; AgentGrant :1942 | Delete person's grants; clear matching grantor on other rows |
+| ProvisioningPolicy :1689; MailboxProvisioningRequest :1722 | Clear attribution; cancel pending/approved requests and clear their payload |
+| CleanupBatch :1759 | Clear attribution; cancel pending work, retaining archive/content history |
+| StandingApproval :2000 | Revoke person-created/requested/approved authority; hash decision attribution to preserve timestamp CHECK constraints |
+
+Related code verified: `src/provisioning/member-removal.service.ts:169`
+(existing removal, external revoke before transaction),
+`src/scheduling/scheduling.worker.ts:27` (scheduler advisory lock),
+`src/calendar/calendar-devices.service.ts:179` (manual retry, no durable queue),
+and `src/mail-engine-admin/james-admin.client.ts:317` (account deletion is not
+appropriate for workspace-owned mailboxes).
+
+## Verification
+
+The mandatory integration suite is registered in `backend/jest.config.js` and
+requires `TEST_DATABASE_URL`; absent PostgreSQL fails instead of skipping.
+Use a scratch database created specifically for the test run, with repository
+migrations applied. Tests use fictional people and `example.com` addresses and
+make no provider calls.
+
+```sh
+cd backend
+npx prisma generate
+npx prisma migrate deploy  # DATABASE_URL must identify the scratch database
+npm run test:unit -- --maxWorkers=4
+npm run test:integration -- --maxWorkers=2
+python3 test/person-erasure-mutations.py
+```
+
+Run mutation checks serially after Jest. They temporarily remove each guard,
+require its real PostgreSQL test to fail, and restore sources in `finally`.
+CI runs them as a required step, covering READ ONLY, hold, workspace,
+all-workspaces, admin role, read-back, idempotence, cancellation, attribution,
+ledger privacy, isolation, and lock timeout. A failed-test summary is required; compilation or missing-test errors do not
+count as successful mutation detection.
