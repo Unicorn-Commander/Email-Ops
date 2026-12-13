@@ -5000,8 +5000,35 @@ export class EmailService {
                 draftedBy: item.draftedBy,
               };
             }
-            // Native bulk-triage: defer execution to AFTER the tx — the JMAP moves
-            // are external calls and must not run inside the withWorkspace tx.
+            // Native bulk-triage: CLAIM PENDING → APPROVED before leaving the tx
+            // (claim-then-act, as S5) — the destructive JMAP moves are external
+            // calls and run AFTER the tx, but only the winner of the claim runs
+            // them. A racing reject that lands while the moves are in flight
+            // loses: its PENDING → REJECTED claim matches 0 rows and it 409s
+            // instead of stamping REJECTED over an approval whose threads are
+            // already moved (reviewer P2-1: the old order ran the moves
+            // unclaimed, so a REJECT could win on paper after the move with the
+            // executed cleanup unaudited). A racing approve loses the claim and
+            // never runs a second move.
+            const claimed = await tx.agentInboxItem.updateMany({
+              where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+              data: { state: AgentInboxState.APPROVED },
+            });
+            if (claimed.count === 0) {
+              const current = await tx.agentInboxItem.findFirst({
+                where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+                include: { message: true },
+              });
+              return current
+                ? {
+                    kind: 'result',
+                    value: {
+                      inbox: this.inboxView(current, current.message),
+                      message: current.message ? this.composeView(current.message) : null,
+                    },
+                  }
+                : { kind: 'null' };
+            }
             const disposition =
               payload.action === MessageDisposition.TRASH
                 ? MessageDisposition.TRASH
@@ -5259,20 +5286,43 @@ export class EmailService {
     if (prep.kind === 'result') return prep.value;
 
     if (prep.kind === 'native-cleanup') {
-      // Execute the bulk move in James (best-effort per thread) + tag the overlay,
-      // all OUTSIDE the authorize tx, then flip the item to APPROVED + audit.
+      // The PENDING → APPROVED claim was already WON inside the authorize tx
+      // (claim-then-act, as S5): a reject that lands while the moves run loses
+      // to it, and a lost claim never reaches the moves at all. Execute the bulk
+      // move in James (best-effort per thread) + tag the overlay, all OUTSIDE
+      // the tx; a HARD failure releases the claim back to PENDING so the item
+      // stays actionable (moves are idempotent — a retry re-runs them clean),
+      // exactly as the calendar branch releases its claim.
       const moved = await this.runNativeCleanup(
         workspaceId,
         ucUid,
         prep.disposition,
         prep.threadIds,
-      );
+      ).catch(async (error: unknown) => {
+        try {
+          await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+            tx.agentInboxItem.updateMany({
+              where: {
+                id: prep.itemId,
+                workspaceId,
+                state: AgentInboxState.APPROVED,
+                reviewedAt: null,
+              },
+              data: { state: AgentInboxState.PENDING },
+            }),
+          );
+        } catch (revertError) {
+          this.logger.warn(
+            `native cleanup claim release failed for ${prep.itemId}: ${(revertError as Error).message}`,
+          );
+        }
+        throw error;
+      });
       return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-        // EO-STATUS-GUARD-1 (S3): flip + audit only for the winner of the
-        // PENDING → APPROVED claim; a racing approve that lost it is a no-op
-        // (its James moves are idempotent) and must not double the APPROVED audit.
-        const flipped = await tx.agentInboxItem.updateMany({
-          where: { id: prep.itemId, workspaceId, state: AgentInboxState.PENDING },
+        // Stamp the review attribution and audit. The claim is ours (won above),
+        // so this is the same unconditional final write the calendar branch makes.
+        const updated = await tx.agentInboxItem.update({
+          where: { id: prep.itemId },
           data: {
             state: AgentInboxState.APPROVED,
             reviewedByUcUid: ucUid,
@@ -5280,18 +5330,6 @@ export class EmailService {
             reviewNote: note ?? null,
           },
         });
-        if (flipped.count === 0) {
-          const current = await tx.agentInboxItem.findFirst({
-            where: { id: prep.itemId, workspaceId },
-            include: { message: true },
-          });
-          if (!current) return null;
-          return { inbox: this.inboxView(current, null), message: null };
-        }
-        const updated = await tx.agentInboxItem.findFirst({
-          where: { id: prep.itemId, workspaceId },
-        });
-        if (!updated) return null;
         await this.recordAction(tx, workspaceId, {
           kind: AgentActionKind.APPROVED,
           agentKey: prep.draftedBy,
