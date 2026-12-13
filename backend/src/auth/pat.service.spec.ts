@@ -139,7 +139,9 @@ describe('PatService', () => {
   it('normalizes explicit scopes and persists an expiry', async () => {
     const { prisma, store } = makePrisma({ u1: { id: 'u1', isActive: true } });
     const svc = new PatService(prisma);
-    const expiresAt = new Date('2027-01-02T03:04:05.000Z');
+    // EO-TIMEBOMB-1a: expiry is relative to the real clock; a pinned future
+    // date would turn this mint into a past expiry once the calendar passes it.
+    const expiresAt = VALID_OPTS().expiresAt;
 
     const minted = await svc.createPat('u1', 'scoped-agent', {
       workspaceId: 'ws-1',
