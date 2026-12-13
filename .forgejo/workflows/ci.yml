@@ -90,6 +90,11 @@ jobs:
       - name: Integration tests (against the Postgres service)
         run: npm run test:integration -- --maxWorkers=2
 
+      # Required destructive-operation fences. Never skip when Postgres is absent.
+      # Runs after Jest because mutation checks temporarily edit source files.
+      - name: Person-erasure fence mutation tests
+        run: python3 test/person-erasure-mutations.py
+
   engine:
     name: Cleaner Engine (pytest)
     runs-on: ubuntu-latest

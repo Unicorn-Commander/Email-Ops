@@ -123,6 +123,10 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
   clear('mailbox_provisioning_requests', ['requestedByUcUid', 'reviewedByUcUid']);
   clear('cleanup_batches', ['requestedByUcUid', 'approvedByUcUid']);
   pseudonym('standing_approvals', 'createdBy');
-  clear('standing_approvals', ['requestedBy', 'approvedBy', 'revokedBy']);
+  clear('standing_approvals', ['requestedBy']);
+  // DB checks require attribution and decision timestamps to be null together.
+  // Keep decision history and replace its person keys instead of dropping dates.
+  pseudonym('standing_approvals', 'approvedBy');
+  pseudonym('standing_approvals', 'revokedBy');
   return rules;
 }

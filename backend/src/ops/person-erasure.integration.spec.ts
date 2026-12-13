@@ -1,0 +1,613 @@
+import { randomUUID } from 'crypto';
+import { Prisma, PrismaClient } from '@prisma/client';
+import { erasePerson, personHash } from './person-erasure';
+import { identifier } from './person-erasure.rules';
+
+// Deliberately no fallback URL and no describe.skip: missing CI setup is a failure.
+if (!process.env.TEST_DATABASE_URL)
+  throw new Error('TEST_DATABASE_URL is required for person-erasure tests');
+const db = new PrismaClient({ datasources: { db: { url: process.env.TEST_DATABASE_URL } } });
+const future = new Date('2099-01-01');
+let workspace: string;
+let otherWorkspace: string;
+let people: { id: string; key: string; email: string; mailbox: string; space: string }[];
+
+function options(extra: Record<string, unknown> = {}) {
+  return { user: people[0].id, workspace, holdCheck: 'none-found', ...extra };
+}
+
+async function snapshot() {
+  const result: Record<string, Record<string, unknown>[]> = {};
+  for (const model of Prisma.dmmf.datamodel.models) {
+    const table = model.dbName ?? model.name;
+    let where: Prisma.Sql;
+    if (model.fields.some((field) => field.name === 'workspaceId'))
+      where = Prisma.sql`"workspaceId" IN (${workspace}, ${otherWorkspace})`;
+    else if (table === 'users') where = Prisma.sql`id IN (${Prisma.join(people.map((p) => p.id))})`;
+    else if (table === 'external_imap_accounts')
+      where = Prisma.sql`"mailboxId" IN (${Prisma.join(people.map((p) => p.mailbox))})`;
+    else if (['space_mailboxes', 'space_agents'].includes(table))
+      where = Prisma.sql`"spaceId" IN (${Prisma.join(people.map((p) => p.space))})`;
+    else continue;
+    const rows = await db.$queryRaw<{ value: Record<string, unknown> }[]>(
+      Prisma.sql`SELECT to_jsonb(t) AS value FROM ${identifier(table)} t WHERE ${where} ORDER BY to_jsonb(t)::text`,
+    );
+    result[table] = rows.map((row) => row.value);
+  }
+  return result;
+}
+
+// Inject work into the REAL interactive transaction. The DB, not a mock, must reject it.
+function wrappedTransaction(
+  before?: (tx: Prisma.TransactionClient) => Promise<void>,
+  after?: (tx: Prisma.TransactionClient) => Promise<void>,
+) {
+  return new Proxy(db, {
+    get(target, property) {
+      if (property !== '$transaction') return Reflect.get(target, property);
+      return (fn: (tx: Prisma.TransactionClient) => Promise<unknown>, settings: object) =>
+        db.$transaction(async (tx) => {
+          await before?.(tx);
+          const result = await fn(tx);
+          await after?.(tx);
+          return result;
+        }, settings);
+    },
+  });
+}
+
+beforeAll(async () => {
+  await db.$connect();
+});
+afterAll(async () => {
+  await db.$disconnect();
+});
+beforeEach(async () => {
+  workspace = `erase-${randomUUID()}`;
+  otherWorkspace = `erase-${randomUUID()}`;
+  await db.workspace.createMany({
+    data: [workspace, otherWorkspace].map((id) => ({
+      id,
+      slug: id,
+      displayName: 'Fictional test workspace',
+    })),
+  });
+  people = [];
+  for (const name of ['alex', 'blair']) {
+    const id = `${name}-${randomUUID()}`;
+    const person = {
+      id,
+      key: `subject-${id}`,
+      email: `${id}@example.com`,
+      mailbox: `mailbox-${id}`,
+      space: `space-${id}`,
+    };
+    people.push(person);
+    await db.user.create({
+      data: {
+        id,
+        email: person.email,
+        username: id,
+        keycloakId: person.key,
+        firstName: name,
+        lastName: 'Example',
+        avatarUrl: 'https://example.com/avatar.png',
+        passwordHash: 'fictional',
+        kcRefreshTokenEnc: 'fictional',
+        kcRefreshUpdatedAt: new Date(),
+        lastLoginAt: new Date(),
+      },
+    });
+    await db.membership.create({
+      data: { workspaceId: workspace, userKey: person.key, role: 'MEMBER', isDefault: true },
+    });
+    await db.mailboxAccount.create({
+      data: {
+        id: person.mailbox,
+        workspaceId: workspace,
+        emailAddress: person.email,
+        ownerKind: 'HUMAN',
+        ownerKey: person.key,
+        kind: 'human',
+      },
+    });
+    await db.externalImapAccount.create({
+      data: {
+        mailboxId: person.mailbox,
+        host: 'imap.example.com',
+        username: person.email,
+        encryptedPassword: 'fictional',
+      },
+    });
+    await db.personalAccessToken.create({
+      data: {
+        id: `pat-${id}`,
+        userId: id,
+        workspaceId: workspace,
+        name: 'Fictional token',
+        tokenHash: `fictional-${id}`,
+        tokenPrefix: 'fictional',
+      },
+    });
+    await db.approvalSession.create({
+      data: {
+        id: `session-${id}`,
+        userId: id,
+        workspaceId: workspace,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    await db.calendarDeviceKey.create({
+      data: {
+        workspaceId: workspace,
+        mailboxId: person.mailbox,
+        label: 'Fictional device',
+        davisAppId: `device-${id}`,
+        createdById: id,
+        expiresAt: future,
+      },
+    });
+    await db.invitation.create({
+      data: {
+        workspaceId: workspace,
+        email: person.email,
+        invitedByKey: person.key,
+        acceptedByKey: id,
+        tokenHash: `invitation-${id}`,
+      },
+    });
+    await db.uiCommand.create({
+      data: { workspaceId: workspace, ucUid: person.key, kind: 'NAVIGATE', payload: {} },
+    });
+    await db.space.create({
+      data: { id: person.space, workspaceId: workspace, name: 'Personal', ownerKey: person.key },
+    });
+    const agent = await db.agent.create({
+      data: { workspaceId: workspace, key: `agent-${id}`, displayName: 'Fictional agent' },
+    });
+    await db.spaceMailbox.create({
+      data: { spaceId: person.space, mailboxAccountId: person.mailbox },
+    });
+    await db.spaceAgent.create({ data: { spaceId: person.space, agentId: agent.id } });
+    await db.mailboxGrant.create({
+      data: {
+        workspaceId: workspace,
+        memberKey: person.key,
+        mailboxAccountId: person.mailbox,
+        grantedByKey: person.key,
+      },
+    });
+    await db.agentGrant.create({
+      data: {
+        workspaceId: workspace,
+        memberKey: person.key,
+        agentId: agent.id,
+        grantedByKey: person.key,
+      },
+    });
+    await db.emailMessage.create({
+      data: {
+        id: `sent-${id}`,
+        workspaceId: workspace,
+        mailboxAccountId: person.mailbox,
+        actorUcUid: person.key,
+        status: 'SENT',
+        fromAddress: person.email,
+        toAddress: 'third-party@example.com',
+        body: `Correspondence with ${person.email}`,
+      },
+    });
+    await db.emailMessage.create({
+      data: {
+        id: `draft-${id}`,
+        workspaceId: workspace,
+        actorUcUid: id,
+        direction: 'DRAFT',
+        mode: 'DRAFT',
+        sendAt: future,
+      },
+    });
+    await db.agentInboxItem.create({
+      data: {
+        id: `pending-${id}`,
+        workspaceId: workspace,
+        messageId: `draft-${id}`,
+        stagedByCredential: `pat:pat-${id}`,
+      },
+    });
+    await db.agentInboxItem.create({
+      data: {
+        id: `terminal-${id}`,
+        workspaceId: workspace,
+        state: 'REJECTED',
+        draftedBy: id,
+        reviewedByUcUid: person.key,
+        stagedByCredential: `pat:pat-${id}`,
+      },
+    });
+    await db.threadDisposition.create({
+      data: { workspaceId: workspace, threadId: `thread-${id}`, setByUcUid: person.key },
+    });
+    await db.senderPolicy.create({
+      data: {
+        workspaceId: workspace,
+        pattern: person.email,
+        scope: 'ADDRESS',
+        kind: 'BLOCK',
+        setByUcUid: id,
+      },
+    });
+    await db.snoozedThread.create({
+      data: {
+        workspaceId: workspace,
+        mailboxId: person.mailbox,
+        threadId: `thread-${id}`,
+        snoozeUntil: future,
+        createdBy: person.key,
+      },
+    });
+    for (const state of ['PENDING', 'CLAIMED', 'SENT'] as const)
+      await db.scheduledSend.create({
+        data: {
+          id: `${state}-${id}`,
+          workspaceId: workspace,
+          mailboxId: person.mailbox,
+          payload: { to: 'recipient@example.com' },
+          createdBy: id,
+          state,
+          sendAt: future,
+          claimedAt: state === 'CLAIMED' ? new Date() : null,
+        },
+      });
+    await db.mailRule.create({
+      data: {
+        workspaceId: workspace,
+        mailboxId: person.mailbox,
+        name: 'Fictional rule',
+        priority: 1,
+        match: {},
+        actions: [{ type: 'FORWARD_COPY', value: person.email.toUpperCase() }, { type: 'ARCHIVE' }],
+        createdBy: id,
+      },
+    });
+    await db.trustedCorrespondent.create({
+      data: { workspaceId: workspace, address: person.email, addedByUcUid: person.key },
+    });
+    await db.trustedCorrespondent.create({
+      data: { workspaceId: workspace, address: `friend-${id}@example.com`, addedByUcUid: id },
+    });
+    await db.agentSendKit.create({
+      data: {
+        kitId: `kit-${id}`,
+        workspaceId: workspace,
+        state: 'PROPOSED',
+        title: 'Fictional kit',
+        proposedBy: id,
+        approvedBy: person.key,
+        rejectedBy: person.email,
+        returnedBy: id,
+        templateSha256: 'fictional',
+        bodyTemplate: 'Example',
+        placeholderRules: {},
+        optionalLines: [],
+        subjects: ['Example'],
+        recipients: [person.email, 'third-party@example.com'],
+        recipientHashes: [personHash(person.email), personHash('third-party@example.com')],
+        fromAddress: 'mailbox@example.com',
+        capPerDay: 1,
+        expiresAt: future,
+      },
+    });
+    await db.agentActionEvent.create({
+      data: {
+        workspaceId: workspace,
+        kind: 'APPROVED',
+        actorUcUid: person.key,
+        detail: 'Fictional audit history',
+      },
+    });
+    await db.mailboxProvisioningRequest.create({
+      data: {
+        workspaceId: workspace,
+        kind: 'HUMAN_MAILBOX',
+        payload: {},
+        requestedByUcUid: id,
+        reviewedByUcUid: person.key,
+      },
+    });
+    await db.cleanupBatch.create({
+      data: {
+        workspaceId: workspace,
+        provider: 'example',
+        action: 'TRASH',
+        mode: 'review',
+        plan: {},
+        requestedByUcUid: person.key,
+        approvedByUcUid: id,
+      },
+    });
+    await db.standingApproval.create({
+      data: {
+        workspaceId: workspace,
+        campaignKey: `campaign-${id}`,
+        mailboxId: person.mailbox,
+        fromAddress: 'mailbox@example.com',
+        templateSha256: 'fictional',
+        bodyTemplate: 'Example',
+        placeholderRules: {},
+        optionalLines: [],
+        subjects: ['Example'],
+        recipientRules: {},
+        capPerDay: 1,
+        expiresAt: new Date(Date.now() + 60_000),
+        createdBy: id,
+        requestedBy: person.key,
+        approvedBy: person.email,
+        approvedAt: new Date(),
+      },
+    });
+    const smsAccount = await db.smsAccount.create({
+      data: {
+        workspaceId: workspace,
+        phoneNumber: name === 'alex' ? '+15555550101' : '+15555550102',
+        ownerKind: 'HUMAN',
+        ownerKey: id,
+      },
+    });
+    await db.smsMessage.create({
+      data: {
+        workspaceId: workspace,
+        smsAccountId: smsAccount.id,
+        actorUcUid: person.key,
+        body: 'Example',
+      },
+    });
+  }
+  await db.provisioningPolicy.create({
+    data: { workspaceId: workspace, updatedByUcUid: people[0].id },
+  });
+});
+afterEach(async () => {
+  await db.$executeRawUnsafe('DROP TRIGGER IF EXISTS eo_erase_test_retain ON email_messages');
+  await db.$executeRawUnsafe('DROP FUNCTION IF EXISTS eo_erase_test_retain()');
+  await db.emailMessage.deleteMany({ where: { workspaceId: { in: [workspace, otherWorkspace] } } });
+  await db.standingApproval.deleteMany({
+    where: { workspaceId: { in: [workspace, otherWorkspace] } },
+  });
+  await db.workspace.deleteMany({ where: { id: { in: [workspace, otherWorkspace] } } });
+  await db.user.deleteMany({ where: { id: { in: people.map((person) => person.id) } } });
+});
+
+describe('EO-ERASE-1 real PostgreSQL fences', () => {
+  it('dry-run reports every table and writes nothing', async () => {
+    const before = await snapshot();
+    const plan = await erasePerson(db, options({ holdCheck: undefined }));
+    expect(plan.mode).toBe('dry-run');
+    expect(plan.counts).toMatchObject({
+      users: 1,
+      memberships: 1,
+      scheduled_sends: 3,
+      agent_inbox_items: 2,
+      email_messages: 2,
+    });
+    expect(Object.keys(plan.counts).length).toBeGreaterThan(20);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('READ ONLY rejects an injected write (fails if the SQL fence is removed)', async () => {
+    const before = await snapshot();
+    const injected = wrappedTransaction(undefined, async (tx) => {
+      await tx.user.update({ where: { id: people[1].id }, data: { firstName: 'Unwanted write' } });
+    });
+    await expect(erasePerson(injected, options())).rejects.toThrow(/read.only/i);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('apply changes exactly the planned rows, preserving the second person and correspondence', async () => {
+    const before = await snapshot();
+    const plan = await erasePerson(db, options());
+    const applied = await erasePerson(db, options({ apply: true }));
+    expect(applied.counts).toEqual(plan.counts);
+    const after = await snapshot();
+    for (const [table, count] of Object.entries(plan.counts)) {
+      // Comparing canonical DB JSON also catches unplanned changes to another user's columns.
+      const changed = before[table].filter(
+        (row) => !after[table].some((next) => JSON.stringify(next) === JSON.stringify(row)),
+      );
+      expect({ table, changed: changed.length }).toEqual({ table, changed: count });
+      const otherRows = before[table].filter((row) => JSON.stringify(row).includes(people[1].id));
+      for (const row of otherRows) expect(after[table]).toContainEqual(row);
+    }
+    // Independent contract list: deleting a rule must not delete its test oracle.
+    const erasedFields: Record<string, string[]> = {
+      users: ['email', 'username', 'keycloakId'],
+      personal_access_tokens: ['userId'],
+      approval_sessions: ['userId'],
+      calendar_device_keys: ['createdById'],
+      ui_commands: ['ucUid'],
+      spaces: ['ownerKey'],
+      mailbox_grants: ['memberKey', 'grantedByKey'],
+      agent_grants: ['memberKey', 'grantedByKey'],
+      mailbox_accounts: ['ownerKey'],
+      sms_accounts: ['ownerKey'],
+      invitations: ['email', 'invitedByKey', 'acceptedByKey'],
+      email_messages: ['actorUcUid'],
+      sms_messages: ['actorUcUid'],
+      thread_dispositions: ['setByUcUid'],
+      sender_policies: ['setByUcUid'],
+      snoozed_threads: ['createdBy'],
+      scheduled_sends: ['createdBy'],
+      mail_rules: ['createdBy'],
+      trusted_correspondents: ['address', 'addedByUcUid'],
+      agent_inbox_items: ['draftedBy', 'reviewedByUcUid', 'stagedByCredential'],
+      agent_send_kits: ['proposedBy', 'approvedBy', 'rejectedBy', 'returnedBy'],
+      agent_action_events: ['actorUcUid'],
+      provisioning_policies: ['updatedByUcUid'],
+      mailbox_provisioning_requests: ['requestedByUcUid', 'reviewedByUcUid'],
+      cleanup_batches: ['requestedByUcUid', 'approvedByUcUid'],
+      standing_approvals: ['createdBy', 'requestedBy', 'approvedBy', 'revokedBy'],
+    };
+    const forbidden = [people[0].id, people[0].key, people[0].email, `pat:pat-${people[0].id}`];
+    for (const [table, columns] of Object.entries(erasedFields)) {
+      for (const row of after[table])
+        for (const column of columns) {
+          expect({ table, column, retained: forbidden.includes(String(row[column])) }).toEqual({
+            table,
+            column,
+            retained: false,
+          });
+        }
+    }
+    expect(after.external_imap_accounts).toEqual(before.external_imap_accounts);
+    const sent = await db.emailMessage.findUniqueOrThrow({ where: { id: `sent-${people[0].id}` } });
+    expect(sent).toMatchObject({
+      actorUcUid: null,
+      fromAddress: people[0].email,
+      body: `Correspondence with ${people[0].email}`,
+    });
+    expect(await db.mailboxAccount.findUnique({ where: { id: people[0].mailbox } })).toMatchObject({
+      ownerKind: 'SHARED',
+      ownerKey: null,
+    });
+    expect(await db.membership.findFirst({ where: { userKey: people[0].key } })).toMatchObject({
+      status: 'REVOKED',
+      revokedAt: expect.any(Date),
+    });
+    expect(applied.externalSteps.some((step) => step.system === 'Davis')).toBe(true);
+  });
+
+  it.each([
+    ['missing hold', () => ({ apply: true, holdCheck: undefined }), /hold-check/],
+    ['unrelated workspace', () => ({ apply: true, workspace: otherWorkspace }), /unrelated/],
+    ['PII in hold reference', () => ({ apply: true, holdCheck: people[0].id }), /identifier/],
+  ])('refuses %s with zero writes', async (_name, extra, message) => {
+    const before = await snapshot();
+    await expect(
+      erasePerson(db, options((extra as () => Record<string, unknown>)())),
+    ).rejects.toThrow(message as RegExp);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('refuses other ACTIVE memberships until --all-workspaces, then revokes both', async () => {
+    await db.membership.create({ data: { workspaceId: otherWorkspace, userKey: people[0].key } });
+    const before = await snapshot();
+    await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(/all-workspaces/);
+    expect(await snapshot()).toEqual(before);
+    await erasePerson(db, options({ apply: true, allWorkspaces: true }));
+    expect(
+      await db.membership.count({ where: { userKey: people[0].key, status: 'REVOKED' } }),
+    ).toBe(2);
+  });
+
+  it('repeat apply is a no-op with one ledger holding no raw identity or content', async () => {
+    await erasePerson(db, options({ apply: true }));
+    const before = await snapshot();
+    expect((await erasePerson(db, options({ apply: true }))).mode).toBe('no-op');
+    expect(await snapshot()).toEqual(before);
+    const ledger = await db.agentActionEvent.findUniqueOrThrow({
+      where: { id: `person-erasure-v1:${personHash(people[0].id)}` },
+    });
+    const serialized = JSON.stringify(ledger);
+    for (const key of [people[0].id, people[0].key, people[0].email, 'Correspondence'])
+      expect(serialized).not.toContain(key);
+    expect(JSON.parse(ledger.detail!)).toEqual({
+      kind: 'person-erasure-v1',
+      subjectSha256: personHash(people[0].id),
+      counts: expect.any(Object),
+      holdCheck: 'none-found',
+    });
+  });
+
+  it('cancels PENDING and CLAIMED sends and removes pending drafts; terminal content stays', async () => {
+    await erasePerson(db, options({ apply: true }));
+    for (const state of ['PENDING', 'CLAIMED'])
+      expect(
+        await db.scheduledSend.findUnique({ where: { id: `${state}-${people[0].id}` } }),
+      ).toMatchObject({ state: 'CANCELLED', createdBy: null, payload: {}, claimedAt: null });
+    expect(
+      await db.scheduledSend.findUnique({ where: { id: `SENT-${people[0].id}` } }),
+    ).toMatchObject({ state: 'SENT', payload: { to: 'recipient@example.com' } });
+    expect(
+      await db.agentInboxItem.findUnique({ where: { id: `pending-${people[0].id}` } }),
+    ).toBeNull();
+    expect(await db.emailMessage.findUnique({ where: { id: `draft-${people[0].id}` } })).toBeNull();
+    expect(
+      await db.agentInboxItem.findUnique({ where: { id: `terminal-${people[0].id}` } }),
+    ).toMatchObject({ state: 'REJECTED', stagedByCredential: null });
+    expect(
+      await db.agentSendKit.findUnique({ where: { kitId: `kit-${people[0].id}` } }),
+    ).toMatchObject({
+      state: 'SUPERSEDED',
+      proposedBy: null,
+      recipients: ['third-party@example.com'],
+      recipientHashes: [personHash('third-party@example.com')],
+    });
+  });
+
+  it('read-back detects a DB trigger retaining attribution and rolls back every change', async () => {
+    await db.$executeRawUnsafe(
+      `CREATE FUNCTION eo_erase_test_retain() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW."actorUcUid" := OLD."actorUcUid"; RETURN NEW; END $$`,
+    );
+    await db.$executeRawUnsafe(
+      'CREATE TRIGGER eo_erase_test_retain BEFORE UPDATE ON email_messages FOR EACH ROW EXECUTE FUNCTION eo_erase_test_retain()',
+    );
+    const before = await snapshot();
+    await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(/Read-back failed/);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('a SQL error aborts the transaction instead of being swallowed', async () => {
+    const before = await snapshot();
+    const injected = wrappedTransaction(undefined, async (tx) => {
+      await tx.$executeRaw`SELECT 1 / 0`;
+    });
+    await expect(erasePerson(injected, options({ apply: true }))).rejects.toThrow();
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('uses Serializable isolation and a bounded lock timeout', async () => {
+    const checked = wrappedTransaction(undefined, async (tx) => {
+      const [settings] = await tx.$queryRaw<
+        { isolation: string; timeout: string }[]
+      >`SELECT current_setting('transaction_isolation') AS isolation, current_setting('lock_timeout') AS timeout`;
+      expect(settings).toEqual({ isolation: 'serializable', timeout: '5s' });
+    });
+    await erasePerson(checked, options());
+  });
+
+  it('clears only the matched attribution on a mixed-person row', async () => {
+    const row = await db.agentInboxItem.create({
+      data: {
+        workspaceId: workspace,
+        state: 'REJECTED',
+        draftedBy: people[0].key,
+        reviewedByUcUid: people[1].key,
+      },
+    });
+    await erasePerson(db, options({ apply: true }));
+    expect(await db.agentInboxItem.findUnique({ where: { id: row.id } })).toMatchObject({
+      draftedBy: null,
+      reviewedByUcUid: people[1].key,
+    });
+  });
+
+  it('accepts historical REVOKED membership but keeps its tombstone', async () => {
+    await db.membership.updateMany({
+      where: { userKey: people[0].key },
+      data: { status: 'REVOKED', revokedAt: new Date() },
+    });
+    await erasePerson(db, options({ apply: true }));
+    expect(
+      await db.membership.count({ where: { userKey: people[0].key, status: 'REVOKED' } }),
+    ).toBe(1);
+  });
+
+  it('refuses an ordinary application DB role', async () => {
+    const before = await snapshot();
+    const ordinary = wrappedTransaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL ROLE email_ops_app`;
+    });
+    await expect(erasePerson(ordinary, options({ apply: true }))).rejects.toThrow(/BYPASSRLS/);
+    expect(await snapshot()).toEqual(before);
+  });
+});

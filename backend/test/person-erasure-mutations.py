@@ -1,0 +1,81 @@
+"""Verify erasure fences with real Postgres. Run serially, never beside Jest.
+
+Requires TEST_DATABASE_URL pointing to a disposable migrated database.
+Only erasure source files are temporarily changed; every file is restored in finally.
+Jest must report a failed test, not only a compilation or missing-test error.
+"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+BACKEND = Path(__file__).resolve().parents[1]
+SOURCE = BACKEND / "src/ops/person-erasure.ts"
+RULES = BACKEND / "src/ops/person-erasure.rules.ts"
+PENDING = BACKEND / "src/ops/person-erasure.pending.ts"
+
+
+def refusal(message):
+    original = f"throw new ErasureRefusal('{message}');"
+    return original, original.replace("throw ", "void ", 1)
+
+
+MUTATIONS = [
+    ("read-only", SOURCE,
+     "if (!options.apply) await tx.$executeRaw`SET TRANSACTION READ ONLY`;", "",
+     "READ ONLY rejects"),
+    ("hold-check", SOURCE, *refusal("Apply requires --hold-check <reference|none-found>."),
+     "refuses missing hold"),
+    ("workspace", SOURCE, *refusal("Workspace is unrelated to this person."),
+     "refuses unrelated workspace"),
+    ("all-workspaces", SOURCE, *refusal("Other active memberships require --all-workspaces."),
+     "refuses other ACTIVE memberships"),
+    ("admin-role", SOURCE,
+     *refusal("An operator database role with BYPASSRLS is required."),
+     "refuses an ordinary application DB role"),
+    ("read-back", SOURCE, "if (await countRule(tx, rule, true))", "if (false)",
+     "read-back detects"),
+    ("idempotence", SOURCE, "if (existing) {", "if (existing && options.user === '') {",
+     "repeat apply is a no-op"),
+    ("pending-send", PENDING, "state = 'CANCELLED', payload", "state = state, payload",
+     "cancels PENDING and CLAIMED"),
+    ("attribution-rule", RULES, "clear('email_messages', ['actorUcUid']);", "",
+     "apply changes exactly"),
+    ("ledger-privacy", SOURCE, "kind: 'person-erasure-v1',", "kind: 'person-erasure-v1', rawId: options.user,",
+     "repeat apply is a no-op"),
+    ("serializable", SOURCE, "Prisma.TransactionIsolationLevel.Serializable",
+     "Prisma.TransactionIsolationLevel.ReadCommitted", "uses Serializable isolation"),
+    ("lock-timeout", SOURCE, "SET LOCAL lock_timeout = '5s'", "SET LOCAL lock_timeout = '0'",
+     "uses Serializable isolation"),
+]
+
+
+def main():
+    if not os.environ.get("TEST_DATABASE_URL"):
+        raise SystemExit("TEST_DATABASE_URL is required; no database fallback is allowed")
+    logs = Path(tempfile.mkdtemp(prefix="eo-erase-mutations-"))
+    for name, path, old, new, test_name in MUTATIONS:
+        original = path.read_text()
+        if original.count(old) != 1:
+            raise SystemExit(f"Mutation anchor changed: {name}")
+        try:
+            path.write_text(original.replace(old, new, 1))
+            result = subprocess.run(
+                ["node", "node_modules/jest/bin/jest.js", "--selectProjects", "integration",
+                 "--runInBand", "--runTestsByPath", "src/ops/person-erasure.integration.spec.ts",
+                 "--testNamePattern", test_name],
+                cwd=BACKEND, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                timeout=120,
+            )
+            (logs / f"{name}.log").write_text(result.stdout)
+            if result.returncode == 0 or not re.search(r"Tests:\s+1 failed", result.stdout):
+                raise SystemExit(f"Mutation was not caught by its test: {name}; inspect {logs}")
+            print(f"PASS: test rejected removed {name} fence", flush=True)
+        finally:
+            path.write_text(original)
+    print(f"All {len(MUTATIONS)} mutations rejected; sources restored. Logs: {logs}")
+
+
+if __name__ == "__main__":
+    main()

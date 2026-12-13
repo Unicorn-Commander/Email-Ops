@@ -79,7 +79,33 @@ export async function pendingRules(
     where: { requestedByUcUid: { in: keys }, state: { in: ['PENDING', 'APPROVED'] } },
     select: { id: true },
   });
+  const spaces = await tx.space.findMany({
+    where: { ownerKey: { in: keys } },
+    select: { id: true },
+  });
   const rules: ErasureRule[] = [
+    ...['space_mailboxes', 'space_agents'].map((table) => ({
+      table,
+      column: 'spaceId',
+      action: 'DELETE personal-space link',
+      where: idsWhere(
+        'spaceId',
+        spaces.map((row) => row.id),
+      ),
+    })),
+    ...[
+      ['email_engagement_events', 'emailMessageId'],
+      ['standing_approval_uses', 'messageId'],
+      ['unsubscribe_tokens', 'messageId'],
+    ].map(([table, column]) => ({
+      table,
+      column,
+      action: 'DELETE draft dependency',
+      where: idsWhere(
+        column,
+        messages.map((row) => row.id),
+      ),
+    })),
     {
       table: 'scheduled_sends',
       column: 'state,payload,claimedAt',
@@ -110,13 +136,13 @@ export async function pendingRules(
     },
     {
       table: 'standing_approvals',
-      column: 'revokedAt',
+      column: 'revokedAt,revokedBy',
       action: 'REVOKE',
       where: idsWhere(
         'id',
         approvals.map((row) => row.id),
       ),
-      set: Prisma.sql`"revokedAt" = CURRENT_TIMESTAMP`,
+      set: Prisma.sql`"revokedAt" = CURRENT_TIMESTAMP, "revokedBy" = ${`erased:${person.hash}`}`,
       remaining: Prisma.sql`${idsWhere(
         'id',
         approvals.map((row) => row.id),
