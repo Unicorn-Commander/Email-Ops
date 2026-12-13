@@ -10,6 +10,10 @@
  *     bare update would have flipped the rejected kit to EXPIRED with a stale
  *     expiredFromState.
  *
+ *   - a read whose kit row is DELETED between the read and the claim reports
+ *     the EXPIRED view this read was going to produce — never the pre-expiry
+ *     row, which would claim a state the kit no longer has (reviewer P3-3).
+ *
  * Deterministic: a SELECT ... FOR UPDATE barrier pins the kit row while the
  * claim UPDATE parks on the lock, then commits the competing rejection.
  * Fictional data only.
@@ -147,5 +151,41 @@ describe('expireSendKitOnRead conditional claim (EO-STATUS-GUARD-1 OPT, real Pos
     expect(row?.state).toBe(AgentSendKitState.REJECTED);
     expect(row?.rejectedBy).toBe(rival);
     expect(row?.expiredFromState).toBeNull(); // no stale expiry attribution
+  });
+
+  it('a read whose kit row is deleted before the claim reports the EXPIRED view, never the stale row', async () => {
+    const kitId = await kitFixture(AgentSendKitState.APPROVED, new Date(Date.now() - 60_000));
+
+    // Barrier: pin the kit row; the reader's initial read sees the APPROVED
+    // row, and while its claim UPDATE parks on this lock we delete the kit and
+    // release.
+    let lockHeld!: () => void;
+    const lockHeldAt = new Promise<void>((resolve) => (lockHeld = resolve));
+    const barrier = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT "kitId" FROM "agent_send_kits" WHERE "kitId" = ${kitId} FOR UPDATE`;
+        lockHeld();
+        // Let the reader's initial read complete and its claim UPDATE park.
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await tx.agentSendKit.delete({ where: { kitId } });
+      },
+      { timeout: 15_000 },
+    );
+
+    const viewPromise = (async () => {
+      await lockHeldAt; // the barrier owns the kit row lock before the read starts
+      return service.getSendKit(workspaceId, ucUid, kitId);
+    })();
+
+    await barrier;
+    const view = await viewPromise;
+
+    // The kit no longer exists: the read reports the terminal EXPIRED state
+    // (what it was going to produce), never the stale pre-expiry row that
+    // `fresh ?? row` used to hand back.
+    expect(view).not.toBeNull();
+    expect(view?.state).toBe(AgentSendKitState.EXPIRED);
+    const row = await prisma.agentSendKit.findUnique({ where: { kitId } });
+    expect(row).toBeNull();
   });
 });

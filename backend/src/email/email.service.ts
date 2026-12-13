@@ -3652,7 +3652,13 @@ export class EmailService {
       const fresh = await tx.agentSendKit.findFirst({
         where: { kitId: row.kitId, workspaceId: row.workspaceId },
       });
-      return fresh ?? row;
+      if (fresh) return fresh;
+      // The kit row was deleted between our read and the claim: there is no
+      // fresh row to report. Never return the pre-expiry row — it would claim
+      // a state the kit no longer has (reviewer P3-3). Report the EXPIRED view
+      // this read was going to produce: a terminal state, so no caller can act
+      // on a kit that no longer exists.
+      return { ...row, state: AgentSendKitState.EXPIRED, expiredFromState };
     }
     return { ...row, state: AgentSendKitState.EXPIRED, expiredFromState };
   }
