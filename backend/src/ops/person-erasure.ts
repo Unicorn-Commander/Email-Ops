@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
+import { SCHEDULER_ADVISORY_LOCK_KEY } from '../scheduling/scheduling.worker';
 import { erasureRules, identifier, ErasureRule } from './person-erasure.rules';
 
 export interface ErasureOptions {
@@ -26,16 +27,23 @@ export async function countRule(
 export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
   if (!options.user || !options.workspace)
     throw new ErasureRefusal('User id and workspace are required.');
-  if (options.apply) throw new ErasureRefusal('Apply is not available in this revision.');
+  if (options.apply && !options.holdCheck?.trim())
+    throw new ErasureRefusal('Apply requires --hold-check <reference|none-found>.');
+  if (options.holdCheck && !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(options.holdCheck))
+    throw new ErasureRefusal('Hold check must be an opaque reference, without personal data.');
   return db.$transaction(
     async (tx) => {
-      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      if (!options.apply) await tx.$executeRaw`SET TRANSACTION READ ONLY`;
       await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
       const [role] = await tx.$queryRaw<
         { admin: boolean }[]
       >`SELECT rolsuper OR rolbypassrls AS admin FROM pg_roles WHERE rolname = current_user`;
       if (!role?.admin)
         throw new ErasureRefusal('An operator database role with BYPASSRLS is required.');
+      if (options.apply) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SCHEDULER_ADVISORY_LOCK_KEY}::bigint)`;
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${options.user} FOR UPDATE`;
+      }
       const user = await tx.user.findUnique({ where: { id: options.user } });
       if (!user) throw new ErasureRefusal('User not found.');
       const keys = [
@@ -49,6 +57,45 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
         memberships.some((row) => row.workspaceId !== options.workspace && row.status === 'ACTIVE')
       )
         throw new ErasureRefusal('Other active memberships require --all-workspaces.');
+      if (
+        options.holdCheck &&
+        keys.some((key) => options.holdCheck!.toLowerCase().includes(key.toLowerCase()))
+      )
+        throw new ErasureRefusal('Hold check must not contain a person identifier.');
+      if (options.apply) {
+        await tx.$queryRaw(
+          Prisma.sql`SELECT "userKey" FROM memberships WHERE "userKey" IN (${Prisma.join(keys)}) ORDER BY "workspaceId", "userKey" FOR UPDATE`,
+        );
+      }
+      const mailboxes = await tx.mailboxAccount.findMany({
+        where: { ownerKey: { in: keys } },
+        select: { id: true, workspaceId: true },
+      });
+      const devices = await tx.calendarDeviceKey.findMany({
+        where: { createdById: { in: keys } },
+        select: { davisAppId: true, workspaceId: true },
+      });
+      const externalSteps = [
+        ...devices.map((device) => ({
+          system: 'Davis',
+          action: 'Revoke device key after commit; confirm absent',
+          workspaceId: device.workspaceId,
+          reference: device.davisAppId,
+        })),
+        ...mailboxes.map((mailbox) => ({
+          system: 'Apache James / mailbox provider',
+          action: 'Rotate mailbox password and invalidate sessions after commit',
+          workspaceId: mailbox.workspaceId,
+          reference: mailbox.id,
+        })),
+        {
+          system: 'Identity provider',
+          action:
+            'Revoke person sessions and refresh tokens after commit using the operator request',
+          workspaceId: options.workspace,
+          reference: 'operator request',
+        },
+      ];
       const tokens = await tx.personalAccessToken.findMany({
         where: { userId: user.id },
         select: { id: true },
@@ -60,7 +107,7 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
         hash,
         credentials: tokens.map((token) => `pat:${token.id}`),
       });
-      const columns = [];
+      const columns: { table: string; column: string; action: string; count: number }[] = [];
       const counts: Record<string, number> = {};
       for (const table of new Set(rules.map((rule) => rule.table))) {
         counts[table] = await countRule(tx, {
@@ -80,8 +127,22 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
           action: rule.action,
           count: await countRule(tx, rule),
         });
+      if (options.apply) {
+        for (const rule of rules) {
+          if (rule.set)
+            await tx.$executeRaw(
+              Prisma.sql`UPDATE ${identifier(rule.table)} SET ${rule.set} WHERE ${rule.where}`,
+            );
+          else
+            await tx.$executeRaw(
+              Prisma.sql`DELETE FROM ${identifier(rule.table)} WHERE ${rule.where}`,
+            );
+        }
+      }
       return {
-        mode: 'dry-run',
+        mode: options.apply ? 'applied' : 'dry-run',
+        externalSteps,
+        scope: 'Global person erasure; retained inactive memberships included',
         subjectSha256: hash,
         counts,
         columns,
