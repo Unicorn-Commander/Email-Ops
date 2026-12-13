@@ -299,6 +299,7 @@ describe('SchedulingService', () => {
           findFirst: jest.fn().mockResolvedValue(snoozed()),
           findMany: jest.fn().mockResolvedValue([snoozed()]),
           update: jest.fn().mockResolvedValue(snoozed({ state: SnoozedThreadState.CANCELLED })),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         },
         scheduledSend: {
           create: jest.fn().mockResolvedValue(scheduled()),
@@ -398,11 +399,22 @@ describe('SchedulingService', () => {
     const out = await service.unsnooze(user, WS, 'snz-1');
 
     expect(stalwart.moveThreadToFolder).toHaveBeenCalledWith('founder@acme.test', 'thr-1', 'inbox');
-    expect(tx.snoozedThread.update).toHaveBeenCalledWith({
-      where: { id: 'snz-1' },
+    expect(tx.snoozedThread.updateMany).toHaveBeenCalledWith({
+      where: { id: 'snz-1', workspaceId: WS, state: SnoozedThreadState.ACTIVE },
       data: { state: SnoozedThreadState.CANCELLED },
     });
     expect(out).toEqual({ unsnoozed: true });
+  });
+
+  it('releases the unsnooze claim (CANCELLED → ACTIVE) when the James move fails', async () => {
+    const { service, tx } = make({ move: false });
+    const out = await service.unsnooze(user, WS, 'snz-1');
+
+    expect(tx.snoozedThread.updateMany).toHaveBeenLastCalledWith({
+      where: { id: 'snz-1', workspaceId: WS, state: SnoozedThreadState.CANCELLED },
+      data: { state: SnoozedThreadState.ACTIVE },
+    });
+    expect(out).toEqual({ unsnoozed: false });
   });
 
   it('lists active snoozed threads for one sovereign mailbox', async () => {

@@ -3630,7 +3630,7 @@ export class EmailService {
       return row;
     }
     const expiredFromState = row.expiredFromState ?? state;
-    if (typeof tx.agentSendKit?.update !== 'function') {
+    if (typeof tx.agentSendKit?.updateMany !== 'function') {
       return { ...row, state: AgentSendKitState.EXPIRED, expiredFromState };
     }
     // EO-STATUS-GUARD-1 (OPT): expire-on-read is a read-time mutation. Claim the

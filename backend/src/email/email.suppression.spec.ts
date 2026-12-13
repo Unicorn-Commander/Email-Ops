@@ -123,9 +123,15 @@ describe('EmailService suppression gate', () => {
         findFirst: jest.fn().mockResolvedValue(null),
       },
       agentSendKit: { findMany: jest.fn().mockResolvedValue([]) },
-      emailMessage: { count: jest.fn(), update: jest.fn() },
+      emailMessage: { count: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       agentInboxItem: {
         findMany: jest.fn().mockResolvedValue([item]),
+        updateMany: jest
+          .fn()
+          .mockImplementation(({ data }: any) => {
+            Object.assign(item, data);
+            return Promise.resolve({ count: 1 });
+          }),
         update: jest
           .fn()
           .mockImplementation(({ data }: any) => Promise.resolve(Object.assign(item, data))),
