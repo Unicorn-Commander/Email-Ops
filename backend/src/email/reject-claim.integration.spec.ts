@@ -2,9 +2,12 @@
  * EO-STATUS-GUARD-1 (S1) on REAL Postgres: rejectAgentInboxItem claims
  * PENDING → REJECTED conditionally, the same way the approve path claims.
  *
- *   - two concurrent rejects of the same PENDING draft: exactly one wins,
- *     the other 409s, and exactly ONE REJECTED audit row is recorded
- *     (a bare flip on main would flip twice and audit twice);
+ *   - two concurrent rejects of the same PENDING draft: the loser either 409s
+ *     (lost the claim) or reads the winner's REJECTED row and returns it
+ *     idempotently — BOTH are valid answers for the same logical event; the
+ *     guard's invariants are that the row ends REJECTED, exactly ONE REJECTED
+ *     audit row is recorded (a bare flip on main would flip twice and audit
+ *     twice), and any rejection is a ConflictException;
  *   - a reject whose read saw PENDING but whose claim lost to a concurrent
  *     approve (item APPROVED + message QUEUED) 409s and must NOT clobber the
  *     winner: the message stays QUEUED, the item stays APPROVED, no audit.
@@ -118,7 +121,7 @@ describe('rejectAgentInboxItem conditional claim (EO-STATUS-GUARD-1 S1, real Pos
     return { itemId: item.id, messageId: message.id };
   }
 
-  it('two concurrent rejects: one wins, the other 409s, exactly ONE REJECTED audit', async () => {
+  it('two concurrent rejects: row REJECTED, exactly ONE REJECTED audit, loser never clobbers', async () => {
     const itemId = await noticeItem();
 
     const results = await Promise.allSettled([
@@ -126,18 +129,24 @@ describe('rejectAgentInboxItem conditional claim (EO-STATUS-GUARD-1 S1, real Pos
       service.rejectAgentInboxItem(workspaceId, ucUid, itemId, 'note-b'),
     ]);
 
+    // Timing decides the loser's answer — its read lands before or after the
+    // winner commits: it either 409s (lost the claim) or reads the winner's
+    // REJECTED row and returns it idempotently. Both are valid for the same
+    // logical event, so assert the invariants instead of the split (the
+    // old "exactly one 409" assertion raced: a loser whose read saw the
+    // committed REJECTED row took the idempotent early return).
     const rejected = results.filter((r) => r.status === 'rejected');
-    const fulfilled = results.filter((r) => r.status === 'fulfilled');
-    expect(fulfilled).toHaveLength(1);
-    expect(rejected).toHaveLength(1);
-    expect(rejected[0].reason).toBeInstanceOf(ConflictException);
-    expect((rejected[0].reason as Error).message).toBe('This approval is no longer pending.');
+    for (const r of rejected) {
+      expect(r.reason).toBeInstanceOf(ConflictException);
+      expect((r.reason as Error).message).toBe('This approval is no longer pending.');
+    }
+    expect(results.filter((r) => r.status === 'fulfilled').length).toBeGreaterThanOrEqual(1);
 
     const row = await prisma.agentInboxItem.findUnique({ where: { id: itemId } });
     expect(row?.state).toBe(AgentInboxState.REJECTED);
     expect(row?.reviewedByUcUid).toBe(ucUid);
 
-    // Exactly ONE REJECTED audit row (the loser conflicted before its audit).
+    // Exactly ONE REJECTED audit row (the loser never records an audit).
     const audits = await prisma.agentActionEvent.findMany({
       where: { workspaceId, kind: AgentActionKind.REJECTED },
     });
