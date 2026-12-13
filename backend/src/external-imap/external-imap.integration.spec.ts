@@ -174,7 +174,7 @@ describe('external IMAP protocol integration (no sockets or database)', () => {
     });
   });
 
-  it.each(['127.0.0.1', '10.0.0.1', '100.64.0.1'])(
+  it.each(['127.0.0.1', '10.0.0.1', '100.64.0.1', '192.0.2.10'])(
     'refuses IMAP port 993 DNS address %s before opening a socket', async (privateAddress) => {
     await register();
     const socketLookup = connection.options[0].tls!.lookup!;
@@ -748,7 +748,7 @@ describe('external IMAP protocol integration (no sockets or database)', () => {
   it.each([465, 587] as const)('applies DNS guard to SMTP port %s', async (port) => {
     await registerSmtp(port);
     const callback = jest.fn();
-    for (const address of ['127.0.0.1', '10.0.0.1', '100.64.0.1']) {
+    for (const address of ['127.0.0.1', '10.0.0.1', '100.64.0.1', '192.0.2.10']) {
       jest.mocked(dns.lookup).mockImplementationOnce((...args: any[]) => args[2](null, address, 4));
       smtp.options[0].lookup!('smtp.example.com', {}, callback);
       expect(callback.mock.lastCall?.[0]).toBeInstanceOf(Error);
