@@ -263,6 +263,24 @@ describe('ConnectedAccountsService', () => {
     expect(engine.batchTrash).toHaveBeenCalledWith('gmail', { token: 'broker-token' }, []);
   });
 
+  it('hides archive verification details from the caller', async () => {
+    const sentinel = 'archive-secret.example.com';
+    (engine.listMessages as jest.Mock).mockResolvedValue({
+      messages: [{ id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100 }],
+      next_token: null,
+    });
+    (engine.archiveCreate as jest.Mock).mockResolvedValue({
+      bucket: 'archives', key: 'workspaces/ws-1/archives/gmail/batch.eml.zip',
+      total_messages: 1, bytes: 100, sha256: 'sha', created_at: '2026-06-05T00:00:00.000Z',
+    });
+    (engine.archiveVerify as jest.Mock).mockResolvedValue({ success: false, message: sentinel });
+    const plan = await service().planCleanup(user, 'gmail', { query: 'category:promotions' });
+    await expect(
+      service().executeCleanup(user, 'gmail', plan, 'delete', { confirm: true }),
+    ).rejects.toThrow('Archive verification failed.');
+    expect(engine.batchTrash).not.toHaveBeenCalled();
+  });
+
   it('Gmail clean_delete archives first, then moves messages to Trash', async () => {
     (engine.listMessages as jest.Mock).mockResolvedValue({
       messages: [
