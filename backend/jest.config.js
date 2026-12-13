@@ -61,6 +61,9 @@ const INTEGRATION_SPECS = [
   // EO-STATUS-GUARD-1 (S5): unsnooze claims ACTIVE→CANCELLED before the James
   // move (one external move; a failed move releases the claim).
   'scheduling/unsnooze-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S6): setControls claims the transition from the prior
+  // value (one PAUSED/RESUMED audit per real transition).
+  'agent-controls/set-controls-claim.integration.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
