@@ -566,7 +566,7 @@ def messages_list(request: ListMessagesRequest) -> dict[str, Any]:
         logger.warning("messages/list failed for %s: %s", request.provider, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"messages list failed: {exc}",
+            detail="messages list failed",
         ) from exc
     return {
         "messages": _dataclass_to_dict(messages),

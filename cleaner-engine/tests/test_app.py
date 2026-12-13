@@ -461,6 +461,9 @@ def test_messages_list_surfaces_provider_failure_as_502(client, monkeypatch):
     )
     assert response.status_code == 502
 
+    assert response.json()["detail"] == "messages list failed"
+    assert "graph 503 mailbox busy" not in response.text
+
 
 def test_cleanup_trash(client):
     response = client.post(
