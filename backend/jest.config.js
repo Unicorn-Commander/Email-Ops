@@ -97,8 +97,11 @@ const INTEGRATION_SPECS = [
 const base = {
   rootDir: 'src',
   moduleFileExtensions: ['js', 'json', 'ts'],
+  // EO-CI-JEST-OOM-1: isolatedModules makes ts-jest transpile per-file
+  // instead of building a full type graph per worker. Full type checking
+  // stays gated by the CI `tsc --noEmit` step (runs before the tests).
   transform: {
-    '^.+\\.ts$': 'ts-jest',
+    '^.+\\.ts$': ['ts-jest', { isolatedModules: true }],
     '^.+\\.js$': '<rootDir>/../jest-esm-transformer.cjs',
   },
   transformIgnorePatterns: [],
