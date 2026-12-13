@@ -384,19 +384,33 @@ export class SchedulingService {
     const mailbox = await this.resolveSovereignMailboxForCaller(workspaceId, ucUid, row.mailboxId);
     if (!mailbox || !this.stalwart.isConfigured()) return { unsnoozed: false };
 
+    // EO-STATUS-GUARD-1 (S5): claim ACTIVE → CANCELLED BEFORE the external James
+    // move so two racing unsnoozes of the same row move it exactly once (the
+    // loser's claim matches 0 rows). If the move fails, release the claim
+    // (CANCELLED → ACTIVE) so the row stays actionable for a retry — the same
+    // net state as the old "move first, flip on success" order.
+    const claimed = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      tx.snoozedThread.updateMany({
+        where: { id, workspaceId, state: SnoozedThreadState.ACTIVE },
+        data: { state: SnoozedThreadState.CANCELLED },
+      }),
+    );
+    if (claimed.count === 0) return { unsnoozed: false };
+
     const restored = await this.stalwart.moveThreadToFolder(
       mailbox.emailAddress,
       row.threadId,
       'inbox',
     );
-    if (!restored) return { unsnoozed: false };
-
-    await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-      tx.snoozedThread.update({
-        where: { id },
-        data: { state: SnoozedThreadState.CANCELLED },
-      }),
-    );
+    if (!restored) {
+      await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        tx.snoozedThread.updateMany({
+          where: { id, workspaceId, state: SnoozedThreadState.CANCELLED },
+          data: { state: SnoozedThreadState.ACTIVE },
+        }),
+      );
+      return { unsnoozed: false };
+    }
     return { unsnoozed: true };
   }
 
