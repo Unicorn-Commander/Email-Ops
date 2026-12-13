@@ -4983,16 +4983,40 @@ export class EmailService {
             );
           }
 
-          const updated = await tx.agentInboxItem.update({
-            where: { id: itemId },
+          // EO-STATUS-GUARD-1 (S3): flip only a STILL-PENDING item. The batch
+          // has its own claim (EO-TWICE-F2), but a racing approve of the SAME
+          // item can still receive the winner's completed batch result; a bare
+          // flip would clobber the winner's review attribution. The loser is an
+          // idempotent no-op (current view) and records no audit.
+          const flipped = await tx.agentInboxItem.updateMany({
+            where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
             data: {
               state: AgentInboxState.APPROVED,
               reviewedByUcUid: ucUid,
               reviewedAt: new Date(),
               reviewNote: note ?? null,
             },
+          });
+          if (flipped.count === 0) {
+            const current = await tx.agentInboxItem.findFirst({
+              where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+              include: { message: true },
+            });
+            return current
+              ? {
+                  kind: 'result',
+                  value: {
+                    inbox: this.inboxView(current, current.message),
+                    message: current.message ? this.composeView(current.message) : null,
+                  },
+                }
+              : { kind: 'null' };
+          }
+          const updated = await tx.agentInboxItem.findFirst({
+            where: { id: itemId, workspaceId },
             include: { message: true },
           });
+          if (!updated) return { kind: 'null' };
           this.logger.log(
             `agent-inbox cleanup item ${itemId} APPROVED by ${ucUid ?? '(unknown)'} — cleanup batch ${batchId} executed`,
           );
@@ -5192,8 +5216,11 @@ export class EmailService {
         prep.threadIds,
       );
       return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-        const updated = await tx.agentInboxItem.update({
-          where: { id: prep.itemId },
+        // EO-STATUS-GUARD-1 (S3): flip + audit only for the winner of the
+        // PENDING → APPROVED claim; a racing approve that lost it is a no-op
+        // (its James moves are idempotent) and must not double the APPROVED audit.
+        const flipped = await tx.agentInboxItem.updateMany({
+          where: { id: prep.itemId, workspaceId, state: AgentInboxState.PENDING },
           data: {
             state: AgentInboxState.APPROVED,
             reviewedByUcUid: ucUid,
@@ -5201,6 +5228,18 @@ export class EmailService {
             reviewNote: note ?? null,
           },
         });
+        if (flipped.count === 0) {
+          const current = await tx.agentInboxItem.findFirst({
+            where: { id: prep.itemId, workspaceId },
+            include: { message: true },
+          });
+          if (!current) return null;
+          return { inbox: this.inboxView(current, null), message: null };
+        }
+        const updated = await tx.agentInboxItem.findFirst({
+          where: { id: prep.itemId, workspaceId },
+        });
+        if (!updated) return null;
         await this.recordAction(tx, workspaceId, {
           kind: AgentActionKind.APPROVED,
           agentKey: prep.draftedBy,
