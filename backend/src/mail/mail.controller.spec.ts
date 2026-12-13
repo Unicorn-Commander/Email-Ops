@@ -438,6 +438,14 @@ describe('MailController (webmail wave)', () => {
   });
 
   describe('POST .../attachments', () => {
+    it('hides attachment validation details from the caller', async () => {
+      const sentinel = 'secret.example.com.html';
+      const controller = make({});
+      await expect(controller.uploadAttachment(WS, user(), 'mb-1', {
+        buffer: Buffer.from('bad'), originalname: sentinel,
+        mimetype: 'text/html', size: 3,
+      })).rejects.toMatchObject({ message: 'Invalid attachment.' });
+    });
     it('400s without a file part', async () => {
       await expect(make({}).uploadAttachment(WS, user(), 'mb-1', undefined)).rejects.toBeInstanceOf(
         BadRequestException,
@@ -511,11 +519,7 @@ describe('MailController (webmail wave)', () => {
           mimetype: 'image/png',
           size: mz.length,
         }),
-      ).rejects.toThrow(
-        new BadRequestException(
-          'Attachment report.png content does not match its declared type (image/png).',
-        ),
-      );
+      ).rejects.toThrow(new BadRequestException('Invalid attachment.'));
       expect(uploadAttachment).not.toHaveBeenCalled();
     });
 

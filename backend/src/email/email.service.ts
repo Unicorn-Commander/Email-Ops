@@ -7099,7 +7099,10 @@ export class EmailService {
         this.serializeComposeAttachment(attachment),
       );
     } catch (error) {
-      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
+      this.logger.warn(
+        `compose attachment validation failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new BadRequestException('Invalid attachment.');
     }
   }
 
@@ -7136,7 +7139,10 @@ export class EmailService {
     try {
       normalized = validateComposeAttachments(attachments, composeAttachmentPolicy());
     } catch (error) {
-      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
+      this.logger.warn(
+        `compose attachment resolution failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new BadRequestException('Invalid attachment.');
     }
 
     const external = !!mailbox && this.mailProvider.handles(mailbox);
@@ -7183,7 +7189,10 @@ export class EmailService {
         this.serializeComposeAttachment(attachment),
       );
     } catch (error) {
-      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
+      this.logger.warn(
+        `resolved attachment validation failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new BadRequestException('Invalid attachment.');
     }
   }
 

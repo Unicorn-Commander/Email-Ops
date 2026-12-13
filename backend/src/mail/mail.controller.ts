@@ -33,6 +33,7 @@ import {
   Controller,
   Delete,
   Get,
+  Logger,
   NotFoundException,
   NotImplementedException,
   PayloadTooLargeException,
@@ -246,6 +247,7 @@ const SAFE_BLOB_TYPES = new Set([
 @Controller('workspaces/:workspaceId/mail')
 @UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
 export class MailController {
+  private readonly logger = new Logger(MailController.name);
   constructor(private readonly email: EmailService) {}
 
   // Static routes FIRST so ':mailboxId' can never shadow them.
@@ -776,7 +778,10 @@ export class MailController {
       // EO-UP-1: the name and the multipart type are the caller's; the bytes must agree.
       assertAttachmentContent(filename, file.mimetype || 'application/octet-stream', file.buffer);
     } catch (error) {
-      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
+      this.logger.warn(
+        `attachment upload validation failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new BadRequestException('Invalid attachment.');
     }
     const result = await this.email.uploadAttachment(
       workspaceId,

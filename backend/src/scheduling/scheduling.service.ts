@@ -479,7 +479,10 @@ export class SchedulingService {
     try {
       validateComposeAttachments(payload.attachments);
     } catch (error) {
-      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
+      this.logger.warn(
+        `scheduled attachment validation failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new BadRequestException('Invalid attachment.');
     }
 
     const row = await this.prisma.withWorkspace(input.workspaceId, ucUid, (tx) => {

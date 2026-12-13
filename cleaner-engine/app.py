@@ -698,7 +698,7 @@ def mail_threads(request: MailThreadsRequest) -> dict[str, Any]:
             "next_page_token": None,
             "has_more": False,
             "search_supported": False,
-            "reason": str(exc),
+            "reason": "Search is unavailable for this query.",
             "status": "ok",
         }
     except Exception:  # noqa: BLE001 - degrade clean; never echo provider bodies
@@ -1047,7 +1047,7 @@ def ai_chat_stream(request: AiChatRequest):
                     yield _sse_event("actions", {"actions": payload})
         except Exception as exc:  # pragma: no cover - defensive
             logger.exception("ai_chat_stream failed")
-            yield _sse_event("token", {"delta": f"\n\n_(The assistant hit an error: {exc})_"})
+            yield _sse_event("token", {"delta": "\n\n_(The assistant hit an error.)_"})
             yield _sse_event("actions", {"actions": []})
         yield _sse_event("done", {})
 

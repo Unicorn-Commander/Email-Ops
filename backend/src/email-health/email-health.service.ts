@@ -8,7 +8,7 @@
  * steward agent) return this same report.
  */
 
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import {
   AgentAutonomyLevel,
   AgentInboxState,
@@ -42,6 +42,7 @@ const FAILED_SEND_STATUSES: EmailMessageStatus[] = [
 
 @Injectable()
 export class EmailHealthService {
+  private readonly logger = new Logger(EmailHealthService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly stalwart: StalwartPort,
@@ -65,11 +66,12 @@ export class EmailHealthService {
       };
     }
     if (s.error) {
+      this.logger.warn(`federation principal startup check failed: ${s.error}`);
       return {
         key: 'federation_principals',
         label: 'Federation principals',
         status: 'warn',
-        detail: `The startup check could not run (${s.error}) — treat federation health as UNKNOWN, not healthy.`,
+        detail: 'The startup check could not run. Federation health is UNKNOWN.',
       };
     }
     if (s.missingRequired.length > 0) {

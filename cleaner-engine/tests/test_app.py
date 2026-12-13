@@ -700,6 +700,40 @@ def test_ai_chat_with_mocked_ai(monkeypatch, ai_enabled):
     assert response.json()["response"] == "chat response"
 
 
+def test_ai_chat_stream_hides_analyzer_error(monkeypatch, ai_enabled):
+    sentinel = "model-secret.example.com"
+
+    class RaisingAnalyzer:
+        def chat_stream(self, *args, **kwargs):
+            raise RuntimeError(sentinel)
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(app, "_build_llm_analyzer", lambda: RaisingAnalyzer())
+    response = TestClient(app.app).post(
+        "/ai/chat/stream", headers=_auth_headers(), json={"message": "help", "context": {}}
+    )
+    assert response.status_code == 200
+    assert "The assistant hit an error." in response.text
+    assert sentinel not in response.text
+
+
+def test_llm_analyzer_stream_hides_model_error(monkeypatch):
+    from ai.llm_analyzer import LLMAnalyzer
+
+    sentinel = "model-secret.example.com"
+    analyzer = object.__new__(LLMAnalyzer)
+    analyzer.model_name = "test-model"
+
+    def fail_stream(*args, **kwargs):
+        raise RuntimeError(sentinel)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(analyzer, "_chat_completion_stream", fail_stream)
+    events = list(analyzer.chat_stream("help"))
+    assert ("token", "\n\n_(The assistant hit an error.)_") in events
+    assert sentinel not in repr(events)
+
+
 def test_ai_models_returns_configured_models(client, monkeypatch):
     monkeypatch.setenv("LITELLM_BASE_URL", "")
     monkeypatch.setenv("LITELLM_MODEL", "local/model-a")
@@ -809,6 +843,23 @@ def test_mail_threads_happy_path(client, fake_provider_factory, provider):
     assert body["next_page_token"] == "NEXT"
     assert body["search_supported"] is True
     assert body["status"] == "ok"
+
+
+def test_mail_threads_hides_search_error(client, monkeypatch):
+    sentinel = "search-secret.example.com"
+
+    class RefusingProvider(FakeProvider):
+        def list_threads(self, **kwargs):
+            raise ValueError(sentinel)
+
+    monkeypatch.setattr(app.provider_factory, "create_provider", FakeProviderFactory(RefusingProvider).create_provider)
+    response = client.post(
+        "/mail/threads", headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}, "folder": "inbox", "query": "secret"},
+    )
+    assert response.status_code == 200
+    assert response.json()["reason"] == "Search is unavailable for this query."
+    assert sentinel not in response.text
 
 
 @pytest.mark.parametrize("provider", ["gmail", "microsoft"])

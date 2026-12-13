@@ -354,7 +354,7 @@ class LLMAnalyzer:
                 yield ("token", buf)
         except Exception as e:
             logger.error("Chat stream failed: %s", e)
-            yield ("token", f"\n\n_(The assistant hit an error: {e})_")
+            yield ("token", "\n\n_(The assistant hit an error.)_")
             yield ("actions", [])
             return
 

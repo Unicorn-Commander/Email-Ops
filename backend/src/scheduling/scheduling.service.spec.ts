@@ -632,6 +632,13 @@ describe('SchedulingService', () => {
         },
       });
 
+    it('hides attachment validation details from the caller', async () => {
+      const { service } = make();
+      await expect(schedule(service, [
+        { filename: 'secret.example.com.html', content_type: 'text/html', content_base64: 'YQ==' },
+      ])).rejects.toMatchObject({ message: 'Invalid attachment.' });
+    });
+
     it.each([
       [
         'a disallowed inline type',
@@ -684,11 +691,7 @@ describe('SchedulingService', () => {
         schedule(service, [
           { filename: 'report.png', content_type: 'image/png', content_base64: mz.toString('base64') },
         ]),
-      ).rejects.toThrow(
-        new BadRequestException(
-          'Attachment report.png content does not match its declared type (image/png).',
-        ),
-      );
+      ).rejects.toThrow(new BadRequestException('Invalid attachment.'));
       expect(tx.scheduledSend.create).not.toHaveBeenCalled();
     });
 
