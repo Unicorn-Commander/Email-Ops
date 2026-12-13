@@ -4212,16 +4212,51 @@ export class EmailService {
             ...(row.message.bccAddresses ?? []),
           ]);
           if (suppressed) {
+            // EO-STATUS-GUARD-1 (S4): the suppression hold is a write on a
+            // draft our read saw PENDING. A concurrent approve may have claimed
+            // it in the meantime; a bare update would stamp the hold (summary /
+            // payload / approvalReason) over an already-decided draft. Claim the
+            // hold only while the item is STILL PENDING, and clear sendAt only
+            // while the message is still pre-send (pending/failed, scheduled).
+            const held = await tx.agentInboxItem.updateMany({
+              where: { id, workspaceId, state: AgentInboxState.PENDING },
+              data: this.suppressionInboxData(row.summary, row.payload),
+            });
+            if (held.count === 0) {
+              // The claim lost: report the item's ACTUAL current state instead
+              // of the stale "refused" our earlier read implied.
+              const current = await tx.agentInboxItem.findFirst({
+                where: { id, workspaceId, ...this.agentInboxScopeWhere(scope) },
+                include: { message: true },
+              });
+              if (!current) {
+                resultById.set(id, { item_id: id, status: 'refused', reason: 'not_found' });
+              } else if (current.state === AgentInboxState.APPROVED) {
+                resultById.set(id, {
+                  item_id: id,
+                  status: 'already_approved',
+                  send_at: current.message?.sendAt?.toISOString?.() ?? null,
+                });
+              } else if (current.state === AgentInboxState.REJECTED) {
+                resultById.set(id, { item_id: id, status: 'already_rejected', send_at: null });
+              } else if (current.state === AgentInboxState.WITHDRAWN) {
+                resultById.set(id, { item_id: id, status: 'refused', reason: 'withdrawn' });
+              } else {
+                resultById.set(id, { item_id: id, status: 'refused', reason: RECIPIENT_SUPPRESSED });
+              }
+              continue;
+            }
             if (row.message.sendAt) {
-              await tx.emailMessage.update({
-                where: { id: row.message.id },
+              await tx.emailMessage.updateMany({
+                where: {
+                  id: row.message.id,
+                  workspaceId,
+                  status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+                  sendAt: { not: null },
+                },
                 data: { sendAt: null },
               });
             }
-            await tx.agentInboxItem.update({
-              where: { id },
-              data: this.suppressionInboxData(row.summary, row.payload),
-            });
             resultById.set(id, {
               item_id: id,
               status: 'refused',

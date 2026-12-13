@@ -55,6 +55,9 @@ const INTEGRATION_SPECS = [
   // EO-STATUS-GUARD-1 (S3): both CLEANUP approve flips claim conditionally
   // (one APPROVED audit; the loser never clobbers the winner's attribution).
   'email/cleanup-approve-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S4): the bulk suppression hold claims the draft while
+  // PENDING; a racing approve wins (no clobber, truthful already_approved).
+  'email/bulk-suppress-claim.integration.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
