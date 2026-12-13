@@ -7159,15 +7159,51 @@ export class EmailService {
       const advance = shouldAdvanceStatus(before, input.statusTarget);
       let after = before;
       if (input.statusTarget && advance) {
-        const updated = await tx.emailMessage.update({
-          where: { id: owner.id },
+        // EO-STATUS-GUARD-1 (S8): claim the advance from the observed prior
+        // status. A racing webhook (same message, higher-or-different rung) may
+        // have moved the status after our resolve; a blind overwrite could pull
+        // a terminal BOUNCED back to DELIVERED. On a missed claim, re-read the
+        // fresh status and re-decide ONCE (monotonic) — never a blind write.
+        const claimed = await tx.emailMessage.updateMany({
+          where: { id: owner.id, workspaceId: owner.workspaceId, status: before },
           data: { status: input.statusTarget },
-          select: { status: true },
         });
-        after = updated.status;
-        this.logger.log(
-          `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${before} → ${after} (workspace ${owner.workspaceId})`,
-        );
+        if (claimed.count > 0) {
+          after = input.statusTarget;
+          this.logger.log(
+            `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${before} → ${after} (workspace ${owner.workspaceId})`,
+          );
+        } else {
+          const fresh = await tx.emailMessage.findFirst({
+            where: { id: owner.id, workspaceId: owner.workspaceId },
+            select: { status: true },
+          });
+          const current = fresh?.status ?? before;
+          if (shouldAdvanceStatus(current, input.statusTarget)) {
+            const retried = await tx.emailMessage.updateMany({
+              where: { id: owner.id, workspaceId: owner.workspaceId, status: current },
+              data: { status: input.statusTarget },
+            });
+            if (retried.count > 0) {
+              after = input.statusTarget;
+              this.logger.log(
+                `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${current} → ${after} after a racing capture (workspace ${owner.workspaceId})`,
+              );
+            } else {
+              // A third writer won while we retried; report the actual status.
+              const actual = await tx.emailMessage.findFirst({
+                where: { id: owner.id, workspaceId: owner.workspaceId },
+                select: { status: true },
+              });
+              after = actual?.status ?? current;
+            }
+          } else {
+            after = current;
+            this.logger.log(
+              `engagement ${input.provider}/${input.recordType} for message ${owner.id} implies ${input.statusTarget} but a racing capture already advanced it to ${current} — status held (non-regressing)`,
+            );
+          }
+        }
       } else if (input.statusTarget && !advance) {
         this.logger.log(
           `engagement ${input.provider}/${input.recordType} for message ${owner.id} implies ${input.statusTarget} but current ${before} is >= that rung — status held (non-regressing)`,
