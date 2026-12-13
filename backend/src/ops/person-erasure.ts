@@ -44,6 +44,27 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SCHEDULER_ADVISORY_LOCK_KEY}::bigint)`;
         await tx.$queryRaw`SELECT id FROM users WHERE id = ${options.user} FOR UPDATE`;
       }
+      const hash = personHash(options.user);
+      const ledgerId = `person-erasure-v1:${hash}`;
+      const existing = await tx.agentActionEvent.findUnique({ where: { id: ledgerId } });
+      if (existing) {
+        if (existing.workspaceId !== options.workspace)
+          throw new ErasureRefusal('Repeat erasure must use its original workspace.');
+        return {
+          mode: 'no-op',
+          subjectSha256: hash,
+          counts: {},
+          columns: [],
+          externalSteps: [
+            {
+              system: 'Operator',
+              action: 'Complete any outstanding steps from the saved dry-run/apply output',
+              reference: 'operator request',
+              workspaceId: options.workspace,
+            },
+          ],
+        };
+      }
       const user = await tx.user.findUnique({ where: { id: options.user } });
       if (!user) throw new ErasureRefusal('User not found.');
       const keys = [
@@ -100,7 +121,6 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
         where: { userId: user.id },
         select: { id: true },
       });
-      const hash = personHash(user.id);
       const rules = erasureRules({
         id: user.id,
         keys,
@@ -138,6 +158,29 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
               Prisma.sql`DELETE FROM ${identifier(rule.table)} WHERE ${rule.where}`,
             );
         }
+      }
+      if (options.apply) {
+        // No catch here: a failed assertion or SQL statement rolls back ALL work.
+        for (const rule of rules) {
+          if (await countRule(tx, rule, true))
+            throw new ErasureRefusal(
+              `Read-back failed for ${rule.table}.${rule.column}; transaction rolled back.`,
+            );
+        }
+        await tx.agentActionEvent.create({
+          data: {
+            id: ledgerId,
+            workspaceId: options.workspace,
+            kind: 'MAILBOX_ACCESS_REVOKED',
+            actorUcUid: null,
+            detail: JSON.stringify({
+              kind: 'person-erasure-v1',
+              subjectSha256: hash,
+              counts,
+              holdCheck: options.holdCheck,
+            }),
+          },
+        });
       }
       return {
         mode: options.apply ? 'applied' : 'dry-run',
