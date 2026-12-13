@@ -1035,9 +1035,13 @@ export class ConnectedAccountsService {
       );
     } catch (err) {
       // A disabled (delete) or not-yet-implemented (archive/unsubscribe) mode
-      // throws here. Record the batch as FAILED with the reason — never leave
+      // throws here. Record the batch as FAILED with a fixed reason — never leave
       // it PENDING and never fall through to a destructive default.
-      const reason = err instanceof Error ? err.message : 'cleanup could not be executed';
+      const reason = 'cleanup_failed';
+      this.logger.warn(
+        `cleanup batch ${batch.id} failed`,
+        err instanceof Error ? err.stack : String(err),
+      );
       await this.prisma.withWorkspace(
         workspaceId,
         ucUidOf(user as WithWorkspaceClaim),
@@ -1512,9 +1516,11 @@ export class ConnectedAccountsService {
     const verification = await this.engine.archiveVerify(archive.bucket, archive.key);
     const verified = Boolean(verification?.success);
     if (!verified) {
-      throw new ForbiddenException(
-        `Archive verification failed: ${verification?.message ?? 'unknown error'}`,
+      const ref = randomUUID().replace(/-/g, '').slice(0, 12);
+      this.logger.warn(
+        `archive verification failed (ref ${ref}) for cleanup batch ${input.batchId}: ${verification?.message ?? 'unknown error'}`,
       );
+      throw new ForbiddenException(`Archive verification failed. (ref ${ref})`);
     }
     return {
       path: archive.key,

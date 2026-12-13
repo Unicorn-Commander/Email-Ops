@@ -10,6 +10,21 @@ import { EmailHealthService } from './email-health.service';
  * mailbox checks, and the setup counts (autonomous agents).
  */
 describe('EmailHealthService', () => {
+  it('hides federation startup errors in the health detail', () => {
+    const sentinel = 'federation-secret.example.com';
+    const service = Object.create(EmailHealthService.prototype) as EmailHealthService;
+    const warn = jest.fn();
+    (service as any).logger = { warn };
+    (service as any).federationPrincipals = {
+      getStatus: () => ({ checked: true, error: sentinel }),
+    };
+    const detail = (service as any).federationCheck().detail as string;
+    const ref = detail.match(/^The startup check could not run\. Federation health is UNKNOWN\. \(ref ([0-9a-f]{8})\)$/)?.[1];
+    expect(ref).toBeDefined();
+    expect(warn.mock.calls[0][0]).toContain(ref);
+    expect(warn.mock.calls[0][0]).toContain(sentinel);
+    expect(detail).not.toContain(sentinel);
+  });
   const WS = '0190a000-7e57-7000-8000-00000000e001';
   const UID = 'uc-uid';
 

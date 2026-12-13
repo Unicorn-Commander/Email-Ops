@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -444,7 +446,7 @@ def test_messages_list_unsupported_query_is_400(client, monkeypatch):
     assert "unsupported query" in response.json()["detail"]
 
 
-def test_messages_list_surfaces_provider_failure_as_502(client, monkeypatch):
+def test_messages_list_surfaces_provider_failure_as_502(client, monkeypatch, caplog):
     # A provider/Graph failure must be a clean 502, not an anonymous 500 that the
     # backend client logs as an opaque engine error.
     class RaisingProvider(FakeProvider):
@@ -460,6 +462,11 @@ def test_messages_list_surfaces_provider_failure_as_502(client, monkeypatch):
         json={"provider": "microsoft", "credentials": {"token": "abc"}, "query": "from:x@y.com"},
     )
     assert response.status_code == 502
+
+    detail = response.json()["detail"]
+    ref = re.search(r"messages list failed \(ref ([0-9a-f]{8})\)", detail).group(1)
+    assert ref in caplog.text and "graph 503 mailbox busy" in caplog.text
+    assert "graph 503 mailbox busy" not in response.text
 
 
 def test_cleanup_trash(client):
@@ -514,6 +521,27 @@ def test_cleanup_trash_surfaces_provider_failure_as_502(client, monkeypatch):
         json={"provider": "gmail", "credentials": {"token": "abc"}, "message_ids": ["a", "b"]},
     )
     assert response.status_code == 502
+
+
+@pytest.mark.parametrize("verb", ["trash", "delete", "organize", "unsubscribe"])
+def test_cleanup_failure_hides_provider_error(client, monkeypatch, caplog, verb):
+    sentinel = "secret-provider-error.example.com"
+
+    def fail_provider(*args, **kwargs):
+        raise RuntimeError(sentinel)
+
+    monkeypatch.setattr(app, "_create_authenticated_provider", fail_provider)
+    payload = {"provider": "gmail", "credentials": {"token": "abc"}, "message_ids": ["a"]}
+    if verb == "organize":
+        payload["label"] = "Receipts"
+    if verb == "unsubscribe":
+        payload = {"provider": "gmail", "credentials": {"token": "abc"}, "sender_group": []}
+    response = client.post(f"/cleanup/{verb}", headers=_auth_headers(), json=payload)
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    ref = re.search(rf"cleanup {verb} failed \(ref ([0-9a-f]{{8}})\)", detail).group(1)
+    assert ref in caplog.text and sentinel in caplog.text
+    assert sentinel not in response.text
 
 
 def test_backup_create_and_verify(client, tmp_path):
@@ -678,6 +706,42 @@ def test_ai_chat_with_mocked_ai(monkeypatch, ai_enabled):
     assert response.json()["response"] == "chat response"
 
 
+def test_ai_chat_stream_hides_analyzer_error(monkeypatch, ai_enabled, caplog):
+    sentinel = "model-secret.example.com"
+
+    class RaisingAnalyzer:
+        def chat_stream(self, *args, **kwargs):
+            raise RuntimeError(sentinel)
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(app, "_build_llm_analyzer", lambda: RaisingAnalyzer())
+    response = TestClient(app.app).post(
+        "/ai/chat/stream", headers=_auth_headers(), json={"message": "help", "context": {}}
+    )
+    assert response.status_code == 200
+    ref = re.search(r"The assistant hit an error\. ref ([0-9a-f]{8})", response.text).group(1)
+    assert ref in caplog.text and sentinel in caplog.text
+    assert sentinel not in response.text
+
+
+def test_llm_analyzer_stream_hides_model_error(monkeypatch, caplog):
+    from ai.llm_analyzer import LLMAnalyzer
+
+    sentinel = "model-secret.example.com"
+    analyzer = object.__new__(LLMAnalyzer)
+    analyzer.model_name = "test-model"
+
+    def fail_stream(*args, **kwargs):
+        raise RuntimeError(sentinel)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(analyzer, "_chat_completion_stream", fail_stream)
+    events = list(analyzer.chat_stream("help"))
+    ref = re.search(r"The assistant hit an error\. ref ([0-9a-f]{8})", repr(events)).group(1)
+    assert ref in caplog.text and sentinel in caplog.text
+    assert sentinel not in repr(events)
+
+
 def test_ai_models_returns_configured_models(client, monkeypatch):
     monkeypatch.setenv("LITELLM_BASE_URL", "")
     monkeypatch.setenv("LITELLM_MODEL", "local/model-a")
@@ -787,6 +851,25 @@ def test_mail_threads_happy_path(client, fake_provider_factory, provider):
     assert body["next_page_token"] == "NEXT"
     assert body["search_supported"] is True
     assert body["status"] == "ok"
+
+
+def test_mail_threads_hides_search_error(client, monkeypatch, caplog):
+    sentinel = "search-secret.example.com"
+    caplog.set_level(logging.INFO)
+
+    class RefusingProvider(FakeProvider):
+        def list_threads(self, **kwargs):
+            raise ValueError(sentinel)
+
+    monkeypatch.setattr(app.provider_factory, "create_provider", FakeProviderFactory(RefusingProvider).create_provider)
+    response = client.post(
+        "/mail/threads", headers=_auth_headers(),
+        json={"provider": "gmail", "credentials": {"token": "abc"}, "folder": "inbox", "query": "secret"},
+    )
+    assert response.status_code == 200
+    ref = re.search(r"Search is unavailable for this query\. \(ref ([0-9a-f]{8})\)", response.json()["reason"]).group(1)
+    assert ref in caplog.text and sentinel in caplog.text
+    assert sentinel not in response.text
 
 
 @pytest.mark.parametrize("provider", ["gmail", "microsoft"])

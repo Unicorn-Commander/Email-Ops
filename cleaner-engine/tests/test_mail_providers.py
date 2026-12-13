@@ -603,10 +603,11 @@ def test_gmail_poll_inbound_flags_agent_autoreply_header():
 # ---------------------------------------------------------------------------
 
 class _FakeResp:
-    def __init__(self, status_code=200, json_data=None):
+    def __init__(self, status_code=200, json_data=None, content=b''):
         self.status_code = status_code
         self._json = json_data or {}
         self.headers = {}
+        self.content = content
 
     def json(self):
         return self._json
@@ -624,19 +625,24 @@ def _make_ms(monkeypatch, get_router=None, post_router=None, patch_router=None, 
     provider._access_token = "token"
     sink: list = []
 
-    def fake_get(url, headers=None, params=None, timeout=None):
+    def fake_get(url, *, allow_redirects, headers=None, params=None, timeout=None):
+        assert allow_redirects is False
         sink.append(("GET", url, params))
         return (get_router or (lambda u, p: _FakeResp()))(url, params)
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        sink.append(("POST", url, json))
-        return (post_router or (lambda u, b: _FakeResp(status_code=202)))(url, json)
+    def fake_post(url, *, allow_redirects, headers=None, json=None, data=None, timeout=None):
+        assert allow_redirects is False
+        body = json if data is None else data
+        sink.append(("POST", url, body))
+        return (post_router or (lambda u, b: _FakeResp(status_code=202)))(url, body)
 
-    def fake_patch(url, headers=None, json=None, timeout=None):
+    def fake_patch(url, *, allow_redirects, headers=None, json=None, timeout=None):
+        assert allow_redirects is False
         sink.append(("PATCH", url, json))
         return (patch_router or (lambda u, b: _FakeResp()))(url, json)
 
-    def fake_delete(url, headers=None, timeout=None):
+    def fake_delete(url, *, allow_redirects, headers=None, timeout=None):
+        assert allow_redirects is False
         sink.append(("DELETE", url, None))
         return (delete_router or (lambda u: _FakeResp(status_code=204)))(url)
 
@@ -645,6 +651,42 @@ def _make_ms(monkeypatch, get_router=None, post_router=None, patch_router=None, 
     monkeypatch.setattr("providers.microsoft_provider.requests.patch", fake_patch)
     monkeypatch.setattr("providers.microsoft_provider.requests.delete", fake_delete)
     return provider, sink
+
+
+def test_ms_request_fakes_require_explicit_redirect_policy(monkeypatch):
+    provider, sink = _make_ms(
+        monkeypatch,
+        get_router=lambda _url, _params: _FakeResp(content=b'From: test@example.com\r\n\r\nbody'),
+        post_router=lambda _url, _body: _FakeResp(status_code=201, json_data={'id': 'imported'}),
+    )
+    assert provider._graph_get('/me/messages') == {}
+    assert provider._graph_post('/me/messages').status_code == 201
+    assert provider._graph_patch('/me/messages/m-1').status_code == 200
+    assert provider._graph_delete('/me/messages/m-1').status_code == 204
+    assert list(provider.export_messages(['m-1'])) == [
+        ('m-1', b'From: test@example.com\r\n\r\nbody', []),
+    ]
+    assert provider.import_message(b'From: test@example.com\r\n\r\nbody') == 'imported'
+    assert [method for method, _, _ in sink] == ['GET', 'POST', 'PATCH', 'DELETE', 'GET', 'POST']
+
+
+def test_ms_redirected_mime_cannot_be_archived_or_deleted(monkeypatch):
+    from backup.manager import BackupManager
+
+    provider, sink = _make_ms(
+        monkeypatch, get_router=lambda _url, _params: _FakeResp(status_code=302)
+    )
+    uploaded = []
+    deleted = []
+    manager = BackupManager()
+    monkeypatch.setattr(manager, '_s3_client', lambda _config: uploaded.append('client'))
+    monkeypatch.setattr(provider, 'batch_delete', lambda ids: deleted.extend(ids))
+
+    with pytest.raises(ValueError, match='Graph redirect refused'):
+        manager.create_archive(provider, ['m-1'], 'archives', 'archive.zip', {})
+    assert sink == [('GET', 'https://graph.microsoft.com/v1.0/me/messages/m-1/$value', None)]
+    assert uploaded == []
+    assert deleted == []
 
 
 def test_ms_list_threads_groups_by_conversation(monkeypatch):
@@ -1502,6 +1544,23 @@ def test_ms_poll_inbound_flags_agent_autoreply_header(monkeypatch):
     result = provider.poll_inbound(since)
     assert len(result["new_messages"]) == 1
     assert result["new_messages"][0]["agent_autoreply"] is True
+
+
+def test_ms_graph_get_does_not_follow_redirect_with_bearer(monkeypatch):
+    provider = MicrosoftGraphProvider.__new__(MicrosoftGraphProvider)
+    provider._access_token = "fictional-token"
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        return _FakeResp(status_code=302, json_data={"location": "http://169.254.169.254/"})
+
+    monkeypatch.setattr("providers.microsoft_provider.requests.get", fake_get)
+    with pytest.raises(ValueError, match="Graph redirect refused"):
+        provider._graph_get("/me/messages")
+    assert len(calls) == 1
+    assert calls[0][1]["allow_redirects"] is False
+    assert calls[0][1]["headers"]["Authorization"] == "Bearer fictional-token"
 
 
 def test_ms_graph_get_retries_once_after_429(monkeypatch):

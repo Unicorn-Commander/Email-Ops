@@ -632,6 +632,22 @@ describe('SchedulingService', () => {
         },
       });
 
+    it('hides attachment validation details from the caller', async () => {
+      const { service } = make();
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+      const error = await schedule(service, [
+        { filename: 'secret.example.com.html', content_type: 'text/html', content_base64: 'YQ==' },
+      ]).catch((e: Error) => e);
+      expect(error).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      const ref = message.match(/^Invalid attachment\. \(ref ([0-9a-f]{8})\)$/)?.[1];
+      expect(ref).toBeDefined();
+      expect(message).not.toContain('secret.example.com.html');
+      expect(warn.mock.calls[0][0]).toContain(ref);
+      expect(warn.mock.calls[0][0]).toContain('secret.example.com.html');
+      warn.mockRestore();
+    });
+
     it.each([
       [
         'a disallowed inline type',
@@ -684,11 +700,7 @@ describe('SchedulingService', () => {
         schedule(service, [
           { filename: 'report.png', content_type: 'image/png', content_base64: mz.toString('base64') },
         ]),
-      ).rejects.toThrow(
-        new BadRequestException(
-          'Attachment report.png content does not match its declared type (image/png).',
-        ),
-      );
+      ).rejects.toThrow(/^Invalid attachment\. \(ref [0-9a-f]{8}\)$/);
       expect(tx.scheduledSend.create).not.toHaveBeenCalled();
     });
 

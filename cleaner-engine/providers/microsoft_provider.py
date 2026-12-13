@@ -165,7 +165,7 @@ class MicrosoftGraphProvider(EmailProvider):
         # Write verbs must NOT get this treatment — a retried POST could
         # double-send mail — they keep the sleep-and-raise in _handle_throttle.
         for attempt in range(3):
-            resp = requests.get(url, headers=self._headers(), params=params, timeout=30)
+            resp = requests.get(url, headers=self._headers(), params=params, timeout=30, allow_redirects=False)
             if resp.status_code == 429 and attempt < 2:
                 time.sleep(int(resp.headers.get('Retry-After', 5)))
                 continue
@@ -175,24 +175,26 @@ class MicrosoftGraphProvider(EmailProvider):
 
     def _graph_post(self, path: str, json_body: dict = None) -> requests.Response:
         url = f'{GRAPH_BASE}{path}'
-        resp = requests.post(url, headers=self._headers(), json=json_body, timeout=30)
+        resp = requests.post(url, headers=self._headers(), json=json_body, timeout=30, allow_redirects=False)
         self._handle_throttle(resp)
         return resp
 
     def _graph_delete(self, path: str) -> requests.Response:
         url = f'{GRAPH_BASE}{path}'
-        resp = requests.delete(url, headers=self._headers(), timeout=30)
+        resp = requests.delete(url, headers=self._headers(), timeout=30, allow_redirects=False)
         self._handle_throttle(resp)
         return resp
 
     def _graph_patch(self, path: str, json_body: dict = None) -> requests.Response:
         url = f'{GRAPH_BASE}{path}'
-        resp = requests.patch(url, headers=self._headers(), json=json_body, timeout=30)
+        resp = requests.patch(url, headers=self._headers(), json=json_body, timeout=30, allow_redirects=False)
         self._handle_throttle(resp)
         return resp
 
     def _handle_throttle(self, resp: requests.Response):
         """Handle 429 throttling with Retry-After."""
+        if 300 <= resp.status_code < 400:
+            raise ValueError(f'Graph redirect refused (status {resp.status_code})')
         if resp.status_code == 429:
             retry_after = int(resp.headers.get('Retry-After', 5))
             time.sleep(retry_after)
@@ -362,6 +364,7 @@ class MicrosoftGraphProvider(EmailProvider):
             # options, so filter/search mode is preserved across pages).
             url = _validated_page_token(page_token)
             resp = requests.get(url, headers=self._headers(), timeout=30, allow_redirects=False)
+            self._handle_throttle(resp)
             resp.raise_for_status()
             data = resp.json()
         else:
@@ -499,6 +502,7 @@ class MicrosoftGraphProvider(EmailProvider):
         if page_token:
             url = _validated_page_token(page_token)
             resp = requests.get(url, headers=self._headers(), timeout=30, allow_redirects=False)
+            self._handle_throttle(resp)
             resp.raise_for_status()
             data = resp.json()
         else:
@@ -1211,7 +1215,7 @@ class MicrosoftGraphProvider(EmailProvider):
         # yield an empty list for now — no worse than before, and interface-consistent.
         for message_id in message_ids:
             url = f'{GRAPH_BASE}/me/messages/{message_id}/$value'
-            resp = requests.get(url, headers=self._auth_headers(), timeout=60)
+            resp = requests.get(url, headers=self._auth_headers(), timeout=60, allow_redirects=False)
             self._handle_throttle(resp)
             resp.raise_for_status()
             yield message_id, resp.content, []
@@ -1222,7 +1226,7 @@ class MicrosoftGraphProvider(EmailProvider):
         # model; restoring isRead/flag/categories is a follow-up).
         url = f'{GRAPH_BASE}/me/messages'
         headers = {**self._auth_headers(), 'Content-Type': 'text/plain'}
-        resp = requests.post(url, headers=headers, data=base64.b64encode(raw_mime_bytes), timeout=60)
+        resp = requests.post(url, headers=headers, data=base64.b64encode(raw_mime_bytes), timeout=60, allow_redirects=False)
         self._handle_throttle(resp)
         resp.raise_for_status()
         return resp.json().get('id', '')

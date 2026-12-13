@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+from uuid import uuid4
 from typing import Any, Optional
 
 from openai import OpenAI
@@ -353,8 +354,9 @@ class LLMAnalyzer:
             if not in_actions and buf:
                 yield ("token", buf)
         except Exception as e:
-            logger.error("Chat stream failed: %s", e)
-            yield ("token", f"\n\n_(The assistant hit an error: {e})_")
+            ref = uuid4().hex[:8]
+            logger.error("Chat stream failed ref %s: %s", ref, e)
+            yield ("token", f"\n\n_(The assistant hit an error. ref {ref})_")
             yield ("actions", [])
             return
 

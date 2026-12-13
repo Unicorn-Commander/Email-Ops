@@ -263,6 +263,36 @@ describe('ConnectedAccountsService', () => {
     expect(engine.batchTrash).toHaveBeenCalledWith('gmail', { token: 'broker-token' }, []);
   });
 
+  it('hides archive verification details from the caller', async () => {
+    const sentinel = 'archive-secret.example.com';
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    (engine.listMessages as jest.Mock).mockResolvedValue({
+      messages: [{ id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100 }],
+      next_token: null,
+    });
+    (engine.archiveCreate as jest.Mock).mockResolvedValue({
+      bucket: 'archives', key: 'workspaces/ws-1/archives/gmail/batch.eml.zip',
+      total_messages: 1, bytes: 100, sha256: 'sha', created_at: '2026-06-05T00:00:00.000Z',
+    });
+    (engine.archiveVerify as jest.Mock).mockResolvedValue({ success: false, message: sentinel });
+    const plan = await service().planCleanup(user, 'gmail', { query: 'category:promotions' });
+    const error = await service()
+      .executeCleanup(user, 'gmail', plan, 'delete', { confirm: true })
+      .then(() => null, (failure: unknown) => failure);
+    expect(error).toBeInstanceOf(ForbiddenException);
+    const message = (error as ForbiddenException).message;
+    expect(message).toMatch(/^Archive verification failed\. \(ref [a-f0-9]{12}\)$/);
+    expect(message).not.toContain(sentinel);
+    const ref = message.match(/ref ([a-f0-9]{12})/)?.[1];
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`(ref ${ref})`));
+    expect(warn.mock.calls.find(([line]) => String(line).includes(`(ref ${ref})`))?.[0]).toContain(
+      sentinel,
+    );
+    expect(tx.cleanupBatch.create).not.toHaveBeenCalled();
+    expect(engine.batchTrash).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it('Gmail clean_delete archives first, then moves messages to Trash', async () => {
     (engine.listMessages as jest.Mock).mockResolvedValue({
       messages: [
@@ -313,6 +343,59 @@ describe('ConnectedAccountsService', () => {
       service().executeCleanup(user, 'microsoft', plan, 'delete', { confirm: true }),
     ).rejects.toThrow(/ARCHIVE/);
     expect(engine.batchDelete).not.toHaveBeenCalled();
+  });
+
+  it('does not delete Microsoft mail when MIME archive creation rejects a redirect', async () => {
+    (engine.listMessages as jest.Mock).mockResolvedValue({
+      messages: [{ id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100, is_starred: false }],
+      next_token: null,
+    });
+    (engine.archiveCreate as jest.Mock).mockRejectedValue(new Error('Graph redirect refused (status 302)'));
+
+    const plan = await service().planCleanup(user, 'microsoft', { query: 'category:promotions' });
+    await expect(
+      service().executeCleanup(user, 'microsoft', plan, 'delete', {
+        confirm: true,
+        confirmToken: 'ARCHIVE',
+      }),
+    ).rejects.toThrow('Graph redirect refused');
+    expect(engine.archiveVerify).not.toHaveBeenCalled();
+    expect(engine.batchDelete).not.toHaveBeenCalled();
+  });
+
+  it('records a fixed reason when approved cleanup fails', async () => {
+    const sentinel = 'engine-secret.example.com';
+    (tx.cleanupBatch.findFirst as jest.Mock).mockResolvedValue({
+      id: 'batch-1',
+      provider: 'gmail',
+      mode: 'trash',
+      action: CleanupActionKind.TRASH,
+      state: CleanupBatchState.PENDING,
+      plan: {
+        provider: 'gmail',
+        criteria: { query: 'from:promo@example.com' },
+        counts: { reviewed: 1, safe: 1, protected: 0 },
+        freesBytes: 100,
+        protected: [],
+        safe: [{ id: 'm-1', sender: 'promo@example.com', size_bytes: 100 }],
+        backup_query: 'from:promo@example.com',
+      },
+      agentInboxItemId: 'item-1',
+    });
+    (engine.batchTrash as jest.Mock).mockRejectedValue(new Error(sentinel));
+
+    const result = await service().approveCleanupBatch('ws-1', user, 'batch-1');
+    expect(result?.status).toBe('failed');
+    expect(result?.reason).toBe('cleanup_failed');
+    expect(JSON.stringify(result)).not.toContain(sentinel);
+    expect(tx.cleanupBatch.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          state: CleanupBatchState.FAILED,
+          result: expect.objectContaining({ reason: 'cleanup_failed' }),
+        }),
+      }),
+    );
   });
 
   it('approval execution archives Gmail messages before moving them to Trash', async () => {

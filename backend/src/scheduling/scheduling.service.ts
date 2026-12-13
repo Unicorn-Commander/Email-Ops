@@ -5,6 +5,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import {
   AgentInboxState,
   AgentActionKind,
@@ -479,7 +480,11 @@ export class SchedulingService {
     try {
       validateComposeAttachments(payload.attachments);
     } catch (error) {
-      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid attachment.');
+      const ref = randomUUID().slice(0, 8);
+      this.logger.warn(
+        `scheduled attachment validation failed ref ${ref}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new BadRequestException(`Invalid attachment. (ref ${ref})`);
     }
 
     const row = await this.prisma.withWorkspace(input.workspaceId, ucUid, (tx) => {

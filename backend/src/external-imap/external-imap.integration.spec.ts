@@ -174,13 +174,14 @@ describe('external IMAP protocol integration (no sockets or database)', () => {
     });
   });
 
-  it('validates the DNS address passed to the TLS socket without a second lookup', async () => {
+  it.each(['127.0.0.1', '10.0.0.1', '100.64.0.1', '192.0.2.10'])(
+    'refuses IMAP port 993 DNS address %s before opening a socket', async (privateAddress) => {
     await register();
     const socketLookup = connection.options[0].tls!.lookup!;
     const callback = jest.fn();
     jest.mocked(dns.lookup).mockImplementationOnce((...args: any[]) => {
       const done = args[2];
-      done(null, '127.0.0.1', 4);
+      done(null, privateAddress, 4);
     });
     socketLookup('imap.example.com', { family: 4 }, callback);
     expect(callback.mock.calls[0][0]).toBeInstanceOf(Error);
@@ -188,10 +189,10 @@ describe('external IMAP protocol integration (no sockets or database)', () => {
     callback.mockClear();
     jest.mocked(dns.lookup).mockImplementationOnce((...args: any[]) => {
       const done = args[2];
-      done(null, '203.0.113.1', 4);
+      done(null, '93.184.215.14', 4);
     });
     socketLookup('imap.example.com', { family: 4 }, callback);
-    expect(callback).toHaveBeenCalledWith(null, '203.0.113.1', 4);
+    expect(callback).toHaveBeenCalledWith(null, '93.184.215.14', 4);
     expect(dns.lookup).toHaveBeenCalledTimes(2);
   });
 
@@ -744,19 +745,19 @@ describe('external IMAP protocol integration (no sockets or database)', () => {
     expect(smtp.sockets).toHaveLength(0);
   });
 
-  it('applies the same DNS guard to the actual SMTP socket lookup', async () => {
-    await registerSmtp();
+  it.each([465, 587] as const)('applies DNS guard to SMTP port %s', async (port) => {
+    await registerSmtp(port);
     const callback = jest.fn();
+    for (const address of ['127.0.0.1', '10.0.0.1', '100.64.0.1', '192.0.2.10']) {
+      jest.mocked(dns.lookup).mockImplementationOnce((...args: any[]) => args[2](null, address, 4));
+      smtp.options[0].lookup!('smtp.example.com', {}, callback);
+      expect(callback.mock.lastCall?.[0]).toBeInstanceOf(Error);
+    }
     jest
       .mocked(dns.lookup)
-      .mockImplementationOnce((...args: any[]) => args[2](null, '127.0.0.1', 4));
+      .mockImplementationOnce((...args: any[]) => args[2](null, '93.184.215.14', 4));
     smtp.options[0].lookup!('smtp.example.com', {}, callback);
-    expect(callback.mock.calls[0][0]).toBeInstanceOf(Error);
-    jest
-      .mocked(dns.lookup)
-      .mockImplementationOnce((...args: any[]) => args[2](null, '203.0.113.1', 4));
-    smtp.options[0].lookup!('smtp.example.com', {}, callback);
-    expect(callback).toHaveBeenLastCalledWith(null, '203.0.113.1', 4);
+    expect(callback).toHaveBeenLastCalledWith(null, '93.184.215.14', 4);
   });
 
   it('closes a silent SMTP server at the total deadline', async () => {
