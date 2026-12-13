@@ -4694,16 +4694,39 @@ export class EmailService {
               draftedBy: item.draftedBy,
             };
           }
-          const updated = await tx.agentInboxItem.update({
-            where: { id: itemId },
+          // EO-STATUS-GUARD-1 (S2): claim PENDING → APPROVED conditionally, the
+          // same way the calendar branch above claims. Two concurrent approvals
+          // of the same non-calendar NOTICE race here; only the winner records
+          // the APPROVED audit (a bare flip would double it).
+          const claimed = await tx.agentInboxItem.updateMany({
+            where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
             data: {
               state: AgentInboxState.APPROVED,
               reviewedByUcUid: ucUid,
               reviewedAt: new Date(),
               reviewNote: note ?? null,
             },
+          });
+          if (claimed.count === 0) {
+            const current = await tx.agentInboxItem.findFirst({
+              where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+              include: { message: true },
+            });
+            return current
+              ? {
+                  kind: 'result',
+                  value: {
+                    inbox: this.inboxView(current, current.message),
+                    message: current.message ? this.composeView(current.message) : null,
+                  },
+                }
+              : { kind: 'null' };
+          }
+          const updated = await tx.agentInboxItem.findFirst({
+            where: { id: itemId, workspaceId },
             include: { message: true },
           });
+          if (!updated) return { kind: 'null' };
           await this.recordAction(tx, workspaceId, {
             kind: AgentActionKind.APPROVED,
             agentKey: item.draftedBy,

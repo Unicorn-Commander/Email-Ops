@@ -49,6 +49,9 @@ const INTEGRATION_SPECS = [
   'email/email.compose-context-tx.integration.spec.ts',
   // EO-STATUS-GUARD-1 (S1): the reject claim is conditional; a loser 409s.
   'email/reject-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S2): the non-calendar NOTICE approve claims like the
+  // calendar branch; the loser is an idempotent no-op (one APPROVED audit).
+  'email/notice-approve-claim.integration.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
