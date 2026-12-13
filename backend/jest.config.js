@@ -64,6 +64,9 @@ const INTEGRATION_SPECS = [
   // EO-STATUS-GUARD-1 (S6): setControls claims the transition from the prior
   // value (one PAUSED/RESUMED audit per real transition).
   'agent-controls/set-controls-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S7): revokeInvite claims PENDING→REVOKED (a racing
+  // accept's ACCEPTED status survives; FOR-UPDATE barrier).
+  'workspaces/revoke-invite-claim.integration.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',

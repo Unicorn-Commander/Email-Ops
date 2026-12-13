@@ -704,8 +704,14 @@ export class WorkspacesService {
         const invite = await tx.invitation.findFirst({ where: { id: inviteId, workspaceId } });
         if (!invite) return false;
         if (invite.status === InvitationStatus.PENDING) {
-          await tx.invitation.update({
-            where: { id: invite.id, workspaceId },
+          // EO-STATUS-GUARD-1 (S7): revoke only an invite that is STILL PENDING.
+          // A concurrent accept may have claimed it (PENDING → ACCEPTED) after
+          // our read; a bare update would clobber the ACCEPTED status (and its
+          // acceptedByKey/acceptedAt). The claim matches 0 rows then and the
+          // accepted invite is left intact. The invite exists, so we still return
+          // true (false is reserved for not-found → 404).
+          await tx.invitation.updateMany({
+            where: { id: invite.id, workspaceId, status: InvitationStatus.PENDING },
             data: { status: InvitationStatus.REVOKED },
           });
         }
