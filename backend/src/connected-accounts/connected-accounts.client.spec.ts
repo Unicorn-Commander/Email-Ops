@@ -31,6 +31,16 @@ describe('CleanerEngineClient mail-thread reads (empty vs unavailable)', () => {
     jest.restoreAllMocks();
   });
 
+  it('refuses a redirect without resending the engine token', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(
+      jsonRes(302, { location: 'http://169.254.169.254/' }),
+    );
+    const out = await make().listMailThreads('gmail', creds, 'inbox', 50);
+    expect(out?.status).toBe('provider_error');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0][1]?.redirect).toBe('manual');
+  });
+
   it('engine_not_configured when URL/token are missing — never fetches', async () => {
     const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(() => {
       throw new Error('Network is forbidden in this test');
@@ -95,6 +105,13 @@ describe('CleanerEngineClient mail-thread reads (empty vs unavailable)', () => {
 
 describe('CleanerEngineClient.chatStream abort wiring (EO167-F-14)', () => {
   afterEach(() => jest.restoreAllMocks());
+
+  it('does not follow stream redirects with the engine token', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(jsonRes(302, {}));
+    expect(await make().chatStream('hi')).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0][1]?.redirect).toBe('manual');
+  });
 
   function streamRes(): Response {
     return { ok: true, status: 200, body: {} } as unknown as Response;

@@ -29,6 +29,23 @@ function binaryResponse(data: Buffer, contentType: string, ok = true, status = 2
   } as unknown as Response;
 }
 
+it('James fetch refuses a redirect without resending credentials', async () => {
+  const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(
+    jsonResponse({ location: 'http://169.254.169.254/' }, false, 302),
+  );
+  try {
+    const client = new JamesClient(makeConfig(CONFIGURED));
+    const response = await (client as any).fetchWithTimeout('https://james.example.com/session', {
+      method: 'GET', headers: { Authorization: 'Basic fictional' },
+    });
+    expect(response.status).toBe(302);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0][1]?.redirect).toBe('manual');
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
 /** The live shape: accounts keyed by accountId, `name` = the mailbox address. */
 const SESSION = {
   primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct-hq' },

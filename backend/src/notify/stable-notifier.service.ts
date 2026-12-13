@@ -163,6 +163,7 @@ export class StableNotifierService {
     try {
       const res = await fetch(url, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),

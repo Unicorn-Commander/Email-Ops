@@ -624,19 +624,23 @@ def _make_ms(monkeypatch, get_router=None, post_router=None, patch_router=None, 
     provider._access_token = "token"
     sink: list = []
 
-    def fake_get(url, headers=None, params=None, timeout=None):
+    def fake_get(url, headers=None, params=None, timeout=None, allow_redirects=False):
+        assert allow_redirects is False
         sink.append(("GET", url, params))
         return (get_router or (lambda u, p: _FakeResp()))(url, params)
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, allow_redirects=False):
+        assert allow_redirects is False
         sink.append(("POST", url, json))
         return (post_router or (lambda u, b: _FakeResp(status_code=202)))(url, json)
 
-    def fake_patch(url, headers=None, json=None, timeout=None):
+    def fake_patch(url, headers=None, json=None, timeout=None, allow_redirects=False):
+        assert allow_redirects is False
         sink.append(("PATCH", url, json))
         return (patch_router or (lambda u, b: _FakeResp()))(url, json)
 
-    def fake_delete(url, headers=None, timeout=None):
+    def fake_delete(url, headers=None, timeout=None, allow_redirects=False):
+        assert allow_redirects is False
         sink.append(("DELETE", url, None))
         return (delete_router or (lambda u: _FakeResp(status_code=204)))(url)
 
@@ -1502,6 +1506,22 @@ def test_ms_poll_inbound_flags_agent_autoreply_header(monkeypatch):
     result = provider.poll_inbound(since)
     assert len(result["new_messages"]) == 1
     assert result["new_messages"][0]["agent_autoreply"] is True
+
+
+def test_ms_graph_get_does_not_follow_redirect_with_bearer(monkeypatch):
+    provider = MicrosoftGraphProvider.__new__(MicrosoftGraphProvider)
+    provider._access_token = "fictional-token"
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        return _FakeResp(status_code=302, json_data={"location": "http://169.254.169.254/"})
+
+    monkeypatch.setattr("providers.microsoft_provider.requests.get", fake_get)
+    provider._graph_get("/me/messages")
+    assert len(calls) == 1
+    assert calls[0][1]["allow_redirects"] is False
+    assert calls[0][1]["headers"]["Authorization"] == "Bearer fictional-token"
 
 
 def test_ms_graph_get_retries_once_after_429(monkeypatch):

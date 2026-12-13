@@ -96,6 +96,12 @@ describe('StableNotifierService', () => {
   });
 
   describe('transport (active)', () => {
+    it('does not follow a redirect with its bearer', async () => {
+      fetchMock.mockResolvedValue({ ok: false, status: 302, headers: { get: () => 'http://169.254.169.254/' } });
+      expect(await make(FULL_ENV).notifyText('test')).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1].redirect).toBe('manual');
+    });
     it('notifyApprovalPending POSTs to the endpoint with the bearer + the Stable body shape', async () => {
       const svc = make(FULL_ENV);
       await svc.notifyApprovalPending(APPROVAL);

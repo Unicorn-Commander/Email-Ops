@@ -77,7 +77,7 @@ export class CleanerEngineClient extends ConnectedAccountsEnginePort {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      return await fetch(url, { ...init, signal: controller.signal });
+      return await fetch(url, { ...init, redirect: 'manual', signal: controller.signal });
     } finally {
       clearTimeout(timer);
     }
@@ -228,6 +228,7 @@ export class CleanerEngineClient extends ConnectedAccountsEnginePort {
     try {
       const res = await fetch(url, {
         method: 'POST',
+        redirect: 'manual',
         headers: { ...this.headers(), Accept: 'text/event-stream' },
         body: JSON.stringify({ message, context }),
         signal: controller.signal,
