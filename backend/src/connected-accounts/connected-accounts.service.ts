@@ -1035,9 +1035,13 @@ export class ConnectedAccountsService {
       );
     } catch (err) {
       // A disabled (delete) or not-yet-implemented (archive/unsubscribe) mode
-      // throws here. Record the batch as FAILED with the reason — never leave
+      // throws here. Record the batch as FAILED with a fixed reason — never leave
       // it PENDING and never fall through to a destructive default.
-      const reason = err instanceof Error ? err.message : 'cleanup could not be executed';
+      const reason = 'cleanup_failed';
+      this.logger.warn(
+        `cleanup batch ${batch.id} failed`,
+        err instanceof Error ? err.stack : String(err),
+      );
       await this.prisma.withWorkspace(
         workspaceId,
         ucUidOf(user as WithWorkspaceClaim),

@@ -315,6 +315,41 @@ describe('ConnectedAccountsService', () => {
     expect(engine.batchDelete).not.toHaveBeenCalled();
   });
 
+  it('records a fixed reason when approved cleanup fails', async () => {
+    const sentinel = 'engine-secret.example.com';
+    (tx.cleanupBatch.findFirst as jest.Mock).mockResolvedValue({
+      id: 'batch-1',
+      provider: 'gmail',
+      mode: 'trash',
+      action: CleanupActionKind.TRASH,
+      state: CleanupBatchState.PENDING,
+      plan: {
+        provider: 'gmail',
+        criteria: { query: 'from:promo@example.com' },
+        counts: { reviewed: 1, safe: 1, protected: 0 },
+        freesBytes: 100,
+        protected: [],
+        safe: [{ id: 'm-1', sender: 'promo@example.com', size_bytes: 100 }],
+        backup_query: 'from:promo@example.com',
+      },
+      agentInboxItemId: 'item-1',
+    });
+    (engine.batchTrash as jest.Mock).mockRejectedValue(new Error(sentinel));
+
+    const result = await service().approveCleanupBatch('ws-1', user, 'batch-1');
+    expect(result?.status).toBe('failed');
+    expect(result?.reason).toBe('cleanup_failed');
+    expect(JSON.stringify(result)).not.toContain(sentinel);
+    expect(tx.cleanupBatch.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          state: CleanupBatchState.FAILED,
+          result: expect.objectContaining({ reason: 'cleanup_failed' }),
+        }),
+      }),
+    );
+  });
+
   it('approval execution archives Gmail messages before moving them to Trash', async () => {
     (tx.cleanupBatch.findFirst as jest.Mock).mockResolvedValue({
       id: 'batch-1',
