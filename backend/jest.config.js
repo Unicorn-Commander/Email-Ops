@@ -47,6 +47,8 @@ const INTEGRATION_SPECS = [
   'email/email.autonomy-wave7.spec.ts',
   // EO-TXN-1: a DB error in the compose context must not poison the compose tx.
   'email/email.compose-context-tx.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S1): the reject claim is conditional; a loser 409s.
+  'email/reject-claim.integration.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',

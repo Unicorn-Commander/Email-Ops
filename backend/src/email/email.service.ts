@@ -5543,17 +5543,46 @@ export class EmailService {
               : null,
         };
       }
+      // EO-STATUS-GUARD-1 (S1): claim PENDING → REJECTED conditionally, the same
+      // way the approve path claims. A concurrent approve/reject/withdraw that
+      // lands between the read and this write wins; the loser conflicts instead
+      // of clobbering the winner's result (a bare flip would double the REJECTED
+      // audit and, for an EMAIL draft already queued/sent by the winning
+      // approve, would mark a sent message REJECTED).
+      const claimed = await tx.agentInboxItem.updateMany({
+        where:
+          item.kind === AgentInboxKind.EMAIL && item.message
+            ? {
+                id: itemId,
+                workspaceId,
+                state: AgentInboxState.PENDING,
+                // The message must still be pre-send; a send that already left
+                // (or queued) wins, and this reject must not mark it REJECTED.
+                message: {
+                  is: {
+                    status: {
+                      in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED],
+                    },
+                  },
+                },
+              }
+            : { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+        data: {
+          state: AgentInboxState.REJECTED,
+          reviewedByUcUid: ucUid,
+          reviewedAt: new Date(),
+          reviewNote: note ?? null,
+        },
+      });
+      if (claimed.count === 0) {
+        throw new ConflictException('This approval is no longer pending.');
+      }
       if (item.kind === AgentInboxKind.NOTICE) {
-        const updated = await tx.agentInboxItem.update({
-          where: { id: itemId },
-          data: {
-            state: AgentInboxState.REJECTED,
-            reviewedByUcUid: ucUid,
-            reviewedAt: new Date(),
-            reviewNote: note ?? null,
-          },
+        const updated = await tx.agentInboxItem.findFirst({
+          where: { id: itemId, workspaceId },
           include: { message: true },
         });
+        if (!updated) return null;
         await this.recordAction(tx, workspaceId, {
           kind: AgentActionKind.REJECTED,
           agentKey: item.draftedBy,
@@ -5564,16 +5593,11 @@ export class EmailService {
         return { inbox: this.inboxView(updated, null), message: null };
       }
       if (item.kind === AgentInboxKind.CLEANUP) {
-        const updated = await tx.agentInboxItem.update({
-          where: { id: itemId },
-          data: {
-            state: AgentInboxState.REJECTED,
-            reviewedByUcUid: ucUid,
-            reviewedAt: new Date(),
-            reviewNote: note ?? null,
-          },
+        const updated = await tx.agentInboxItem.findFirst({
+          where: { id: itemId, workspaceId },
           include: { message: true },
         });
+        if (!updated) return null;
         return { inbox: this.inboxView(updated, null), message: null };
       }
       if (!item.message) return null;
@@ -5581,15 +5605,10 @@ export class EmailService {
         where: { id: item.message.id },
         data: { status: EmailMessageStatus.REJECTED },
       });
-      const updated = await tx.agentInboxItem.update({
-        where: { id: itemId },
-        data: {
-          state: AgentInboxState.REJECTED,
-          reviewedByUcUid: ucUid,
-          reviewedAt: new Date(),
-          reviewNote: note ?? null,
-        },
+      const updated = await tx.agentInboxItem.findFirst({
+        where: { id: itemId, workspaceId },
       });
+      if (!updated) return null;
       this.logger.log(
         `agent-inbox item ${itemId} REJECTED by ${ucUid ?? '(unknown)'} — message ${item.messageId} will not be sent`,
       );
