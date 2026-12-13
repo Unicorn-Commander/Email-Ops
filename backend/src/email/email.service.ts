@@ -3633,11 +3633,28 @@ export class EmailService {
     if (typeof tx.agentSendKit?.update !== 'function') {
       return { ...row, state: AgentSendKitState.EXPIRED, expiredFromState };
     }
-    const updated = await tx.agentSendKit.update({
-      where: { kitId: row.kitId },
+    // EO-STATUS-GUARD-1 (OPT): expire-on-read is a read-time mutation. Claim the
+    // flip conditionally — only while the kit is STILL in an expirable state
+    // (PROPOSED/APPROVED) and STILL past its expiry. A concurrent approval /
+    // rejection / extension may have moved it since our read; a bare update
+    // would clobber that transition (and record a stale expiredFromState). A
+    // missed claim re-reads the fresh row and returns it — no clobber.
+    const claimed = await tx.agentSendKit.updateMany({
+      where: {
+        kitId: row.kitId,
+        workspaceId: row.workspaceId,
+        state: { in: [AgentSendKitState.PROPOSED, AgentSendKitState.APPROVED] },
+        expiresAt: { lte: now },
+      },
       data: { state: AgentSendKitState.EXPIRED, expiredFromState },
     });
-    return { ...row, ...updated, state: AgentSendKitState.EXPIRED, expiredFromState };
+    if (claimed.count === 0) {
+      const fresh = await tx.agentSendKit.findFirst({
+        where: { kitId: row.kitId, workspaceId: row.workspaceId },
+      });
+      return fresh ?? row;
+    }
+    return { ...row, state: AgentSendKitState.EXPIRED, expiredFromState };
   }
 
   private sendKitState(

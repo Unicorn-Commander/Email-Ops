@@ -70,6 +70,9 @@ const INTEGRATION_SPECS = [
   // EO-STATUS-GUARD-1 (S8): the engagement status advance is claimed from the
   // prior status; a racing capture can't regress a terminal BOUNCED.
   'webhooks/engagement-status-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (OPT): expire-on-read claims the kit flip conditionally
+  // (a racing rejection survives the read; lazy expiry still lands).
+  'email/send-kit-expire-claim.integration.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
