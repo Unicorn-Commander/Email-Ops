@@ -554,19 +554,45 @@ describe('approve_send_kit and agent-inbox projections', () => {
       expiresAt: new Date('2026-09-01T00:00:00.000Z'),
       state: AgentSendKitState.PROPOSED,
     });
-    const update = jest.fn().mockImplementation(({ data }) => ({ ...row, ...data }));
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
     const tx = {
-      agentSendKit: { findMany: jest.fn().mockResolvedValue([row]), update },
+      agentSendKit: { findMany: jest.fn().mockResolvedValue([row]), updateMany },
       emailMessage: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
     };
 
     const [view] = await serviceWithTx(tx).listSendKits('workspace-1', 'human-1');
 
     expect(view).toMatchObject({ state: AgentSendKitState.EXPIRED, unsent_count: 2 });
-    expect(update).toHaveBeenCalledWith({
-      where: { kitId: 'kit-1' },
+    expect(updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        kitId: 'kit-1',
+        workspaceId: 'workspace-1',
+        state: { in: [AgentSendKitState.PROPOSED, AgentSendKitState.APPROVED] },
+      }),
       data: { state: AgentSendKitState.EXPIRED, expiredFromState: AgentSendKitState.PROPOSED },
     });
+  });
+
+  it('does not clobber a kit that raced to a non-expirable state while being read', async () => {
+    const row = storedKit({
+      expiresAt: new Date('2026-09-01T00:00:00.000Z'),
+      state: AgentSendKitState.PROPOSED,
+    });
+    // The claim matches 0 rows (a racing rejection moved it); re-read returns
+    // the fresh REJECTED row — the stale PROPOSED read is NOT expired over it.
+    const fresh = storedKit({ state: AgentSendKitState.REJECTED, expiredFromState: null });
+    const tx = {
+      agentSendKit: {
+        findMany: jest.fn().mockResolvedValue([row]),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        findFirst: jest.fn().mockResolvedValue(fresh),
+      },
+      emailMessage: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
+    };
+
+    const [view] = await serviceWithTx(tx).listSendKits('workspace-1', 'human-1');
+
+    expect(view).toMatchObject({ state: AgentSendKitState.REJECTED });
   });
 
   it('extends an expired kit only after re-attesting the same template hash', async () => {

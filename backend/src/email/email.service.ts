@@ -3630,14 +3630,37 @@ export class EmailService {
       return row;
     }
     const expiredFromState = row.expiredFromState ?? state;
-    if (typeof tx.agentSendKit?.update !== 'function') {
+    if (typeof tx.agentSendKit?.updateMany !== 'function') {
       return { ...row, state: AgentSendKitState.EXPIRED, expiredFromState };
     }
-    const updated = await tx.agentSendKit.update({
-      where: { kitId: row.kitId },
+    // EO-STATUS-GUARD-1 (OPT): expire-on-read is a read-time mutation. Claim the
+    // flip conditionally — only while the kit is STILL in an expirable state
+    // (PROPOSED/APPROVED) and STILL past its expiry. A concurrent approval /
+    // rejection / extension may have moved it since our read; a bare update
+    // would clobber that transition (and record a stale expiredFromState). A
+    // missed claim re-reads the fresh row and returns it — no clobber.
+    const claimed = await tx.agentSendKit.updateMany({
+      where: {
+        kitId: row.kitId,
+        workspaceId: row.workspaceId,
+        state: { in: [AgentSendKitState.PROPOSED, AgentSendKitState.APPROVED] },
+        expiresAt: { lte: now },
+      },
       data: { state: AgentSendKitState.EXPIRED, expiredFromState },
     });
-    return { ...row, ...updated, state: AgentSendKitState.EXPIRED, expiredFromState };
+    if (claimed.count === 0) {
+      const fresh = await tx.agentSendKit.findFirst({
+        where: { kitId: row.kitId, workspaceId: row.workspaceId },
+      });
+      if (fresh) return fresh;
+      // The kit row was deleted between our read and the claim: there is no
+      // fresh row to report. Never return the pre-expiry row — it would claim
+      // a state the kit no longer has (reviewer P3-3). Report the EXPIRED view
+      // this read was going to produce: a terminal state, so no caller can act
+      // on a kit that no longer exists.
+      return { ...row, state: AgentSendKitState.EXPIRED, expiredFromState };
+    }
+    return { ...row, state: AgentSendKitState.EXPIRED, expiredFromState };
   }
 
   private sendKitState(
@@ -4212,16 +4235,51 @@ export class EmailService {
             ...(row.message.bccAddresses ?? []),
           ]);
           if (suppressed) {
+            // EO-STATUS-GUARD-1 (S4): the suppression hold is a write on a
+            // draft our read saw PENDING. A concurrent approve may have claimed
+            // it in the meantime; a bare update would stamp the hold (summary /
+            // payload / approvalReason) over an already-decided draft. Claim the
+            // hold only while the item is STILL PENDING, and clear sendAt only
+            // while the message is still pre-send (pending/failed, scheduled).
+            const held = await tx.agentInboxItem.updateMany({
+              where: { id, workspaceId, state: AgentInboxState.PENDING },
+              data: this.suppressionInboxData(row.summary, row.payload),
+            });
+            if (held.count === 0) {
+              // The claim lost: report the item's ACTUAL current state instead
+              // of the stale "refused" our earlier read implied.
+              const current = await tx.agentInboxItem.findFirst({
+                where: { id, workspaceId, ...this.agentInboxScopeWhere(scope) },
+                include: { message: true },
+              });
+              if (!current) {
+                resultById.set(id, { item_id: id, status: 'refused', reason: 'not_found' });
+              } else if (current.state === AgentInboxState.APPROVED) {
+                resultById.set(id, {
+                  item_id: id,
+                  status: 'already_approved',
+                  send_at: current.message?.sendAt?.toISOString?.() ?? null,
+                });
+              } else if (current.state === AgentInboxState.REJECTED) {
+                resultById.set(id, { item_id: id, status: 'already_rejected', send_at: null });
+              } else if (current.state === AgentInboxState.WITHDRAWN) {
+                resultById.set(id, { item_id: id, status: 'refused', reason: 'withdrawn' });
+              } else {
+                resultById.set(id, { item_id: id, status: 'refused', reason: RECIPIENT_SUPPRESSED });
+              }
+              continue;
+            }
             if (row.message.sendAt) {
-              await tx.emailMessage.update({
-                where: { id: row.message.id },
+              await tx.emailMessage.updateMany({
+                where: {
+                  id: row.message.id,
+                  workspaceId,
+                  status: { in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED] },
+                  sendAt: { not: null },
+                },
                 data: { sendAt: null },
               });
             }
-            await tx.agentInboxItem.update({
-              where: { id },
-              data: this.suppressionInboxData(row.summary, row.payload),
-            });
             resultById.set(id, {
               item_id: id,
               status: 'refused',
@@ -4694,16 +4752,39 @@ export class EmailService {
               draftedBy: item.draftedBy,
             };
           }
-          const updated = await tx.agentInboxItem.update({
-            where: { id: itemId },
+          // EO-STATUS-GUARD-1 (S2): claim PENDING → APPROVED conditionally, the
+          // same way the calendar branch above claims. Two concurrent approvals
+          // of the same non-calendar NOTICE race here; only the winner records
+          // the APPROVED audit (a bare flip would double it).
+          const claimed = await tx.agentInboxItem.updateMany({
+            where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
             data: {
               state: AgentInboxState.APPROVED,
               reviewedByUcUid: ucUid,
               reviewedAt: new Date(),
               reviewNote: note ?? null,
             },
+          });
+          if (claimed.count === 0) {
+            const current = await tx.agentInboxItem.findFirst({
+              where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+              include: { message: true },
+            });
+            return current
+              ? {
+                  kind: 'result',
+                  value: {
+                    inbox: this.inboxView(current, current.message),
+                    message: current.message ? this.composeView(current.message) : null,
+                  },
+                }
+              : { kind: 'null' };
+          }
+          const updated = await tx.agentInboxItem.findFirst({
+            where: { id: itemId, workspaceId },
             include: { message: true },
           });
+          if (!updated) return { kind: 'null' };
           await this.recordAction(tx, workspaceId, {
             kind: AgentActionKind.APPROVED,
             agentKey: item.draftedBy,
@@ -4925,8 +5006,35 @@ export class EmailService {
                 draftedBy: item.draftedBy,
               };
             }
-            // Native bulk-triage: defer execution to AFTER the tx — the JMAP moves
-            // are external calls and must not run inside the withWorkspace tx.
+            // Native bulk-triage: CLAIM PENDING → APPROVED before leaving the tx
+            // (claim-then-act, as S5) — the destructive JMAP moves are external
+            // calls and run AFTER the tx, but only the winner of the claim runs
+            // them. A racing reject that lands while the moves are in flight
+            // loses: its PENDING → REJECTED claim matches 0 rows and it 409s
+            // instead of stamping REJECTED over an approval whose threads are
+            // already moved (reviewer P2-1: the old order ran the moves
+            // unclaimed, so a REJECT could win on paper after the move with the
+            // executed cleanup unaudited). A racing approve loses the claim and
+            // never runs a second move.
+            const claimed = await tx.agentInboxItem.updateMany({
+              where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+              data: { state: AgentInboxState.APPROVED },
+            });
+            if (claimed.count === 0) {
+              const current = await tx.agentInboxItem.findFirst({
+                where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+                include: { message: true },
+              });
+              return current
+                ? {
+                    kind: 'result',
+                    value: {
+                      inbox: this.inboxView(current, current.message),
+                      message: current.message ? this.composeView(current.message) : null,
+                    },
+                  }
+                : { kind: 'null' };
+            }
             const disposition =
               payload.action === MessageDisposition.TRASH
                 ? MessageDisposition.TRASH
@@ -4960,16 +5068,40 @@ export class EmailService {
             );
           }
 
-          const updated = await tx.agentInboxItem.update({
-            where: { id: itemId },
+          // EO-STATUS-GUARD-1 (S3): flip only a STILL-PENDING item. The batch
+          // has its own claim (EO-TWICE-F2), but a racing approve of the SAME
+          // item can still receive the winner's completed batch result; a bare
+          // flip would clobber the winner's review attribution. The loser is an
+          // idempotent no-op (current view) and records no audit.
+          const flipped = await tx.agentInboxItem.updateMany({
+            where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
             data: {
               state: AgentInboxState.APPROVED,
               reviewedByUcUid: ucUid,
               reviewedAt: new Date(),
               reviewNote: note ?? null,
             },
+          });
+          if (flipped.count === 0) {
+            const current = await tx.agentInboxItem.findFirst({
+              where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+              include: { message: true },
+            });
+            return current
+              ? {
+                  kind: 'result',
+                  value: {
+                    inbox: this.inboxView(current, current.message),
+                    message: current.message ? this.composeView(current.message) : null,
+                  },
+                }
+              : { kind: 'null' };
+          }
+          const updated = await tx.agentInboxItem.findFirst({
+            where: { id: itemId, workspaceId },
             include: { message: true },
           });
+          if (!updated) return { kind: 'null' };
           this.logger.log(
             `agent-inbox cleanup item ${itemId} APPROVED by ${ucUid ?? '(unknown)'} — cleanup batch ${batchId} executed`,
           );
@@ -5160,15 +5292,41 @@ export class EmailService {
     if (prep.kind === 'result') return prep.value;
 
     if (prep.kind === 'native-cleanup') {
-      // Execute the bulk move in James (best-effort per thread) + tag the overlay,
-      // all OUTSIDE the authorize tx, then flip the item to APPROVED + audit.
+      // The PENDING → APPROVED claim was already WON inside the authorize tx
+      // (claim-then-act, as S5): a reject that lands while the moves run loses
+      // to it, and a lost claim never reaches the moves at all. Execute the bulk
+      // move in James (best-effort per thread) + tag the overlay, all OUTSIDE
+      // the tx; a HARD failure releases the claim back to PENDING so the item
+      // stays actionable (moves are idempotent — a retry re-runs them clean),
+      // exactly as the calendar branch releases its claim.
       const moved = await this.runNativeCleanup(
         workspaceId,
         ucUid,
         prep.disposition,
         prep.threadIds,
-      );
+      ).catch(async (error: unknown) => {
+        try {
+          await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+            tx.agentInboxItem.updateMany({
+              where: {
+                id: prep.itemId,
+                workspaceId,
+                state: AgentInboxState.APPROVED,
+                reviewedAt: null,
+              },
+              data: { state: AgentInboxState.PENDING },
+            }),
+          );
+        } catch (revertError) {
+          this.logger.warn(
+            `native cleanup claim release failed for ${prep.itemId}: ${(revertError as Error).message}`,
+          );
+        }
+        throw error;
+      });
       return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+        // Stamp the review attribution and audit. The claim is ours (won above),
+        // so this is the same unconditional final write the calendar branch makes.
         const updated = await tx.agentInboxItem.update({
           where: { id: prep.itemId },
           data: {
@@ -5505,7 +5663,10 @@ export class EmailService {
 
   /**
    * Reject a pending agent-inbox draft: PENDING → REJECTED; the message is
-   * marked REJECTED and never leaves. No-op (returns current) if not pending.
+   * marked REJECTED and never leaves. If the item is no longer PENDING it
+   * conflicts (409) — the exception being an idempotent re-reject of an
+   * already-REJECTED item, which returns the current view. A reject that lost
+   * the race to an approve must never report success over an APPROVED draft.
    */
   async rejectAgentInboxItem(
     workspaceId: string,
@@ -5535,6 +5696,14 @@ export class EmailService {
       });
       if (!item) return null;
       if (item.state !== AgentInboxState.PENDING) {
+        // Reviewer P3-1: a reject that lost the race must not report success.
+        // Only a row already REJECTED can answer idempotently (a retry of the
+        // same logical reject); APPROVED/WITHDRAWN items conflict — the same
+        // 409 the in-race claim loser gets, so the answer no longer depends on
+        // whether the read landed before or after the winner committed.
+        if (item.state !== AgentInboxState.REJECTED) {
+          throw new ConflictException('This approval is no longer pending.');
+        }
         return {
           inbox: this.inboxView(item, item.message),
           message:
@@ -5543,17 +5712,46 @@ export class EmailService {
               : null,
         };
       }
+      // EO-STATUS-GUARD-1 (S1): claim PENDING → REJECTED conditionally, the same
+      // way the approve path claims. A concurrent approve/reject/withdraw that
+      // lands between the read and this write wins; the loser conflicts instead
+      // of clobbering the winner's result (a bare flip would double the REJECTED
+      // audit and, for an EMAIL draft already queued/sent by the winning
+      // approve, would mark a sent message REJECTED).
+      const claimed = await tx.agentInboxItem.updateMany({
+        where:
+          item.kind === AgentInboxKind.EMAIL && item.message
+            ? {
+                id: itemId,
+                workspaceId,
+                state: AgentInboxState.PENDING,
+                // The message must still be pre-send; a send that already left
+                // (or queued) wins, and this reject must not mark it REJECTED.
+                message: {
+                  is: {
+                    status: {
+                      in: [EmailMessageStatus.PENDING_APPROVAL, EmailMessageStatus.FAILED],
+                    },
+                  },
+                },
+              }
+            : { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+        data: {
+          state: AgentInboxState.REJECTED,
+          reviewedByUcUid: ucUid,
+          reviewedAt: new Date(),
+          reviewNote: note ?? null,
+        },
+      });
+      if (claimed.count === 0) {
+        throw new ConflictException('This approval is no longer pending.');
+      }
       if (item.kind === AgentInboxKind.NOTICE) {
-        const updated = await tx.agentInboxItem.update({
-          where: { id: itemId },
-          data: {
-            state: AgentInboxState.REJECTED,
-            reviewedByUcUid: ucUid,
-            reviewedAt: new Date(),
-            reviewNote: note ?? null,
-          },
+        const updated = await tx.agentInboxItem.findFirst({
+          where: { id: itemId, workspaceId },
           include: { message: true },
         });
+        if (!updated) return null;
         await this.recordAction(tx, workspaceId, {
           kind: AgentActionKind.REJECTED,
           agentKey: item.draftedBy,
@@ -5564,16 +5762,11 @@ export class EmailService {
         return { inbox: this.inboxView(updated, null), message: null };
       }
       if (item.kind === AgentInboxKind.CLEANUP) {
-        const updated = await tx.agentInboxItem.update({
-          where: { id: itemId },
-          data: {
-            state: AgentInboxState.REJECTED,
-            reviewedByUcUid: ucUid,
-            reviewedAt: new Date(),
-            reviewNote: note ?? null,
-          },
+        const updated = await tx.agentInboxItem.findFirst({
+          where: { id: itemId, workspaceId },
           include: { message: true },
         });
+        if (!updated) return null;
         return { inbox: this.inboxView(updated, null), message: null };
       }
       if (!item.message) return null;
@@ -5581,15 +5774,10 @@ export class EmailService {
         where: { id: item.message.id },
         data: { status: EmailMessageStatus.REJECTED },
       });
-      const updated = await tx.agentInboxItem.update({
-        where: { id: itemId },
-        data: {
-          state: AgentInboxState.REJECTED,
-          reviewedByUcUid: ucUid,
-          reviewedAt: new Date(),
-          reviewNote: note ?? null,
-        },
+      const updated = await tx.agentInboxItem.findFirst({
+        where: { id: itemId, workspaceId },
       });
+      if (!updated) return null;
       this.logger.log(
         `agent-inbox item ${itemId} REJECTED by ${ucUid ?? '(unknown)'} — message ${item.messageId} will not be sent`,
       );
@@ -7043,15 +7231,51 @@ export class EmailService {
       const advance = shouldAdvanceStatus(before, input.statusTarget);
       let after = before;
       if (input.statusTarget && advance) {
-        const updated = await tx.emailMessage.update({
-          where: { id: owner.id },
+        // EO-STATUS-GUARD-1 (S8): claim the advance from the observed prior
+        // status. A racing webhook (same message, higher-or-different rung) may
+        // have moved the status after our resolve; a blind overwrite could pull
+        // a terminal BOUNCED back to DELIVERED. On a missed claim, re-read the
+        // fresh status and re-decide ONCE (monotonic) — never a blind write.
+        const claimed = await tx.emailMessage.updateMany({
+          where: { id: owner.id, workspaceId: owner.workspaceId, status: before },
           data: { status: input.statusTarget },
-          select: { status: true },
         });
-        after = updated.status;
-        this.logger.log(
-          `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${before} → ${after} (workspace ${owner.workspaceId})`,
-        );
+        if (claimed.count > 0) {
+          after = input.statusTarget;
+          this.logger.log(
+            `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${before} → ${after} (workspace ${owner.workspaceId})`,
+          );
+        } else {
+          const fresh = await tx.emailMessage.findFirst({
+            where: { id: owner.id, workspaceId: owner.workspaceId },
+            select: { status: true },
+          });
+          const current = fresh?.status ?? before;
+          if (shouldAdvanceStatus(current, input.statusTarget)) {
+            const retried = await tx.emailMessage.updateMany({
+              where: { id: owner.id, workspaceId: owner.workspaceId, status: current },
+              data: { status: input.statusTarget },
+            });
+            if (retried.count > 0) {
+              after = input.statusTarget;
+              this.logger.log(
+                `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${current} → ${after} after a racing capture (workspace ${owner.workspaceId})`,
+              );
+            } else {
+              // A third writer won while we retried; report the actual status.
+              const actual = await tx.emailMessage.findFirst({
+                where: { id: owner.id, workspaceId: owner.workspaceId },
+                select: { status: true },
+              });
+              after = actual?.status ?? current;
+            }
+          } else {
+            after = current;
+            this.logger.log(
+              `engagement ${input.provider}/${input.recordType} for message ${owner.id} implies ${input.statusTarget} but a racing capture already advanced it to ${current} — status held (non-regressing)`,
+            );
+          }
+        }
       } else if (input.statusTarget && !advance) {
         this.logger.log(
           `engagement ${input.provider}/${input.recordType} for message ${owner.id} implies ${input.statusTarget} but current ${before} is >= that rung — status held (non-regressing)`,

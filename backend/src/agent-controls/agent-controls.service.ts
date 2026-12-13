@@ -70,7 +70,23 @@ export class AgentControlsService {
       });
       const wasPaused = before?.agentsPaused ?? false;
       if (wasPaused !== agentsPaused) {
-        await tx.workspace.update({ where: { id: workspaceId }, data: { agentsPaused } });
+        // EO-STATUS-GUARD-1 (S6): claim the transition from the observed prior
+        // value (agentsPaused = wasPaused → agentsPaused). Two concurrent
+        // toggles read the same prior and would otherwise both flip the row and
+        // both audit — the loser's claim matches 0 rows and records nothing.
+        const claimed = await tx.workspace.updateMany({
+          where: { id: workspaceId, agentsPaused: wasPaused },
+          data: { agentsPaused },
+        });
+        if (claimed.count === 0) {
+          // Lost the race: report the ACTUAL current value, not the requested
+          // one, so the UI reflects the state another toggle just committed.
+          const current = await tx.workspace.findUnique({
+            where: { id: workspaceId },
+            select: { agentsPaused: true },
+          });
+          return { agents_paused: current?.agentsPaused ?? agentsPaused };
+        }
         await tx.agentActionEvent.create({
           data: {
             workspaceId,
