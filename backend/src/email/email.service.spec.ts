@@ -1719,9 +1719,11 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       });
       expect(approved?.inbox.state).toBe('withdrawn');
       expect(stalwart.sendCalls).toHaveLength(0);
-      // Nor reject it into a person's decision.
-      const rejectedAgain = await service.rejectAgentInboxItem(WS, 'uc-approver', item.id, 'no');
-      expect(rejectedAgain?.inbox.state).toBe('withdrawn');
+      // Nor reject it into a person's decision: the draft is WITHDRAWN, so the
+      // reject conflicts (P3-1) instead of reporting a successful rejection.
+      await expect(
+        service.rejectAgentInboxItem(WS, 'uc-approver', item.id, 'no'),
+      ).rejects.toBeInstanceOf(ConflictException);
       const row = await prisma.emailMessage.findUniqueOrThrow({ where: { id: draft.id } });
       expect(row.status).toBe('WITHDRAWN');
       expect(row.sentAt).toBeNull();

@@ -5657,7 +5657,10 @@ export class EmailService {
 
   /**
    * Reject a pending agent-inbox draft: PENDING → REJECTED; the message is
-   * marked REJECTED and never leaves. No-op (returns current) if not pending.
+   * marked REJECTED and never leaves. If the item is no longer PENDING it
+   * conflicts (409) — the exception being an idempotent re-reject of an
+   * already-REJECTED item, which returns the current view. A reject that lost
+   * the race to an approve must never report success over an APPROVED draft.
    */
   async rejectAgentInboxItem(
     workspaceId: string,
@@ -5687,6 +5690,14 @@ export class EmailService {
       });
       if (!item) return null;
       if (item.state !== AgentInboxState.PENDING) {
+        // Reviewer P3-1: a reject that lost the race must not report success.
+        // Only a row already REJECTED can answer idempotently (a retry of the
+        // same logical reject); APPROVED/WITHDRAWN items conflict — the same
+        // 409 the in-race claim loser gets, so the answer no longer depends on
+        // whether the read landed before or after the winner committed.
+        if (item.state !== AgentInboxState.REJECTED) {
+          throw new ConflictException('This approval is no longer pending.');
+        }
         return {
           inbox: this.inboxView(item, item.message),
           message:
