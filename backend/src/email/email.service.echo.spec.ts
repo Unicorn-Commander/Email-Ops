@@ -15,16 +15,29 @@ describe('EmailService attachment error responses', () => {
     return instance;
   }
 
+  function expectCorrelatedFailure(error: unknown, warn: jest.Mock): void {
+    const message = (error as Error).message;
+    const ref = message.match(/^Invalid attachment\. \(ref ([0-9a-f]{8})\)$/)?.[1];
+    expect(ref).toBeDefined();
+    expect(message).not.toContain(sentinel);
+    expect(warn.mock.calls[0][0]).toContain(ref);
+    expect(warn.mock.calls[0][0]).toContain(sentinel);
+  }
+
   it('hides direct compose validation detail', () => {
-    expect(() => service().normalizeComposeAttachments([badAttachment])).toThrow(
-      'Invalid attachment.',
-    );
+    const instance = service();
+    try {
+      instance.normalizeComposeAttachments([badAttachment]);
+      throw new Error('expected validation failure');
+    } catch (error) {
+      expectCorrelatedFailure(error, instance.logger.warn);
+    }
   });
 
   it('hides initial document resolution validation detail', async () => {
-    await expect(
-      service().resolveComposeAttachmentDocuments({}, 'ws-1', null, [badAttachment]),
-    ).rejects.toMatchObject({ message: 'Invalid attachment.' });
+    const instance = service();
+    const error = await instance.resolveComposeAttachmentDocuments({}, 'ws-1', null, [badAttachment]).catch((e: unknown) => e);
+    expectCorrelatedFailure(error, instance.logger.warn);
   });
 
   it('hides resolved document validation detail', async () => {
@@ -41,10 +54,10 @@ describe('EmailService attachment error responses', () => {
         ]),
       },
     };
-    await expect(
-      service().resolveComposeAttachmentDocuments(tx, 'ws-1', { id: 'mailbox-1' }, [
+    const instance = service();
+    const error = await instance.resolveComposeAttachmentDocuments(tx, 'ws-1', { id: 'mailbox-1' }, [
         { documentId: 'doc-1' },
-      ]),
-    ).rejects.toMatchObject({ message: 'Invalid attachment.' });
+      ]).catch((e: unknown) => e);
+    expectCorrelatedFailure(error, instance.logger.warn);
   });
 });

@@ -778,10 +778,11 @@ export class MailController {
       // EO-UP-1: the name and the multipart type are the caller's; the bytes must agree.
       assertAttachmentContent(filename, file.mimetype || 'application/octet-stream', file.buffer);
     } catch (error) {
+      const ref = randomUUID().slice(0, 8);
       this.logger.warn(
-        `attachment upload validation failed: ${error instanceof Error ? error.message : String(error)}`,
+        `attachment upload validation failed ref ${ref}: ${error instanceof Error ? error.message : String(error)}`,
       );
-      throw new BadRequestException('Invalid attachment.');
+      throw new BadRequestException(`Invalid attachment. (ref ${ref})`);
     }
     const result = await this.email.uploadAttachment(
       workspaceId,

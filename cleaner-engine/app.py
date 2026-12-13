@@ -4,6 +4,7 @@ import base64
 import hmac
 import json
 import logging
+from uuid import uuid4
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Any, AsyncIterator, List, Optional
@@ -563,10 +564,11 @@ def messages_list(request: ListMessagesRequest) -> dict[str, Any]:
             detail=f"unsupported query for {request.provider}: {exc}",
         ) from exc
     except Exception as exc:  # noqa: BLE001 - surface as a clean 502, never an anonymous 500
-        logger.warning("messages/list failed for %s: %s", request.provider, exc)
+        ref = uuid4().hex[:8]
+        logger.warning("messages/list failed ref %s for %s: %s", ref, request.provider, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="messages list failed",
+            detail=f"messages list failed (ref {ref})",
         ) from exc
     return {
         "messages": _dataclass_to_dict(messages),
@@ -590,10 +592,11 @@ def messages_get(request: GetMessageRequest) -> dict[str, Any]:
 
 
 def _cleanup_failed(verb: str, provider_name: str, exc: Exception) -> HTTPException:
-    logger.warning("cleanup/%s failed for %s: %s", verb, provider_name, exc)
+    ref = uuid4().hex[:8]
+    logger.warning("cleanup/%s failed ref %s for %s: %s", verb, ref, provider_name, exc)
     return HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
-        detail=f"cleanup {verb} failed",
+        detail=f"cleanup {verb} failed (ref {ref})",
     )
 
 
@@ -692,13 +695,14 @@ def mail_threads(request: MailThreadsRequest) -> dict[str, Any]:
         raise _invalid_page_token(request.provider, exc) from exc
     except ValueError as exc:
         # Explicit unsupported search (e.g. Microsoft free-text) — honest empty.
-        logger.info("mail/threads unsupported for %s: %s", request.provider, exc)
+        ref = uuid4().hex[:8]
+        logger.info("mail/threads unsupported ref %s for %s: %s", ref, request.provider, exc)
         return {
             "threads": [],
             "next_page_token": None,
             "has_more": False,
             "search_supported": False,
-            "reason": "Search is unavailable for this query.",
+            "reason": f"Search is unavailable for this query. (ref {ref})",
             "status": "ok",
         }
     except Exception:  # noqa: BLE001 - degrade clean; never echo provider bodies
@@ -1046,8 +1050,9 @@ def ai_chat_stream(request: AiChatRequest):
                 elif kind == "actions":
                     yield _sse_event("actions", {"actions": payload})
         except Exception as exc:  # pragma: no cover - defensive
-            logger.exception("ai_chat_stream failed")
-            yield _sse_event("token", {"delta": "\n\n_(The assistant hit an error.)_"})
+            ref = uuid4().hex[:8]
+            logger.exception("ai_chat_stream failed ref %s: %s", ref, exc)
+            yield _sse_event("token", {"delta": f"\n\n_(The assistant hit an error. ref {ref})_"})
             yield _sse_event("actions", {"actions": []})
         yield _sse_event("done", {})
 

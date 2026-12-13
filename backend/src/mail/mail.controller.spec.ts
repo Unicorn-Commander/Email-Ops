@@ -441,10 +441,19 @@ describe('MailController (webmail wave)', () => {
     it('hides attachment validation details from the caller', async () => {
       const sentinel = 'secret.example.com.html';
       const controller = make({});
-      await expect(controller.uploadAttachment(WS, user(), 'mb-1', {
+      const warn = jest.spyOn((controller as any).logger, 'warn').mockImplementation(() => undefined);
+      const error = await controller.uploadAttachment(WS, user(), 'mb-1', {
         buffer: Buffer.from('bad'), originalname: sentinel,
         mimetype: 'text/html', size: 3,
-      })).rejects.toMatchObject({ message: 'Invalid attachment.' });
+      }).catch((e: Error) => e);
+      expect(error).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      const ref = message.match(/^Invalid attachment\. \(ref ([0-9a-f]{8})\)$/)?.[1];
+      expect(ref).toBeDefined();
+      expect(message).not.toContain(sentinel);
+      expect(warn.mock.calls[0][0]).toContain(ref);
+      expect(warn.mock.calls[0][0]).toContain(sentinel);
+      warn.mockRestore();
     });
     it('400s without a file part', async () => {
       await expect(make({}).uploadAttachment(WS, user(), 'mb-1', undefined)).rejects.toBeInstanceOf(
@@ -519,7 +528,7 @@ describe('MailController (webmail wave)', () => {
           mimetype: 'image/png',
           size: mz.length,
         }),
-      ).rejects.toThrow(new BadRequestException('Invalid attachment.'));
+      ).rejects.toThrow(/^Invalid attachment\. \(ref [0-9a-f]{8}\)$/);
       expect(uploadAttachment).not.toHaveBeenCalled();
     });
 

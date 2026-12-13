@@ -9,6 +9,7 @@
  */
 
 import { Injectable, Logger } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import {
   AgentAutonomyLevel,
   AgentInboxState,
@@ -66,12 +67,13 @@ export class EmailHealthService {
       };
     }
     if (s.error) {
-      this.logger.warn(`federation principal startup check failed: ${s.error}`);
+      const ref = randomUUID().slice(0, 8);
+      this.logger.warn(`federation principal startup check failed ref ${ref}: ${s.error}`);
       return {
         key: 'federation_principals',
         label: 'Federation principals',
         status: 'warn',
-        detail: 'The startup check could not run. Federation health is UNKNOWN.',
+        detail: `The startup check could not run. Federation health is UNKNOWN. (ref ${ref})`,
       };
     }
     if (s.missingRequired.length > 0) {
