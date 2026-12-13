@@ -265,6 +265,7 @@ describe('ConnectedAccountsService', () => {
 
   it('hides archive verification details from the caller', async () => {
     const sentinel = 'archive-secret.example.com';
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     (engine.listMessages as jest.Mock).mockResolvedValue({
       messages: [{ id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100 }],
       next_token: null,
@@ -275,10 +276,21 @@ describe('ConnectedAccountsService', () => {
     });
     (engine.archiveVerify as jest.Mock).mockResolvedValue({ success: false, message: sentinel });
     const plan = await service().planCleanup(user, 'gmail', { query: 'category:promotions' });
-    await expect(
-      service().executeCleanup(user, 'gmail', plan, 'delete', { confirm: true }),
-    ).rejects.toThrow('Archive verification failed.');
+    const error = await service()
+      .executeCleanup(user, 'gmail', plan, 'delete', { confirm: true })
+      .then(() => null, (failure: unknown) => failure);
+    expect(error).toBeInstanceOf(ForbiddenException);
+    const message = (error as ForbiddenException).message;
+    expect(message).toMatch(/^Archive verification failed\. \(ref [a-f0-9]{12}\)$/);
+    expect(message).not.toContain(sentinel);
+    const ref = message.match(/ref ([a-f0-9]{12})/)?.[1];
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`(ref ${ref})`));
+    expect(warn.mock.calls.find(([line]) => String(line).includes(`(ref ${ref})`))?.[0]).toContain(
+      sentinel,
+    );
+    expect(tx.cleanupBatch.create).not.toHaveBeenCalled();
     expect(engine.batchTrash).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it('Gmail clean_delete archives first, then moves messages to Trash', async () => {

@@ -1516,10 +1516,11 @@ export class ConnectedAccountsService {
     const verification = await this.engine.archiveVerify(archive.bucket, archive.key);
     const verified = Boolean(verification?.success);
     if (!verified) {
+      const ref = randomUUID().replace(/-/g, '').slice(0, 12);
       this.logger.warn(
-        `archive verification failed for cleanup batch ${input.batchId}: ${verification?.message ?? 'unknown error'}`,
+        `archive verification failed (ref ${ref}) for cleanup batch ${input.batchId}: ${verification?.message ?? 'unknown error'}`,
       );
-      throw new ForbiddenException('Archive verification failed.');
+      throw new ForbiddenException(`Archive verification failed. (ref ${ref})`);
     }
     return {
       path: archive.key,
