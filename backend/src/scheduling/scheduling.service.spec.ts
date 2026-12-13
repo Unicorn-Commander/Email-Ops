@@ -401,7 +401,10 @@ describe('SchedulingService', () => {
     expect(stalwart.moveThreadToFolder).toHaveBeenCalledWith('founder@acme.test', 'thr-1', 'inbox');
     expect(tx.snoozedThread.updateMany).toHaveBeenCalledWith({
       where: { id: 'snz-1', workspaceId: WS, state: SnoozedThreadState.ACTIVE },
-      data: { state: SnoozedThreadState.CANCELLED },
+      data: expect.objectContaining({
+        state: SnoozedThreadState.CANCELLED,
+        surfacingAt: expect.any(Date), // claimed-at marker (release guard + crash recovery)
+      }),
     });
     expect(out).toEqual({ unsnoozed: true });
   });
@@ -410,11 +413,35 @@ describe('SchedulingService', () => {
     const { service, tx } = make({ move: false });
     const out = await service.unsnooze(user, WS, 'snz-1');
 
+    // The release is guarded on the claimed-at marker it stamped, so it can
+    // never resurrect a legitimate CANCELLED on the same row.
     expect(tx.snoozedThread.updateMany).toHaveBeenLastCalledWith({
-      where: { id: 'snz-1', workspaceId: WS, state: SnoozedThreadState.CANCELLED },
-      data: { state: SnoozedThreadState.ACTIVE },
+      where: {
+        id: 'snz-1',
+        workspaceId: WS,
+        state: SnoozedThreadState.CANCELLED,
+        surfacingAt: expect.any(Date),
+      },
+      data: { state: SnoozedThreadState.ACTIVE, surfacingAt: null },
     });
     expect(out).toEqual({ unsnoozed: false });
+  });
+
+  it('releases the unsnooze claim (CANCELLED → ACTIVE) and rethrows when the James move throws', async () => {
+    const { service, tx, stalwart } = make();
+    (stalwart.moveThreadToFolder as jest.Mock).mockRejectedValue(new Error('engine down'));
+
+    await expect(service.unsnooze(user, WS, 'snz-1')).rejects.toThrow('engine down');
+
+    expect(tx.snoozedThread.updateMany).toHaveBeenLastCalledWith({
+      where: {
+        id: 'snz-1',
+        workspaceId: WS,
+        state: SnoozedThreadState.CANCELLED,
+        surfacingAt: expect.any(Date),
+      },
+      data: { state: SnoozedThreadState.ACTIVE, surfacingAt: null },
+    });
   });
 
   it('lists active snoozed threads for one sovereign mailbox', async () => {

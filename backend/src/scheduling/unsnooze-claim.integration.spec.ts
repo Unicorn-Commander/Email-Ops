@@ -6,7 +6,14 @@
  *     the inbox EXACTLY ONCE (the loser's claim matches 0 rows and it skips
  *     the external call — the unguarded order moved it twice);
  *   - a failed move releases the claim (CANCELLED → ACTIVE) so the row stays
- *     actionable, matching the old "move first, flip on success" net state.
+ *     actionable, matching the old "move first, flip on success" net state;
+ *   - a THROWING move also releases the claim before the error surfaces
+ *     (reviewer P2-2: the pre-fix release ran only on the false path, so a
+ *     throw stranded the row CANCELLED), and the release is guarded on the
+ *     claim's surfacingAt marker so it can never resurrect a legitimate
+ *     CANCELLED (reviewer P3-4);
+ *   - a successful unsnooze clears the marker: the row is a legitimate
+ *     terminal CANCELLED, not a crash-recovery candidate for the wake sweep.
  *
  * Deterministic: the claim is a real Postgres row lock; the fake engine move
  * is delayed to widen the window. Fictional data only.
@@ -113,6 +120,9 @@ describe('unsnooze conditional claim (EO-STATUS-GUARD-1 S5, real Postgres)', () 
 
     const after = await prisma.snoozedThread.findUnique({ where: { id } });
     expect(after?.state).toBe(SnoozedThreadState.CANCELLED);
+    // The winner's confirm cleared the claimed-at marker: a legitimate
+    // terminal CANCELLED, never a crash-recovery candidate for the wake sweep.
+    expect(after?.surfacingAt).toBeNull();
   });
 
   it('a failed move releases the claim: row stays ACTIVE, unsnoozed false', async () => {
@@ -125,5 +135,25 @@ describe('unsnooze conditional claim (EO-STATUS-GUARD-1 S5, real Postgres)', () 
     expect(result).toEqual({ unsnoozed: false });
     const after = await prisma.snoozedThread.findUnique({ where: { id } });
     expect(after?.state).toBe(SnoozedThreadState.ACTIVE); // claim rolled back
+    expect(after?.surfacingAt).toBeNull(); // marker cleared with the release
+  });
+
+  it('P2-2: a throwing move releases the claim too, then surfaces the error', async () => {
+    const id = await activeSnooze();
+    const stalwart = {
+      isConfigured: () => true,
+      moveThreadToFolder: jest.fn(async () => {
+        throw new Error('engine down');
+      }),
+    };
+    const svc = new SchedulingService(prisma, stalwart as never, { handles: () => false } as never, {} as never);
+
+    // Pre-fix the release ran only on the false path: a throw stranded the row
+    // CANCELLED and the wake sweep (which only takes ACTIVE) could never wake it.
+    await expect(svc.unsnooze({ keycloakId: ucUid }, workspaceId, id)).rejects.toThrow('engine down');
+
+    const after = await prisma.snoozedThread.findUnique({ where: { id } });
+    expect(after?.state).toBe(SnoozedThreadState.ACTIVE); // claim rolled back
+    expect(after?.surfacingAt).toBeNull();
   });
 });

@@ -105,6 +105,38 @@ describe('SchedulingService snooze wake claims (integration)', () => {
     expect(movedThreads(move)).toEqual(['thr-lost']);
   });
 
+  it('P2-2: an unsnooze claim stranded CANCELLED with its marker is re-claimed after the TTL and moved', async () => {
+    // A process death right after the ACTIVE → CANCELLED unsnooze claim: the
+    // marker is 10 min old and the thread still sits in the Snoozed folder —
+    // no in-process release can undo that, the sweep must.
+    const lost = await snooze('thr-crash', {
+      state: SnoozedThreadState.CANCELLED,
+      surfacingAt: new Date(Date.now() - 10 * 60_000),
+    });
+    // A claim inside the TTL belongs to a live unsnooze: left alone.
+    const live = await snooze('thr-live-c', {
+      state: SnoozedThreadState.CANCELLED,
+      surfacingAt: new Date(),
+    });
+    // A legitimate terminal cancel (marker cleared by the confirm write).
+    const done = await snooze('thr-done-c', { state: SnoozedThreadState.CANCELLED });
+
+    const move = jest.fn().mockResolvedValue(true);
+    await service(move).surfaceDueSnoozes(new Date(), 1000);
+
+    expect(movedThreads(move)).toEqual(['thr-crash']);
+    expect(await row(lost.id)).toMatchObject({ state: SnoozedThreadState.SURFACED, surfacingAt: null });
+    expect(await row(live.id)).toMatchObject({
+      state: SnoozedThreadState.CANCELLED,
+      surfacingAt: expect.any(Date),
+    });
+    expect(await row(done.id)).toMatchObject({ state: SnoozedThreadState.CANCELLED, surfacingAt: null });
+
+    // Re-running moves nothing more.
+    await service(move).surfaceDueSnoozes(new Date(), 1000);
+    expect(movedThreads(move)).toEqual(['thr-crash']);
+  });
+
   it('two concurrent sweeps move a due thread once', async () => {
     await snooze('thr-race');
     const move = jest.fn(async () => {
