@@ -384,20 +384,77 @@ export class SchedulingService {
     const mailbox = await this.resolveSovereignMailboxForCaller(workspaceId, ucUid, row.mailboxId);
     if (!mailbox || !this.stalwart.isConfigured()) return { unsnoozed: false };
 
-    const restored = await this.stalwart.moveThreadToFolder(
-      mailbox.emailAddress,
-      row.threadId,
-      'inbox',
-    );
-    if (!restored) return { unsnoozed: false };
-
-    await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
-      tx.snoozedThread.update({
-        where: { id },
-        data: { state: SnoozedThreadState.CANCELLED },
+    // EO-STATUS-GUARD-1 (S5): claim ACTIVE → CANCELLED BEFORE the external James
+    // move so two racing unsnoozes of the same row move it exactly once (the
+    // loser's claim matches 0 rows). The claim stamps surfacingAt as its
+    // claimed-at marker: a row stranded CANCELLED with the marker still set is
+    // a crash between claim and confirm, and surfaceDueSnoozes re-claims it
+    // after the claim TTL (moves are idempotent). Every failure path releases
+    // the claim back to ACTIVE (guarded on the marker, so it can never
+    // resurrect a legitimate CANCELLED) — the same net state as the old "move
+    // first, flip on success" order. A hard move error still surfaces to the
+    // caller, after the release.
+    const claimedAt = new Date();
+    const claimed = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+      tx.snoozedThread.updateMany({
+        where: { id, workspaceId, state: SnoozedThreadState.ACTIVE },
+        data: { state: SnoozedThreadState.CANCELLED, surfacingAt: claimedAt },
       }),
     );
+    if (claimed.count === 0) return { unsnoozed: false };
+
+    let restored: boolean;
+    try {
+      restored = await this.stalwart.moveThreadToFolder(
+        mailbox.emailAddress,
+        row.threadId,
+        'inbox',
+      );
+    } catch (error) {
+      await this.releaseUnsnoozeClaim(workspaceId, ucUid, id, claimedAt);
+      throw error;
+    }
+    if (!restored) {
+      await this.releaseUnsnoozeClaim(workspaceId, ucUid, id, claimedAt);
+      return { unsnoozed: false };
+    }
+    // Confirm the move: clear the claimed-at marker so this row is a
+    // legitimate terminal CANCELLED, not a crash-recovery candidate. If this
+    // write fails, the stale-marker path in surfaceDueSnoozes re-moves the
+    // thread (idempotent) and the row ends SURFACED — never lost.
+    await this.prisma
+      .withWorkspace(workspaceId, ucUid, (tx) =>
+        tx.snoozedThread.updateMany({
+          where: { id, workspaceId, state: SnoozedThreadState.CANCELLED, surfacingAt: claimedAt },
+          data: { surfacingAt: null },
+        }),
+      )
+      .catch((error: unknown) =>
+        this.logger.warn(`unsnooze confirm failed for ${id}: ${(error as Error).message}`),
+      );
     return { unsnoozed: true };
+  }
+
+  /** Release an unsnooze claim back to ACTIVE. Guarded on the claimed-at
+   *  marker so a late failure can never resurrect a legitimate CANCELLED (or
+   *  another worker's claim) on the same row. A failed release leaves the
+   *  stale marker in place — surfaceDueSnoozes retries it after the TTL. */
+  private async releaseUnsnoozeClaim(
+    workspaceId: string,
+    ucUid: string | null,
+    id: string,
+    claimedAt: Date,
+  ): Promise<void> {
+    await this.prisma
+      .withWorkspace(workspaceId, ucUid, (tx) =>
+        tx.snoozedThread.updateMany({
+          where: { id, workspaceId, state: SnoozedThreadState.CANCELLED, surfacingAt: claimedAt },
+          data: { state: SnoozedThreadState.ACTIVE, surfacingAt: null },
+        }),
+      )
+      .catch((error: unknown) =>
+        this.logger.warn(`unsnooze claim release failed for ${id}: ${(error as Error).message}`),
+      );
   }
 
   async unsnoozeThread(
@@ -579,12 +636,18 @@ export class SchedulingService {
     // its move confirmed (the process died between the claim and the move, or
     // before the confirm write). After the claim TTL it is re-claimed and moved
     // again: moves are idempotent, and a double move beats a lost wake.
+    // The same holds for an unsnooze claim stranded CANCELLED with its marker
+    // (a process death between the ACTIVE → CANCELLED claim and the James move,
+    // which no in-process release can undo): after the TTL it is re-claimed and
+    // moved once more. A legitimate CANCELLED has its marker cleared, so it is
+    // never touched here.
     const staleSurfacingBefore = new Date(now.getTime() - SchedulingService.CLAIM_TTL_MS);
     const rows = await this.prisma.systemClient.snoozedThread.findMany({
       where: {
         OR: [
           { state: SnoozedThreadState.ACTIVE, snoozeUntil: { lte: now } },
           { state: SnoozedThreadState.SURFACED, surfacingAt: { lte: staleSurfacingBefore } },
+          { state: SnoozedThreadState.CANCELLED, surfacingAt: { lte: staleSurfacingBefore } },
         ],
       },
       take,
@@ -604,7 +667,9 @@ export class SchedulingService {
           where:
             row.state === SnoozedThreadState.SURFACED
               ? { id: row.id, state: SnoozedThreadState.SURFACED, surfacingAt: row.surfacingAt }
-              : { id: row.id, state: SnoozedThreadState.ACTIVE },
+              : row.state === SnoozedThreadState.CANCELLED
+                ? { id: row.id, state: SnoozedThreadState.CANCELLED, surfacingAt: row.surfacingAt }
+                : { id: row.id, state: SnoozedThreadState.ACTIVE },
           data: { state: SnoozedThreadState.SURFACED, surfacingAt: claimedAt },
         });
       } catch (err) {

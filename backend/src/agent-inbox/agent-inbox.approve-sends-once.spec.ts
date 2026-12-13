@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { ConflictException } from '@nestjs/common';
 import {
   AgentInboxKind,
   AgentInboxState,
@@ -433,24 +434,24 @@ describe('agent-inbox approve: sends exactly once (service-level)', () => {
     }
   });
 
-  it('rejecting an approved item does not unsend: refused as a no-op, message stays sent', async () => {
+  it('rejecting an approved item does not unsend: refused with a 409, message stays sent', async () => {
     const { rows, service, engine } = harness([makeRow('item-1', WS_A)]);
 
     await service.approveAgentInboxItem(WS_A, UID_A, 'item-1', { note: 'lgtm', trustRecipients: false });
     expect(engine).toHaveBeenCalledTimes(1);
     expect(rows[0].message).toMatchObject({ status: EmailMessageStatus.SENT });
 
-    const out = await service.rejectAgentInboxItem(WS_A, UID_A, 'item-1', 'second thoughts');
+    // A reject that lost the race to the approve must not report success over
+    // an APPROVED draft (P3-1): it conflicts, and the sent message is untouched.
+    await expect(
+      service.rejectAgentInboxItem(WS_A, UID_A, 'item-1', 'second thoughts'),
+    ).rejects.toBeInstanceOf(ConflictException);
 
     expect(engine).toHaveBeenCalledTimes(1);
     expect(rows[0]).toMatchObject({ state: AgentInboxState.APPROVED, reviewNote: 'lgtm' });
     expect(rows[0].message).toMatchObject({
       status: EmailMessageStatus.SENT,
       providerMessageId: 'fictional-provider-message',
-    });
-    expect(out).toMatchObject({
-      inbox: expect.objectContaining({ state: 'approved', review_note: 'lgtm' }),
-      message: expect.objectContaining({ status: 'sent' }),
     });
   });
 

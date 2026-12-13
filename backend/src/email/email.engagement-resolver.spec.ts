@@ -11,7 +11,8 @@ describe('EmailService engagement resolver', () => {
         create: jest.fn().mockResolvedValue({ id: 'evt-1' }),
       },
       emailMessage: {
-        update: jest.fn().mockResolvedValue({ status: EmailMessageStatus.DELIVERED }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findFirst: jest.fn().mockResolvedValue({ status: EmailMessageStatus.DELIVERED }),
       },
     };
     const systemClient = {

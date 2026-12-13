@@ -376,6 +376,10 @@ export class WorkspacesController {
   @ApiResponse({ status: 200, description: 'Revoked.' })
   @ApiResponse({ status: 403, description: 'Requires the admin role or higher.' })
   @ApiResponse({ status: 404, description: 'No such invitation in this organization.' })
+  @ApiResponse({
+    status: 409,
+    description: 'The invitation is no longer pending (e.g. it was accepted).',
+  })
   async revokeInvite(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,

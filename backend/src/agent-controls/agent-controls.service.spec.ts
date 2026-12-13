@@ -13,7 +13,7 @@ describe('AgentControlsService', () => {
 
   function makeTx() {
     return {
-      workspace: { findUnique: jest.fn(), update: jest.fn() },
+      workspace: { findUnique: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       agentActionEvent: { create: jest.fn(), findMany: jest.fn(), count: jest.fn() },
       threadDisposition: { count: jest.fn() },
       agentInboxItem: { count: jest.fn() },
@@ -42,8 +42,8 @@ describe('AgentControlsService', () => {
     const out = await svcOf(tx).setControls(WS, UID, true);
 
     expect(out).toEqual({ agents_paused: true });
-    expect(tx.workspace.update).toHaveBeenCalledWith({
-      where: { id: WS },
+    expect(tx.workspace.updateMany).toHaveBeenCalledWith({
+      where: { id: WS, agentsPaused: false },
       data: { agentsPaused: true },
     });
     expect(tx.agentActionEvent.create).toHaveBeenCalledWith({
@@ -55,7 +55,7 @@ describe('AgentControlsService', () => {
     const tx = makeTx();
     tx.workspace.findUnique.mockResolvedValue({ agentsPaused: true });
     await svcOf(tx).setControls(WS, UID, true);
-    expect(tx.workspace.update).not.toHaveBeenCalled();
+    expect(tx.workspace.updateMany).not.toHaveBeenCalled();
     expect(tx.agentActionEvent.create).not.toHaveBeenCalled();
   });
 
