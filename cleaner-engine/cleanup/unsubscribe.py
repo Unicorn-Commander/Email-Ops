@@ -233,15 +233,15 @@ def _resolve_host(host: str) -> list[str]:
 
 
 def _checked_public_address(url: str) -> tuple[Optional[str], Optional[str]]:
-    """(ip, None) when url is http(s) to a host whose EVERY address is public,
+    """(ip, None) when url is HTTPS to a host whose EVERY address is public,
     else (None, why not). ``ip`` is the address the caller must connect to: the
     host is resolved exactly once, here, and never again at connect time."""
     try:
         parsed = strict_parse(url)
     except UnsafeURL:
         return None, "one-click URL is invalid"
-    if parsed.scheme not in ("https", "http"):
-        return None, "one-click URL is not http(s)"
+    if parsed.scheme != "https":
+        return None, "one-click URL must use HTTPS"
     host = parsed.host.rstrip(".")
     if not host or host == "localhost" or host.endswith(".localhost"):
         return None, "one-click URL host is not public"
@@ -368,7 +368,7 @@ def unsubscribe_sender(provider: Any, sender: str) -> SenderUnsubscribeResult:
 
     # 1) One-click POST (preferred).
     if has_one_click_post(list_unsub_post):
-        https_uris = classified["https"] or classified["http"]
+        https_uris = classified["https"]
         if https_uris:
             ok, detail = _one_click_post(https_uris[0])
             if ok:

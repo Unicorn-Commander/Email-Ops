@@ -122,6 +122,22 @@ def test_one_click_never_follows_redirects():
     assert result.status == STATUS_UNSUBSCRIBED
 
 
+def test_one_click_http_url_is_not_requested():
+    from cleanup.unsubscribe import _one_click_post
+
+    with patch("cleanup.unsubscribe._pinned_post") as post:
+        accepted, detail = _one_click_post("http://unsub.example/u")
+    assert accepted is False
+    assert detail == "one-click URL must use HTTPS"
+    post.assert_not_called()
+
+    provider = _StubProvider(_one_click_msg("http://unsub.example/u"))
+    with patch("cleanup.unsubscribe._pinned_post") as post:
+        result = unsubscribe_sender(provider, "promo@shop.com")
+    assert result.status == STATUS_LINK_RETURNED
+    post.assert_not_called()
+
+
 def test_one_click_failed_http():
     msg = _Msg(
         "m1",
@@ -283,7 +299,7 @@ def test_one_click_refuses_literal_and_localhost_hosts_without_dns(monkeypatch, 
     with patch("cleanup.unsubscribe._pinned_post") as post:
         result = unsubscribe_sender(provider, "promo@shop.com")
     post.assert_not_called()
-    assert result.status == STATUS_FAILED
+    assert result.status == (STATUS_LINK_RETURNED if url.startswith("http://") else STATUS_FAILED)
 
 
 def test_one_click_unresolvable_host_fails_without_post(monkeypatch):
@@ -299,7 +315,7 @@ def test_one_click_unresolvable_host_fails_without_post(monkeypatch):
     assert "did not resolve" in result.detail
 
 
-@pytest.mark.parametrize("url", ["https://unsub.example/u?id=1", "http://unsub.example/u"])
+@pytest.mark.parametrize("url", ["https://unsub.example/u?id=1"])
 def test_one_click_public_host_posts_with_timeout_no_redirects(url):
     provider = _StubProvider(_one_click_msg(url))
     with patch("cleanup.unsubscribe._pinned_post") as post:
@@ -348,8 +364,11 @@ def test_one_click_refuses_ambiguous_urls_without_request(monkeypatch, url):
     with patch("cleanup.unsubscribe._pinned_post") as post:
         result = unsubscribe_sender(provider, "promo@shop.com")
     post.assert_not_called()
-    assert result.status == STATUS_FAILED
-    assert result.detail == "one-click URL is invalid"
+    if url.startswith("http://"):
+        assert result.status == STATUS_LINK_RETURNED
+    else:
+        assert result.status == STATUS_FAILED
+        assert result.detail == "one-click URL is invalid"
 
 
 # R4 (review of #161): deprecated / tunnelled IPv6 forms of private space.
@@ -397,7 +416,7 @@ def _flipping_resolver(first, later):
     return resolve, calls
 
 
-@pytest.mark.parametrize("url,port", [("https://rebind.example/u", 443), ("http://rebind.example/u", 80)])
+@pytest.mark.parametrize("url,port", [("https://rebind.example/u", 443)])
 def test_one_click_dials_the_checked_ip_when_dns_flips(monkeypatch, url, port):
     """Resolver answers public first, then 127.0.0.1. The socket must dial the
     public address that passed the check; the hostname is never resolved again."""
