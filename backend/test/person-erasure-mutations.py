@@ -17,6 +17,9 @@ PENDING = BACKEND / "src/ops/person-erasure.pending.ts"
 MAILBOXES = BACKEND / "src/ops/person-erasure.mailboxes.ts"
 
 
+APPLY_ANCHOR = "// No catch here: a failed assertion or SQL statement rolls back ALL work."
+
+
 def refusal(message):
     original = f"throw new ErasureRefusal('{message}');"
     return original, original.replace("throw ", "void ", 1)
@@ -70,6 +73,13 @@ MUTATIONS = [
     ("O1-activity-filter", BACKEND / "src/agent-controls/agent-controls.service.ts",
      "where: { workspaceId, NOT: { id: { startsWith: PERSON_ERASURE_LEDGER_PREFIX } } },",
      "where: { workspaceId },", "O1 every agent_action_events reader"),
+    # R-1: an apply that writes a co-member's rows in another workspace they belong to.
+    ("R-1-other-workspace", SOURCE, APPLY_ANCHOR,
+     "await tx.$executeRaw`UPDATE mail_contacts SET \"displayName\" = 'Unplanned' "
+     "WHERE \"workspaceId\" <> ${options.workspace} AND \"workspaceId\" IN (SELECT "
+     "\"workspaceId\" FROM memberships WHERE \"userKey\" IN (SELECT \"userKey\" FROM "
+     "memberships WHERE \"workspaceId\" = ${options.workspace}))`;\n" + APPLY_ANCHOR,
+     "refuses other ACTIVE memberships"),
 ]
 
 

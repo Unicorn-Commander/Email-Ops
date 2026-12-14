@@ -439,7 +439,141 @@ beforeEach(async () => {
   await db.provisioningPolicy.create({
     data: { workspaceId: workspace, updatedByUcUid: people[0].id },
   });
+  await seedBystander(people[1], otherWorkspace);
 });
+
+/**
+ * R-1: the second person also lives in otherWorkspace, with a row in every
+ * table an erase rule matches by key or address, so a global erase has a
+ * bystander outside the target workspace.
+ */
+async function seedBystander(person: (typeof people)[number], workspaceId: string) {
+  const mailbox = `other-${person.mailbox}`;
+  await db.membership.create({ data: { workspaceId, userKey: person.key, role: 'MEMBER' } });
+  await db.mailboxAccount.create({
+    data: {
+      id: mailbox,
+      workspaceId,
+      emailAddress: person.email,
+      ownerKind: 'HUMAN',
+      ownerKey: person.key,
+      kind: 'human',
+    },
+  });
+  await db.emailMessage.create({
+    data: {
+      id: `other-sent-${person.id}`,
+      workspaceId,
+      mailboxAccountId: mailbox,
+      actorUcUid: person.key,
+      status: 'SENT',
+      fromAddress: person.email,
+      toAddress: 'third-party@example.com',
+      body: 'Fictional bystander correspondence',
+    },
+  });
+  await db.trustedCorrespondent.create({
+    data: { workspaceId, address: person.email, addedByUcUid: person.key },
+  });
+  await db.mailContact.create({
+    data: {
+      workspaceId,
+      mailboxAccountId: mailbox,
+      email: person.email,
+      displayName: 'Fictional Bystander',
+    },
+  });
+  await db.mailboxGrant.create({
+    data: {
+      workspaceId,
+      memberKey: person.key,
+      mailboxAccountId: mailbox,
+      grantedByKey: person.key,
+    },
+  });
+  await db.mailRule.create({
+    data: {
+      workspaceId,
+      mailboxId: mailbox,
+      name: 'Fictional bystander rule',
+      priority: 1,
+      match: {},
+      actions: [{ type: 'FORWARD_COPY', value: person.email }],
+      createdBy: person.id,
+    },
+  });
+  await db.agentSendKit.create({
+    data: {
+      kitId: `other-kit-${person.id}`,
+      workspaceId,
+      state: 'APPROVED',
+      title: 'Fictional bystander kit',
+      proposedBy: person.id,
+      approvedBy: person.key,
+      templateSha256: 'fictional',
+      bodyTemplate: 'Example',
+      placeholderRules: {},
+      optionalLines: [],
+      subjects: ['Example'],
+      recipients: [person.email],
+      recipientHashes: [personHash(person.email)],
+      fromAddress: 'mailbox@example.com',
+      capPerDay: 1,
+      expiresAt: future,
+    },
+  });
+  await db.standingApproval.create({
+    data: {
+      workspaceId,
+      campaignKey: `other-campaign-${person.id}`,
+      mailboxId: mailbox,
+      fromAddress: 'mailbox@example.com',
+      templateSha256: 'fictional',
+      bodyTemplate: 'Example',
+      placeholderRules: {},
+      optionalLines: [],
+      subjects: ['Example'],
+      recipientRules: {},
+      capPerDay: 1,
+      expiresAt: new Date(Date.now() + 60_000),
+      createdBy: person.id,
+      requestedBy: person.key,
+      approvedBy: person.email,
+      approvedAt: new Date(),
+    },
+  });
+}
+
+const BYSTANDER_TABLES = [
+  'memberships',
+  'mailbox_accounts',
+  'email_messages',
+  'trusted_correspondents',
+  'mail_contacts',
+  'mailbox_grants',
+  'mail_rules',
+  'agent_send_kits',
+  'standing_approvals',
+];
+
+/** Every otherWorkspace row that names the bystander and not the erased person. */
+function bystanderRows(snap: Record<string, Record<string, unknown>[]>) {
+  const erased = people[0].id.toLowerCase();
+  const bystander = people[1].id.toLowerCase();
+  const result: Record<string, Record<string, unknown>[]> = {};
+  for (const [table, rows] of Object.entries(snap)) {
+    result[table] = rows.filter((row) => {
+      const text = JSON.stringify(row).toLowerCase();
+      return (
+        row.workspaceId === otherWorkspace && text.includes(bystander) && !text.includes(erased)
+      );
+    });
+  }
+  // Guard against a vacuous pass: the seed must reach every matched table.
+  for (const table of BYSTANDER_TABLES)
+    expect({ table, seeded: result[table].length > 0 }).toEqual({ table, seeded: true });
+  return result;
+}
 const S4_TABLES = [
   'mailbox_accounts',
   'sms_accounts',
@@ -493,6 +627,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
     const applied = await erasePerson(db, options({ apply: true }));
     expect(applied.counts).toEqual(plan.counts);
     const after = await snapshot();
+    expect(bystanderRows(after)).toEqual(bystanderRows(before));
     for (const [table, count] of Object.entries(plan.counts)) {
       // Comparing canonical DB JSON also catches unplanned changes to another user's columns.
       const changed = before[table].filter(
@@ -584,6 +719,22 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
 
   it('refuses other ACTIVE memberships until --all-workspaces, then revokes both', async () => {
     await db.membership.create({ data: { workspaceId: otherWorkspace, userKey: people[0].key } });
+    // R-1: the erased person also left traces in otherWorkspace, beside the bystander's rows.
+    await db.trustedCorrespondent.create({
+      data: {
+        workspaceId: otherWorkspace,
+        address: people[0].email,
+        addedByUcUid: people[1].key,
+      },
+    });
+    await db.mailContact.create({
+      data: {
+        workspaceId: otherWorkspace,
+        mailboxAccountId: `other-${people[1].mailbox}`,
+        email: people[0].email,
+        displayName: 'Fictional Example',
+      },
+    });
     const before = await snapshot();
     await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(/all-workspaces/);
     expect(await snapshot()).toEqual(before);
@@ -591,6 +742,25 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
     expect(
       await db.membership.count({ where: { userKey: people[0].key, status: 'REVOKED' } }),
     ).toBe(2);
+    // The erase reached otherWorkspace, and left the bystander's rows there identical.
+    const after = await snapshot();
+    for (const [table, column] of [
+      ['trusted_correspondents', 'address'],
+      ['mail_contacts', 'email'],
+    ]) {
+      const named = (rows: Record<string, unknown>[]) =>
+        rows.filter(
+          (row) =>
+            row.workspaceId === otherWorkspace &&
+            String(row[column]).toLowerCase() === people[0].email.toLowerCase(),
+        ).length;
+      expect({ table, before: named(before[table]), after: named(after[table]) }).toEqual({
+        table,
+        before: 1,
+        after: 0,
+      });
+    }
+    expect(bystanderRows(after)).toEqual(bystanderRows(before));
   });
 
   it('repeat apply is a no-op with one ledger holding no raw identity or content', async () => {
