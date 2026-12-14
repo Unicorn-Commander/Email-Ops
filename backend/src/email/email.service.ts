@@ -303,7 +303,7 @@ interface EngineSendResult {
 
 /**
  * EO-SEND-CREDS-NOTSENT-1: true when the error is the credential-check outage
- * 503 from EngineMailProvider.credentialsForUser (#220) — database blip or
+ * 503 from EngineMailProvider.credentialsForUser (#220) - database blip or
  * broker outage while resolving the mailbox owner's token. Recognised by its
  * fixed code, never its message text: that throw happens BEFORE anything is
  * handed to a provider or engine, so on a send door it is a DEFINITE
@@ -2870,7 +2870,7 @@ export class EmailService {
       result = await this.callEngine(prep.send.mailbox, prep.send.req);
     } catch (error) {
       // EO-SEND-CREDS-NOTSENT-1: a credential-check outage throws BEFORE the
-      // provider/engine hand-off, so the mail provably never left — stamp the
+      // provider/engine hand-off, so the mail provably never left; stamp the
       // definite not-sent verdict (retryable) with the fixed code, not an
       // unknown outcome. Every other throw keeps the unknown-outcome handling.
       if (isMailboxCredentialsUnavailable(error)) {
@@ -5604,7 +5604,7 @@ export class EmailService {
       const raw = error instanceof Error ? error.message : String(error);
       this.logger.warn(`approval send engine threw: ${raw.slice(0, 200)}`);
       // EO-SEND-CREDS-NOTSENT-1: a credential-check outage throws BEFORE the
-      // provider/engine hand-off, so the mail provably never left — the claim is
+      // provider/engine hand-off, so the mail provably never left. The claim is
       // released back to PENDING (retryable) with the fixed code, never the
       // "may have been sent" unknown-outcome verdict. Every other throw keeps
       // the unknown-outcome handling.
