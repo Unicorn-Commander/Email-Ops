@@ -49,7 +49,8 @@ export async function pendingRules(
   });
   const kits = await tx.agentSendKit.findMany({
     where: {
-      proposedBy: { in: keys },
+      // S2: an erased APPROVER's authority must not outlive them either.
+      OR: [{ proposedBy: { in: keys } }, { approvedBy: { in: keys } }],
       state: { in: ['PROPOSED', 'APPROVED', 'EXPIRED', 'RETURNED'] },
     },
     select: { kitId: true },

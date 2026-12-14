@@ -3,6 +3,7 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { erasePerson, personHash } from './person-erasure';
 import { identifier } from './person-erasure.rules';
 import { visibleMailboxIds } from '../common/mailbox/mailbox-scope';
+import { agentSendKitRefusalReason, AgentSendKitRecord } from '../email/agent-send-kit';
 
 // Deliberately no fallback URL and no describe.skip: missing CI setup is a failure.
 if (!process.env.TEST_DATABASE_URL)
@@ -695,5 +696,55 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       /unclassified provider/,
     );
     expect(await snapshot()).toEqual(before);
+  });
+
+  it('S2 supersedes a kit proposed by a co-member but approved by the erased person', async () => {
+    const kit = await db.agentSendKit.create({
+      data: {
+        kitId: `approved-kit-${people[1].id}`,
+        workspaceId: workspace,
+        state: 'APPROVED',
+        title: 'Fictional approved kit',
+        proposedBy: people[1].key,
+        approvedBy: people[0].key,
+        approvedAt: new Date(),
+        templateSha256: 'fictional',
+        bodyTemplate: 'Example',
+        placeholderRules: {},
+        optionalLines: [],
+        subjects: ['Example'],
+        recipients: ['third-party@example.com'],
+        recipientHashes: [personHash('third-party@example.com')],
+        fromAddress: 'mailbox@example.com',
+        capPerDay: 1,
+        expiresAt: future,
+      },
+    });
+    const message = {
+      fromAddress: 'mailbox@example.com',
+      toAddress: 'third-party@example.com',
+      toAddresses: ['third-party@example.com'],
+      ccAddresses: [],
+      bccAddresses: [],
+      subject: 'Example',
+      body: 'Example',
+      attachments: [],
+    };
+    const guard = async () =>
+      agentSendKitRefusalReason({
+        message,
+        kit: (await db.agentSendKit.findUniqueOrThrow({
+          where: { kitId: kit.kitId },
+        })) as unknown as AgentSendKitRecord,
+        sentToday: 0,
+      });
+    expect(await guard()).not.toBe('kit_superseded');
+    await erasePerson(db, options({ apply: true }));
+    expect(await db.agentSendKit.findUniqueOrThrow({ where: { kitId: kit.kitId } })).toMatchObject({
+      state: 'SUPERSEDED',
+      approvedBy: null,
+      proposedBy: people[1].key,
+    });
+    expect(await guard()).toBe('kit_superseded');
   });
 });

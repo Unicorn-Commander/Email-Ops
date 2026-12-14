@@ -56,6 +56,9 @@ MUTATIONS = [
      ".filter(() => false)", "S1 deletes private connected accounts"),
     ("S1-unclassified", MAILBOXES, "if (unknown.length)", "if (false)",
      "refuses a person-owned mailbox with an unclassified provider"),
+    ("S2-approved-kits", PENDING, "{ proposedBy: { in: keys } }, { approvedBy: { in: keys } }",
+     "{ proposedBy: { in: keys } }",
+     "S2 supersedes a kit"),
 ]
 
 
