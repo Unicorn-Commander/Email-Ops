@@ -196,6 +196,13 @@ export class EngineMailProvider extends MailProviderPort {
       inReplyToThreadId: req.inReplyToThreadId ?? null,
       attachments: req.attachments,
     });
+    // EO-ENGINE-UNKNOWN-1: null from the client now means the send was PROVABLY
+    // never sent (dormant engine, connect-refused/DNS, a pre-send 4xx), so
+    // 'engine_unavailable' stays the retryable not-sent verdict. A lost reply
+    // after the request may have reached the engine arrives as a typed
+    // accepted:false with reason 'UNKNOWN_OUTCOME' and passes through untouched
+    // below, so callEngine marks unknownOutcome and a plain retry cannot offer
+    // the approver a double send.
     if (!res) {
       return {
         accepted: false,
