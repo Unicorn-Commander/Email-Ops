@@ -335,6 +335,34 @@ describe('EngineMailProvider', () => {
     expect(notConnected.engine.sendMail).not.toHaveBeenCalled();
   });
 
+  it('send: UNKNOWN_OUTCOME passes through for the unknown-outcome gate; null stays engine_unavailable (EO-ENGINE-UNKNOWN-1)', async () => {
+    const req = { from: 'person84@example.com', to: 'x@y.test', subject: 's', body: 'b' };
+
+    // The client's lost-reply verdict: accepted:false typed UNKNOWN_OUTCOME.
+    // The provider must NOT downgrade it to the retryable engine_unavailable.
+    const unknown = make({
+      user: { keycloakId: 'kc-sub-1' },
+      token: 'gtok',
+      send: { accepted: false, provider_message_id: null, thread_id: null, reason: 'UNKNOWN_OUTCOME' },
+    });
+    expect(await unknown.provider.send(gmailbox(), req)).toEqual({
+      accepted: false,
+      providerMessageId: null,
+      threadId: null,
+      reason: 'UNKNOWN_OUTCOME',
+    });
+
+    // null = provably never sent (dormant engine / connect-refused / 4xx):
+    // stays the retryable engine_unavailable, never the unknown verdict.
+    const unavailable = make({ user: { keycloakId: 'kc-sub-1' }, token: 'gtok', send: null });
+    expect(await unavailable.provider.send(gmailbox(), req)).toEqual({
+      accepted: false,
+      providerMessageId: null,
+      threadId: null,
+      reason: 'engine_unavailable',
+    });
+  });
+
   it('archiveThread: routes through the engine triage verb; ok && moved>0 → true', async () => {
     const { provider, engine } = make({
       user: { keycloakId: 'kc-sub-1' },
