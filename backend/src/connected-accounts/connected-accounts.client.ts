@@ -25,6 +25,29 @@ import {
 /** Time for the engine to send the stream's status line. */
 export const CHAT_STREAM_CONNECT_TIMEOUT_MS = 10_000;
 
+/**
+ * EO-ENGINE-UNKNOWN-1: transport codes that prove the request NEVER LEFT this
+ * process (connect refused / DNS never resolved). Anything else (abort after
+ * the body was written, socket reset, an unclassifiable error) may have
+ * reached the engine, so the send outcome is UNKNOWN.
+ */
+const NEVER_SENT_TRANSPORT_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+
+function transportErrorCode(err: unknown): string | null {
+  const e = err as { code?: string; cause?: { code?: string } } | null;
+  return e?.cause?.code ?? e?.code ?? null;
+}
+
+/**
+ * The client-side stand-in for "the engine may already have handed the mail to
+ * Gmail/Graph". `reason: 'UNKNOWN_OUTCOME'` is the verdict the provider lane
+ * and the UNKNOWN_OUTCOME approval flow (confirmUnknownOutcome) already speak;
+ * the mail may have left, so a plain retry is never offered for it.
+ */
+function engineSendOutcomeUnknown(): EngineMailSendResult {
+  return { accepted: false, provider_message_id: null, thread_id: null, reason: 'UNKNOWN_OUTCOME' };
+}
+
 @Injectable()
 export class CleanerEngineClient extends ConnectedAccountsEnginePort {
   private readonly logger = new Logger(CleanerEngineClient.name);
@@ -109,6 +132,69 @@ export class CleanerEngineClient extends ConnectedAccountsEnginePort {
     } catch (err) {
       this.logger.warn(`Cleaner Engine non-JSON response on ${path}: ${(err as Error).message}`);
       return null;
+    }
+  }
+
+  /**
+   * EO-ENGINE-UNKNOWN-1: the send-lane twin of `postJson`. A lost reply on
+   * /mail/send is NOT proof the mail was not sent: after the request body was
+   * written, a timeout/abort, a socket reset, a 5xx (or 3xx answered by the
+   * gateway in front of the engine), or a 2xx the client cannot parse all
+   * leave it possible the engine already handed the mail to Gmail/Graph, and
+   * a "definite not-sent" answer invites a double send on retry.
+   *
+   * Returns null ONLY for NEVER SENT: engine dormant (no url/token), or a
+   * connect-level error that proves the request never left (ECONNREFUSED,
+   * ENOTFOUND/EAI_AGAIN DNS), or a 4xx the engine answers before sending
+   * (400/401/403/422/429...). Anything else returns the synthetic
+   * `reason:'UNKNOWN_OUTCOME'` result so the provider lane and the
+   * confirmUnknownOutcome approval gate apply. Errors are logged by CLASS
+   * only - never a message, address, token or body.
+   */
+  private async postMailSend(body: unknown): Promise<EngineMailSendResult | null> {
+    const url = this.endpoint('/mail/send');
+    if (!url || !this.token) return null;
+
+    let res: Response;
+    try {
+      res = await this.fetchWithTimeout(url, {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      const cls = (err as Error | null)?.name ?? 'unknown';
+      const code = transportErrorCode(err) ?? 'none';
+      if (NEVER_SENT_TRANSPORT_CODES.has(code)) {
+        this.logger.warn(
+          `Cleaner Engine send transport error on /mail/send (class=${cls}, code=${code}): never sent`,
+        );
+        return null;
+      }
+      this.logger.warn(
+        `Cleaner Engine send transport error on /mail/send (class=${cls}, code=${code}): outcome UNKNOWN (abort/reset/unclassified - the request may have reached the engine)`,
+      );
+      return engineSendOutcomeUnknown();
+    }
+
+    if (!res.ok) {
+      if (res.status >= 400 && res.status < 500) {
+        this.logger.warn(`Cleaner Engine HTTP ${res.status} on /mail/send: never sent`);
+        return null;
+      }
+      this.logger.warn(
+        `Cleaner Engine HTTP ${res.status} on /mail/send: outcome UNKNOWN (the engine may already have submitted)`,
+      );
+      return engineSendOutcomeUnknown();
+    }
+
+    try {
+      return (await res.json()) as EngineMailSendResult;
+    } catch (err) {
+      this.logger.warn(
+        `Cleaner Engine non-JSON send response on /mail/send (class=${(err as Error | null)?.name ?? 'unknown'}): outcome UNKNOWN (the engine may already have submitted)`,
+      );
+      return engineSendOutcomeUnknown();
     }
   }
 
@@ -598,7 +684,9 @@ export class CleanerEngineClient extends ConnectedAccountsEnginePort {
       attachments?: { filename: string; mimeType: string; contentBase64: string }[];
     },
   ): Promise<EngineMailSendResult | null> {
-    return this.postJson<EngineMailSendResult>('/mail/send', {
+    // EO-ENGINE-UNKNOWN-1: send-lane classification (never-sent vs unknown);
+    // null now means "provably never left", a lost reply means unknown.
+    return this.postMailSend({
       provider,
       credentials,
       from: message.from,
