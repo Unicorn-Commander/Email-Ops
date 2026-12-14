@@ -4998,6 +4998,34 @@ export class EmailService {
             if (String(payload.action ?? '').toUpperCase() === 'UNSUBSCRIBE') {
               const targets = this.nativeUnsubscribeTargets(payload);
               if (targets.length === 0) return { kind: 'null' };
+              // EO-STATUS-GUARD-1C (P3-2): CLAIM PENDING → APPROVED before
+              // leaving the tx, the same shape the native bulk-triage branch
+              // below claims (reviewer P2-1). The one-click POSTs / mailto
+              // sends are external calls that run AFTER the tx; without this
+              // claim two concurrent approvals both ran them (double opt-out
+              // POSTs, double audit) and the bare final update clobbered the
+              // winner's attribution. A racing reject loses (its PENDING →
+              // REJECTED claim matches 0 rows and it 409s); a racing approve
+              // loses the claim and never reaches the POSTs.
+              const claimed = await tx.agentInboxItem.updateMany({
+                where: { id: itemId, workspaceId, state: AgentInboxState.PENDING },
+                data: { state: AgentInboxState.APPROVED },
+              });
+              if (claimed.count === 0) {
+                const current = await tx.agentInboxItem.findFirst({
+                  where: { id: itemId, workspaceId, ...this.agentInboxScopeWhere(scope) },
+                  include: { message: true },
+                });
+                return current
+                  ? {
+                      kind: 'result',
+                      value: {
+                        inbox: this.inboxView(current, current.message),
+                        message: current.message ? this.composeView(current.message) : null,
+                      },
+                    }
+                  : { kind: 'null' };
+              }
               return {
                 kind: 'native-unsubscribe',
                 itemId,
@@ -5353,7 +5381,31 @@ export class EmailService {
     if (prep.kind === 'native-unsubscribe') {
       // One-click POSTs and mailto sends are external calls, so execute them
       // outside the authorize transaction. Each target gets its own result.
-      const result = await this.runNativeUnsubscribe(prep.targets);
+      // The PENDING → APPROVED claim was already WON inside the authorize tx
+      // (EO-STATUS-GUARD-1C P3-2), so a concurrent reviewer never reaches this
+      // lane; a HARD failure releases the claim back to PENDING exactly as the
+      // native cleanup and calendar branches release theirs, keeping the item
+      // actionable (re-POSTs on retry are the same opt-out the approver chose).
+      const result = await this.runNativeUnsubscribe(prep.targets).catch(async (error: unknown) => {
+        try {
+          await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+            tx.agentInboxItem.updateMany({
+              where: {
+                id: prep.itemId,
+                workspaceId,
+                state: AgentInboxState.APPROVED,
+                reviewedAt: null,
+              },
+              data: { state: AgentInboxState.PENDING },
+            }),
+          );
+        } catch (revertError) {
+          this.logger.warn(
+            `native unsubscribe claim release failed for ${prep.itemId}: ${(revertError as Error).message}`,
+          );
+        }
+        throw error;
+      });
       return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
         const updated = await tx.agentInboxItem.update({
           where: { id: prep.itemId },

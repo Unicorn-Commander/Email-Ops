@@ -55,12 +55,18 @@ const INTEGRATION_SPECS = [
   // EO-STATUS-GUARD-1 (S3): both CLEANUP approve flips claim conditionally
   // (one APPROVED audit; the loser never clobbers the winner's attribution).
   'email/cleanup-approve-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1C (P3-2): the native-unsubscribe approve claims BEFORE the
+  // external POSTs (one external run, one APPROVED audit; a throw releases).
+  'email/unsubscribe-approve-claim.integration.spec.ts',
   // EO-STATUS-GUARD-1 (S4): the bulk suppression hold claims the draft while
   // PENDING; a racing approve wins (no clobber, truthful already_approved).
   'email/bulk-suppress-claim.integration.spec.ts',
   // EO-STATUS-GUARD-1 (S5): unsnooze claims ACTIVE→CANCELLED before the James
   // move (one external move; a failed move releases the claim).
   'scheduling/unsnooze-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1C (P3-a): CLEANUP items stranded APPROVED with reviewedAt
+  // null past the sweep window go back to PENDING once, with an audit line.
+  'scheduling/cleanup-stuck-reclaim.integration.spec.ts',
   // EO-STATUS-GUARD-1 (S6): setControls claims the transition from the prior
   // value (one PAUSED/RESUMED audit per real transition).
   'agent-controls/set-controls-claim.integration.spec.ts',

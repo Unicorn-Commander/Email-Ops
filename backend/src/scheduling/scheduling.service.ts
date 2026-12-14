@@ -92,6 +92,18 @@ export function stuckApprovedCleanupBatchReason(windowMs: number): string {
   );
 }
 
+/**
+ * EO-STATUS-GUARD-1C (P3-a): the detail recorded on the audit line written
+ * when a stuck CLEANUP inbox item is returned to PENDING.
+ */
+export function stuckApprovedCleanupItemReason(windowMs: number): string {
+  const minutes = Math.round(windowMs / 60_000);
+  return (
+    `cleanup approval reclaimed after ${minutes} minutes: claimed ` +
+    '(APPROVED, no review stamp) but never completed; item returned to PENDING for a retry'
+  );
+}
+
 @Injectable()
 export class SchedulingService {
   private readonly logger = new Logger(SchedulingService.name);
@@ -325,7 +337,98 @@ export class SchedulingService {
         );
       }
     }
-    return failed;
+    // EO-STATUS-GUARD-1C (P3-a): the same sweep window also reclaims stuck
+    // CLEANUP inbox items (see reclaimStuckApprovedCleanupItems), so a process
+    // death during a native bulk move — or a failed final stamp/audit tx —
+    // cannot strand an item APPROVED with reviewedAt null forever.
+    const reclaimedItems = await this.reclaimStuckApprovedCleanupItems(now, take);
+    return failed + reclaimedItems;
+  }
+
+  /**
+   * EO-STATUS-GUARD-1C (P3-a): CLEANUP approve claims PENDING → APPROVED
+   * before the external James moves run (#216 shape). A process death during
+   * the bulk move, or a failed final stamp/audit transaction, therefore
+   * leaves the item APPROVED with reviewedAt null — and the approve preamble
+   * treats non-PENDING as already decided, so nothing ever retries it. This
+   * sweep finds such items once the claim is older than the SAME window the
+   * stuck-batch sweep uses (default 30 minutes, env-overridable via
+   * CLEANUP_STUCK_CLAIM_MINUTES) and returns them to PENDING with an audit
+   * line, workspace-scoped. The re-check is conditional on the exact row the
+   * scan read (state, reviewedAt null, the same updatedAt), so a late
+   * completion that stamps between scan and write wins. If the reclaimed
+   * item's original approval was still alive and stamps after the reclaim,
+   * its unconditional final write re-APPROVES with full attribution — the
+   * truthful outcome (the work really ran). Existing status values only; the
+   * audit row reuses SEND_RECOVERED, the log's established recovery kind
+   * (a dedicated kind would need a migration, out of scope here).
+   */
+  async reclaimStuckApprovedCleanupItems(now = new Date(), take = 50): Promise<number> {
+    // Defensive: some hermetic test doubles build a partial systemClient.
+    const inbox = (
+      this.prisma.systemClient as unknown as {
+        agentInboxItem?: { findMany?: unknown };
+      }
+    ).agentInboxItem;
+    if (!inbox || typeof inbox.findMany !== 'function') return 0;
+
+    const windowMs = stuckApprovedCleanupBatchMs();
+    const cutoff = new Date(now.getTime() - windowMs);
+    const rows = await this.prisma.systemClient.agentInboxItem.findMany({
+      where: {
+        kind: 'CLEANUP',
+        state: AgentInboxState.APPROVED,
+        reviewedAt: null,
+        updatedAt: { lt: cutoff },
+      },
+      select: { id: true, workspaceId: true, draftedBy: true, updatedAt: true },
+      take,
+    });
+    let reclaimed = 0;
+    for (const row of rows) {
+      const reason = stuckApprovedCleanupItemReason(windowMs);
+      const updated = await this.prisma.withWorkspace(
+        row.workspaceId,
+        'scheduling-sweep',
+        async (tx) => {
+          // Conditional re-check inside the tenant fence: only the STILL-stuck
+          // row flips (same claim marker this scan read).
+          const flipped = await tx.agentInboxItem.updateMany({
+            where: {
+              id: row.id,
+              workspaceId: row.workspaceId,
+              state: AgentInboxState.APPROVED,
+              reviewedAt: null,
+              updatedAt: row.updatedAt,
+            },
+            data: {
+              state: AgentInboxState.PENDING,
+              reviewedByUcUid: null,
+              reviewNote: null,
+            },
+          });
+          if (flipped.count === 1) {
+            await tx.agentActionEvent.create({
+              data: {
+                workspaceId: row.workspaceId,
+                kind: AgentActionKind.SEND_RECOVERED,
+                agentKey: row.draftedBy,
+                messageId: null,
+                detail: reason,
+              },
+            });
+          }
+          return flipped.count;
+        },
+      );
+      if (updated === 1) {
+        reclaimed += 1;
+        this.logger.warn(
+          `cleanup-item sweep: item=${row.id} workspace=${row.workspaceId}: ${reason}`,
+        );
+      }
+    }
+    return reclaimed;
   }
 
   async snoozeThread(
