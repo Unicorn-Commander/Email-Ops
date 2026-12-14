@@ -19,7 +19,14 @@ import { Prisma } from '@prisma/client';
  * shutdown 57P0x, plus the socket/undici codes) walked through a short
  * `cause` chain. A PrismaClientValidationError (a code bug) is NOT covered.
  */
-const PRISMA_ENGINE_UNAVAILABLE_CODES = new Set(['P1001', 'P1002', 'P1003', 'P1008', 'P1011', 'P2024']);
+const PRISMA_ENGINE_UNAVAILABLE_CODES = new Set([
+  'P1001',
+  'P1002',
+  'P1003',
+  'P1008',
+  'P1011',
+  'P2024',
+]);
 
 /** pg SQLSTATE class 08 (connection exception) + admin shutdown, and the
  * node net / undici codes a lost database connection surfaces as. */
@@ -64,7 +71,10 @@ export function isDatabaseUnavailableError(err: unknown): boolean {
   let cur: unknown = err;
   for (let i = 0; i < 4 && cur && typeof cur === 'object'; i += 1) {
     const code = (cur as { code?: unknown }).code;
-    if (typeof code === 'string' && (DRIVER_UNAVAILABLE_CODES.has(code) || /^P10\d\d$/.test(code))) {
+    if (
+      typeof code === 'string' &&
+      (DRIVER_UNAVAILABLE_CODES.has(code) || /^P10\d\d$/.test(code))
+    ) {
       return true;
     }
     cur = (cur as { cause?: unknown }).cause;

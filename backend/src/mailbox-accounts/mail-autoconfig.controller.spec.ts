@@ -13,7 +13,9 @@ import { MailAutoconfigController } from './mail-autoconfig.controller';
 describe('MailAutoconfigController hosted-domain honesty (EO-ERRMASK-FIX-1b)', () => {
   function harness(admin: Partial<MailEngineAdminPort>) {
     const deviceConfig = {
-      buildThunderbirdAutoconfigXml: jest.fn((domain: string) => `<clientConfig for="${domain}" />`),
+      buildThunderbirdAutoconfigXml: jest.fn(
+        (domain: string) => `<clientConfig for="${domain}" />`,
+      ),
     } as unknown as DeviceConfigService;
     const config = { get: () => '' } as unknown as ConfigService;
     const controller = new MailAutoconfigController(
