@@ -57,7 +57,11 @@ export abstract class MailEngineAdminPort {
   /** Remove `domain` from the engine (idempotent; the caller decides when this is safe). */
   abstract removeDomain(domain: string): Promise<EngineProvisionResult>;
 
-  /** The domains the engine serves ([] when not configured / on failure). */
+  /**
+   * The domains the engine serves. [] when NOT configured (degrade-clean);
+   * throws ServiceUnavailableException when configured and the engine call
+   * FAILED (EO-ERRMASK-FIX-1b) — a failed list is never an empty engine.
+   */
   abstract listDomains(): Promise<EngineDomainInfo[]>;
 
   /**
@@ -92,7 +96,11 @@ export abstract class MailEngineAdminPort {
   /** Remove an engine account (idempotent). */
   abstract removeAccount(address: string): Promise<EngineProvisionResult>;
 
-  /** The accounts the engine hosts ([] when not configured / on failure). */
+  /**
+   * The accounts the engine hosts. [] when NOT configured (degrade-clean);
+   * throws ServiceUnavailableException when configured and the engine call
+   * FAILED (EO-ERRMASK-FIX-1b) — a failed list is never an empty engine.
+   */
   abstract listAccounts(): Promise<EngineAccountInfo[]>;
 
   /** Set a per-account size quota in bytes (null clears it). */

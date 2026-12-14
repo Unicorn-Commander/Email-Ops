@@ -1,4 +1,6 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { JsonWebTokenError } from 'jsonwebtoken';
 import { AuthService } from './auth.service';
 import { NoWorkspaceAccessException } from './no-workspace-access.exception';
 import { PrismaService } from '../prisma/prisma.service';
@@ -451,5 +453,73 @@ describe('AuthService.validateJwtPayload avatar claims', () => {
       'signed-bearer-token',
       expect.objectContaining({ cacheEntitlement: true }),
     );
+  });
+});
+
+/**
+ * EO-ERRMASK-FIX-1d: calendarSessionUser must keep null for the REAL negative
+ * (bad signature / claim mismatch / no such user) but a DATABASE failure in
+ * the user lookup is not "no session" - it answers a retryable 503.
+ */
+describe('AuthService.calendarSessionUser database honesty (EO-ERRMASK-FIX-1d)', () => {
+  const ISSUER = 'https://auth.example.test/realms/uchub';
+  const prisma = {
+    user: {
+      findUnique: jest.fn(),
+    },
+  } as unknown as PrismaService;
+
+  function makeService(verifyImpl: () => any) {
+    const jwt = { verify: jest.fn(verifyImpl) } as any;
+    return new AuthService(jwt, prisma);
+  }
+
+  const goodPayload = {
+    login_iss: ISSUER,
+    login_sub: 'kc-1',
+    uc_uid: 'kc-1',
+    sub: 'u1',
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('a Prisma connection error in the lookup answers 503, not null', async () => {
+    (prisma.user.findUnique as jest.Mock).mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError("Can't reach database server at `db:5432`", {
+        code: 'P1001',
+        clientVersion: '5.22.0',
+      }),
+    );
+    const svc = makeService(() => goodPayload);
+    await expect(svc.calendarSessionUser('session-jwt', ISSUER)).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+  });
+
+  it('a bad signature stays null (unchanged auth-negative)', async () => {
+    const svc = makeService(() => {
+      throw new JsonWebTokenError('invalid signature');
+    });
+    await expect(svc.calendarSessionUser('forged-jwt', ISSUER)).resolves.toBeNull();
+  });
+
+  it('an unknown user (lookup resolves null) stays null (unchanged)', async () => {
+    (prisma.user.findUnique as jest.Mock).mockResolvedValue(null);
+    const svc = makeService(() => goodPayload);
+    await expect(svc.calendarSessionUser('session-jwt', ISSUER)).resolves.toBeNull();
+  });
+
+  it('a real active session user still resolves (unchanged happy path)', async () => {
+    (prisma.user.findUnique as jest.Mock).mockResolvedValue({
+      id: 'u1',
+      isActive: true,
+      keycloakId: 'kc-1',
+    });
+    const svc = makeService(() => goodPayload);
+    await expect(svc.calendarSessionUser('session-jwt', ISSUER)).resolves.toMatchObject({
+      id: 'u1',
+    });
   });
 });

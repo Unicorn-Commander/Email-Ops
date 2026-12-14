@@ -203,6 +203,8 @@ describe('SuppressionService', () => {
         added: 1,
         already_present: 0,
         skipped_soft: 0,
+        scanError: false,
+        scanReason: null,
       });
       await expect(service.sweepHardBounces(workspaceId, { sinceDays: 7 })).resolves.toEqual({
         scanned: 1,
@@ -210,6 +212,8 @@ describe('SuppressionService', () => {
         added: 0,
         already_present: 1,
         skipped_soft: 0,
+        scanError: false,
+        scanReason: null,
       });
       expect(tx.suppressedRecipient.upsert).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -255,6 +259,8 @@ describe('SuppressionService', () => {
         added: 0,
         already_present: 0,
         skipped_soft: 2,
+        scanError: false,
+        scanReason: null,
       });
       expect(tx.suppressedRecipient.upsert).not.toHaveBeenCalled();
     });
@@ -280,6 +286,8 @@ describe('SuppressionService', () => {
         added: 1,
         already_present: 0,
         skipped_soft: 0,
+        scanError: false,
+        scanReason: null,
       });
       expect(tx.suppressedRecipient.upsert).not.toHaveBeenCalled();
     });
@@ -298,6 +306,50 @@ describe('SuppressionService', () => {
         added: 0,
         already_present: 0,
         skipped_soft: 0,
+        scanError: false,
+        scanReason: null,
+      });
+    });
+
+    // EO-ERRMASK-P3-1b: a James read error used to break the page loop / skip
+    // the thread SILENTLY - the sweep then reported a truncated scan as if it
+    // had completed. The result now carries scanError + a fixed short reason
+    // (never the exception text), and a clean scan keeps scanError false.
+    it('a failing folder-list read reports scanError instead of a complete-looking truncated scan', async () => {
+      stalwart.listFolderThreads.mockRejectedValue(new Error('jmap 500 boom from james.example.com'));
+      const out = await service.sweepHardBounces(workspaceId, { sinceDays: 7 });
+      expect(out).toEqual({
+        scanned: 0,
+        hard_bounces: 0,
+        added: 0,
+        already_present: 0,
+        skipped_soft: 0,
+        scanError: true,
+        scanReason: 'message_list_unavailable',
+      });
+      expect(JSON.stringify(out)).not.toContain('jmap 500 boom');
+    });
+
+    it('a failing thread-detail read reports scanError and the message is not silently skipped', async () => {
+      stalwart.getThreadDetail.mockRejectedValue(new Error('detail read exploded'));
+      const out = await service.sweepHardBounces(workspaceId, { sinceDays: 7 });
+      expect(out.scanError).toBe(true);
+      expect(out.scanReason).toBe('message_read_failed');
+      expect(out.scanned).toBe(0);
+      expect(JSON.stringify(out)).not.toContain('detail read exploded');
+    });
+
+    it('a clean scan that finds nothing still reports scanError false (empty stays honest)', async () => {
+      stalwart.listFolderThreads.mockResolvedValue({ threads: [], total: 0 });
+      const out = await service.sweepHardBounces(workspaceId, { sinceDays: 7 });
+      expect(out).toEqual({
+        scanned: 0,
+        hard_bounces: 0,
+        added: 0,
+        already_present: 0,
+        skipped_soft: 0,
+        scanError: false,
+        scanReason: null,
       });
     });
   });

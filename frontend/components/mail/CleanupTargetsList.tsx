@@ -94,6 +94,14 @@ export function CleanupTargetsList({
           {targets.scope === 'messages' ? ' across other senders' : ''}
         </p>
       )}
+
+      {/* EO-ERRMASK-P3-1b: the backend scan hit a read error, so these rows may
+          be a partial answer. Say so instead of presenting the list as complete. */}
+      {targets.scanError && (
+        <p className="mt-1.5 text-[10.5px] font-medium text-warning" role="status">
+          Could not read every message; try again.
+        </p>
+      )}
     </div>
   );
 }

@@ -50,6 +50,15 @@ export interface HardBounceSweepResult {
   added: number;
   already_present: number;
   skipped_soft: number;
+  /**
+   * EO-ERRMASK-P3-1b: a James read FAILED during the scan (page list or
+   * thread detail), so the counts above cover a TRUNCATED scan and must never
+   * be read as a complete sweep. `scanReason` is one fixed short code
+   * ('message_list_unavailable' | 'message_read_failed') - never the
+   * exception text. A clean scan (including a clean empty one) is false/null.
+   */
+  scanError: boolean;
+  scanReason: string | null;
 }
 
 type HardBounceCandidate = {
@@ -63,10 +72,16 @@ type HardBounceScan = {
   hardBounces: number;
   skippedSoft: number;
   candidates: HardBounceCandidate[];
+  /** EO-ERRMASK-P3-1b: see HardBounceSweepResult.scanError. */
+  scanError: boolean;
+  scanReason: string | null;
 };
 
 const HARD_BOUNCE_PAGE_SIZE = 100;
 const DEFAULT_HARD_BOUNCE_SINCE_DAYS = 7;
+/** EO-ERRMASK-P3-1b: fixed scan-failure reasons (never exception text). */
+const SCAN_ERROR_MESSAGE_LIST = 'message_list_unavailable';
+const SCAN_ERROR_MESSAGE_READ = 'message_read_failed';
 /** EO-COST-2a: the sweep window is capped so REST and MCP callers share one bound. */
 export const MAX_HARD_BOUNCE_SINCE_DAYS = 90;
 
@@ -190,6 +205,8 @@ export class SuppressionService {
       added: 0,
       already_present: 0,
       skipped_soft: 0,
+      scanError: false,
+      scanReason: null,
     };
     const candidates: HardBounceCandidate[] = [];
 
@@ -200,6 +217,13 @@ export class SuppressionService {
       result.hard_bounces += scan.hardBounces;
       result.skipped_soft += scan.skippedSoft;
       candidates.push(...scan.candidates);
+      // EO-ERRMASK-P3-1b: a mailbox whose scan hit a read error marks the
+      // whole sweep incomplete; the first fixed reason wins. The counts stay
+      // as read - the flag says they are NOT the whole story.
+      if (scan.scanError && !result.scanError) {
+        result.scanError = true;
+        result.scanReason = scan.scanReason;
+      }
     }
 
     if (candidates.length === 0) return result;
@@ -241,6 +265,8 @@ export class SuppressionService {
       hardBounces: 0,
       skippedSoft: 0,
       candidates: [],
+      scanError: false,
+      scanReason: null,
     };
     const seenMessages = new Set<string>();
     let offset = 0;
@@ -255,6 +281,12 @@ export class SuppressionService {
           query: null,
         });
       } catch {
+        // EO-ERRMASK-P3-1b: the page read FAILED - the scan stops here and must
+        // say so. Breaking silently made a truncated sweep look complete.
+        // The reason is a fixed code; the exception text (which may echo
+        // provider internals) is never carried into the result.
+        scan.scanError = true;
+        scan.scanReason = SCAN_ERROR_MESSAGE_LIST;
         break;
       }
       if (!page || page.threads.length === 0) break;
@@ -271,6 +303,11 @@ export class SuppressionService {
         try {
           details = await this.stalwart!.getThreadDetail(mailbox, thread.id);
         } catch {
+          // EO-ERRMASK-P3-1b: this thread could not be read; skipping it
+          // silently truncated the scan. Mark the scan incomplete (fixed
+          // reason, no exception text) and keep sweeping the rest.
+          scan.scanError = true;
+          scan.scanReason = scan.scanReason ?? SCAN_ERROR_MESSAGE_READ;
           continue;
         }
         for (const detail of details) {

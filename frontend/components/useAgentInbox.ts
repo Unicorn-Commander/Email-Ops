@@ -51,6 +51,8 @@ function decidedAt(item: AgentInboxItemView): number {
 export interface ReviewOutcome {
   ok: boolean;
   error?: string;
+  /** One-shot summary line for bulk actions (shown instead of the default). */
+  message?: string;
 }
 
 export interface BulkApproveOutcome extends ReviewOutcome {
@@ -79,7 +81,12 @@ export interface UseAgentInbox {
   approve: (itemId: string, note?: string, opts?: ApproveOptions) => Promise<ReviewOutcome>;
   /** Approve selected drafts and return the server's paced schedule. */
   bulkApprove: (itemIds: string[], note?: string, opts?: ApproveOptions) => Promise<BulkApproveOutcome>;
-  /** Reject selected drafts sequentially, then refresh once. */
+  /**
+   * Reject selected drafts sequentially, then refresh once. A 409 (already
+   * decided by a racing review) counts as handled and never aborts the rest;
+   * other errors stop the batch. `message` carries the one summary line when
+   * some items had already been handled.
+   */
   bulkReject: (itemIds: string[], note?: string) => Promise<ReviewOutcome>;
   /** Reject (never sends / never executes; NOTICE → dismisses). Refreshes on success. */
   reject: (itemId: string, note?: string) => Promise<ReviewOutcome>;
@@ -89,6 +96,60 @@ function messageOf(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.message;
   if (err instanceof Error) return err.message;
   return fallback;
+}
+
+/**
+ * EO-STATUS-GUARD-1C (P3-b): since #216 a reject that lost the race to an
+ * approve 409s ("This approval is no longer pending."). The old bulk loop let
+ * that 409 abort the whole batch, leaving the rest of the selection unrejected
+ * with a scary error. The loop is extracted here so the policy is unit-testable
+ * without rendering the hook: a 409 on ONE item counts it as already handled
+ * and the loop CONTINUES; any other error still stops the batch; a 401 is
+ * reported as a lapsed session so the caller can redirect.
+ */
+export interface BulkRejectLoopResult {
+  rejected: number;
+  alreadyHandled: number;
+  /** The error that stopped the loop (undefined = the loop ran to the end). */
+  error?: unknown;
+  sessionExpired?: boolean;
+}
+
+export async function bulkRejectIds(
+  itemIds: string[],
+  rejectOne: (itemId: string) => Promise<unknown>,
+  opts: {
+    isConflict?: (err: unknown) => boolean;
+    isSessionExpired?: (err: unknown) => boolean;
+  } = {},
+): Promise<BulkRejectLoopResult> {
+  const isConflict = opts.isConflict ?? ((err: unknown) => err instanceof ApiError && err.status === 409);
+  let rejected = 0;
+  let alreadyHandled = 0;
+  for (const itemId of itemIds) {
+    try {
+      await rejectOne(itemId);
+      rejected += 1;
+    } catch (err) {
+      if (opts.isSessionExpired?.(err)) {
+        return { rejected, alreadyHandled, error: err, sessionExpired: true };
+      }
+      if (isConflict(err)) {
+        alreadyHandled += 1;
+        continue;
+      }
+      return { rejected, alreadyHandled, error: err };
+    }
+  }
+  return { rejected, alreadyHandled };
+}
+
+/** One summary line when part of a bulk reject had already been decided. */
+export function formatBulkRejectSummary(rejected: number, alreadyHandled: number): string | null {
+  if (alreadyHandled === 0) return null;
+  const rejectedPart = `${rejected} item${rejected === 1 ? '' : 's'} rejected`;
+  const handledPart = `${alreadyHandled} already handled by another review`;
+  return `${rejectedPart}, ${handledPart}.`;
 }
 
 export function useAgentInbox(): UseAgentInbox {
@@ -243,17 +304,20 @@ export function useAgentInbox(): UseAgentInbox {
   const bulkReject = useCallback(
     async (itemIds: string[], note?: string): Promise<ReviewOutcome> => {
       if (!workspace) return { ok: false, error: 'No active workspace.' };
-      try {
-        for (const itemId of itemIds) {
-          await rejectAgentInboxItem(workspace.workspace_id, itemId, note);
-        }
-        await fetchFor(workspace, state, true);
-        if (typeof window !== 'undefined') window.dispatchEvent(new Event('agent-inbox:changed'));
-        return { ok: true };
-      } catch (err) {
-        if (guard401(err)) return { ok: false, error: 'Session expired.' };
-        return { ok: false, error: messageOf(err, 'Could not reject the selected items.') };
+      const loop = await bulkRejectIds(
+        itemIds,
+        (itemId) => rejectAgentInboxItem(workspace.workspace_id, itemId, note),
+        { isSessionExpired: (err) => err instanceof ApiError && err.status === 401 },
+      );
+      if (loop.error !== undefined) {
+        if (guard401(loop.error)) return { ok: false, error: 'Session expired.' };
+        return { ok: false, error: messageOf(loop.error, 'Could not reject the selected items.') };
       }
+      await fetchFor(workspace, state, true);
+      if (typeof window !== 'undefined') window.dispatchEvent(new Event('agent-inbox:changed'));
+      // A 409 mid-batch is not an error: report one truthful summary line.
+      const message = formatBulkRejectSummary(loop.rejected, loop.alreadyHandled);
+      return message ? { ok: true, message } : { ok: true };
     },
     [workspace, fetchFor, state, guard401],
   );

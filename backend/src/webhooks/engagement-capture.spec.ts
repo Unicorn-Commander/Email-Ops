@@ -377,4 +377,106 @@ describe('Engagement capture (verify DB; Stalwart MOCKED)', () => {
     expect(res.workspaceId).toBeNull();
     expect(res.emailMessageId).toBeNull();
   });
+
+  /**
+   * EO-TX-FIX-1 E3: a racing duplicate (P2002) must be mapped OUTSIDE the
+   * capture transaction (like the forward claim's P2002 in EO-FWD-CAPRACE-1
+   * r2). The failed INSERT aborts the PostgreSQL transaction; the old inner
+   * catch returned duplicateResult from the aborted transaction and Prisma's
+   * COMMIT was silently turned into a ROLLBACK - right result by luck, and a
+   * write added after the catch would have been lost while the code believed
+   * it committed.
+   *
+   * The race is provoked deterministically: the test wraps withWorkspace and,
+   * at the moment of the service's emailEngagementEvent.create, commits the
+   * SAME (workspaceId, provider, providerEventId) row from a separate
+   * connection, so the service's create takes a real P2002 inside its
+   * transaction.
+   */
+  it('EO-TX-FIX-1 E3: a raced duplicate maps to duplicateResult outside the tx, and a following write still persists', async () => {
+    const pmid = `pmid-race-${Date.now()}`;
+    const msg = await seedSentMessage(WS_A, pmid, `race-${Date.now()}`);
+    const body: PostmarkWebhookBody = {
+      RecordType: 'Bounce',
+      MessageID: pmid,
+      ID: 559001,
+      Type: 'HardBounce',
+      BouncedAt: '2026-06-03T16:00:00Z',
+    };
+    const racedEventId = mapPostmarkRecord(body)!.providerEventId;
+
+    let racedOnce = false;
+    let p2002EscapedCallback = false;
+    const orig = prisma.withWorkspace.bind(prisma);
+    /* eslint-disable @typescript-eslint/no-explicit-any */
+    (prisma as any).withWorkspace = (workspaceId: string, ucUid: string | null, fn: any, opts?: any) =>
+      orig(workspaceId, ucUid, async (tx: any) => {
+        const wrapped = new Proxy(tx, {
+          get(target, prop, receiver) {
+            if (prop === 'emailEngagementEvent') {
+              const model = target.emailEngagementEvent;
+              return new Proxy(model, {
+                get(m, p) {
+                  if (p === 'create') {
+                    return async (args: any) => {
+                      if (!racedOnce) {
+                        racedOnce = true;
+                        // Committed duplicate from OUTSIDE the service tx,
+                        // just before the service's own create runs.
+                        await prisma.emailEngagementEvent.create({ data: args.data });
+                      }
+                      return m.create(args);
+                    };
+                  }
+                  const v = Reflect.get(m, p, m);
+                  return typeof v === 'function' ? v.bind(m) : v;
+                },
+              });
+            }
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+        try {
+          return await fn(wrapped);
+        } catch (err) {
+          if ((err as { code?: string }).code === 'P2002') p2002EscapedCallback = true;
+          throw err;
+        }
+      }, opts);
+    /* eslint-enable @typescript-eslint/no-explicit-any */
+
+    try {
+      const res = await service.recordEngagementEvent(capture(body));
+
+      // The duplicate path: clean duplicateResult, no status move by the loser.
+      expect(racedOnce).toBe(true);
+      expect(res.outcome).toBe('duplicate');
+      expect(res.emailMessageId).toBe(msg.id);
+      expect(res.statusAdvanced).toBe(false);
+      // RED on main: the P2002 was caught INSIDE the withWorkspace callback and
+      // Prisma COMMITed the aborted transaction anyway.
+      expect(p2002EscapedCallback).toBe(true);
+
+      // Exactly ONE engagement row for the raced key (the winner's).
+      const events = await prisma.emailEngagementEvent.findMany({
+        where: { workspaceId: WS_A, provider: 'postmark', providerEventId: racedEventId },
+      });
+      expect(events).toHaveLength(1);
+      const row = await prisma.emailMessage.findUnique({ where: { id: msg.id } });
+      expect(row?.status).toBe('SENT');
+
+      // A following write in the same request path persists on a fresh tx:
+      // a new Delivery event records AND advances the status to DELIVERED.
+      const follow = await service.recordEngagementEvent(
+        capture({ RecordType: 'Delivery', MessageID: pmid, DeliveredAt: '2026-06-03T16:30:00Z' }),
+      );
+      expect(follow.outcome).toBe('recorded');
+      expect(follow.statusAdvanced).toBe(true);
+      const row2 = await prisma.emailMessage.findUnique({ where: { id: msg.id } });
+      expect(row2?.status).toBe('DELIVERED');
+    } finally {
+      delete (prisma as unknown as { withWorkspace?: unknown }).withWorkspace;
+    }
+  });
 });

@@ -79,8 +79,12 @@ jobs:
 
       # Node inside a job sees every host core (40 on prod-host-1), so Jest's default
       # starts ~23-39 workers at ~700 MB each and the 8 GB per-job cap OOM-kills them.
+      # EO-CI-JEST-OOM-1: 2 workers, each capped at a 1 GB old-space, keep the
+      # unit job far inside the cap (types are still gated by the tsc step above).
       - name: Unit tests (hermetic — NO database)
-        run: npm run test:unit -- --maxWorkers=4
+        run: npm run test:unit -- --maxWorkers=2
+        env:
+          NODE_OPTIONS: '--max-old-space-size=1024'
 
       - name: Apply schema to the CI Postgres (prisma migrate deploy)
         run: npx prisma migrate deploy

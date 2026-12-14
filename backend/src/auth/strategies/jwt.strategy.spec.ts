@@ -1,4 +1,6 @@
 import { UnauthorizedException, ServiceUnavailableException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { JsonWebTokenError } from 'jsonwebtoken';
 import { JwtStrategy } from './jwt.strategy';
 import { AuthService, __resetUserinfoCacheForTests } from '../auth.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -445,3 +447,86 @@ describe('JwtStrategy.validate forwards the bearer for a no-email human realm se
   });
 });
 
+
+/**
+ * EO-ERRMASK-FIX-1a: a database/driver failure inside the user lookup is
+ * neither "invalid token" nor "none found". Every real auth failure keeps its
+ * exact 401; an outage answers a retryable 503 (fail closed: still no user,
+ * but clients retry instead of re-signing-in and monitoring sees 5xx).
+ */
+describe('JwtStrategy.validate database failures (EO-ERRMASK-FIX-1a)', () => {
+  function makeStrategy(lookup: jest.Mock) {
+    const strategy = Object.create(JwtStrategy.prototype) as any;
+    strategy.authService = { validateJwtPayload: lookup };
+    strategy.brigadeTrustedIssuers = new Set<string>();
+    strategy.brigadeExpectedAudience = 'email-ops';
+    strategy.logger = { warn: jest.fn(), log: jest.fn() };
+    return strategy as JwtStrategy;
+  }
+
+  it('a Prisma connection error in the user lookup answers 503, not 401 "Invalid token"', async () => {
+    const lookup = jest.fn().mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError("Can't reach database server at `db:5432`", {
+        code: 'P1001',
+        clientVersion: '5.22.0',
+      }),
+    );
+    const strategy = makeStrategy(lookup);
+    let thrown: unknown;
+    await strategy.validate({ sub: 'u-1' }).catch((error: unknown) => {
+      thrown = error;
+    });
+    expect(thrown).toBeInstanceOf(ServiceUnavailableException);
+    expect(thrown).not.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('client init / unknown-request / rust-panic errors answer 503', async () => {
+    const errors = [
+      new Prisma.PrismaClientInitializationError('Failed to connect to the database', '5.22.0'),
+      new Prisma.PrismaClientUnknownRequestError('unknown engine failure', {
+        clientVersion: '5.22.0',
+      }),
+      new Prisma.PrismaClientRustPanicError('panic in query engine', '5.22.0'),
+    ];
+    for (const error of errors) {
+      const strategy = makeStrategy(jest.fn().mockRejectedValue(error));
+      let thrown: unknown;
+      await strategy.validate({ sub: 'u-1' }).catch((e: unknown) => {
+        thrown = e;
+      });
+      expect(thrown).toBeInstanceOf(ServiceUnavailableException);
+      expect(thrown).not.toBeInstanceOf(UnauthorizedException);
+    }
+  });
+
+  it('a pg/driver connection error answers 503 (undici cause chain too)', async () => {
+    const refused = Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:5432'), {
+      code: 'ECONNREFUSED',
+    });
+    const wrapped = Object.assign(new TypeError('fetch failed'), { cause: refused });
+    for (const error of [refused, wrapped]) {
+      const strategy = makeStrategy(jest.fn().mockRejectedValue(error));
+      let thrown: unknown;
+      await strategy.validate({ sub: 'u-1' }).catch((e: unknown) => {
+        thrown = e;
+      });
+      expect(thrown).toBeInstanceOf(ServiceUnavailableException);
+    }
+  });
+
+  it('an unknown user (lookup resolves null) stays 401 exactly as today', async () => {
+    const strategy = makeStrategy(jest.fn().mockResolvedValue(null));
+    await expect(strategy.validate({ sub: 'ghost' })).rejects.toMatchObject({
+      status: 401,
+      message: 'Invalid token',
+    });
+  });
+
+  it('a bad signature stays 401 "Invalid token" exactly as today', async () => {
+    const strategy = makeStrategy(jest.fn().mockRejectedValue(new JsonWebTokenError('invalid signature')));
+    await expect(strategy.validate({ sub: 'u-1' })).rejects.toMatchObject({
+      status: 401,
+      message: 'Invalid token',
+    });
+  });
+});

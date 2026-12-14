@@ -607,25 +607,27 @@ export class MailRulesService {
     // turned into a ROLLBACK). Let the create throw OUT of the transaction and
     // map P2002 to 'already_claimed' outside it, exactly like the removed
     // claimForward did with .catch on the withWorkspace promise.
+    // EO-TX-FIX-1 E2: the same rule for the send-cap errors. A 55P03 cap-lock
+    // timeout is a real SQL failure: the transaction is aborted the moment it
+    // happens, so catching it INSIDE the callback and returning 'send_cap'
+    // made Prisma COMMIT an aborted transaction (silently a ROLLBACK) — the
+    // result matched by luck, and any later tx write would have been lost.
+    // Both cap errors now leave the transaction and are mapped below, next to
+    // the P2002 mapping.
     try {
       return await this.prisma.withWorkspace(workspaceId, APPLICATOR_UC_UID, async (tx) => {
         const suppressed = await this.suppressions.findSuppressedInTx(tx, workspaceId, [
           destination,
         ]);
         if (suppressed) return 'suppressed' as const;
-        try {
-          await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
-        } catch (err) {
-          if (isWorkspaceSendCapError(err) || isSendCapLockTimeoutError(err))
-            return 'send_cap' as const;
-          throw err;
-        }
+        await assertWorkspaceSendCap(tx, workspaceId, FORWARD_RECIPIENT_COUNT);
         await tx.mailRuleForward.create({
           data: { workspaceId, ruleId, messageId: markerMessageId },
         });
         return null;
       });
     } catch (err) {
+      if (isWorkspaceSendCapError(err) || isSendCapLockTimeoutError(err)) return 'send_cap';
       if ((err as { code?: string }).code === 'P2002') return 'already_claimed';
       throw err;
     }

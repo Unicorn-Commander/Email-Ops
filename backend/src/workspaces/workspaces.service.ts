@@ -694,7 +694,11 @@ export class WorkspacesService {
     return rotated ? this.toInviteView(rotated.invite, rotated.token) : null;
   }
 
-  /** Revoke a pending invitation. ADMIN+. False → 404. */
+  /** Revoke a pending invitation. ADMIN+. False → 404. A revoke that lost the
+   * race to a concurrent ACCEPT 409s (revocation is an access decision — the
+   * caller reloads and removes the member). A revoke that lost the race to a
+   * concurrent REVOCATION, or reads an already-REVOKED invite, reports success
+   * (idempotent: the invite is in the requested terminal state). */
   async revokeInvite(workspaceId: string, user: User, inviteId: string): Promise<boolean> {
     await this.requireRole(workspaceId, user, WorkspaceRole.ADMIN);
     return this.prisma.withWorkspace(
@@ -703,11 +707,28 @@ export class WorkspacesService {
       async (tx) => {
         const invite = await tx.invitation.findFirst({ where: { id: inviteId, workspaceId } });
         if (!invite) return false;
-        if (invite.status === InvitationStatus.PENDING) {
-          await tx.invitation.update({
-            where: { id: invite.id, workspaceId },
-            data: { status: InvitationStatus.REVOKED },
-          });
+        if (invite.status !== InvitationStatus.PENDING) {
+          if (invite.status === InvitationStatus.REVOKED) return true;
+          throw conflict('invite_no_longer_pending', 'This invitation is no longer pending.');
+        }
+        // EO-STATUS-GUARD-1 (S7): revoke only an invite that is STILL PENDING.
+        // A concurrent writer may have claimed it after our read; a bare update
+        // would clobber its state. The claim matches 0 rows then and the row is
+        // left intact.
+        const { count } = await tx.invitation.updateMany({
+          where: { id: invite.id, workspaceId, status: InvitationStatus.PENDING },
+          data: { status: InvitationStatus.REVOKED },
+        });
+        if (count === 0) {
+          // Lost the claim: a concurrent write changed the invite between our
+          // PENDING read and this claim. Re-read and decide. A concurrent
+          // REVOCATION (an admin revoke, or a member removal revoking its
+          // invites) already put the invite in the state we wanted — idempotent
+          // success. An ACCEPT (or anything else) conflicts with the revoke —
+          // 409 so the admin can remove the member (P2-3).
+          const current = await tx.invitation.findFirst({ where: { id: invite.id, workspaceId } });
+          if (!current || current.status === InvitationStatus.REVOKED) return true;
+          throw conflict('invite_no_longer_pending', 'This invitation is no longer pending.');
         }
         return true;
       },

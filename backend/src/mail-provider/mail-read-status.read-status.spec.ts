@@ -58,6 +58,11 @@ function make(opts: {
 }) {
   const broker = {
     getProviderAccessToken: jest.fn().mockResolvedValue(opts.token ?? null),
+    getProviderAccessTokenOutcome: jest
+      .fn()
+      .mockResolvedValue(
+        opts.token ? { status: 'token', token: opts.token } : { status: 'not-linked' },
+      ),
   } as unknown as KeycloakBrokerService;
   const engine = {
     isConfigured: jest.fn().mockReturnValue(opts.configured ?? true),

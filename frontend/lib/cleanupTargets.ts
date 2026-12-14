@@ -29,6 +29,13 @@ export interface CleanupTargets {
   protected_count?: number;
   frees_bytes?: number;
   truncated?: boolean;
+  /**
+   * EO-ERRMASK-P3-1b: the backend preview scan HIT a read error, so rows may
+   * be truncated - the card must say so instead of presenting the partial
+   * list as complete. `scanReason` is a fixed code, never provider text.
+   */
+  scanError?: boolean;
+  scanReason?: string | null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -94,6 +101,8 @@ export function coerceCleanupTargets(raw: unknown): CleanupTargets | null {
       : undefined,
     frees_bytes: Number.isFinite(Number(rec.frees_bytes)) ? Number(rec.frees_bytes) : undefined,
     truncated: Boolean(rec.truncated),
+    scanError: rec.scanError === true || undefined,
+    scanReason: cleanStr(rec.scanReason),
   };
 }
 

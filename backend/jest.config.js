@@ -48,6 +48,38 @@ const INTEGRATION_SPECS = [
   'email/email.autonomy-wave7.spec.ts',
   // EO-TXN-1: a DB error in the compose context must not poison the compose tx.
   'email/email.compose-context-tx.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S1): the reject claim is conditional; a loser 409s.
+  'email/reject-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S2): the non-calendar NOTICE approve claims like the
+  // calendar branch; the loser is an idempotent no-op (one APPROVED audit).
+  'email/notice-approve-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S3): both CLEANUP approve flips claim conditionally
+  // (one APPROVED audit; the loser never clobbers the winner's attribution).
+  'email/cleanup-approve-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1C (P3-2): the native-unsubscribe approve claims BEFORE the
+  // external POSTs (one external run, one APPROVED audit; a throw releases).
+  'email/unsubscribe-approve-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S4): the bulk suppression hold claims the draft while
+  // PENDING; a racing approve wins (no clobber, truthful already_approved).
+  'email/bulk-suppress-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S5): unsnooze claims ACTIVE→CANCELLED before the James
+  // move (one external move; a failed move releases the claim).
+  'scheduling/unsnooze-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1C (P3-a): CLEANUP items stranded APPROVED with reviewedAt
+  // null past the sweep window go back to PENDING once, with an audit line.
+  'scheduling/cleanup-stuck-reclaim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S6): setControls claims the transition from the prior
+  // value (one PAUSED/RESUMED audit per real transition).
+  'agent-controls/set-controls-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S7): revokeInvite claims PENDING→REVOKED (a racing
+  // accept's ACCEPTED status survives; FOR-UPDATE barrier).
+  'workspaces/revoke-invite-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (S8): the engagement status advance is claimed from the
+  // prior status; a racing capture can't regress a terminal BOUNCED.
+  'webhooks/engagement-status-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1 (OPT): expire-on-read claims the kit flip conditionally
+  // (a racing rejection survives the read; lazy expiry still lands).
+  'email/send-kit-expire-claim.integration.spec.ts',
   'trusted-correspondents/trusted-correspondents.cross-tenant.spec.ts',
   // Batch B: agent activity/metrics follow the caller's mailbox scope.
   'agent-controls/agent-controls.mailbox-scope.integration.spec.ts',
@@ -98,8 +130,11 @@ const INTEGRATION_SPECS = [
 const base = {
   rootDir: 'src',
   moduleFileExtensions: ['js', 'json', 'ts'],
+  // EO-CI-JEST-OOM-1: isolatedModules makes ts-jest transpile per-file
+  // instead of building a full type graph per worker. Full type checking
+  // stays gated by the CI `tsc --noEmit` step (runs before the tests).
   transform: {
-    '^.+\\.ts$': 'ts-jest',
+    '^.+\\.ts$': ['ts-jest', { isolatedModules: true }],
     '^.+\\.js$': '<rootDir>/../jest-esm-transformer.cjs',
   },
   transformIgnorePatterns: [],

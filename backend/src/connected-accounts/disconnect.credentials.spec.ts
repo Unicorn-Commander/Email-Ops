@@ -43,6 +43,7 @@ describe('mailbox Disconnect credential wipe (#82)', () => {
     prisma: { withWorkspace: jest.Mock; user: { update: jest.Mock } };
     broker: {
       getProviderAccessToken: jest.Mock;
+      getProviderAccessTokenOutcome: jest.Mock;
       unlinkBrokerIdentity: jest.Mock;
     };
     membership: { resolveAndAuthorize: jest.Mock; listActiveMemberships: jest.Mock };
@@ -119,6 +120,9 @@ describe('mailbox Disconnect credential wipe (#82)', () => {
     const broker = {
       getProviderAccessToken: jest.fn(
         async (_user: unknown, alias: string) => links.get(alias) ?? null,
+      ),
+      getProviderAccessTokenOutcome: jest.fn(async (_user: unknown, alias: string) =>
+        links.has(alias) ? { status: 'token', token: links.get(alias) } : { status: 'not-linked' },
       ),
       unlinkBrokerIdentity: jest.fn(async (_user: unknown, alias: string) => {
         const alreadyAbsent = !links.has(alias);

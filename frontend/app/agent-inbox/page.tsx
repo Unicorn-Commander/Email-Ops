@@ -203,7 +203,10 @@ export default function AgentInboxPage() {
     setBulkError(null);
     const outcome = await inbox.bulkReject(selectedPendingIds, bulkNote.trim() || undefined);
     if (outcome.ok) {
-      setBulkMessage(`${selectedPendingIds.length} item${selectedPendingIds.length === 1 ? '' : 's'} rejected.`);
+      setBulkMessage(
+        outcome.message ??
+          `${selectedPendingIds.length} item${selectedPendingIds.length === 1 ? '' : 's'} rejected.`,
+      );
       setSelected(new Set());
     } else {
       setBulkError(outcome.error ?? 'Could not reject the selected items.');
