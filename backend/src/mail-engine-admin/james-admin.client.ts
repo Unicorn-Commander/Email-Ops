@@ -15,15 +15,21 @@
  *
  * DEGRADE-CLEAN (binding): when JAMES_WEBADMIN_URL is unset, `isConfigured()` is
  * false and every method returns `provisioned:false` (or []) WITHOUT a network
- * call and NEVER throws. Every method is also individually safe when a single
+ * call and NEVER throws. Every mutation is also individually safe when a single
  * call fails (transport error / non-2xx → reported, not thrown). Operations are
  * idempotent: re-provisioning an existing object reports success.
+ *
+ * EO-ERRMASK-FIX-1b exception: when CONFIGURED, the READ lists
+ * (listDomains / listAccounts) throw ServiceUnavailableException on a
+ * transport error / non-2xx / unreadable body. A failed list is an outage,
+ * not an empty engine: collapsing it to [] made autoconfig answer 400
+ * "Domain is not hosted here" for a hosted domain.
  *
  * Auth: WebAdmin runs either unauthenticated (trusted-network / loopback dev) or
  * behind a JWT. When JAMES_WEBADMIN_JWT is set it is sent as a Bearer token.
  */
 
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomBytes } from 'crypto';
 import { domainToASCII } from 'url';
@@ -205,16 +211,33 @@ export class JamesAdminClient extends MailEngineAdminPort {
     return this.result(res, `removeDomain(${domain})`, true);
   }
 
+  /**
+   * EO-ERRMASK-FIX-1b: a FAILED list is never an EMPTY list. When configured,
+   * a transport error / non-2xx / bad JSON throws ServiceUnavailableException
+   * (mirrors the `error: true` honesty of james.client listFolderThreads): a
+   * WebAdmin outage must not read as "this domain is not hosted here" (the
+   * autoconfig 400 that sent mail clients away) and never as "nothing here"
+   * for any future cleanup decision. Unconfigured stays degrade-clean [].
+   */
   async listDomains(): Promise<EngineDomainInfo[]> {
+    if (!this.isConfigured()) return [];
     const res = await this.req('GET', '/domains');
-    if (!res || !res.ok) return [];
-    try {
-      const arr = (await res.json()) as unknown;
-      if (!Array.isArray(arr)) return [];
-      return arr.filter((d): d is string => typeof d === 'string').map((domain) => ({ domain }));
-    } catch {
-      return [];
+    if (!res || !res.ok) {
+      const reason = res ? `HTTP ${res.status}` : 'transport error';
+      this.logger.warn(`James admin: listDomains failed (${reason}) — reporting unavailable`);
+      throw new ServiceUnavailableException('Mail engine administration is unavailable.');
     }
+    let arr: unknown;
+    try {
+      arr = await res.json();
+    } catch {
+      arr = undefined;
+    }
+    if (!Array.isArray(arr)) {
+      this.logger.warn('James admin: listDomains returned an unreadable body — reporting unavailable');
+      throw new ServiceUnavailableException('Mail engine administration is unavailable.');
+    }
+    return arr.filter((d): d is string => typeof d === 'string').map((domain) => ({ domain }));
   }
 
   async ensureAccount(
@@ -320,21 +343,31 @@ export class JamesAdminClient extends MailEngineAdminPort {
     return this.result(res, `removeAccount(${address})`, true);
   }
 
+  /** EO-ERRMASK-FIX-1b: same honesty contract as listDomains above. */
   async listAccounts(): Promise<EngineAccountInfo[]> {
+    if (!this.isConfigured()) return [];
     const res = await this.req('GET', '/users');
-    if (!res || !res.ok) return [];
-    try {
-      const arr = (await res.json()) as unknown;
-      if (!Array.isArray(arr)) return [];
-      const out: EngineAccountInfo[] = [];
-      for (const u of arr) {
-        const username = (u as Record<string, unknown>)?.['username'];
-        if (typeof username === 'string' && username) out.push({ address: username });
-      }
-      return out;
-    } catch {
-      return [];
+    if (!res || !res.ok) {
+      const reason = res ? `HTTP ${res.status}` : 'transport error';
+      this.logger.warn(`James admin: listAccounts failed (${reason}) — reporting unavailable`);
+      throw new ServiceUnavailableException('Mail engine administration is unavailable.');
     }
+    let arr: unknown;
+    try {
+      arr = await res.json();
+    } catch {
+      arr = undefined;
+    }
+    if (!Array.isArray(arr)) {
+      this.logger.warn('James admin: listAccounts returned an unreadable body — reporting unavailable');
+      throw new ServiceUnavailableException('Mail engine administration is unavailable.');
+    }
+    const out: EngineAccountInfo[] = [];
+    for (const u of arr) {
+      const username = (u as Record<string, unknown>)?.['username'];
+      if (typeof username === 'string' && username) out.push({ address: username });
+    }
+    return out;
   }
 
   async setQuota(address: string, quotaBytes: number | null): Promise<EngineProvisionResult> {
