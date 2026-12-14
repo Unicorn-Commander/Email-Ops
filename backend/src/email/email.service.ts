@@ -302,6 +302,24 @@ interface EngineSendResult {
 }
 
 /**
+ * EO-SEND-CREDS-NOTSENT-1: true when the error is the credential-check outage
+ * 503 from EngineMailProvider.credentialsForUser (#220) - database blip or
+ * broker outage while resolving the mailbox owner's token. Recognised by its
+ * fixed code, never its message text: that throw happens BEFORE anything is
+ * handed to a provider or engine, so on a send door it is a DEFINITE
+ * "not sent, retryable", not an "unknown outcome".
+ */
+function isMailboxCredentialsUnavailable(error: unknown): boolean {
+  if (!(error instanceof ServiceUnavailableException)) return false;
+  const body = error.getResponse();
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    (body as { code?: unknown }).code === 'mailbox_credentials_unavailable'
+  );
+}
+
+/**
  * What composeEmail's phase 1 (validate + record, in a short tx) hands to phase 2
  * (the external send, outside any tx). `done` short-circuits (idempotent hit or a
  * staged draft — nothing to send); `send` carries the QUEUED row + the plan.
@@ -2850,15 +2868,30 @@ export class EmailService {
     let result: EngineSendResult;
     try {
       result = await this.callEngine(prep.send.mailbox, prep.send.req);
-    } catch {
-      result = {
-        accepted: false,
-        providerMessageId: null,
-        threadId: null,
-        lane: null,
-        reason: 'UNKNOWN_OUTCOME',
-        unknownOutcome: true,
-      };
+    } catch (error) {
+      // EO-SEND-CREDS-NOTSENT-1: a credential-check outage throws BEFORE the
+      // provider/engine hand-off, so the mail provably never left; stamp the
+      // definite not-sent verdict (retryable) with the fixed code, not an
+      // unknown outcome. Every other throw keeps the unknown-outcome handling.
+      if (isMailboxCredentialsUnavailable(error)) {
+        result = {
+          accepted: false,
+          providerMessageId: null,
+          threadId: null,
+          lane: null,
+          reason: 'mailbox_credentials_unavailable',
+          unknownOutcome: false,
+        };
+      } else {
+        result = {
+          accepted: false,
+          providerMessageId: null,
+          threadId: null,
+          lane: null,
+          reason: 'UNKNOWN_OUTCOME',
+          unknownOutcome: true,
+        };
+      }
     }
 
     if (result.accepted && input.draftId && prep.send.mailbox) {
@@ -5570,14 +5603,30 @@ export class EmailService {
       // engine message (which can echo internal detail) goes to the log, truncated.
       const raw = error instanceof Error ? error.message : String(error);
       this.logger.warn(`approval send engine threw: ${raw.slice(0, 200)}`);
-      result = {
-        accepted: false,
-        providerMessageId: null,
-        threadId: null,
-        lane: null,
-        reason: 'engine_send_failed',
-        unknownOutcome: true,
-      };
+      // EO-SEND-CREDS-NOTSENT-1: a credential-check outage throws BEFORE the
+      // provider/engine hand-off, so the mail provably never left. The claim is
+      // released back to PENDING (retryable) with the fixed code, never the
+      // "may have been sent" unknown-outcome verdict. Every other throw keeps
+      // the unknown-outcome handling.
+      if (isMailboxCredentialsUnavailable(error)) {
+        result = {
+          accepted: false,
+          providerMessageId: null,
+          threadId: null,
+          lane: null,
+          reason: 'mailbox_credentials_unavailable',
+          unknownOutcome: false,
+        };
+      } else {
+        result = {
+          accepted: false,
+          providerMessageId: null,
+          threadId: null,
+          lane: null,
+          reason: 'engine_send_failed',
+          unknownOutcome: true,
+        };
+      }
     }
 
     // Wave 7 learning (default ON): the approval vouches for the external
