@@ -387,36 +387,40 @@ export class SchedulingService {
     let reclaimed = 0;
     for (const row of rows) {
       const reason = stuckApprovedCleanupItemReason(windowMs);
-      const updated = await this.prisma.withWorkspace(row.workspaceId, 'scheduling-sweep', async (tx) => {
-        // Conditional re-check inside the tenant fence: only the STILL-stuck
-        // row flips (same claim marker this scan read).
-        const flipped = await tx.agentInboxItem.updateMany({
-          where: {
-            id: row.id,
-            workspaceId: row.workspaceId,
-            state: AgentInboxState.APPROVED,
-            reviewedAt: null,
-            updatedAt: row.updatedAt,
-          },
-          data: {
-            state: AgentInboxState.PENDING,
-            reviewedByUcUid: null,
-            reviewNote: null,
-          },
-        });
-        if (flipped.count === 1) {
-          await tx.agentActionEvent.create({
-            data: {
+      const updated = await this.prisma.withWorkspace(
+        row.workspaceId,
+        'scheduling-sweep',
+        async (tx) => {
+          // Conditional re-check inside the tenant fence: only the STILL-stuck
+          // row flips (same claim marker this scan read).
+          const flipped = await tx.agentInboxItem.updateMany({
+            where: {
+              id: row.id,
               workspaceId: row.workspaceId,
-              kind: AgentActionKind.SEND_RECOVERED,
-              agentKey: row.draftedBy,
-              messageId: null,
-              detail: reason,
+              state: AgentInboxState.APPROVED,
+              reviewedAt: null,
+              updatedAt: row.updatedAt,
+            },
+            data: {
+              state: AgentInboxState.PENDING,
+              reviewedByUcUid: null,
+              reviewNote: null,
             },
           });
-        }
-        return flipped.count;
-      });
+          if (flipped.count === 1) {
+            await tx.agentActionEvent.create({
+              data: {
+                workspaceId: row.workspaceId,
+                kind: AgentActionKind.SEND_RECOVERED,
+                agentKey: row.draftedBy,
+                messageId: null,
+                detail: reason,
+              },
+            });
+          }
+          return flipped.count;
+        },
+      );
       if (updated === 1) {
         reclaimed += 1;
         this.logger.warn(
