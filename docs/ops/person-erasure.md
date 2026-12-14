@@ -77,6 +77,29 @@ original anchor workspace returns `no-op`, even after identity fields were
 cleared. Repeat apply still requires a hold reference. It does not repeat
 external work or rebuild deleted device references.
 
+## Contact cache and consent evidence
+
+`mail_contacts` is the recipient-autocomplete cache derived from mailbox
+history. Every row whose `email` matches the person (case-insensitive) is
+DELETED, which also removes its `displayName`. It has no evidence value and is
+rebuilt from remaining history.
+
+Three tables are KEPT on purpose. The dry-run and apply output list each one
+under `kept` with its reason and the number of rows matching the person's
+email:
+
+| Table | Why it is kept |
+| --- | --- |
+| `recipient_opt_outs` | Consent evidence. The opt-out must keep blocking product mail to the address. |
+| `suppressed_recipients` | Suppression evidence. The block must keep stopping every send to the address. |
+| `unsubscribe_tokens` | An unsubscribe link already delivered must keep recording an opt-out for the address. |
+
+These rows stay in plaintext, not hashed: the send guard
+(`src/unsubscribe/opt-out-rule.ts`, `findBlockingSuppression`) matches them on
+the normalized plaintext address. Hashing them here would silently re-enable
+mail to the erased person. Moving suppression to a hashed match is a separate
+change to the send path, outside this command.
+
 ## After commit
 
 The result lists the external steps. No durable Davis/James revocation queue

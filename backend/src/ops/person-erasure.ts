@@ -2,7 +2,14 @@ import { createHash } from 'crypto';
 import { pendingRules } from './person-erasure.pending';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { SCHEDULER_ADVISORY_LOCK_KEY } from '../scheduling/scheduling.worker';
-import { erasureRules, identifier, ErasureRefusal, ErasureRule } from './person-erasure.rules';
+import {
+  CONSENT_KEPT,
+  erasureRules,
+  identifier,
+  ErasureRefusal,
+  ErasureRule,
+  matches,
+} from './person-erasure.rules';
 import {
   privateMailboxes,
   privateMailboxRules,
@@ -163,6 +170,19 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
           action: rule.action,
           count: await countRule(tx, rule),
         });
+      const consentKept: { tables: string[]; action: string; reason: string; count: number }[] = [];
+      for (const kept of CONSENT_KEPT)
+        consentKept.push({
+          tables: [kept.table],
+          action: 'KEPT',
+          reason: kept.reason,
+          count: await countRule(tx, {
+            table: kept.table,
+            column: 'email',
+            action: 'KEPT',
+            where: matches('email', keys),
+          }),
+        });
       if (options.apply) {
         for (const rule of rules) {
           if (rule.set)
@@ -207,16 +227,12 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
         columns,
         kept: [
           {
-            tables: [
-              'mailbox_accounts',
-              'external_imap_accounts',
-              'email_messages',
-              'sms_messages',
-            ],
+            tables: ['mailbox_accounts', 'email_messages', 'sms_messages'],
             action: 'KEPT',
             reason:
               'workspace mailbox content (workspace-engine mailboxes only; private connected accounts are deleted)',
           },
+          ...consentKept,
         ],
       };
     },

@@ -109,6 +109,8 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
   clear('scheduled_sends', ['createdBy']);
   clear('mail_rules', ['createdBy']);
   remove('trusted_correspondents', 'address');
+  // S3: derived recipient-autocomplete cache; rebuilt from history, no evidence value.
+  remove('mail_contacts', 'email');
   clear('trusted_correspondents', ['addedByUcUid']);
   clear('agent_inbox_items', ['reviewedByUcUid', 'draftedBy']);
   rules.push({
@@ -138,3 +140,23 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
   pseudonym('standing_approvals', 'revokedBy');
   return rules;
 }
+
+/**
+ * S3: consent and suppression evidence KEPT on purpose. The send guard
+ * (findBlockingSuppression) matches these rows on the plaintext address, so
+ * scrubbing or hashing them would let Email-Ops mail the person again.
+ */
+export const CONSENT_KEPT: { table: string; reason: string }[] = [
+  {
+    table: 'recipient_opt_outs',
+    reason: 'consent evidence: the opt-out must keep blocking product mail to this address',
+  },
+  {
+    table: 'suppressed_recipients',
+    reason: 'suppression evidence: the block must keep stopping every send to this address',
+  },
+  {
+    table: 'unsubscribe_tokens',
+    reason: 'an unsubscribe link already sent must keep recording an opt-out for this address',
+  },
+];

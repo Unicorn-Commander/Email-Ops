@@ -59,6 +59,8 @@ MUTATIONS = [
     ("S2-approved-kits", PENDING, "{ proposedBy: { in: keys } }, { approvedBy: { in: keys } }",
      "{ proposedBy: { in: keys } }",
      "S2 supersedes a kit"),
+    ("S3-contact-cache", RULES, "remove('mail_contacts', 'email');", "", "S3 scrubs the contact cache"),
+    ("S3-kept-report", SOURCE, "...consentKept,", "", "S3 scrubs the contact cache"),
 ]
 
 

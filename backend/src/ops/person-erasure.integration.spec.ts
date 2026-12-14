@@ -404,6 +404,33 @@ beforeEach(async () => {
       },
     });
   }
+  // S3: derived contact cache rows naming each person, held in the co-member's mailbox.
+  for (const [owner, named] of [
+    [people[1], people[0]],
+    [people[0], people[1]],
+  ])
+    await db.mailContact.create({
+      data: {
+        workspaceId: workspace,
+        mailboxAccountId: owner.mailbox,
+        email: named.email.toUpperCase(),
+        displayName: 'Fictional Example',
+      },
+    });
+  await db.recipientOptOut.create({
+    data: { workspaceId: workspace, email: people[0].email, category: 'PRODUCT', source: 'test' },
+  });
+  await db.suppressedRecipient.create({
+    data: {
+      workspaceId: workspace,
+      email: people[0].email,
+      reason: 'UNSUBSCRIBED',
+      source: 'test',
+    },
+  });
+  await db.unsubscribeToken.create({
+    data: { workspaceId: workspace, tokenHash: `token-${people[0].id}`, email: people[0].email },
+  });
   await db.provisioningPolicy.create({
     data: { workspaceId: workspace, updatedByUcUid: people[0].id },
   });
@@ -458,7 +485,11 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
         (row) => !after[table].some((next) => JSON.stringify(next) === JSON.stringify(row)),
       );
       expect({ table, changed: changed.length }).toEqual({ table, changed: count });
-      const otherRows = before[table].filter((row) => JSON.stringify(row).includes(people[1].id));
+      // Rows naming BOTH people are mixed rows (see the mixed-row test); skip those here.
+      const otherRows = before[table].filter((row) => {
+        const text = JSON.stringify(row).toLowerCase();
+        return text.includes(people[1].id) && !text.includes(people[0].id);
+      });
       for (const row of otherRows) expect(after[table]).toContainEqual(row);
     }
     // Independent contract list: deleting a rule must not delete its test oracle.
@@ -489,12 +520,15 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       mailbox_provisioning_requests: ['requestedByUcUid', 'reviewedByUcUid'],
       cleanup_batches: ['requestedByUcUid', 'approvedByUcUid'],
       standing_approvals: ['createdBy', 'requestedBy', 'approvedBy', 'revokedBy'],
+      mail_contacts: ['email'],
     };
     const forbidden = [people[0].id, people[0].key, people[0].email, `pat:pat-${people[0].id}`];
     for (const [table, columns] of Object.entries(erasedFields)) {
       for (const row of after[table])
         for (const column of columns) {
-          expect({ table, column, retained: forbidden.includes(String(row[column])) }).toEqual({
+          const value = String(row[column]);
+          const retained = forbidden.some((key) => key.toLowerCase() === value.toLowerCase());
+          expect({ table, column, retained }).toEqual({
             table,
             column,
             retained: false,
@@ -746,5 +780,22 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       proposedBy: people[1].key,
     });
     expect(await guard()).toBe('kit_superseded');
+  });
+
+  it('S3 scrubs the contact cache and reports each KEPT consent table with a count', async () => {
+    const plan = await erasePerson(db, options());
+    await erasePerson(db, options({ apply: true }));
+    const contacts = await db.mailContact.findMany({ where: { workspaceId: workspace } });
+    expect(contacts.map((row) => row.email.toLowerCase())).toEqual([people[1].email]);
+    for (const table of ['recipient_opt_outs', 'suppressed_recipients', 'unsubscribe_tokens'])
+      expect(plan.kept).toContainEqual({
+        tables: [table],
+        action: 'KEPT',
+        reason: expect.any(String),
+        count: 1,
+      });
+    // Kept on purpose: the send guard still blocks mail to the erased address.
+    expect(await db.recipientOptOut.count({ where: { email: people[0].email } })).toBe(1);
+    expect(await db.suppressedRecipient.count({ where: { email: people[0].email } })).toBe(1);
   });
 });
