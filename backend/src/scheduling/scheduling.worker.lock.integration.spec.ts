@@ -1,6 +1,8 @@
+import { Logger } from '@nestjs/common';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { PrismaService } from '../prisma/prisma.service';
 import { SchedulingService } from './scheduling.service';
+import { WorkerHeartbeatRegistry } from '../health/worker-heartbeats';
 import { SCHEDULER_ADVISORY_LOCK_KEY, SchedulingWorker } from './scheduling.worker';
 
 /**
@@ -81,5 +83,60 @@ describe('SchedulingWorker cross-process lock (integration)', () => {
     for (let i = 0; i < 10; i += 1) await w.runOnce();
     expect(s.surfaceDueSnoozes).toHaveBeenCalledTimes(10);
     expect(await advisoryLocksHeld()).toBe(0);
+  });
+
+  /**
+   * EO-TX-FIX-1 E1: a sweep that throws must NOT be swallowed inside the
+   * advisory-lock $transaction callback (a swallowed error lets Prisma COMMIT
+   * the transaction as if nothing happened - the aborted-transaction trap).
+   * The error has to leave the callback (the write-free lock transaction is
+   * rolled back) and be handled outside. On main the callback resolved after
+   * logging, so callbackThrew stays false and the RED line fails.
+   */
+  it('a sweep that throws leaves the lock transaction, logs, skips the heartbeat, and the next tick runs', async () => {
+    const heartbeats = { register: jest.fn(), markOk: jest.fn() } as unknown as WorkerHeartbeatRegistry;
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const failing = {
+      surfaceDueSnoozes: jest.fn().mockRejectedValue(new Error('boom: sweep exploded')),
+      fireDueScheduledSends: jest.fn().mockResolvedValue(0),
+    };
+    const w = new SchedulingWorker(failing as unknown as SchedulingService, a, heartbeats);
+
+    const orig = a.$transaction.bind(a);
+    let callbackThrew = false;
+    (a as unknown as { $transaction: unknown }).$transaction = (cb: never, opts: never) =>
+      orig(
+        (async (tx: never) => {
+          try {
+            return await (cb as (t: never) => Promise<unknown>)(tx);
+          } catch (err) {
+            callbackThrew = true;
+            throw err;
+          }
+        }) as never,
+        opts,
+      );
+    try {
+      expect(await w.runOnce()).toEqual({ snoozes: 0, scheduledSends: 0 });
+      // RED on main: the catch inside the $transaction callback swallowed the
+      // sweep error and the callback resolved (the lock tx COMMITed anyway).
+      expect(callbackThrew).toBe(true);
+      expect(
+        warn.mock.calls
+          .map((c) => String(c[0]))
+          .some((m) => m.includes('scheduling sweep failed: boom: sweep exploded')),
+      ).toBe(true);
+      expect(heartbeats.markOk).not.toHaveBeenCalled();
+      expect(await advisoryLocksHeld()).toBe(0);
+
+      // The next tick of the same worker runs the sweep again.
+      failing.surfaceDueSnoozes.mockResolvedValue(1);
+      expect(await w.runOnce()).toEqual({ snoozes: 1, scheduledSends: 0 });
+      expect(heartbeats.markOk).toHaveBeenCalledTimes(1);
+      expect(await advisoryLocksHeld()).toBe(0);
+    } finally {
+      delete (a as unknown as { $transaction?: unknown }).$transaction;
+      warn.mockRestore();
+    }
   });
 });

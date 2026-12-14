@@ -7227,29 +7227,39 @@ export class EmailService {
     }
 
     // ── Step 2: the ACTUAL mutation, RLS-scoped to the resolved workspace ──
-    return this.prisma.withWorkspace(owner.workspaceId, null, async (tx) => {
-      // Idempotent insert: a re-delivery (same workspace+provider+eventId) is a
-      // clean no-op. We pre-check then create; a concurrent racing insert is
-      // caught by the unique-constraint guard below (P2002) and also treated as
-      // a duplicate, so the path is safe under at-least-once webhook delivery.
-      const already = await tx.emailEngagementEvent.findUnique({
-        where: {
-          workspaceId_provider_providerEventId: {
-            workspaceId: owner.workspaceId,
-            provider: input.provider,
-            providerEventId: input.providerEventId,
+    // EO-TX-FIX-1 E3: a racing duplicate (P2002) is mapped OUTSIDE the
+    // transaction (the way EO-FWD-CAPRACE-1 r2 moved the forward claim's P2002
+    // out). The failed INSERT aborts the PostgreSQL transaction; catching it
+    // inside the callback and returning duplicateResult had Prisma COMMIT an
+    // aborted transaction, which is silently turned into a ROLLBACK (25P02 for
+    // every later statement). Nothing is lost today because the duplicate
+    // path writes nothing after the catch, but the trap must not sit here for
+    // the next edit: the error now leaves the callback (the transaction
+    // ROLLBACKs) and is mapped below.
+    try {
+      return await this.prisma.withWorkspace(owner.workspaceId, null, async (tx) => {
+        // Idempotent insert: a re-delivery (same workspace+provider+eventId) is
+        // a clean no-op. We pre-check then create; a concurrent racing insert
+        // still hits the unique constraint (P2002), which the guard outside
+        // this transaction also treats as a duplicate, so the path stays safe
+        // under at-least-once webhook delivery.
+        const already = await tx.emailEngagementEvent.findUnique({
+          where: {
+            workspaceId_provider_providerEventId: {
+              workspaceId: owner.workspaceId,
+              provider: input.provider,
+              providerEventId: input.providerEventId,
+            },
           },
-        },
-        select: { id: true },
-      });
-      if (already) {
-        this.logger.log(
-          `engagement ${input.provider} event ${input.providerEventId} already captured for message ${owner.id} (workspace ${owner.workspaceId}) — idempotent no-op`,
-        );
-        return this.duplicateResult(owner.workspaceId, owner.id, input, owner.status);
-      }
+          select: { id: true },
+        });
+        if (already) {
+          this.logger.log(
+            `engagement ${input.provider} event ${input.providerEventId} already captured for message ${owner.id} (workspace ${owner.workspaceId}) — idempotent no-op`,
+          );
+          return this.duplicateResult(owner.workspaceId, owner.id, input, owner.status);
+        }
 
-      try {
         await tx.emailEngagementEvent.create({
           data: {
             workspaceId: owner.workspaceId,
@@ -7265,85 +7275,86 @@ export class EmailService {
                 : (input.raw as Prisma.InputJsonValue),
           },
         });
-      } catch (err) {
-        // A concurrent insert of the same provider event raced us — treat the
-        // unique-violation as the idempotent no-op it is.
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          this.logger.log(
-            `engagement ${input.provider} event ${input.providerEventId} raced a concurrent capture for message ${owner.id} — idempotent no-op`,
-          );
-          return this.duplicateResult(owner.workspaceId, owner.id, input, owner.status);
-        }
-        throw err;
-      }
 
-      // Monotonic status advance: never regress a later status (the webhook is
-      // the only non-regressing writer; see message-status.ts).
-      const before = owner.status;
-      const advance = shouldAdvanceStatus(before, input.statusTarget);
-      let after = before;
-      if (input.statusTarget && advance) {
-        // EO-STATUS-GUARD-1 (S8): claim the advance from the observed prior
-        // status. A racing webhook (same message, higher-or-different rung) may
-        // have moved the status after our resolve; a blind overwrite could pull
-        // a terminal BOUNCED back to DELIVERED. On a missed claim, re-read the
-        // fresh status and re-decide ONCE (monotonic) — never a blind write.
-        const claimed = await tx.emailMessage.updateMany({
-          where: { id: owner.id, workspaceId: owner.workspaceId, status: before },
-          data: { status: input.statusTarget },
-        });
-        if (claimed.count > 0) {
-          after = input.statusTarget;
-          this.logger.log(
-            `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${before} → ${after} (workspace ${owner.workspaceId})`,
-          );
-        } else {
-          const fresh = await tx.emailMessage.findFirst({
-            where: { id: owner.id, workspaceId: owner.workspaceId },
-            select: { status: true },
+        // Monotonic status advance: never regress a later status (the webhook is
+        // the only non-regressing writer; see message-status.ts).
+        const before = owner.status;
+        const advance = shouldAdvanceStatus(before, input.statusTarget);
+        let after = before;
+        if (input.statusTarget && advance) {
+          // EO-STATUS-GUARD-1 (S8): claim the advance from the observed prior
+          // status. A racing webhook (same message, higher-or-different rung) may
+          // have moved the status after our resolve; a blind overwrite could pull
+          // a terminal BOUNCED back to DELIVERED. On a missed claim, re-read the
+          // fresh status and re-decide ONCE (monotonic) — never a blind write.
+          const claimed = await tx.emailMessage.updateMany({
+            where: { id: owner.id, workspaceId: owner.workspaceId, status: before },
+            data: { status: input.statusTarget },
           });
-          const current = fresh?.status ?? before;
-          if (shouldAdvanceStatus(current, input.statusTarget)) {
-            const retried = await tx.emailMessage.updateMany({
-              where: { id: owner.id, workspaceId: owner.workspaceId, status: current },
-              data: { status: input.statusTarget },
-            });
-            if (retried.count > 0) {
-              after = input.statusTarget;
-              this.logger.log(
-                `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${current} → ${after} after a racing capture (workspace ${owner.workspaceId})`,
-              );
-            } else {
-              // A third writer won while we retried; report the actual status.
-              const actual = await tx.emailMessage.findFirst({
-                where: { id: owner.id, workspaceId: owner.workspaceId },
-                select: { status: true },
-              });
-              after = actual?.status ?? current;
-            }
-          } else {
-            after = current;
+          if (claimed.count > 0) {
+            after = input.statusTarget;
             this.logger.log(
-              `engagement ${input.provider}/${input.recordType} for message ${owner.id} implies ${input.statusTarget} but a racing capture already advanced it to ${current} — status held (non-regressing)`,
+              `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${before} → ${after} (workspace ${owner.workspaceId})`,
             );
+          } else {
+            const fresh = await tx.emailMessage.findFirst({
+              where: { id: owner.id, workspaceId: owner.workspaceId },
+              select: { status: true },
+            });
+            const current = fresh?.status ?? before;
+            if (shouldAdvanceStatus(current, input.statusTarget)) {
+              const retried = await tx.emailMessage.updateMany({
+                where: { id: owner.id, workspaceId: owner.workspaceId, status: current },
+                data: { status: input.statusTarget },
+              });
+              if (retried.count > 0) {
+                after = input.statusTarget;
+                this.logger.log(
+                  `engagement ${input.provider}/${input.recordType} advanced message ${owner.id} status ${current} → ${after} after a racing capture (workspace ${owner.workspaceId})`,
+                );
+              } else {
+                // A third writer won while we retried; report the actual status.
+                const actual = await tx.emailMessage.findFirst({
+                  where: { id: owner.id, workspaceId: owner.workspaceId },
+                  select: { status: true },
+                });
+                after = actual?.status ?? current;
+              }
+            } else {
+              after = current;
+              this.logger.log(
+                `engagement ${input.provider}/${input.recordType} for message ${owner.id} implies ${input.statusTarget} but a racing capture already advanced it to ${current} — status held (non-regressing)`,
+              );
+            }
           }
+        } else if (input.statusTarget && !advance) {
+          this.logger.log(
+            `engagement ${input.provider}/${input.recordType} for message ${owner.id} implies ${input.statusTarget} but current ${before} is >= that rung — status held (non-regressing)`,
+          );
         }
-      } else if (input.statusTarget && !advance) {
-        this.logger.log(
-          `engagement ${input.provider}/${input.recordType} for message ${owner.id} implies ${input.statusTarget} but current ${before} is >= that rung — status held (non-regressing)`,
-        );
-      }
 
-      return {
-        outcome: 'recorded' as const,
-        workspaceId: owner.workspaceId,
-        emailMessageId: owner.id,
-        normalizedKind: input.normalizedKind ? input.normalizedKind.toLowerCase() : null,
-        statusBefore: before.toLowerCase(),
-        statusAfter: after.toLowerCase(),
-        statusAdvanced: after !== before,
-      };
-    });
+        return {
+          outcome: 'recorded' as const,
+          workspaceId: owner.workspaceId,
+          emailMessageId: owner.id,
+          normalizedKind: input.normalizedKind ? input.normalizedKind.toLowerCase() : null,
+          statusBefore: before.toLowerCase(),
+          statusAfter: after.toLowerCase(),
+          statusAdvanced: after !== before,
+        };
+      });
+    } catch (err) {
+      // A concurrent insert of the same provider event raced us - treat the
+      // unique violation as the idempotent no-op it is, OUTSIDE the (now
+      // rolled back) transaction. EO-TX-FIX-1 E3.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        this.logger.log(
+          `engagement ${input.provider} event ${input.providerEventId} raced a concurrent capture for message ${owner.id} — idempotent no-op`,
+        );
+        return this.duplicateResult(owner.workspaceId, owner.id, input, owner.status);
+      }
+      throw err;
+    }
   }
 
   /** Shared shape for an idempotent-duplicate engagement capture (no change). */

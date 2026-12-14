@@ -1,4 +1,5 @@
 import { Injectable, Logger, Optional, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { SchedulingService } from './scheduling.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { WORKER_HEARTBEAT_NAMES, WorkerHeartbeatRegistry } from '../health/worker-heartbeats';
@@ -29,6 +30,15 @@ const SWEEP_LOCK_TIMEOUT_MS = 10 * 60_000;
 
 type SweepResult = { snoozes: number; scheduledSends: number };
 const NOTHING: SweepResult = { snoozes: 0, scheduledSends: 0 };
+
+/**
+ * EO-TX-FIX-1 E1: true for Prisma's own transaction lifecycle failures (P2028:
+ * the interactive transaction timed out, was closed, or could not be opened),
+ * as opposed to a failure raised by the sweep itself.
+ */
+function isLockTransactionAbort(err: unknown): boolean {
+  return err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2028';
+}
 
 @Injectable()
 export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
@@ -89,26 +99,39 @@ export class SchedulingWorker implements OnModuleInit, OnModuleDestroy {
             return NOTHING;
           }
           locked = true;
-          try {
-            const result = await this.sweep();
-            // EO-SILENT-F5: a completed sweep is the heartbeat. A tick skipped
-            // because another instance holds the lock is NOT one (this process
-            // did no work); a failed sweep is not one either.
-            this.heartbeats?.markOk(WORKER_HEARTBEAT_NAMES.scheduling);
-            return result;
-          } catch (err) {
-            this.logger.warn(`scheduling sweep failed: ${(err as Error).message}`);
-            return NOTHING;
-          }
+          // EO-TX-FIX-1 E1: the sweep failure is NOT caught inside the lock
+          // transaction. A catch here swallows the error and lets Prisma COMMIT
+          // the transaction; once any statement of that transaction has failed,
+          // PostgreSQL answers 25P02 to everything after it and the COMMIT is
+          // silently turned into a ROLLBACK, so a write added through `tx`
+          // later would be lost while the code believes it committed. The lock
+          // transaction is write-free, so letting the error roll it back loses
+          // nothing; the failure is handled by the catch OUTSIDE the
+          // transaction below.
+          const result = await this.sweep();
+          // EO-SILENT-F5: a completed sweep is the heartbeat. A tick skipped
+          // because another instance holds the lock is NOT one (this process
+          // did no work); a failed sweep is not one either.
+          this.heartbeats?.markOk(WORKER_HEARTBEAT_NAMES.scheduling);
+          return result;
         },
         { maxWait: 10_000, timeout: SWEEP_LOCK_TIMEOUT_MS },
       );
     } catch (err) {
-      this.logger.warn(
-        locked
-          ? `scheduling sweep lock transaction ended early: ${(err as Error).message}`
-          : `scheduling sweep skipped: cross-process lock unavailable: ${(err as Error).message}`,
-      );
+      // A sweep error reaches this catch only after its lock transaction has
+      // been rolled back (never committed around the failure). A P2028 after
+      // the lock was taken is the lock transaction ending early (e.g. its
+      // timeout), not a sweep failure; the log lines keep their exact wording.
+      const message = (err as Error).message;
+      if (locked && !isLockTransactionAbort(err)) {
+        this.logger.warn(`scheduling sweep failed: ${message}`);
+      } else {
+        this.logger.warn(
+          locked
+            ? `scheduling sweep lock transaction ended early: ${message}`
+            : `scheduling sweep skipped: cross-process lock unavailable: ${message}`,
+        );
+      }
       return NOTHING;
     }
   }
