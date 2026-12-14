@@ -6,17 +6,24 @@
  * is MailboxAccount.ownerKey) and calling the cleaner-engine's /mail/* routes —
  * reusing the exact token→credentials→engine chain the Cleaner already uses.
  *
- * Degrade-clean everywhere: never throws. Reads return an empty list PLUS a
- * typed `status` so a connected mailbox cannot look empty when the engine is
- * unwired, unreachable, or the provider refused. Sends still return
- * accepted:false. Status values never include tokens or provider error bodies.
+ * Degrade-clean everywhere: reads return an empty list PLUS a typed `status`
+ * so a connected mailbox cannot look empty when the engine is unwired,
+ * unreachable, or the provider refused. Sends still return accepted:false.
+ * Status values never include tokens or provider error bodies.
+ *
+ * The ONE EO-ERRMASK-P3-1a exception: a storage/broker OUTAGE while resolving
+ * the mailbox credentials is never answered "not connected" — it throws a
+ * retryable 503 (the same verdict EO-ERRMASK-FIX-1c gives for the connected-
+ * accounts broker reads). Fail closed: credentials are never ANSWERED on an
+ * error, but the reader sees "temporarily unavailable", not "not connected".
  */
 
-import { Injectable, Logger } from '@nestjs/common';
-import { MailboxAccount } from '@prisma/client';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { MailboxAccount, User } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
+import { BrokerTokenOutcome, KeycloakBrokerService } from '../auth/keycloak-broker.service';
 import { ConnectedAccountsEnginePort } from '../connected-accounts/connected-accounts.port';
+import { isDatabaseUnavailableError } from '../common/database-availability';
 import {
   MailProviderListOpts,
   MailProviderListResult,
@@ -426,29 +433,69 @@ export class EngineMailProvider extends MailProviderPort {
     return provider === 'gmail' ? { token } : { access_token: token };
   }
 
-  /** {credentials} for (provider, owning user keycloakId) via the KC broker, or null. */
+  /**
+   * EO-ERRMASK-P3-1a: the retryable answer whenever the credential check
+   * itself fails (database blip or broker outage). Same verdict shape as
+   * safeBrokerUnavailable in connected-accounts.service.ts (#219): the caller's
+   * error path answers 503 / "temporarily unavailable", never "not connected".
+   * The body is fixed text — never the exception message, never a credential.
+   */
+  private credentialsCheckUnavailable(): ServiceUnavailableException {
+    return new ServiceUnavailableException({
+      code: 'mailbox_credentials_unavailable',
+      message: 'The mailbox connection could not be checked. Try again in a moment.',
+    });
+  }
+
+  /**
+   * {credentials} for (provider, owning user keycloakId) via the KC broker, or null.
+   *
+   * EO-ERRMASK-P3-1a: null stays reserved for the REAL negatives (no owning
+   * user key, no User row, no broker session / no linked account). A database
+   * error or a broker OUTAGE/5xx is not "not connected": it throws a retryable
+   * 503 so a connected mailbox is never shown "mailbox not connected" while
+   * storage or Keycloak is simply down. Fail closed: credentials are never
+   * answered on an error (mirrors safeBrokerToken from EO-ERRMASK-FIX-1c).
+   */
   private async credentialsForUser(
     provider: ExternalProvider,
     ucUid: string | null,
   ): Promise<Record<string, unknown> | null> {
     if (!ucUid) return null;
+    let user: User | null;
     try {
       // The mailbox ownerKey is the owning user's identity, but depending on the
       // auth path that stamped it, it can be the uchub `sub` (keycloakId) OR the
       // local User.id. Resolve by EITHER so the broker token (keyed off the real
       // User row) is found regardless of which flavor was stored.
-      const user = await this.prisma.user.findFirst({
+      user = await this.prisma.user.findFirst({
         where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
       });
-      if (!user) return null;
-      const token = await this.broker.getProviderAccessToken(user, this.aliasFor(provider));
-      return token ? this.credentialsFor(provider, token) : null;
     } catch (err) {
       this.logger.warn(
-        `credentialsForUser(${provider}, ${ucUid}) failed: ${(err as Error).message} — treating as not connected`,
+        `credentialsForUser(${provider}, ${ucUid}) user lookup threw (${(err as Error)?.name ?? 'unknown'}${
+          isDatabaseUnavailableError(err) ? ', database unavailable' : ''
+        }) - answering 503, not "not connected"`,
       );
-      return null;
+      throw this.credentialsCheckUnavailable();
     }
+    if (!user) return null;
+    let outcome: BrokerTokenOutcome;
+    try {
+      outcome = await this.broker.getProviderAccessTokenOutcome(user, this.aliasFor(provider));
+    } catch (err) {
+      this.logger.warn(
+        `credentialsForUser(${provider}, ${ucUid}) broker token read threw (${(err as Error)?.name ?? 'unknown'}) - answering 503, not "not connected"`,
+      );
+      throw this.credentialsCheckUnavailable();
+    }
+    if (outcome.status === 'unavailable') {
+      this.logger.warn(
+        `credentialsForUser(${provider}, ${ucUid}) broker unavailable - answering 503, not "not connected"`,
+      );
+      throw this.credentialsCheckUnavailable();
+    }
+    return outcome.status === 'token' ? this.credentialsFor(provider, outcome.token) : null;
   }
 
   /** Resolve {provider, credentials} for a mailbox via the KC broker, or null. */
