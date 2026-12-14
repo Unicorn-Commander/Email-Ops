@@ -10,6 +10,18 @@ type IdpAlias = 'google' | 'microsoft';
 
 export type BrokerUnlinkReason = 'no_session' | 'broker_down' | 'rejected';
 
+/**
+ * EO-ERRMASK-FIX-1c: the three-way verdict of a provider-token read. A
+ * Keycloak OUTAGE ('unavailable') must never be answered as 'not-linked' —
+ * a linked user was told to sign in again while the broker was simply down.
+ * 'not-linked' stays reserved for the real negative (no stored session /
+ * the alias is genuinely not linked).
+ */
+export type BrokerTokenOutcome =
+  | { status: 'token'; token: string }
+  | { status: 'not-linked' }
+  | { status: 'unavailable' };
+
 export class CalendarIdentityError extends HttpException {
   constructor(
     status: 401 | 503,
@@ -43,9 +55,24 @@ export class KeycloakBrokerService {
   ) {}
 
   async getProviderAccessToken(user: User, alias: IdpAlias): Promise<string | null> {
+    const outcome = await this.getProviderAccessTokenOutcome(user, alias);
+    return outcome.status === 'token' ? outcome.token : null;
+  }
+
+  /**
+   * EO-ERRMASK-FIX-1c: same read as getProviderAccessToken, but it keeps the
+   * outage apart from the real negative. Callers that must not read a broker
+   * failure as "not linked" use THIS and translate 'unavailable' into a
+   * retryable 503 (fail closed: a token is never answered on an error).
+   */
+  async getProviderAccessTokenOutcome(user: User, alias: IdpAlias): Promise<BrokerTokenOutcome> {
     const refreshed = await this.refreshForBroker(user);
-    if (!refreshed.ok) return null;
-    return this.fetchBrokerToken(refreshed.accessToken, alias);
+    if (!refreshed.ok) {
+      return refreshed.reason === 'no_session'
+        ? { status: 'not-linked' }
+        : { status: 'unavailable' };
+    }
+    return this.fetchBrokerTokenOutcome(refreshed.accessToken, alias);
   }
 
   /**
@@ -641,10 +668,16 @@ export class KeycloakBrokerService {
     return aliases;
   }
 
-  private async fetchBrokerToken(accessToken: string, alias: IdpAlias): Promise<string | null> {
+  /** EO-ERRMASK-FIX-1c: three-way verdict; see getProviderAccessTokenOutcome. */
+  private async fetchBrokerTokenOutcome(
+    accessToken: string,
+    alias: IdpAlias,
+  ): Promise<BrokerTokenOutcome> {
     const issuer = this.issuer;
     if (!issuer) {
-      return null;
+      // Keycloak not configured: the broker cannot answer at all. That is an
+      // outage for the outcome surface (never a confident "not linked").
+      return { status: 'unavailable' };
     }
 
     try {
@@ -654,26 +687,26 @@ export class KeycloakBrokerService {
       });
       if (!res.ok) {
         this.logger.warn(`Keycloak broker token fetch failed with HTTP ${res.status}`);
-        return null;
+        return res.status >= 500 ? { status: 'unavailable' } : { status: 'not-linked' };
       }
 
       const text = (await res.text()).trim();
-      if (!text) return null;
+      if (!text) return { status: 'not-linked' };
 
       if (text.startsWith('{') || text.startsWith('[')) {
         try {
           const payload = JSON.parse(text) as Record<string, unknown>;
           const token = this.extractString(payload, ['access_token', 'token', 'accessToken']);
-          return token ?? null;
+          return token ? { status: 'token', token } : { status: 'not-linked' };
         } catch {
-          return null;
+          return { status: 'not-linked' };
         }
       }
 
-      return text;
+      return { status: 'token', token: text };
     } catch (err) {
-      this.logger.warn('Keycloak broker token fetch failed');
-      return null;
+      this.logger.warn(`Keycloak broker token fetch failed: ${(err as Error).name}`);
+      return { status: 'unavailable' };
     }
   }
 

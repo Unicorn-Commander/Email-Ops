@@ -24,6 +24,9 @@ describe('ConnectedAccountsService', () => {
 
   const broker = {
     getProviderAccessToken: jest.fn().mockResolvedValue('broker-token'),
+    getProviderAccessTokenOutcome: jest
+      .fn()
+      .mockResolvedValue({ status: 'token', token: 'broker-token' }),
     unlinkBrokerIdentity: jest.fn(),
   } as unknown as KeycloakBrokerService;
 
@@ -120,6 +123,33 @@ describe('ConnectedAccountsService', () => {
       { provider: 'gmail', linked: true },
       { provider: 'microsoft', linked: true },
     ]);
+  });
+
+  // EO-ERRMASK-FIX-1c: a Keycloak/broker OUTAGE used to read as "not linked"
+  // (safeBrokerToken swallowed every throw into null). The linked:false answer
+  // is reserved for the real negative; an outage is a retryable 503.
+  it('answers 503 when the broker is unavailable, not linked:false (EO-ERRMASK-FIX-1c)', async () => {
+    (broker.getProviderAccessTokenOutcome as jest.Mock).mockResolvedValueOnce({
+      status: 'unavailable',
+    });
+    await expect(service().listConnectedAccounts(user)).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+  });
+
+  it('reports linked:false only for a genuine not-linked verdict (EO-ERRMASK-FIX-1c)', async () => {
+    (broker.getProviderAccessTokenOutcome as jest.Mock).mockResolvedValue({
+      status: 'not-linked',
+    });
+    const res = await service().listConnectedAccounts(user);
+    expect(res.accounts).toEqual([
+      { provider: 'gmail', linked: false },
+      { provider: 'microsoft', linked: false },
+    ]);
+    (broker.getProviderAccessTokenOutcome as jest.Mock).mockResolvedValue({
+      status: 'token',
+      token: 'broker-token',
+    });
   });
 
   it('plans cleanup without mutating provider state', async () => {

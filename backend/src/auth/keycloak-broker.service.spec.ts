@@ -301,4 +301,72 @@ describe('KeycloakBrokerService', () => {
     ).resolves.toEqual({ ok: false, reason: 'no_session' });
     expect(global.fetch).not.toHaveBeenCalled();
   });
+/**
+ * EO-ERRMASK-FIX-1c: a broker OUTAGE must be distinguishable from "no token /
+ * not linked". getProviderAccessTokenOutcome carries the three-way verdict;
+ * getProviderAccessToken keeps its exact null surface (unchanged for the
+ * engine-mail-provider P3 lane and every existing caller).
+ */
+describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c)', () => {
+  function failResponse(status: number) {
+    return { ok: false, status, text: async () => 'upstream error' } as any;
+  }
+
+  it('a transport failure on the broker token fetch reports unavailable', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+      .mockRejectedValueOnce(Object.assign(new Error('fetch failed'), { cause: new Error('ECONNREFUSED') }));
+    const svc = makeService();
+    await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+      status: 'unavailable',
+    });
+  });
+
+  it('a broker HTTP 5xx reports unavailable', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+      .mockResolvedValueOnce(failResponse(503));
+    const svc = makeService();
+    await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'microsoft')).resolves.toEqual({
+      status: 'unavailable',
+    });
+  });
+
+  it('a broker HTTP 4xx (alias refused / not linked) reports not-linked, unchanged behavior', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+      .mockResolvedValueOnce(failResponse(403));
+    const svc = makeService();
+    await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+      status: 'not-linked',
+    });
+  });
+
+  it('no stored refresh token reports not-linked (the real negative, no fetch)', async () => {
+    const svc = makeService();
+    await expect(
+      svc.getProviderAccessTokenOutcome({ id: 'u1', kcRefreshTokenEnc: null } as User, 'google'),
+    ).resolves.toEqual({ status: 'not-linked' });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('a fetched provider token reports { status: token }', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+      .mockResolvedValueOnce(okTextResponse('provider-access-token'));
+    const svc = makeService();
+    await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+      status: 'token',
+      token: 'provider-access-token',
+    });
+  });
+
+  it('getProviderAccessToken keeps its null surface on an outage (unchanged)', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+      .mockRejectedValueOnce(new Error('socket hang up'));
+    const svc = makeService();
+    await expect(svc.getProviderAccessToken(makeUser(), 'google')).resolves.toBeNull();
+  });
+});
 });
