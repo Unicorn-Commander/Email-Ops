@@ -97,7 +97,11 @@ import {
   StalwartMessageDetail,
   StalwartThread,
 } from '../stalwart/stalwart.types';
-import { MailProviderDraftRequest, MailProviderPort } from '../mail-provider/mail-provider.port';
+import {
+  MailProviderDraftRequest,
+  MailProviderPort,
+  MailProviderSendResult,
+} from '../mail-provider/mail-provider.port';
 import {
   MailReadStatus,
   mergeMailReadStatus,
@@ -1642,7 +1646,12 @@ export class EmailService {
     return { blob_id: up.blobId, name: filename, type: up.type, size: up.size };
   }
 
-  /** Read staged external bytes for a provider-side draft mirror without consuming them. */
+  /**
+   * Read staged external bytes WITHOUT consuming the rows. Used for the
+   * provider-side draft mirror and by the send lane (EO-ATTACH-RETRY-1),
+   * which consumes only after the provider accepted (or the outcome is
+   * unknown and the bytes may have left).
+   */
   private async readOutboundAttachments(
     mailbox: MailboxAccount,
     blobIds: string[],
@@ -1666,40 +1675,31 @@ export class EmailService {
   }
 
   /**
-   * Resolve staged external outbound-attachment blob ids to inline bytes for the
-   * provider send, and DELETE the rows (consume-on-send) only after every
-   * referenced row resolves. A foreign/stale id returns an empty result so the
-   * caller refuses the send without consuming a partial set. Scoped to the
-   * mailbox's workspace via RLS.
+   * EO-ATTACH-RETRY-1: consume (DELETE) staged external outbound-attachment
+   * rows AFTER the provider accepted the send, or after an unknown outcome
+   * where the bytes may have left (a blind retry must not re-send them).
+   * Called with the ids that were resolved and handed to the provider, scoped
+   * to the mailbox's workspace via RLS. Degrade-clean: a failed delete is
+   * logged, never raised - the mail already left (or may have), and a leftover
+   * row can never become an attachment-less send (a missing row still refuses
+   * the send at the resolve step).
    */
-  private async resolveOutboundAttachments(
+  private async consumeOutboundAttachments(
     mailbox: MailboxAccount,
     blobIds: string[],
-  ): Promise<{ filename: string; mimeType: string; contentBase64: string }[]> {
-    if (!blobIds.length) return [];
-    return this.prisma.withWorkspace(mailbox.workspaceId, null, async (tx) => {
-      const uniqueIds = [...new Set(blobIds)];
-      const rows = await tx.outboundAttachment.findMany({
-        where: { id: { in: uniqueIds }, mailboxId: mailbox.id },
+  ): Promise<void> {
+    if (!blobIds.length) return;
+    try {
+      await this.prisma.withWorkspace(mailbox.workspaceId, null, async (tx) => {
+        await tx.outboundAttachment.deleteMany({
+          where: { id: { in: [...new Set(blobIds)] }, mailboxId: mailbox.id },
+        });
       });
-      // A partial lookup is a failed compose, not a reason to consume the
-      // attachments that did resolve. Preserve every row so an approver can
-      // retry after the stale/foreign reference is corrected.
-      if (rows.length !== uniqueIds.length) return [];
-      if (rows.length) {
-        await tx.outboundAttachment.deleteMany({ where: { id: { in: uniqueIds } } });
-      }
-      // Preserve the caller's order (findMany does not guarantee it).
-      const byId = new Map(rows.map((r) => [r.id, r]));
-      return blobIds
-        .map((id) => byId.get(id))
-        .filter((r): r is NonNullable<typeof r> => !!r)
-        .map((r) => ({
-          filename: r.filename,
-          mimeType: r.mimeType,
-          contentBase64: Buffer.from(r.bytes).toString('base64'),
-        }));
-    });
+    } catch (err) {
+      this.logger.warn(
+        `could not consume staged outbound attachment rows after send (mailbox ${mailbox.id}): ${(err as Error).message}`,
+      );
+    }
   }
 
   /**
@@ -7685,9 +7685,15 @@ export class EmailService {
     req: SendReq,
   ): Promise<EngineSendResult> {
     if (mailbox && this.mailProvider.handles(mailbox)) {
-      // Resolve staged external attachment bytes (consume-on-send) and pass them
-      // inline to the provider, which folds them into the Gmail MIME / Graph
-      // attachments array. A stale/foreign blob id simply resolves to nothing
+      // EO-ATTACH-RETRY-1: READ the staged external attachment bytes WITHOUT
+      // consuming the rows, and pass them inline to the provider, which folds
+      // them into the Gmail MIME / Graph attachments array. The rows are
+      // deleted only once the provider ACCEPTED the message (or the outcome is
+      // unknown and the bytes may have left). A definite not-sent BEFORE the
+      // hand-off (the credential-check 503, account_not_connected,
+      // engine_unavailable) leaves every row, so the retry the approver is
+      // offered can still send the mail WITH its files. A stale/foreign blob
+      // id resolves to nothing and consumes nothing (the partial-lookup rule),
       // rather than sending a message that silently lost its file.
       const blobIds = [
         ...new Set(
@@ -7696,7 +7702,7 @@ export class EmailService {
             .filter((id): id is string => !!id),
         ),
       ];
-      const staged = await this.resolveOutboundAttachments(mailbox, blobIds);
+      const staged = await this.readOutboundAttachments(mailbox, blobIds);
       const stagedById = new Map(blobIds.map((id, index) => [id, staged[index]]));
       if (staged.length !== new Set(blobIds).size) {
         return {
@@ -7709,36 +7715,57 @@ export class EmailService {
       }
       const attachments = (req.attachments ?? []).map((attachment) => {
         const stored = attachment.blobId ? stagedById.get(attachment.blobId) : undefined;
-        return (
-          stored ?? {
-            filename: attachment.name,
-            mimeType: attachment.type,
-            contentBase64: attachment.contentBase64 ?? '',
-          }
-        );
+        return stored
+          ? {
+              filename: stored.filename,
+              mimeType: stored.mimeType,
+              contentBase64: stored.contentBase64,
+            }
+          : {
+              filename: attachment.name,
+              mimeType: attachment.type,
+              contentBase64: attachment.contentBase64 ?? '',
+            };
       });
       const toList = req.toAddresses?.length ? req.toAddresses : [req.toAddress];
-      const r = await this.mailProvider.send(mailbox, {
-        ...(mailbox.provider === 'external_imap' && req.sendAuthorization
-          ? { sendAuthorization: req.sendAuthorization }
-          : {}),
-        from: req.fromAddress,
-        to: toList[0],
-        toAddresses: toList,
-        subject: req.subject,
-        body: req.body,
-        // cc/bcc/html ride the external lane too. They used to be dropped here
-        // silently, which is data loss on its own and would additionally make an
-        // approved draft send to fewer people than the approver was shown.
-        // toAddresses is the full To list — Graph/Gmail used to take only `to`
-        // (the first address), which silently dropped extra To recipients.
-        bodyHtml: req.bodyHtml ?? null,
-        cc: req.cc,
-        bcc: req.bcc,
-        inReplyToThreadId: req.inReplyToThreadId,
-        attachments,
-        outboundMessageId: req.headers?.find((h) => h.name === 'Message-ID')?.value,
-      } as Parameters<MailProviderPort['send']>[1]);
+      let r: MailProviderSendResult;
+      try {
+        r = await this.mailProvider.send(mailbox, {
+          ...(mailbox.provider === 'external_imap' && req.sendAuthorization
+            ? { sendAuthorization: req.sendAuthorization }
+            : {}),
+          from: req.fromAddress,
+          to: toList[0],
+          toAddresses: toList,
+          subject: req.subject,
+          body: req.body,
+          // cc/bcc/html ride the external lane too. They used to be dropped here
+          // silently, which is data loss on its own and would additionally make an
+          // approved draft send to fewer people than the approver was shown.
+          // toAddresses is the full To list — Graph/Gmail used to take only `to`
+          // (the first address), which silently dropped extra To recipients.
+          bodyHtml: req.bodyHtml ?? null,
+          cc: req.cc,
+          bcc: req.bcc,
+          inReplyToThreadId: req.inReplyToThreadId,
+          attachments,
+          outboundMessageId: req.headers?.find((h) => h.name === 'Message-ID')?.value,
+        } as Parameters<MailProviderPort['send']>[1]);
+      } catch (error) {
+        // The credential-check 503 (EO-SEND-CREDS-NOTSENT-1) dies BEFORE any
+        // hand-off: the mail provably never left, so the staged rows stay for
+        // the retry. Every other throw means the bytes may already be in
+        // flight: consume them so a blind retry cannot re-send them.
+        if (!isMailboxCredentialsUnavailable(error)) {
+          await this.consumeOutboundAttachments(mailbox, blobIds);
+        }
+        throw error;
+      }
+      // Consume-on-send for a send that ACCEPTED or may have left (unknown
+      // outcome); a definite not-sent keeps the rows for the retry.
+      if (r.accepted || r.reason === 'UNKNOWN_OUTCOME') {
+        await this.consumeOutboundAttachments(mailbox, blobIds);
+      }
       return {
         accepted: r.accepted,
         providerMessageId: r.providerMessageId,
