@@ -60,6 +60,11 @@ Do not bypass the hold, membership, privilege, or read-back guards.
 Before commit, every rule is queried again. Erased fields must have zero
 matches against the original id, Keycloak subject, email, or captured PAT
 credential references. Captured pending rows must be gone or terminal.
+Compound rules (one UPDATE with several effects: mailbox and SMS owner to
+SHARED, invitation placeholder plus REVOKED, kit recipient removal plus
+SUPERSEDED, mail-rule forward removal plus disabled) capture the matched row
+keys before the update. Read-back then requires every effect to hold on every
+captured row, not only that the original match disappeared.
 Two required identity exceptions remain: `users.id` anchors the disabled,
 anonymized user tombstone, and `memberships.userKey` anchors the REVOKED
 anti-resurrection tombstone. Their safe final states are checked instead of

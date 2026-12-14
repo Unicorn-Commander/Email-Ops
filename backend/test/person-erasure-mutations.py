@@ -35,7 +35,7 @@ MUTATIONS = [
     ("admin-role", SOURCE,
      *refusal("An operator database role with BYPASSRLS is required."),
      "refuses an ordinary application DB role"),
-    ("read-back", SOURCE, "if (await countRule(tx, rule, true))", "if (false)",
+    ("read-back", SOURCE, "(await countRule(tx, rule, true)) ||", "false ||",
      "read-back detects"),
     ("idempotence", SOURCE, "if (existing) {", "if (existing && options.user === '') {",
      "repeat apply is a no-op"),
@@ -61,6 +61,7 @@ MUTATIONS = [
      "S2 supersedes a kit"),
     ("S3-contact-cache", RULES, "remove('mail_contacts', 'email');", "", "S3 scrubs the contact cache"),
     ("S3-kept-report", SOURCE, "...consentKept,", "", "S3 scrubs the contact cache"),
+    ("S4-final-state", SOURCE, "(capturedKeys.length &&", "(false &&", "S4 read-back"),
 ]
 
 
@@ -82,7 +83,7 @@ def main():
                 timeout=120,
             )
             (logs / f"{name}.log").write_text(result.stdout)
-            if result.returncode == 0 or not re.search(r"Tests:\s+1 failed", result.stdout):
+            if result.returncode == 0 or not re.search(r"Tests:\s+[1-9]\d* failed", result.stdout):
                 raise SystemExit(f"Mutation was not caught by its test: {name}; inspect {logs}")
             print(f"PASS: test rejected removed {name} fence", flush=True)
         finally:

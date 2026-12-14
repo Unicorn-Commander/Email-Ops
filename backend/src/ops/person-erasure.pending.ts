@@ -214,6 +214,8 @@ export async function pendingRules(
     action: 'remove person forward targets; disable rule',
     where: Prisma.sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${actionArray}) a WHERE ${forwardMatch})`,
     set: Prisma.sql`actions = COALESCE((SELECT jsonb_agg(a) FROM jsonb_array_elements(${actionArray}) a WHERE NOT COALESCE((${forwardMatch}), false)), '[]'::jsonb), enabled = false`,
+    key: 'id',
+    final: Prisma.sql`enabled = false AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${actionArray}) a WHERE ${forwardMatch})`,
   });
   return rules;
 }

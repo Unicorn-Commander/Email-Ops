@@ -435,7 +435,16 @@ beforeEach(async () => {
     data: { workspaceId: workspace, updatedByUcUid: people[0].id },
   });
 });
+const S4_TABLES = [
+  'mailbox_accounts',
+  'sms_accounts',
+  'invitations',
+  'agent_send_kits',
+  'mail_rules',
+];
 afterEach(async () => {
+  for (const table of S4_TABLES)
+    await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS eo_erase_test_retain ON ${table}`);
   await db.$executeRawUnsafe('DROP TRIGGER IF EXISTS eo_erase_test_retain ON email_messages');
   await db.$executeRawUnsafe('DROP FUNCTION IF EXISTS eo_erase_test_retain()');
   await db.emailMessage.deleteMany({ where: { workspaceId: { in: [workspace, otherWorkspace] } } });
@@ -797,5 +806,46 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
     // Kept on purpose: the send guard still blocks mail to the erased address.
     expect(await db.recipientOptOut.count({ where: { email: people[0].email } })).toBe(1);
     expect(await db.suppressedRecipient.count({ where: { email: people[0].email } })).toBe(1);
+  });
+
+  // S4: a trigger silently reverts ONE effect of a compound rule on ONE row; the
+  // pre-update match still disappears, so only the captured final state catches it.
+  it.each([
+    ['mailbox_accounts', 'ownerKind', 'id', () => people[0].mailbox],
+    ['sms_accounts', 'ownerKind', 'phoneNumber', () => '+15555550101'],
+    ['invitations', 'status', 'tokenHash', () => `invitation-${people[0].id}`],
+    ['agent_send_kits', 'state', 'kitId', () => `recipient-kit-${people[1].id}`],
+    ['mail_rules', 'enabled', 'createdBy', () => people[0].id],
+  ])('S4 read-back catches a reverted %s.%s and rolls back', async (table, column, key, target) => {
+    await db.agentSendKit.create({
+      data: {
+        kitId: `recipient-kit-${people[1].id}`,
+        workspaceId: workspace,
+        state: 'PROPOSED',
+        title: 'Fictional kit naming the erased person only as recipient',
+        proposedBy: people[1].key,
+        templateSha256: 'fictional',
+        bodyTemplate: 'Example',
+        placeholderRules: {},
+        optionalLines: [],
+        subjects: ['Example'],
+        recipients: [people[0].email],
+        recipientHashes: [personHash(people[0].email)],
+        fromAddress: 'mailbox@example.com',
+        capPerDay: 1,
+        expiresAt: future,
+      },
+    });
+    await db.$executeRawUnsafe(
+      `CREATE OR REPLACE FUNCTION eo_erase_test_retain() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD."${key}"::text = '${target()}' THEN NEW."${column}" := OLD."${column}"; END IF; RETURN NEW; END $$`,
+    );
+    await db.$executeRawUnsafe(
+      `CREATE TRIGGER eo_erase_test_retain BEFORE UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION eo_erase_test_retain()`,
+    );
+    const before = await snapshot();
+    await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(
+      new RegExp(`Read-back failed for ${table}\\.`),
+    );
+    expect(await snapshot()).toEqual(before);
   });
 });

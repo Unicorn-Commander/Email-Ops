@@ -183,8 +183,18 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
             where: matches('email', keys),
           }),
         });
+      const captured = new Map<ErasureRule, string[]>();
       if (options.apply) {
         for (const rule of rules) {
+          if (rule.final && rule.key) {
+            const rows = await tx.$queryRaw<{ key: string }[]>(
+              Prisma.sql`SELECT ${identifier(rule.key)}::text AS key FROM ${identifier(rule.table)} WHERE ${rule.where}`,
+            );
+            captured.set(
+              rule,
+              rows.map((row) => row.key),
+            );
+          }
           if (rule.set)
             await tx.$executeRaw(
               Prisma.sql`UPDATE ${identifier(rule.table)} SET ${rule.set} WHERE ${rule.where}`,
@@ -198,7 +208,19 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
       if (options.apply) {
         // No catch here: a failed assertion or SQL statement rolls back ALL work.
         for (const rule of rules) {
-          if (await countRule(tx, rule, true))
+          const capturedKeys = captured.get(rule) ?? [];
+          if (
+            (await countRule(tx, rule, true)) ||
+            (capturedKeys.length &&
+              (await countRule(
+                tx,
+                {
+                  ...rule,
+                  remaining: Prisma.sql`${identifier(rule.key!)}::text IN (${Prisma.join(capturedKeys)}) AND NOT COALESCE((${rule.final!}), false)`,
+                },
+                true,
+              )))
+          )
             throw new ErasureRefusal(
               `Read-back failed for ${rule.table}.${rule.column}; transaction rolled back.`,
             );

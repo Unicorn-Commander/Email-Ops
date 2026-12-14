@@ -17,6 +17,14 @@ export interface ErasureRule {
   where: Prisma.Sql;
   set?: Prisma.Sql;
   remaining?: Prisma.Sql;
+  /**
+   * S4: compound rules (one UPDATE with several effects) capture the matched
+   * `key` values before the update; read-back then requires `final` to hold on
+   * every captured row, so each effect is verified, not only that the
+   * pre-update match disappeared.
+   */
+  key?: string;
+  final?: Prisma.Sql;
 }
 
 // Identifiers only come from this module, never from CLI arguments.
@@ -90,6 +98,8 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
           ? Prisma.sql`${matches('ownerKey', keys)} AND provider IN (${Prisma.join(WORKSPACE_ENGINE_PROVIDERS)})`
           : matches('ownerKey', keys),
       set: Prisma.sql`"ownerKey" = NULL, "ownerKind" = 'SHARED'${table === 'mailbox_accounts' ? Prisma.sql`, kind = 'shared'` : Prisma.empty}`,
+      key: 'id',
+      final: Prisma.sql`"ownerKey" IS NULL AND "ownerKind" = 'SHARED'${table === 'mailbox_accounts' ? Prisma.sql` AND kind = 'shared'` : Prisma.empty}`,
     });
   }
   for (const column of ['email', 'invitedByKey', 'acceptedByKey']) {
@@ -99,6 +109,8 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
       action: 'SHA256 placeholder; REVOKED',
       where: matches(column, keys),
       set: Prisma.sql`${identifier(column)} = ${column === 'email' ? `${hash}@erased.invalid` : `erased:${hash}`}, status = 'REVOKED'`,
+      key: 'id',
+      final: Prisma.sql`${identifier(column)} = ${column === 'email' ? `${hash}@erased.invalid` : `erased:${hash}`} AND status = 'REVOKED'`,
     });
   }
   clear('email_messages', ['actorUcUid']);
@@ -121,12 +133,18 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
     set: Prisma.sql`"stagedByCredential" = NULL`,
   });
   clear('agent_send_kits', ['proposedBy', 'approvedBy', 'rejectedBy', 'returnedBy']);
+  const lowered = keys.map((key) => key.toLowerCase());
+  const hashes = lowered.map((key) => createHash('sha256').update(key).digest('hex'));
+  const personRecipient = Prisma.sql`EXISTS (SELECT 1 FROM unnest(recipients) AS recipient WHERE lower(recipient) IN (${Prisma.join(lowered)}))`;
+  const personHashRecipient = Prisma.sql`EXISTS (SELECT 1 FROM unnest("recipientHashes") AS h WHERE h IN (${Prisma.join(hashes)}))`;
   rules.push({
     table: 'agent_send_kits',
     column: 'recipients,recipientHashes,state',
     action: 'remove person recipients; SUPERSEDED (cannot extend)',
-    where: Prisma.sql`EXISTS (SELECT 1 FROM unnest(recipients) AS recipient WHERE lower(recipient) IN (${Prisma.join(keys.map((k) => k.toLowerCase()))}))`,
-    set: Prisma.sql`recipients = ARRAY(SELECT recipient FROM unnest(recipients) AS recipient WHERE lower(recipient) NOT IN (${Prisma.join(keys.map((k) => k.toLowerCase()))})), "recipientHashes" = ARRAY(SELECT h FROM unnest("recipientHashes") h WHERE h NOT IN (${Prisma.join(keys.map((key) => createHash('sha256').update(key.toLowerCase()).digest('hex')))})), state = 'SUPERSEDED', "expiredFromState" = NULL`,
+    where: personRecipient,
+    set: Prisma.sql`recipients = ARRAY(SELECT recipient FROM unnest(recipients) AS recipient WHERE lower(recipient) NOT IN (${Prisma.join(lowered)})), "recipientHashes" = ARRAY(SELECT h FROM unnest("recipientHashes") h WHERE h NOT IN (${Prisma.join(hashes)})), state = 'SUPERSEDED', "expiredFromState" = NULL`,
+    key: 'kitId',
+    final: Prisma.sql`state = 'SUPERSEDED' AND "expiredFromState" IS NULL AND NOT ${personRecipient} AND NOT ${personHashRecipient}`,
   });
   pseudonym('agent_action_events', 'actorUcUid');
   clear('provisioning_policies', ['updatedByUcUid']);
