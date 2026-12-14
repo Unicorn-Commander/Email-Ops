@@ -80,6 +80,11 @@ MUTATIONS = [
      "\"workspaceId\" FROM memberships WHERE \"userKey\" IN (SELECT \"userKey\" FROM "
      "memberships WHERE \"workspaceId\" = ${options.workspace}))`;\n" + APPLY_ANCHOR,
      "refuses other ACTIVE memberships"),
+    # R-2: an apply that writes a table absent from plan.counts.
+    ("R-2-unplanned-table", SOURCE, APPLY_ANCHOR,
+     "await tx.$executeRaw`UPDATE agents SET \"displayName\" = 'Unplanned' "
+     "WHERE \"workspaceId\" = ${options.workspace}`;\n" + APPLY_ANCHOR,
+     "apply changes exactly"),
 ]
 
 

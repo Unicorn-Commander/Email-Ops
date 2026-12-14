@@ -628,7 +628,11 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
     expect(applied.counts).toEqual(plan.counts);
     const after = await snapshot();
     expect(bystanderRows(after)).toEqual(bystanderRows(before));
-    for (const [table, count] of Object.entries(plan.counts)) {
+    // R-2: visit every snapshot table, not only the planned ones; unplanned means 0 changes.
+    const counts: Record<string, number> = plan.counts;
+    expect(Object.keys(before).length).toBeGreaterThan(Object.keys(counts).length);
+    for (const table of Object.keys(before)) {
+      const count = counts[table] ?? 0;
       // Comparing canonical DB JSON also catches unplanned changes to another user's columns.
       const changed = before[table].filter(
         (row) => !after[table].some((next) => JSON.stringify(next) === JSON.stringify(row)),
