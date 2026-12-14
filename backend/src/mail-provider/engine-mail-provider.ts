@@ -12,7 +12,7 @@
  * Status values never include tokens or provider error bodies.
  *
  * The ONE EO-ERRMASK-P3-1a exception: a storage/broker OUTAGE while resolving
- * the mailbox credentials is never answered "not connected" — it throws a
+ * the mailbox credentials is never answered "not connected" - it throws a
  * retryable 503 (the same verdict EO-ERRMASK-FIX-1c gives for the connected-
  * accounts broker reads). Fail closed: credentials are never ANSWERED on an
  * error, but the reader sees "temporarily unavailable", not "not connected".
@@ -438,7 +438,7 @@ export class EngineMailProvider extends MailProviderPort {
    * itself fails (database blip or broker outage). Same verdict shape as
    * safeBrokerUnavailable in connected-accounts.service.ts (#219): the caller's
    * error path answers 503 / "temporarily unavailable", never "not connected".
-   * The body is fixed text — never the exception message, never a credential.
+   * The body is fixed text - never the exception message, never a credential.
    */
   private credentialsCheckUnavailable(): ServiceUnavailableException {
     return new ServiceUnavailableException({

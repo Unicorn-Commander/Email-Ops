@@ -3753,7 +3753,7 @@ export class EmailService {
           ids,
           MAX_TARGET_ROWS,
         );
-        if (preview.rows.length === 0) continue; // engine dormant/rotated — retry next list
+        if (preview.rows.length === 0) continue; // engine dormant/rotated - retry next list
         // EO-ERRMASK-P3-1b: a preview that came out of an erroring scan is
         // known-incomplete - persisting it would FREEZE the card on a partial
         // list presented as complete. Leave the count-only line and retry on

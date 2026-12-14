@@ -575,7 +575,7 @@ describe('EngineMailProvider', () => {
   // no-user / not-linked cases stay degrade-clean exactly as before.
   describe('EO-ERRMASK-P3-1a credentialsForUser outage vs not-connected', () => {
     // A representative Prisma engine-unavailable blip (P1001 can't reach the
-    // server). Fictional host only — no real address, no credential.
+    // server). Fictional host only - no real address, no credential.
     function dbBlip(): Error {
       return Object.assign(
         new Error("Can't reach database server at `db.example.com:5432`"),
