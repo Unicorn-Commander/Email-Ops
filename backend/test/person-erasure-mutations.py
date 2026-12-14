@@ -67,6 +67,9 @@ MUTATIONS = [
     ("S5-no-store-client", SOURCE, "import { createHash } from 'crypto';",
      "import { createHash } from 'crypto';\nimport '../mail-engine-admin/james-admin.client';",
      "S5 states the James-store boundary"),
+    ("O1-activity-filter", BACKEND / "src/agent-controls/agent-controls.service.ts",
+     "where: { workspaceId, NOT: { id: { startsWith: PERSON_ERASURE_LEDGER_PREFIX } } },",
+     "where: { workspaceId },", "O1 every agent_action_events reader"),
 ]
 
 

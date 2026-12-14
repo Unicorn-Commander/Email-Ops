@@ -5,6 +5,9 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { erasePerson, personHash } from './person-erasure';
 import { identifier } from './person-erasure.rules';
 import { visibleMailboxIds } from '../common/mailbox/mailbox-scope';
+import { AgentControlsService } from '../agent-controls/agent-controls.service';
+import { EmailService } from '../email/email.service';
+import { PrismaService } from '../prisma/prisma.service';
 import { agentSendKitRefusalReason, AgentSendKitRecord } from '../email/agent-send-kit';
 
 // Deliberately no fallback URL and no describe.skip: missing CI setup is a failure.
@@ -873,6 +876,40 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
           expect.stringMatching(/mail-engine|james|imap|mail-provider|fetch|http|axios/i),
         ]),
       });
+    }
+  });
+
+  // O1: every reader of agent_action_events, run against the real ledger row.
+  // An unrestricted caller (no membership) sees every workspace event.
+  it('O1 every agent_action_events reader tolerates or hides the person-erasure ledger', async () => {
+    process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
+    const prisma = new PrismaService();
+    try {
+      const controls = new AgentControlsService(prisma);
+      const email = new EmailService(prisma, {} as never, {} as never, {} as never);
+      const sent = async () => [
+        (await controls.getMetrics(workspace, null)).sent,
+        // A governed member takes the scoped metrics path (findMany on SENT kinds).
+        (await controls.getMetrics(workspace, people[1].key)).sent,
+      ];
+      const sentBefore = await sent();
+      await erasePerson(db, options({ apply: true }));
+      const ledgerId = `person-erasure-v1:${personHash(people[0].id)}`;
+      expect(await db.agentActionEvent.count({ where: { id: ledgerId } })).toBe(1);
+      // 1. Activity feed (agent-controls listActivity -> AgentActivityFeed renders detail raw).
+      const activity = await controls.listActivity(workspace, null, 200);
+      expect(activity.length).toBeGreaterThan(0);
+      expect(activity.filter((row) => row.id === ledgerId)).toEqual([]);
+      expect(JSON.stringify(activity)).not.toContain('person-erasure-v1');
+      // 2 and 3. Metrics: count and scoped findMany read SENT kinds only.
+      expect(await sent()).toEqual(sentBefore);
+      // 4. Auto-sent audit feed reads AUTONOMOUS_SEND only.
+      expect(
+        (await email.listAutoSentFeed(workspace, null, 200)).filter((row) => row.id === ledgerId),
+      ).toEqual([]);
+    } finally {
+      await prisma.systemClient.$disconnect();
+      await prisma.$disconnect();
     }
   });
 });

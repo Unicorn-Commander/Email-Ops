@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import { pendingRules } from './person-erasure.pending';
+import { PERSON_ERASURE_LEDGER_PREFIX } from './person-erasure.ledger';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { SCHEDULER_ADVISORY_LOCK_KEY } from '../scheduling/scheduling.worker';
 import {
@@ -58,7 +59,7 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
         await tx.$queryRaw`SELECT id FROM users WHERE id = ${options.user} FOR UPDATE`;
       }
       const hash = personHash(options.user);
-      const ledgerId = `person-erasure-v1:${hash}`;
+      const ledgerId = `${PERSON_ERASURE_LEDGER_PREFIX}${hash}`;
       const existing = await tx.agentActionEvent.findUnique({ where: { id: ledgerId } });
       if (existing) {
         if (existing.workspaceId !== options.workspace)

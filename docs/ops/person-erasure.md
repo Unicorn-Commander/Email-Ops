@@ -82,6 +82,13 @@ original anchor workspace returns `no-op`, even after identity fields were
 cleared. Repeat apply still requires a hold reference. It does not repeat
 external work or rebuild deleted device references.
 
+Readers of `agent_action_events` (swept for this reuse of the kind):
+`AgentControlsService.listActivity` (activity feed; it excludes ids starting
+`person-erasure-v1:`, so members never see the ledger), `getMetrics` and its
+scoped path (count only `AUTONOMOUS_SEND` and `APPROVED`), and
+`EmailService.listAutoSentFeed` (`AUTONOMOUS_SEND` only). No reader parses
+the `detail` JSON. Operators read the ledger by its primary key.
+
 ## Contact cache and consent evidence
 
 `mail_contacts` is the recipient-autocomplete cache derived from mailbox
