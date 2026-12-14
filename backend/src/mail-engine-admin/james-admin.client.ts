@@ -234,7 +234,9 @@ export class JamesAdminClient extends MailEngineAdminPort {
       arr = undefined;
     }
     if (!Array.isArray(arr)) {
-      this.logger.warn('James admin: listDomains returned an unreadable body — reporting unavailable');
+      this.logger.warn(
+        'James admin: listDomains returned an unreadable body — reporting unavailable',
+      );
       throw new ServiceUnavailableException('Mail engine administration is unavailable.');
     }
     return arr.filter((d): d is string => typeof d === 'string').map((domain) => ({ domain }));
@@ -359,7 +361,9 @@ export class JamesAdminClient extends MailEngineAdminPort {
       arr = undefined;
     }
     if (!Array.isArray(arr)) {
-      this.logger.warn('James admin: listAccounts returned an unreadable body — reporting unavailable');
+      this.logger.warn(
+        'James admin: listAccounts returned an unreadable body — reporting unavailable',
+      );
       throw new ServiceUnavailableException('Mail engine administration is unavailable.');
     }
     const out: EngineAccountInfo[] = [];
