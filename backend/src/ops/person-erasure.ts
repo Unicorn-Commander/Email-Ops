@@ -2,7 +2,12 @@ import { createHash } from 'crypto';
 import { pendingRules } from './person-erasure.pending';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { SCHEDULER_ADVISORY_LOCK_KEY } from '../scheduling/scheduling.worker';
-import { erasureRules, identifier, ErasureRule } from './person-erasure.rules';
+import { erasureRules, identifier, ErasureRefusal, ErasureRule } from './person-erasure.rules';
+import {
+  privateMailboxes,
+  privateMailboxRules,
+  privateMailboxSteps,
+} from './person-erasure.mailboxes';
 
 export interface ErasureOptions {
   user: string;
@@ -11,7 +16,7 @@ export interface ErasureOptions {
   apply?: boolean;
   holdCheck?: string;
 }
-export class ErasureRefusal extends Error {}
+export { ErasureRefusal };
 export const personHash = (id: string) => createHash('sha256').update(id).digest('hex');
 
 export async function countRule(
@@ -89,8 +94,12 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
           Prisma.sql`SELECT "userKey" FROM memberships WHERE "userKey" IN (${Prisma.join(keys)}) ORDER BY "workspaceId", "userKey" FOR UPDATE`,
         );
       }
+      const personal = await privateMailboxes(tx, { id: user.id, keys, hash, credentials: [] });
       const mailboxes = await tx.mailboxAccount.findMany({
-        where: { ownerKey: { in: keys } },
+        where: {
+          ownerKey: { in: keys },
+          id: { notIn: personal.map((row) => row.id) },
+        },
         select: { id: true, workspaceId: true },
       });
       const devices = await tx.calendarDeviceKey.findMany({
@@ -104,8 +113,9 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
           workspaceId: device.workspaceId,
           reference: device.davisAppId,
         })),
+        ...privateMailboxSteps(personal),
         ...mailboxes.map((mailbox) => ({
-          system: 'Apache James / mailbox provider',
+          system: 'Apache James / workspace mail engine',
           action: 'Rotate mailbox password and invalidate sessions after commit',
           workspaceId: mailbox.workspaceId,
           reference: mailbox.id,
@@ -128,7 +138,11 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
         hash,
         credentials: tokens.map((token) => `pat:${token.id}`),
       };
-      const rules = [...(await pendingRules(tx, person)), ...erasureRules(person)];
+      const rules = [
+        ...(await pendingRules(tx, person)),
+        ...privateMailboxRules(personal),
+        ...erasureRules(person),
+      ];
       const columns: { table: string; column: string; action: string; count: number }[] = [];
       const counts: Record<string, number> = {};
       for (const table of new Set(rules.map((rule) => rule.table))) {
@@ -200,7 +214,8 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
               'sms_messages',
             ],
             action: 'KEPT',
-            reason: 'workspace mailbox content',
+            reason:
+              'workspace mailbox content (workspace-engine mailboxes only; private connected accounts are deleted)',
           },
         ],
       };

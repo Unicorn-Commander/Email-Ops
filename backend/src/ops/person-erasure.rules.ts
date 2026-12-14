@@ -7,6 +7,9 @@ export interface ErasureIdentity {
   hash: string;
   credentials: string[];
 }
+export class ErasureRefusal extends Error {}
+/** Mailboxes hosted on the workspace's own mail engine belong to the workspace. */
+export const WORKSPACE_ENGINE_PROVIDERS = ['stalwart', 'james'];
 export interface ErasureRule {
   table: string;
   column: string;
@@ -80,7 +83,12 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
       table,
       column: 'ownerKey,ownerKind',
       action: 'NULL owner; SHARED',
-      where: matches('ownerKey', keys),
+      // S1: only workspace-engine mailboxes are handed to the workspace. Private
+      // connected accounts are deleted earlier by privateMailboxRules.
+      where:
+        table === 'mailbox_accounts'
+          ? Prisma.sql`${matches('ownerKey', keys)} AND provider IN (${Prisma.join(WORKSPACE_ENGINE_PROVIDERS)})`
+          : matches('ownerKey', keys),
       set: Prisma.sql`"ownerKey" = NULL, "ownerKind" = 'SHARED'${table === 'mailbox_accounts' ? Prisma.sql`, kind = 'shared'` : Prisma.empty}`,
     });
   }

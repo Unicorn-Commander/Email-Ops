@@ -14,6 +14,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 SOURCE = BACKEND / "src/ops/person-erasure.ts"
 RULES = BACKEND / "src/ops/person-erasure.rules.ts"
 PENDING = BACKEND / "src/ops/person-erasure.pending.ts"
+MAILBOXES = BACKEND / "src/ops/person-erasure.mailboxes.ts"
 
 
 def refusal(message):
@@ -48,6 +49,13 @@ MUTATIONS = [
      "Prisma.TransactionIsolationLevel.ReadCommitted", "uses Serializable isolation"),
     ("lock-timeout", SOURCE, "SET LOCAL lock_timeout = '5s'", "SET LOCAL lock_timeout = '0'",
      "uses Serializable isolation"),
+    ("S1-private-mailboxes", SOURCE, "...privateMailboxRules(personal),", "",
+     "S1 deletes private connected accounts"),
+    ("S1-classification", MAILBOXES,
+     ".filter((row) => PRIVATE_PROVIDERS.includes(row.provider) || row.externalImap)",
+     ".filter(() => false)", "S1 deletes private connected accounts"),
+    ("S1-unclassified", MAILBOXES, "if (unknown.length)", "if (false)",
+     "refuses a person-owned mailbox with an unclassified provider"),
 ]
 
 

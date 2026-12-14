@@ -84,10 +84,22 @@ exists in this revision, so these are operator tasks, not automatic calls:
 
 - Revoke every listed Davis application/device key; confirm absence. The
   existing calendar bridge revoke is retry-safe (confirmed revoke or absence).
-- Rotate the owned mailbox passwords and invalidate provider sessions using
-  the listed mailbox IDs. HUMAN mailboxes are now SHARED with a NULL owner;
-  the workspace keeps their contents and external IMAP credentials until the
-  operator rotates them. Do not delete the mailbox account.
+- Workspace-engine mailboxes (provider `stalwart` or `james`): rotate the
+  mailbox password and invalidate engine sessions using the listed mailbox IDs.
+  These HUMAN mailboxes are now SHARED with a NULL owner; the workspace keeps
+  their contents. Do not delete the mailbox account.
+- Private connected accounts (provider `gmail`, `microsoft`, `external_imap`,
+  or any mailbox with a stored IMAP credential) were DELETED in the transaction
+  with their locally stored history and credential row. They are never made
+  SHARED: the mailbox fence opens every non-HUMAN mailbox to co-members.
+  Complete the listed provider step: for Gmail or Microsoft, unlink the
+  brokered identity from the person in Keycloak and revoke the Email-Ops OAuth
+  grant or app consent at the provider; for external IMAP, the stored
+  credential is gone, so tell the person to rotate that password or app
+  password. The provider keeps its own copy of the mail; that copy belongs to
+  the person, not the workspace.
+- A person-owned mailbox with any other provider refuses the run until its
+  provider is classified in `person-erasure.rules.ts` / `person-erasure.mailboxes.ts`.
 - Revoke the person's identity-provider sessions/refresh tokens using the
   original operator request. The local encrypted refresh token is already gone.
 
@@ -110,7 +122,7 @@ explicitly, with dependent rows included in the plan.
 | Membership :504 | Keep original key; REVOKED with database timestamp; clear default flag |
 | Invitation :534 | Hash placeholders in matched email/inviter/accepter columns; REVOKED |
 | PersonalAccessToken :617; ApprovalSession :2061 | Delete credentials/sessions |
-| MailboxAccount :656, owner :697; ExternalImapAccount :733 | NULL person owner; SHARED; content and mailbox credentials KEPT: `workspace mailbox content` |
+| MailboxAccount :656, owner :697; ExternalImapAccount :733 | Workspace-engine mailbox: NULL person owner; SHARED; content KEPT: `workspace mailbox content`. Private connected account: delete account, credential, local history and every child row (S1) |
 | EmailMessage :873, actor :939; SmsMessage :1503, actor :1526 | Clear matched actor; keep correspondence addressing/body; delete person's drafts |
 | AgentInboxItem :1362 | Delete pending items identified by drafter, PAT, linked actor or cleanup requester; clear matched terminal attribution |
 | TrustedCorrespondent :1309 | Delete matched address; otherwise clear matched addedByUcUid |

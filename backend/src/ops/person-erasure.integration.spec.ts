@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { erasePerson, personHash } from './person-erasure';
 import { identifier } from './person-erasure.rules';
+import { visibleMailboxIds } from '../common/mailbox/mailbox-scope';
 
 // Deliberately no fallback URL and no describe.skip: missing CI setup is a failure.
 if (!process.env.TEST_DATABASE_URL)
@@ -10,7 +11,15 @@ const db = new PrismaClient({ datasources: { db: { url: process.env.TEST_DATABAS
 const future = new Date('2099-01-01');
 let workspace: string;
 let otherWorkspace: string;
-let people: { id: string; key: string; email: string; mailbox: string; space: string }[];
+let people: {
+  id: string;
+  key: string;
+  email: string;
+  mailbox: string;
+  space: string;
+  gmail: string;
+  imap: string;
+}[];
 
 function options(extra: Record<string, unknown> = {}) {
   return { user: people[0].id, workspace, holdCheck: 'none-found', ...extra };
@@ -25,7 +34,7 @@ async function snapshot() {
       where = Prisma.sql`"workspaceId" IN (${workspace}, ${otherWorkspace})`;
     else if (table === 'users') where = Prisma.sql`id IN (${Prisma.join(people.map((p) => p.id))})`;
     else if (table === 'external_imap_accounts')
-      where = Prisma.sql`"mailboxId" IN (${Prisma.join(people.map((p) => p.mailbox))})`;
+      where = Prisma.sql`"mailboxId" IN (${Prisma.join(people.flatMap((p) => [p.mailbox, p.imap]))})`;
     else if (['space_mailboxes', 'space_agents'].includes(table))
       where = Prisma.sql`"spaceId" IN (${Prisma.join(people.map((p) => p.space))})`;
     else continue;
@@ -81,6 +90,8 @@ beforeEach(async () => {
       email: `${id}@example.com`,
       mailbox: `mailbox-${id}`,
       space: `space-${id}`,
+      gmail: `gmail-${id}`,
+      imap: `imap-${id}`,
     };
     people.push(person);
     await db.user.create({
@@ -111,9 +122,38 @@ beforeEach(async () => {
         kind: 'human',
       },
     });
+    // S1: person-connected PRIVATE accounts, each with locally stored history.
+    for (const [mailboxId, provider] of [
+      [person.gmail, 'gmail'],
+      [person.imap, 'external_imap'],
+    ]) {
+      await db.mailboxAccount.create({
+        data: {
+          id: mailboxId,
+          workspaceId: workspace,
+          emailAddress: `${provider}-${id}@example.com`,
+          ownerKind: 'HUMAN',
+          ownerKey: person.key,
+          provider,
+          kind: provider,
+        },
+      });
+      await db.emailMessage.create({
+        data: {
+          id: `history-${mailboxId}`,
+          workspaceId: workspace,
+          mailboxAccountId: mailboxId,
+          direction: 'RECEIVED',
+          status: 'DELIVERED',
+          fromAddress: 'third-party@example.com',
+          toAddress: `${provider}-${id}@example.com`,
+          body: 'Private provider history',
+        },
+      });
+    }
     await db.externalImapAccount.create({
       data: {
-        mailboxId: person.mailbox,
+        mailboxId: person.imap,
         host: 'imap.example.com',
         username: person.email,
         encryptedPassword: 'fictional',
@@ -388,7 +428,9 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       memberships: 1,
       scheduled_sends: 3,
       agent_inbox_items: 2,
-      email_messages: 2,
+      email_messages: 4,
+      mailbox_accounts: 3,
+      external_imap_accounts: 1,
     });
     expect(Object.keys(plan.counts).length).toBeGreaterThan(20);
     expect(await snapshot()).toEqual(before);
@@ -458,7 +500,10 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
           });
         }
     }
-    expect(after.external_imap_accounts).toEqual(before.external_imap_accounts);
+    // S1: the erased person's stored IMAP credential is gone; the co-member's stays.
+    expect(after.external_imap_accounts).toEqual(
+      before.external_imap_accounts.filter((row) => row.mailboxId !== people[0].imap),
+    );
     const sent = await db.emailMessage.findUniqueOrThrow({ where: { id: `sent-${people[0].id}` } });
     expect(sent).toMatchObject({
       actorUcUid: null,
@@ -608,6 +653,47 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       await tx.$executeRaw`SET LOCAL ROLE email_ops_app`;
     });
     await expect(erasePerson(ordinary, options({ apply: true }))).rejects.toThrow(/BYPASSRLS/);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('S1 deletes private connected accounts so no co-member can see them or their history', async () => {
+    await db.membership.updateMany({
+      where: { workspaceId: workspace, userKey: people[1].key },
+      data: { role: 'ADMIN' },
+    });
+    const privateIds = [people[0].gmail, people[0].imap];
+    const before = await visibleMailboxIds(db, workspace, people[1].key);
+    expect(before.filter((id) => privateIds.includes(id))).toEqual([]);
+    const applied = await erasePerson(db, options({ apply: true }));
+    const visible = await visibleMailboxIds(db, workspace, people[1].key);
+    // The workspace-engine mailbox becomes SHARED and visible; private ones never do.
+    expect(visible).toContain(people[0].mailbox);
+    expect(visible.filter((id) => privateIds.includes(id))).toEqual([]);
+    expect(await db.mailboxAccount.count({ where: { id: { in: privateIds } } })).toBe(0);
+    expect(await db.emailMessage.count({ where: { mailboxAccountId: { in: privateIds } } })).toBe(
+      0,
+    );
+    expect(await db.externalImapAccount.findUnique({ where: { mailboxId: people[0].imap } })).toBe(
+      null,
+    );
+    // The co-member's own private accounts are untouched.
+    expect(
+      await db.mailboxAccount.count({ where: { id: { in: [people[1].gmail, people[1].imap] } } }),
+    ).toBe(2);
+    expect(applied.externalSteps.map((step) => step.system)).toEqual(
+      expect.arrayContaining(['Private provider (gmail)', 'Private provider (external_imap)']),
+    );
+  });
+
+  it('refuses a person-owned mailbox with an unclassified provider', async () => {
+    await db.mailboxAccount.update({
+      where: { id: people[0].gmail },
+      data: { provider: 'mystery' },
+    });
+    const before = await snapshot();
+    await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(
+      /unclassified provider/,
+    );
     expect(await snapshot()).toEqual(before);
   });
 });
