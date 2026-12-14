@@ -55,6 +55,9 @@ const INTEGRATION_SPECS = [
   // EO-STATUS-GUARD-1 (S3): both CLEANUP approve flips claim conditionally
   // (one APPROVED audit; the loser never clobbers the winner's attribution).
   'email/cleanup-approve-claim.integration.spec.ts',
+  // EO-STATUS-GUARD-1C (P3-2): the native-unsubscribe approve claims BEFORE the
+  // external POSTs (one external run, one APPROVED audit; a throw releases).
+  'email/unsubscribe-approve-claim.integration.spec.ts',
   // EO-STATUS-GUARD-1 (S4): the bulk suppression hold claims the draft while
   // PENDING; a racing approve wins (no clobber, truthful already_approved).
   'email/bulk-suppress-claim.integration.spec.ts',
