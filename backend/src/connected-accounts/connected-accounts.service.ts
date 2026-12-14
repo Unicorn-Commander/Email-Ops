@@ -18,7 +18,7 @@ import {
   User,
 } from '@prisma/client';
 import { randomUUID } from 'crypto';
-import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
+import { BrokerTokenOutcome, KeycloakBrokerService } from '../auth/keycloak-broker.service';
 import { MembershipService } from '../common/workspace/membership.service';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { PrismaService } from '../prisma/prisma.service';
@@ -117,6 +117,14 @@ const CATEGORY_LABELS: Record<string, string[]> = {
 };
 
 const CLEANUP_AGENT_KEY = 'email-ops-agent';
+
+/** EO-ERRMASK-FIX-1c: the retryable answer whenever the broker is down. */
+function safeBrokerUnavailable(): ServiceUnavailableException {
+  return new ServiceUnavailableException({
+    code: 'broker_unavailable',
+    message: 'The identity broker is unavailable. Try again in a moment.',
+  });
+}
 
 @Injectable()
 export class ConnectedAccountsService {
@@ -2021,12 +2029,30 @@ export class ConnectedAccountsService {
     });
   }
 
+  /**
+   * EO-ERRMASK-FIX-1c: "no token / not linked" stays null (the honest
+   * negative); a Keycloak/broker OUTAGE no longer collapses into that null —
+   * it throws a retryable 503 so a linked user is never told to re-link (and
+   * never sees "not linked") while the broker is down. Fail-CLOSED is kept:
+   * a token is never ANSWERED on an error.
+   */
   private async safeBrokerToken(user: User, provider: ConnectedProvider): Promise<string | null> {
+    let outcome: BrokerTokenOutcome;
     try {
-      return await this.broker.getProviderAccessToken(user, this.aliasFor(provider));
-    } catch {
-      return null;
+      outcome = await this.broker.getProviderAccessTokenOutcome(user, this.aliasFor(provider));
+    } catch (err) {
+      this.logger.warn(
+        `Broker token read for ${provider} threw (${(err as Error).name}) — answering 503, not "not linked"`,
+      );
+      throw safeBrokerUnavailable();
     }
+    if (outcome.status === 'unavailable') {
+      this.logger.warn(
+        `Broker token read for ${provider}: broker unavailable — answering 503, not "not linked"`,
+      );
+      throw safeBrokerUnavailable();
+    }
+    return outcome.status === 'token' ? outcome.token : null;
   }
 
   private credentialsFor(

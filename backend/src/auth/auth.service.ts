@@ -12,6 +12,7 @@ import { User, InvitationStatus } from '@prisma/client';
 import { resolveUserAccess, describeAccessList } from './access-list';
 import { encrypt, isEncryptionConfigured } from '../connected-accounts/crypto';
 import { DEFAULT_WORKSPACE_FALLBACK } from '../common/workspace/workspace.util';
+import { isDatabaseUnavailableError } from '../common/database-availability';
 import { NoWorkspaceAccessException } from './no-workspace-access.exception';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { PAT_PREFIX } from './pat.service';
@@ -849,24 +850,43 @@ export class AuthService implements OnModuleInit {
 
   /** Only a browser session minted after the Keycloak callback can enter this path. */
   async calendarSessionUser(token: string, issuer: string): Promise<User | null> {
+    // EO-ERRMASK-FIX-1d: null stays reserved for the REAL negative (bad
+    // signature / claim mismatch / no such user). A DATABASE failure in the
+    // lookup is not "no session": it answers a retryable 503 (fail-CLOSED, no
+    // user resolves, but the caller stops blaming the session, the client
+    // retries, and monitoring sees 5xx).
+    let payload: JwtPayload & { act?: unknown };
     try {
-      const payload = this.jwtService.verify<JwtPayload & { act?: unknown }>(token, {
+      payload = this.jwtService.verify<JwtPayload & { act?: unknown }>(token, {
         algorithms: ['HS256'],
       });
-      if (
-        payload.act !== undefined ||
-        payload.login_iss !== issuer ||
-        !payload.login_sub ||
-        payload.login_sub !== payload.uc_uid ||
-        !payload.sub ||
-        payload.sub.startsWith('agent:')
-      )
-        return null;
-      const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
-      return user?.isActive && user.keycloakId === payload.login_sub ? user : null;
     } catch {
       return null;
     }
+    if (
+      payload.act !== undefined ||
+      payload.login_iss !== issuer ||
+      !payload.login_sub ||
+      payload.login_sub !== payload.uc_uid ||
+      !payload.sub ||
+      payload.sub.startsWith('agent:')
+    )
+      return null;
+    let user: User | null;
+    try {
+      user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+    } catch (err) {
+      this.logger.warn(
+        `calendarSessionUser lookup failed (${(err as Error)?.name ?? 'unknown'}) - not a session verdict`,
+      );
+      if (isDatabaseUnavailableError(err)) {
+        throw new ServiceUnavailableException(
+          'Sign-in storage is temporarily unavailable. Retry shortly.',
+        );
+      }
+      throw err;
+    }
+    return user?.isActive && user.keycloakId === payload.login_sub ? user : null;
   }
 
   private static bootstrapAdminConfig(): BootstrapAdminConfig | null {

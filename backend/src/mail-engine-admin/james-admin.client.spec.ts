@@ -1,3 +1,4 @@
+import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JamesAdminClient } from './james-admin.client';
 import { DEFAULT_MAILBOX_QUOTA_BYTES } from './mail-engine-admin.constants';
@@ -202,6 +203,48 @@ describe('JamesAdminClient', () => {
       global.fetch = jest.fn().mockRejectedValue(new Error('ECONNREFUSED')) as any;
       const client = new JamesAdminClient(makeConfig(CONFIGURED));
       await expect(client.ensureDomain('acme.test')).resolves.toMatchObject({ provisioned: false });
+    });
+
+    // EO-ERRMASK-FIX-1b: a FAILED list is not an EMPTY list. An outage that
+    // returned [] made autoconfig answer 400 "Domain is not hosted here" for
+    // a hosted domain (and let any reader mistake absence for truth); the
+    // lists now answer a retryable 503 instead. Mutations keep the
+    // degrade-clean provisioned:false contract.
+    describe('list failure honesty (EO-ERRMASK-FIX-1b)', () => {
+      it('listDomains transport error throws ServiceUnavailableException (never [])', async () => {
+        global.fetch = jest.fn().mockRejectedValue(new Error('connect ECONNREFUSED')) as any;
+        const client = new JamesAdminClient(makeConfig(CONFIGURED));
+        await expect(client.listDomains()).rejects.toBeInstanceOf(ServiceUnavailableException);
+      });
+
+      it('listDomains HTTP 5xx throws ServiceUnavailableException', async () => {
+        global.fetch = jest.fn().mockResolvedValue(statusResponse(503)) as any;
+        const client = new JamesAdminClient(makeConfig(CONFIGURED));
+        await expect(client.listDomains()).rejects.toBeInstanceOf(ServiceUnavailableException);
+      });
+
+      it('listAccounts transport error / HTTP 5xx throw ServiceUnavailableException', async () => {
+        global.fetch = jest.fn().mockRejectedValue(new Error('socket hang up')) as any;
+        const client = new JamesAdminClient(makeConfig(CONFIGURED));
+        await expect(client.listAccounts()).rejects.toBeInstanceOf(ServiceUnavailableException);
+        global.fetch = jest.fn().mockResolvedValue(statusResponse(500)) as any;
+        await expect(client.listAccounts()).rejects.toBeInstanceOf(ServiceUnavailableException);
+      });
+
+      it('a bad-JSON success body throws ServiceUnavailableException, not []', async () => {
+        global.fetch = jest
+          .fn()
+          .mockResolvedValue({ ok: true, status: 200, json: async () => ({ oops: true }) }) as any;
+        const client = new JamesAdminClient(makeConfig(CONFIGURED));
+        await expect(client.listDomains()).rejects.toBeInstanceOf(ServiceUnavailableException);
+      });
+
+      it('a genuine empty list stays an empty list (200 [])', async () => {
+        global.fetch = jest.fn().mockResolvedValue(statusResponse(200, [])) as any;
+        const client = new JamesAdminClient(makeConfig(CONFIGURED));
+        await expect(client.listDomains()).resolves.toEqual([]);
+        await expect(client.listAccounts()).resolves.toEqual([]);
+      });
     });
   });
 

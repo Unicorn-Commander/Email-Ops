@@ -13,6 +13,7 @@ import jwksClient, { JwksClient } from 'jwks-rsa';
 import { AuthService, JwtPayload } from '../auth.service';
 import { User } from '@prisma/client';
 import { isMcpRequest } from '../oauth-discovery/mcp-auth-header';
+import { isDatabaseUnavailableError } from '../../common/database-availability';
 import type { Request } from 'express';
 import { PAT_PREFIX } from '../pat.service';
 
@@ -458,6 +459,16 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       // sign-in in a loop, and it is not an invalid-token condition.
       if (error instanceof ServiceUnavailableException) {
         throw error;
+      }
+      // EO-ERRMASK-FIX-1a: a database/driver failure in the user lookup is
+      // neither "invalid token" nor "no user". It stays fail-CLOSED (no user
+      // resolves) but answers a retryable 503, so clients retry instead of
+      // re-signing-in and monitoring sees 5xx. Signature/expiry/audience and
+      // unknown-user failures keep collapsing to 401 exactly as before.
+      if (isDatabaseUnavailableError(error)) {
+        throw new ServiceUnavailableException(
+          'Authentication storage is temporarily unavailable. Retry shortly.',
+        );
       }
       throw new UnauthorizedException('Invalid token');
     }

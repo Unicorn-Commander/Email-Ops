@@ -28,7 +28,17 @@
  * interceptor buffering); the guards still run before the handler.
  */
 import { randomUUID } from 'crypto';
-import { Body, Controller, Post, Res, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  HttpException,
+  Logger,
+  Post,
+  Res,
+  ServiceUnavailableException,
+  UseGuards,
+} from '@nestjs/common';
+import { isDatabaseUnavailableError } from '../common/database-availability';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import type { Response } from 'express';
@@ -134,6 +144,8 @@ function formatBytes(bytes: number): string {
 @Controller('workspaces/:workspaceId/assistant')
 @UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
 export class AssistantStreamController {
+  private readonly logger = new Logger(AssistantStreamController.name);
+
   constructor(
     private readonly engine: ConnectedAccountsEnginePort,
     private readonly email: EmailService,
@@ -153,8 +165,27 @@ export class AssistantStreamController {
     try {
       const { role } = await this.membership.resolveWithRole(user, workspaceId);
       return roleAtLeast(role, WorkspaceRole.MEMBER);
-    } catch {
-      return false;
+    } catch (err) {
+      // EO-ERRMASK-FIX-1d: the floor stays fail-CLOSED (nothing stages on an
+      // error), but a role-resolution failure is NOT "below the floor". A
+      // database outage (or any non-4xx failure) answers a retryable 503 so
+      // the client retries and monitoring sees 5xx; only a genuine authz
+      // rejection (4xx: not a member) keeps the false. The log carries the
+      // error CLASS only, never values.
+      this.logger.warn(
+        `assistant staging role check failed (${(err as Error)?.name ?? 'unknown'}) for workspace ${workspaceId}`,
+      );
+      if (err instanceof HttpException && err.getStatus() < 500) {
+        return false;
+      }
+      if (!isDatabaseUnavailableError(err)) {
+        this.logger.warn(
+          `assistant staging role check failed with a non-database error (${(err as Error)?.name ?? 'unknown'}); answering 503 fail-closed`,
+        );
+      }
+      throw new ServiceUnavailableException(
+        'Membership storage is temporarily unavailable. Retry shortly.',
+      );
     }
   }
 
