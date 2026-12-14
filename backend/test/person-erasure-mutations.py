@@ -62,6 +62,11 @@ MUTATIONS = [
     ("S3-contact-cache", RULES, "remove('mail_contacts', 'email');", "", "S3 scrubs the contact cache"),
     ("S3-kept-report", SOURCE, "...consentKept,", "", "S3 scrubs the contact cache"),
     ("S4-final-state", SOURCE, "(capturedKeys.length &&", "(false &&", "S4 read-back"),
+    ("S5-boundary-output", SOURCE, "action: 'NOT READ, NOT REMOVED',", "action: 'KEPT',",
+     "S5 states the James-store boundary"),
+    ("S5-no-store-client", SOURCE, "import { createHash } from 'crypto';",
+     "import { createHash } from 'crypto';\nimport '../mail-engine-admin/james-admin.client';",
+     "S5 states the James-store boundary"),
 ]
 
 

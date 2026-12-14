@@ -255,6 +255,14 @@ export async function erasePerson(db: PrismaClient, options: ErasureOptions) {
               'workspace mailbox content (workspace-engine mailboxes only; private connected accounts are deleted)',
           },
           ...consentKept,
+          {
+            // S5: the database apply is not a mail-store erasure.
+            tables: ['Apache James mail store (outside the database)'],
+            action: 'NOT READ, NOT REMOVED',
+            reason:
+              'message bodies and headers in the James store are never read or removed by this command; a James-store content erasure is a separate operator decision (docs/ops/person-erasure.md, "James store content")',
+            mailboxes: mailboxes.map((mailbox) => mailbox.id),
+          },
         ],
       };
     },

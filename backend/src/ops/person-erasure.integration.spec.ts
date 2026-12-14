@@ -1,4 +1,6 @@
 import { randomUUID } from 'crypto';
+import { readdirSync, readFileSync } from 'fs';
+import { join } from 'path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { erasePerson, personHash } from './person-erasure';
 import { identifier } from './person-erasure.rules';
@@ -847,5 +849,30 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       new RegExp(`Read-back failed for ${table}\\.`),
     );
     expect(await snapshot()).toEqual(before);
+  });
+
+  it('S5 states the James-store boundary in the output and never imports a mail-store client', async () => {
+    const plan = await erasePerson(db, options());
+    expect(plan.kept).toContainEqual({
+      tables: ['Apache James mail store (outside the database)'],
+      action: 'NOT READ, NOT REMOVED',
+      reason: expect.stringContaining('James store content'),
+      mailboxes: [people[0].mailbox],
+    });
+    // The command must stay a database-only operation: no engine, HTTP or IMAP client.
+    for (const file of readdirSync(__dirname).filter(
+      (name) => name.endsWith('.ts') && !name.endsWith('.spec.ts'),
+    )) {
+      const source = readFileSync(join(__dirname, file), 'utf8');
+      expect({
+        file,
+        imports: source.match(/(?:\bfrom|\bimport|\brequire\()\s*['"][^'"]+['"]/g) ?? [],
+      }).toEqual({
+        file,
+        imports: expect.not.arrayContaining([
+          expect.stringMatching(/mail-engine|james|imap|mail-provider|fetch|http|axios/i),
+        ]),
+      });
+    }
   });
 });

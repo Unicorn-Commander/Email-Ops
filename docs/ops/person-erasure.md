@@ -136,6 +136,41 @@ traffic. A successful database apply does not mean these external actions
 completed. If the process loses output after commit, use the saved dry-run
 references; repeat apply preserves the ledger and returns no-op.
 
+## James store content
+
+This command is a database-only operation. It never connects to Apache James
+(or any mail engine, IMAP, SMTP or provider API), and it never reads or removes
+message bodies, headers or attachments in the James store. The output says so
+under `kept` (`Apache James mail store (outside the database)`, action
+`NOT READ, NOT REMOVED`) and lists the workspace-engine mailbox IDs concerned.
+A successful apply is therefore NOT a completed mail-store erasure.
+
+The default is to keep that content: a workspace-engine mailbox belongs to the
+workspace, and its mail is correspondence with third parties. If the erasure
+request requires removing James-store content, run this separate procedure:
+
+1. Decision. The data protection owner (Aaron) decides, in writing on the
+   operator request, which listed mailboxes' store content is erased and on
+   what legal basis. Repeat the external hold search for that content; a hold
+   blocks the store erasure even after the database apply.
+2. Scope. For each decided mailbox ID, record its address and the message
+   count the engine reports, without copying content into the request.
+3. Engine erasure. With James WebAdmin, from the operations host and the
+   operator credential (never from this command): delete the user's mailboxes
+   (`DELETE /users/{address}/mailboxes`), or remove the whole engine account
+   when the mailbox is retired (the existing `removeAccount`,
+   `src/mail-engine-admin/james-admin.client.ts:342`). Check the endpoint
+   against the deployed James version's WebAdmin documentation first. If the
+   Deleted Messages Vault is enabled, purge the user's vault entries too.
+4. Database rows. Store erasure leaves `email_messages` rows for that mailbox.
+   Retire the mailbox through the registry delete path
+   (`src/mailbox-accounts/mailbox-accounts.service.ts:797`, which refuses
+   while references exist) or record why the rows stay.
+5. Backups. Note the backup retention period on the request; mail in backups
+   expires with them and is not restored except for disaster recovery.
+6. Record completion (date, operator, mailbox IDs, engine responses) on the
+   operator request. Do not record message content.
+
 ## Verified map at main 8a8e4903b27f
 
 These are current schema locations, checked before implementation. All paths
@@ -196,5 +231,7 @@ Run mutation checks serially after Jest. They temporarily remove each guard,
 require its real PostgreSQL test to fail, and restore sources in `finally`.
 CI runs them as a required step, covering READ ONLY, hold, workspace,
 all-workspaces, admin role, read-back, idempotence, cancellation, attribution,
-ledger privacy, isolation, and lock timeout. A failed-test summary is required; compilation or missing-test errors do not
+ledger privacy, isolation, lock timeout, private connected accounts (S1),
+approved kits (S2), contact cache and KEPT consent report (S3), compound-rule
+final state (S4), and the James-store boundary (S5). A failed-test summary is required; compilation or missing-test errors do not
 count as successful mutation detection.
