@@ -1,4 +1,5 @@
 import { MailboxAccount } from '@prisma/client';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
 import { ConnectedAccountsEnginePort } from '../connected-accounts/connected-accounts.port';
@@ -42,9 +43,23 @@ function make(opts: {
   stats?: unknown;
   attachment?: unknown;
   poll?: unknown;
+  /** EO-ERRMASK-P3-1a: force the three-way broker verdict (else derived from token). */
+  brokerOutcome?: unknown;
+  /** EO-ERRMASK-P3-1a: make the broker token read throw (5xx/network/blip). */
+  brokerThrows?: Error;
+  /** EO-ERRMASK-P3-1a: make the owning-user Prisma read throw (database blip). */
+  prismaThrows?: Error;
 }) {
   const broker = {
     getProviderAccessToken: jest.fn().mockResolvedValue(opts.token ?? null),
+    getProviderAccessTokenOutcome: opts.brokerThrows
+      ? jest.fn().mockRejectedValue(opts.brokerThrows)
+      : jest
+          .fn()
+          .mockResolvedValue(
+            opts.brokerOutcome ??
+              (opts.token ? { status: 'token', token: opts.token } : { status: 'not-linked' }),
+          ),
   } as unknown as KeycloakBrokerService;
   const engine = {
     isConfigured: jest.fn().mockReturnValue(opts.configured ?? true),
@@ -66,7 +81,9 @@ function make(opts: {
   const prisma = {
     user: {
       findUnique: jest.fn().mockResolvedValue(opts.user ?? null),
-      findFirst: jest.fn().mockResolvedValue(opts.user ?? null),
+      findFirst: opts.prismaThrows
+        ? jest.fn().mockRejectedValue(opts.prismaThrows)
+        : jest.fn().mockResolvedValue(opts.user ?? null),
     },
   } as unknown as PrismaService;
   return { provider: new EngineMailProvider(engine, broker, prisma), broker, engine, prisma };
@@ -99,7 +116,7 @@ describe('EngineMailProvider', () => {
       },
     });
     const out = await provider.listInbox(gmailbox(), { folder: 'inbox', limit: 50 });
-    expect(broker.getProviderAccessToken).toHaveBeenCalledWith(
+    expect(broker.getProviderAccessTokenOutcome).toHaveBeenCalledWith(
       expect.objectContaining({ keycloakId: 'kc-sub-1' }),
       'google',
     );
@@ -135,7 +152,7 @@ describe('EngineMailProvider', () => {
       folder: 'spam',
       limit: 25,
     });
-    expect(broker.getProviderAccessToken).toHaveBeenCalledWith(expect.anything(), 'microsoft');
+    expect(broker.getProviderAccessTokenOutcome).toHaveBeenCalledWith(expect.anything(), 'microsoft');
     expect(engine.listMailThreads).toHaveBeenCalledWith(
       'microsoft',
       { access_token: 'mtok' },
@@ -548,5 +565,116 @@ describe('EngineMailProvider', () => {
     expect(
       await make({ user: { keycloakId: 'k' }, token: 'gtok', poll: null }).provider.pollInbound(gmailbox(), null),
     ).toBeNull();
+  });
+
+  // ── EO-ERRMASK-P3-1a: credentialsForUser outage is NOT "not connected" ──
+  // A database blip or a broker 5xx/network failure used to collapse into the
+  // same null as the genuine not-linked cases, so the mail reader showed a
+  // connected mailbox as "not connected". These pin the rethrow (the caller's
+  // existing error path turns it into a retryable 503) and that the genuine
+  // no-user / not-linked cases stay degrade-clean exactly as before.
+  describe('EO-ERRMASK-P3-1a credentialsForUser outage vs not-connected', () => {
+    // A representative Prisma engine-unavailable blip (P1001 can't reach the
+    // server). Fictional host only - no real address, no credential.
+    function dbBlip(): Error {
+      return Object.assign(
+        new Error("Can't reach database server at `db.example.com:5432`"),
+        { code: 'P1001' },
+      );
+    }
+
+    it('listInbox: a database blip in the owner lookup rethrows as 503, not "not connected"', async () => {
+      const { provider, engine } = make({ prismaThrows: dbBlip() });
+      await expect(
+        provider.listInbox(gmailbox(), { folder: 'inbox', limit: 50 }),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(engine.listMailThreads).not.toHaveBeenCalled();
+    });
+
+    it('send: a database blip rethrows as 503 instead of account_not_connected (nothing sent)', async () => {
+      const { provider, engine } = make({ prismaThrows: dbBlip() });
+      await expect(
+        provider.send(gmailbox(), { from: 'me@example.com', to: 'x@example.com', subject: 's', body: 'b' }),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(engine.sendMail).not.toHaveBeenCalled();
+    });
+
+    it('listInbox: a broker outage verdict rethrows as 503, not provider_auth_failed', async () => {
+      const { provider, engine } = make({
+        user: { keycloakId: 'kc-sub-1' },
+        brokerOutcome: { status: 'unavailable' },
+      });
+      await expect(
+        provider.listInbox(gmailbox(), { folder: 'inbox', limit: 50 }),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(engine.listMailThreads).not.toHaveBeenCalled();
+    });
+
+    it('listInbox: a broker network/5xx throw rethrows as 503, not provider_auth_failed', async () => {
+      const { provider } = make({
+        user: { keycloakId: 'kc-sub-1' },
+        brokerThrows: Object.assign(new Error('broker socket hang up'), { code: 'ECONNRESET' }),
+      });
+      await expect(
+        provider.listInbox(gmailbox(), { folder: 'inbox', limit: 50 }),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    });
+
+    it('resolveOwnAddress: outage rethrows; genuine no-user / not-linked stay null', async () => {
+      await expect(
+        make({ prismaThrows: dbBlip() }).provider.resolveOwnAddress('gmail', 'kc-sub-1'),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await expect(
+        make({
+          user: { keycloakId: 'kc-sub-1' },
+          brokerOutcome: { status: 'unavailable' },
+        }).provider.resolveOwnAddress('gmail', 'kc-sub-1'),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      // The REAL negatives stay the honest null (the caller falls back).
+      expect(
+        await make({ user: null }).provider.resolveOwnAddress('gmail', 'kc-sub-1'),
+      ).toBeNull();
+      expect(
+        await make({
+          user: { keycloakId: 'kc-sub-1' },
+          brokerOutcome: { status: 'not-linked' },
+        }).provider.resolveOwnAddress('gmail', 'kc-sub-1'),
+      ).toBeNull();
+    });
+
+    it('the genuine not-linked verdict still degrades to provider_auth_failed (unchanged)', async () => {
+      const { provider, engine } = make({
+        user: { keycloakId: 'kc-sub-1' },
+        brokerOutcome: { status: 'not-linked' },
+      });
+      const out = await provider.listInbox(gmailbox(), { folder: 'inbox', limit: 50 });
+      expect(out.threads).toEqual([]);
+      expect(out.status).toBe('provider_auth_failed');
+      expect(engine.listMailThreads).not.toHaveBeenCalled();
+    });
+
+    it('no ownerKey is still the honest null path (no rethrow, no DB read)', async () => {
+      const { provider, prisma } = make({ prismaThrows: dbBlip() });
+      const out = await provider.listInbox(gmailbox({ ownerKey: null as unknown as string }), {
+        folder: 'inbox',
+        limit: 50,
+      });
+      expect(out.status).toBe('provider_auth_failed');
+      expect(prisma.user.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('the 503 verdict never echoes credentials or provider error text', async () => {
+      const { provider } = make({
+        user: { keycloakId: 'kc-sub-1' },
+        brokerThrows: new Error('upstream said token=gtok-secret'),
+      });
+      const err = await provider
+        .listInbox(gmailbox(), { folder: 'inbox', limit: 50 })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ServiceUnavailableException);
+      expect(JSON.stringify((err as ServiceUnavailableException).getResponse())).not.toMatch(
+        /gtok-secret|token=/i,
+      );
+    });
   });
 });

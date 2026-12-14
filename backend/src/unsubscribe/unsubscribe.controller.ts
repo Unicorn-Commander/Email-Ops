@@ -146,7 +146,8 @@ export class SuppressionController {
   @ApiOperation({ summary: 'Sweep recent sovereign mailbox messages for hard-bounce DSNs.' })
   @ApiResponse({
     status: 201,
-    description: '{ scanned, hard_bounces, added, already_present, skipped_soft }',
+    description:
+      '{ scanned, hard_bounces, added, already_present, skipped_soft, scanError, scanReason }',
   })
   async sweepBounces(
     @ResolvedWorkspace() workspaceId: string,

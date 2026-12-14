@@ -3747,13 +3747,18 @@ export class EmailService {
           .filter(Boolean);
         const verb =
           String(payload.action ?? '').toUpperCase() === 'TRASH' ? 'Move to Trash' : 'Archive';
-        const rows = await this.resolveNativeCleanupTargets(
+        const preview = await this.resolveNativeCleanupTargets(
           workspaceId,
           ucUid,
           ids,
           MAX_TARGET_ROWS,
         );
-        if (rows.length === 0) continue; // engine dormant/rotated — retry next list
+        if (preview.rows.length === 0) continue; // engine dormant/rotated - retry next list
+        // EO-ERRMASK-P3-1b: a preview that came out of an erroring scan is
+        // known-incomplete - persisting it would FREEZE the card on a partial
+        // list presented as complete. Leave the count-only line and retry on
+        // a later list (same rule as the dormant engine above).
+        if (preview.scanError) continue;
         const next = {
           ...payload,
           targets: {
@@ -3761,8 +3766,8 @@ export class EmailService {
             scope: 'threads' as const,
             provider: 'this inbox',
             total: ids.length,
-            rows,
-            truncated: ids.length > rows.length,
+            rows: preview.rows,
+            truncated: ids.length > preview.rows.length,
           },
         };
         await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
@@ -3811,14 +3816,24 @@ export class EmailService {
     // Resolve a bounded subject preview BEFORE the tx (JMAP reads must never run
     // inside withWorkspace — the §3 send lesson). Best-effort: an unreachable
     // mailbox yields no rows and the card degrades to the count + verb.
-    const rows = await this.resolveNativeCleanupTargets(workspaceId, ucUid, ids, MAX_TARGET_ROWS);
+    // EO-ERRMASK-P3-1b: when the read itself FAILED the persisted preview
+    // carries scanError + a fixed reason so the confirm card shows "Could not
+    // read every message; try again" instead of presenting the partial rows
+    // as the complete truth.
+    const preview = await this.resolveNativeCleanupTargets(
+      workspaceId,
+      ucUid,
+      ids,
+      MAX_TARGET_ROWS,
+    );
     const targets = {
       verb,
       scope: 'threads' as const,
       provider: 'this inbox',
       total: ids.length,
-      rows,
-      truncated: ids.length > rows.length,
+      rows: preview.rows,
+      truncated: ids.length > preview.rows.length,
+      ...(preview.scanError ? { scanError: true, scanReason: preview.scanReason } : {}),
     };
     // The agent's stated WHY, shown beside the targets on the approval card —
     // "what + why" is the minimum a human needs to trust a destructive batch.
@@ -3985,22 +4000,35 @@ export class EmailService {
   /**
    * Best-effort bounded subject/sender preview for a NATIVE cleanup batch: read the
    * inbox folder of each readable James mailbox once and map the (bounded) requested
-   * thread ids to their subject + first participant. Never throws — an unreachable
-   * mailbox simply yields fewer rows and the confirm card degrades to the count.
+   * thread ids to their subject + first participant. Never throws.
+   *
+   * EO-ERRMASK-P3-1b: an unreachable mailbox or a failed mailbox-list read used to
+   * degrade the confirm card to a silent [] / a truncated list presented as the
+   * whole answer. The result now carries `scanError` + a fixed short `scanReason`
+   * ('mailbox_list_unavailable' | 'message_read_failed' - never the exception
+   * text) so the card can say "Could not read every message; try again" instead of
+   * presenting a partial list as complete. A clean scan (even one that resolves no
+   * rows) keeps scanError false - the honest empty is unchanged.
    */
   private async resolveNativeCleanupTargets(
     workspaceId: string,
     ucUid: string | null,
     threadIds: string[],
     limit: number,
-  ): Promise<Array<{ subject: string | null; sender: string | null }>> {
+  ): Promise<{
+    rows: Array<{ subject: string | null; sender: string | null }>;
+    scanError: boolean;
+    scanReason: string | null;
+  }> {
     const wanted = threadIds.slice(0, Math.max(0, limit));
-    if (wanted.length === 0) return [];
+    if (wanted.length === 0) return { rows: [], scanError: false, scanReason: null };
     try {
       const mailboxes = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
         this.readableMailboxes(tx, workspaceId, ucUid),
       );
       const found = new Map<string, { subject: string | null; sender: string | null }>();
+      let scanError = false;
+      let scanReason: string | null = null;
       for (const mb of mailboxes) {
         if (this.mailProvider.handles(mb)) continue; // native James mailboxes only
         if (found.size >= wanted.length) break;
@@ -4012,7 +4040,11 @@ export class EmailService {
             offset: 0,
           });
         } catch {
-          continue; // degrade-clean: skip an unreachable mailbox
+          // EO-ERRMASK-P3-1b: skipping the mailbox is fine, staying SILENT is
+          // not - the preview is now known-truncated (fixed reason only).
+          scanError = true;
+          scanReason = scanReason ?? 'message_read_failed';
+          continue;
         }
         for (const t of res?.threads ?? []) {
           if (!found.has(t.id) && wanted.includes(t.id)) {
@@ -4025,11 +4057,17 @@ export class EmailService {
         }
       }
       // Preserve the requested order; drop ids we couldn't resolve.
-      return wanted
-        .map((id) => found.get(id))
-        .filter((row): row is { subject: string | null; sender: string | null } => Boolean(row));
+      return {
+        rows: wanted
+          .map((id) => found.get(id))
+          .filter((row): row is { subject: string | null; sender: string | null } => Boolean(row)),
+        scanError,
+        scanReason,
+      };
     } catch {
-      return [];
+      // The mailbox list itself could not be read: no rows AND the card must
+      // say the read failed instead of showing an empty complete preview.
+      return { rows: [], scanError: true, scanReason: 'mailbox_list_unavailable' };
     }
   }
 
