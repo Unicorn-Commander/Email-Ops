@@ -24,6 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 CONSTRAINTS_PATH = ROOT / "constraints.txt"
+DOCKERFILE_PATH = ROOT / "Dockerfile"
 
 
 def _canonical(name: str) -> str:
@@ -87,3 +88,18 @@ def test_installed_versions_match_lock():
         if installed != pinned:
             problems.append(f"installed {name}=={installed} != lock {pinned}")
     assert not problems, "installed versions drift from constraints.txt:\n" + "\n".join(problems)
+
+
+def test_dockerfile_base_images_are_digest_pinned():
+    # EO-ENGINE-LOCK-1 R1: the interpreter must be locked too, not just the
+    # packages. `python:3.12-slim` drifted 3.12.14 vs the tested 3.12.16.
+    from_lines = [
+        line.strip()
+        for line in DOCKERFILE_PATH.read_text(encoding="utf-8").splitlines()
+        if re.match(r"^\s*FROM\b", line, re.IGNORECASE)
+    ]
+    assert from_lines, "Dockerfile has no FROM lines"
+    unpinned = [line for line in from_lines if "@sha256:" not in line]
+    assert not unpinned, (
+        "Dockerfile FROM lines must carry an @sha256: digest:\n" + "\n".join(unpinned)
+    )
