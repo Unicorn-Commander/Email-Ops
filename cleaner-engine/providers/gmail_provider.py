@@ -36,6 +36,7 @@ from providers.mail_client import (
     recipient_list,
     to_iso8601,
 )
+from providers.send_outcome import SendNotSentError
 
 
 # ---------------------------------------------------------------------------
@@ -606,49 +607,55 @@ class GmailProvider(EmailProvider):
         to_addrs: Optional[List[str]] = None,
     ) -> SendResult:
         """Send a new message or reply within a thread."""
-        mime = MimeMessage()
-        if from_addr:
-            mime['From'] = from_addr
-        tos = recipient_list(to_addr, to_addrs)
-        mime['To'] = ', '.join(tos) if tos else to_addr
-        if cc:
-            mime['Cc'] = ', '.join([a for a in cc if a])
-        # Bcc is deliberately NOT written as a header — Gmail strips it from the
-        # delivered copy, and writing it would leak the blind list to every
-        # recipient. It rides in the envelope via the raw send instead.
-        if bcc:
-            mime['Bcc'] = ', '.join([a for a in bcc if a])
-        mime['Subject'] = subject or ''
-        if body_html:
-            mime.set_content(body or '')
-            mime.add_alternative(body_html, subtype='html')
-        else:
-            mime.set_content(body or '')
+        # EO-LOSTREPLY-ENGINE-1: everything up to .execute() runs BEFORE the
+        # provider HTTP request. A failure here provably sent nothing, so it is
+        # reported send_failed (safe to retry), never the unknown outcome.
+        try:
+            mime = MimeMessage()
+            if from_addr:
+                mime['From'] = from_addr
+            tos = recipient_list(to_addr, to_addrs)
+            mime['To'] = ', '.join(tos) if tos else to_addr
+            if cc:
+                mime['Cc'] = ', '.join([a for a in cc if a])
+            # Bcc is deliberately NOT written as a header — Gmail strips it from the
+            # delivered copy, and writing it would leak the blind list to every
+            # recipient. It rides in the envelope via the raw send instead.
+            if bcc:
+                mime['Bcc'] = ', '.join([a for a in bcc if a])
+            mime['Subject'] = subject or ''
+            if body_html:
+                mime.set_content(body or '')
+                mime.add_alternative(body_html, subtype='html')
+            else:
+                mime.set_content(body or '')
 
-        # add_attachment restructures the message into multipart/mixed as needed;
-        # each attachment carries its bytes + a Content-Disposition filename.
-        # EO-PATH-7 / R3.3: the filename is attacker-influenced; all C0/DEL/C1
-        # controls and double quotes are stripped before it can touch a header
-        # value (injection or an early quote close in Content-Disposition).
-        for att in (attachments or []):
-            maintype, _, subtype = (att.get('mime_type') or 'application/octet-stream').partition('/')
-            mime.add_attachment(
-                att.get('data') or b'',
-                maintype=maintype or 'application',
-                subtype=subtype or 'octet-stream',
-                filename=_safe_attachment_filename(att.get('filename')),
-            )
+            # add_attachment restructures the message into multipart/mixed as needed;
+            # each attachment carries its bytes + a Content-Disposition filename.
+            # EO-PATH-7 / R3.3: the filename is attacker-influenced; all C0/DEL/C1
+            # controls and double quotes are stripped before it can touch a header
+            # value (injection or an early quote close in Content-Disposition).
+            for att in (attachments or []):
+                maintype, _, subtype = (att.get('mime_type') or 'application/octet-stream').partition('/')
+                mime.add_attachment(
+                    att.get('data') or b'',
+                    maintype=maintype or 'application',
+                    subtype=subtype or 'octet-stream',
+                    filename=_safe_attachment_filename(att.get('filename')),
+                )
 
-        send_body: dict = {}
-        if in_reply_to_thread_id:
-            send_body['threadId'] = in_reply_to_thread_id
-            ref = self._thread_reply_reference(in_reply_to_thread_id)
-            if ref:
-                mime['In-Reply-To'] = ref
-                mime['References'] = ref
+            send_body: dict = {}
+            if in_reply_to_thread_id:
+                send_body['threadId'] = in_reply_to_thread_id
+                ref = self._thread_reply_reference(in_reply_to_thread_id)
+                if ref:
+                    mime['In-Reply-To'] = ref
+                    mime['References'] = ref
 
-        raw = base64.urlsafe_b64encode(mime.as_bytes()).decode('ascii')
-        send_body['raw'] = raw
+            raw = base64.urlsafe_b64encode(mime.as_bytes()).decode('ascii')
+            send_body['raw'] = raw
+        except Exception as exc:  # noqa: BLE001 - before the provider request
+            raise SendNotSentError("gmail message build failed before send") from exc
 
         sent = self.service.users().messages().send(userId='me', body=send_body).execute()
         return SendResult(

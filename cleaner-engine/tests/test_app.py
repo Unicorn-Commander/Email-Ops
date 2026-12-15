@@ -1244,7 +1244,10 @@ def test_mail_send_degrades_clean_on_provider_error(monkeypatch):
     assert response.status_code == 200
     body = response.json()
     assert body["accepted"] is False
-    assert body["reason"] == "send_failed"
+    # EO-LOSTREPLY-ENGINE-1: FailingProvider.send_message raises a bare
+    # RuntimeError (an unclassifiable kind). Fail safe: an unknown exception is
+    # UNKNOWN_OUTCOME (never re-sent on doubt), not the old blanket send_failed.
+    assert body["reason"] == "UNKNOWN_OUTCOME"
 
 
 @pytest.mark.parametrize("provider", ["gmail", "microsoft"])

@@ -40,6 +40,7 @@ from providers.mail_client import (
     recipient_list,
     to_iso8601,
 )
+from providers.send_outcome import SendNotSentError, UNKNOWN_OUTCOME, is_lost_reply_status
 
 GRAPH_BASE = 'https://graph.microsoft.com/v1.0'
 # A page_token is a Graph @odata.nextLink URL. It is caller-supplied, and we
@@ -806,24 +807,29 @@ class MicrosoftGraphProvider(EmailProvider):
             # Unresolvable / un-creatable reply target: degrade to the plain
             # send lane (previous behavior) rather than refusing to send.
 
-        tos = recipient_list(to_addr, to_addrs)
-        message: Dict[str, Any] = {
-            'subject': subject or '',
-            'body': {
-                'contentType': 'HTML' if body_html else 'Text',
-                'content': body_html if body_html else (body or ''),
-            },
-            'toRecipients': [{'emailAddress': {'address': a}} for a in tos],
-        }
-        if cc:
-            message['ccRecipients'] = [{'emailAddress': {'address': a}} for a in cc if a]
-        if bcc:
-            message['bccRecipients'] = [{'emailAddress': {'address': a}} for a in bcc if a]
-        if from_addr:
-            message['from'] = {'emailAddress': {'address': from_addr}}
-        file_atts = self._graph_file_attachments(attachments)
-        if file_atts:
-            message['attachments'] = file_atts
+        # EO-LOSTREPLY-ENGINE-1: everything up to _graph_post runs BEFORE the
+        # provider HTTP request; a build failure provably sent nothing.
+        try:
+            tos = recipient_list(to_addr, to_addrs)
+            message: Dict[str, Any] = {
+                'subject': subject or '',
+                'body': {
+                    'contentType': 'HTML' if body_html else 'Text',
+                    'content': body_html if body_html else (body or ''),
+                },
+                'toRecipients': [{'emailAddress': {'address': a}} for a in tos],
+            }
+            if cc:
+                message['ccRecipients'] = [{'emailAddress': {'address': a}} for a in cc if a]
+            if bcc:
+                message['bccRecipients'] = [{'emailAddress': {'address': a}} for a in bcc if a]
+            if from_addr:
+                message['from'] = {'emailAddress': {'address': from_addr}}
+            file_atts = self._graph_file_attachments(attachments)
+            if file_atts:
+                message['attachments'] = file_atts
+        except Exception as exc:  # noqa: BLE001 - before the provider request
+            raise SendNotSentError("graph message build failed before send") from exc
 
         resp = self._graph_post('/me/sendMail', json_body={'message': message, 'saveToSentItems': True})
         if resp.status_code in (200, 202):
@@ -954,6 +960,12 @@ class MicrosoftGraphProvider(EmailProvider):
 
         sent = self._graph_post(f'/me/messages/{draft_id}/send')
         if sent.status_code not in (200, 202):
+            # EO-LOSTREPLY-ENGINE-1: a 5xx from /send means the reply may
+            # ALREADY have been sent (the request reached Graph); report it
+            # unknown, never a retryable failure. A 4xx refused before sending
+            # keeps its specific reason.
+            if is_lost_reply_status(sent.status_code):
+                return SendResult(accepted=False, reason=UNKNOWN_OUTCOME)
             return SendResult(accepted=False, reason=f'graph_reply_send_{sent.status_code}')
         # NB: Graph message ids are folder-scoped and can change once the sent
         # message lands in Sent Items; conversationId is the durable thread key.
