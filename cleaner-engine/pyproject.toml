@@ -26,6 +26,8 @@ dependencies = [
 dev = [
   "pytest>=8.0",
   "httpx>=0.27",
+  # EO-ENGINE-LOCK-1: tests/test_dependency_lock.py checks lock vs pyproject.
+  "packaging>=24",
 ]
 
 [tool.setuptools]
