@@ -66,7 +66,8 @@ def test_every_pyproject_dependency_is_pinned_and_compatible():
         if pinned is None:
             problems.append(f"{name!r} from pyproject has no pin in constraints.txt")
             continue
-        specifier = SpecifierSet(re.sub(r"[\[\]][a-zA-Z0-9_,.-]*", "", spec.split(";", 1)[0]))
+        rest = re.sub(r"\[[^\]]*\]", "", spec)[len(name):].split(";", 1)[0].strip()
+        specifier = SpecifierSet(rest)
         if pinned not in specifier:
             problems.append(
                 f"constraints.txt pins {name}=={pinned} which violates pyproject {spec!r}"
