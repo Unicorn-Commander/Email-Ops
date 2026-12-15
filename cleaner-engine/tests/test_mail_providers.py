@@ -992,6 +992,49 @@ def test_ms_send_returns_accepted_false_on_error_status(monkeypatch):
     assert result.reason == "graph_status_403"
 
 
+@pytest.mark.parametrize("status", [500, 502, 503])
+def test_ms_sendmail_5xx_is_unknown_outcome(monkeypatch, status):
+    """EO-LOSTREPLY-SENDMAIL-1: a 5xx from /me/sendMail means the request
+    reached Graph and the mail may ALREADY have been delivered, so it is
+    UNKNOWN_OUTCOME, never a retryable failure the scheduler would re-send."""
+    provider, sink = _make_ms(
+        monkeypatch, post_router=lambda u, b: _FakeResp(status_code=status)
+    )
+    result = provider.send_message("me@example.com", "you@example.com", "s", "b")
+    assert result.accepted is False
+    assert result.reason == "UNKNOWN_OUTCOME"
+    # the provider request went out exactly once (no internal re-send)
+    assert [v for v, u, _ in sink if u.endswith("/me/sendMail")] == ["POST"]
+
+
+@pytest.mark.parametrize("status", [400, 403])
+def test_ms_sendmail_4xx_keeps_failure_reason(monkeypatch, status):
+    """A 4xx from /me/sendMail refused BEFORE sending (nothing delivered); keep
+    the specific failure reason so it stays a retryable send_failed."""
+    provider, sink = _make_ms(
+        monkeypatch, post_router=lambda u, b: _FakeResp(status_code=status)
+    )
+    result = provider.send_message("me@example.com", "you@example.com", "s", "b")
+    assert result.accepted is False
+    assert result.reason == f"graph_status_{status}"
+    assert [v for v, u, _ in sink if u.endswith("/me/sendMail")] == ["POST"]
+
+
+def test_ms_sendmail_429_keeps_throttle_raise(monkeypatch):
+    """A 429 from /me/sendMail is intercepted by _handle_throttle (sleep +
+    raise) BEFORE result classification, so it raises rather than returning a
+    graph_status reason; that behavior is unchanged by the 5xx fix."""
+    def post_router(url, body):
+        resp = _FakeResp(status_code=429)
+        resp.headers = {'Retry-After': '0'}
+        return resp
+
+    provider, sink = _make_ms(monkeypatch, post_router=post_router)
+    with pytest.raises(RuntimeError, match="http 429"):
+        provider.send_message("me@example.com", "you@example.com", "s", "b")
+    assert [v for v, u, _ in sink if u.endswith("/me/sendMail")] == ["POST"]
+
+
 def _ms_move_router(folder_key: str, folder_id: str, captured: list):
     """Routers for the $batch move verbs: serve the well-known folder id on GET,
     capture + succeed each /$batch POST."""
