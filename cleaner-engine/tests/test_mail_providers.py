@@ -1424,6 +1424,45 @@ def test_ms_send_reply_patch_failure_cleans_up_without_sendmail_fallback(monkeyp
     assert not any(u.endswith("/me/sendMail") for verb, u, _ in sink if verb == "POST")
 
 
+def test_ms_send_reply_5xx_is_unknown_outcome(monkeypatch):
+    """EO-LOSTREPLY-ENGINE-1: a 5xx from Graph /send may already have sent the
+    reply (the request reached Graph), so it is UNKNOWN_OUTCOME, never a
+    retryable failure that the scheduler would re-send."""
+    captured = {}
+    get_router, post_router, patch_router = _reply_routers(captured, send_status=503)
+    provider, _ = _make_ms(
+        monkeypatch, get_router=get_router, post_router=post_router, patch_router=patch_router
+    )
+    result = provider.send_message(
+        from_addr="me@example.com",
+        to_addr="you@example.com",
+        subject="Re: Hi",
+        body="bump",
+        in_reply_to_thread_id="m1",
+    )
+    assert result.accepted is False
+    assert result.reason == "UNKNOWN_OUTCOME"
+
+
+def test_ms_send_reply_4xx_keeps_failure_reason(monkeypatch):
+    """A 4xx from Graph /send refused BEFORE sending (nothing delivered); keep
+    the specific failure reason so it stays a retryable send_failed."""
+    captured = {}
+    get_router, post_router, patch_router = _reply_routers(captured, send_status=400)
+    provider, _ = _make_ms(
+        monkeypatch, get_router=get_router, post_router=post_router, patch_router=patch_router
+    )
+    result = provider.send_message(
+        from_addr="me@example.com",
+        to_addr="you@example.com",
+        subject="Re: Hi",
+        body="bump",
+        in_reply_to_thread_id="m1",
+    )
+    assert result.accepted is False
+    assert result.reason == "graph_reply_send_400"
+
+
 def test_ms_send_without_reply_target_posts_sendmail(monkeypatch):
     captured = {}
 
