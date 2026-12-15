@@ -21,6 +21,7 @@ from cleanup.planner import CleanupPlanner
 from config import Config, load_config
 import providers.factory as provider_factory
 from providers.base import InvalidPageToken
+from providers.send_outcome import UNKNOWN_OUTCOME, classify_send_exception
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -776,8 +777,23 @@ def mail_send(request: MailSendRequest) -> dict[str, Any]:
         )
         return _dataclass_to_dict(result)
     except Exception as exc:  # noqa: BLE001 - degrade clean
-        logger.warning("mail/send failed for %s: %s", request.provider, exc)
-        return {"accepted": False, "provider_message_id": None, "thread_id": None, "reason": "send_failed"}
+        # EO-LOSTREPLY-ENGINE-1: a LOST provider reply (timeout, reset, 5xx)
+        # may already have delivered the mail, so it must NOT be reported
+        # send_failed (the scheduler re-sends and doubles the mail). Only a
+        # provable not-sent stays send_failed. Log the exception CLASS only --
+        # str(exc) can carry a recipient address.
+        reason = classify_send_exception(exc)
+        if reason == UNKNOWN_OUTCOME:
+            logger.warning(
+                "mail/send outcome unknown, not retried: provider=%s exception_class=%s",
+                request.provider, type(exc).__name__,
+            )
+        else:
+            logger.warning(
+                "mail/send not sent (send_failed): provider=%s exception_class=%s",
+                request.provider, type(exc).__name__,
+            )
+        return {"accepted": False, "provider_message_id": None, "thread_id": None, "reason": reason}
 
 
 # DRAFT verbs — create/delete a REAL draft in the provider's Drafts folder.
