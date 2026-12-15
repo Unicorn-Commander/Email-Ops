@@ -11,6 +11,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { AgentActionKind, AgentInboxState, AgentSendKitState, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import { PERSON_ERASURE_LEDGER_PREFIX } from '../ops/person-erasure.ledger';
 import { AgentActivityView, AgentControlsView, AgentMetricsView } from './agent-controls.types';
 
 const DEFAULT_LIMIT = 50;
@@ -125,7 +126,9 @@ export class AgentControlsService {
       const pageSize = restricted ? MAX_LIMIT : take;
       const readPage = (skip: number) =>
         tx.agentActionEvent.findMany({
-          where: { workspaceId },
+          // O1: the person-erasure ledger reuses MAILBOX_ACCESS_REVOKED; it is
+          // operator evidence (hash, counts, hold reference), not activity.
+          where: { workspaceId, NOT: { id: { startsWith: PERSON_ERASURE_LEDGER_PREFIX } } },
           orderBy: { createdAt: 'desc' },
           take: pageSize,
           ...(skip ? { skip } : {}),

@@ -17,6 +17,7 @@
 
 // Paths relative to <rootDir> (= src, set below).
 const INTEGRATION_SPECS = [
+  'ops/person-erasure.integration.spec.ts',
   'common/workspace/rebind-revive.integration.spec.ts',
   'auth/calendar-token-exchange.integration.spec.ts',
   'external-imap/external-imap.rls.integration.spec.ts',
