@@ -839,6 +839,12 @@ class MicrosoftGraphProvider(EmailProvider):
                 provider_message_id=None,
                 thread_id=in_reply_to_thread_id,
             )
+        # EO-LOSTREPLY-SENDMAIL-1: a 5xx from /me/sendMail means the request
+        # reached Graph and the mail may ALREADY have been delivered; report
+        # it unknown, never a retryable failure the scheduler would re-send.
+        # A 4xx refused before sending keeps its specific reason.
+        if is_lost_reply_status(resp.status_code):
+            return SendResult(accepted=False, reason=UNKNOWN_OUTCOME)
         return SendResult(accepted=False, reason=f'graph_status_{resp.status_code}')
 
     def _resolve_reply_target(self, reply_ref: str) -> Optional[str]:
