@@ -269,6 +269,13 @@ export const NO_MAILBOX_TO_SEND_FROM =
  */
 export const AGENT_AUTOREPLY_HEADER = 'X-UC-Agent-Autoreply';
 
+/**
+ * EO-APPROVAL-NOTE-1: the max length of compose_email's `approval_note`
+ * (an approver-only note staged with a draft, never sent). Enforced here and
+ * mirrored by the MCP schema (maxLength) and the REST DTO (@MaxLength).
+ */
+export const APPROVAL_NOTE_MAX_CHARS = 1000;
+
 /** The send-kit guard treats only explicitly verified domains as internal. */
 export async function verifiedInternalDomains(
   tx: Pick<WorkspaceTxClient, 'mailDomain'>,
@@ -2258,6 +2265,30 @@ export class EmailService {
         throw new BadRequestException('send_at is supported only for mode=draft.');
       }
     }
+    // EO-APPROVAL-NOTE-1: approval_note is review-surface metadata — a note for
+    // the human approver, staged on the agent-inbox item. It is accepted ONLY
+    // with mode=draft; a mode=send request carrying it is refused with a fixed
+    // message (never silently dropped), and the note is never copied into the
+    // message body, headers, or anything handed to the mail provider.
+    if (
+      input.approvalNote !== undefined &&
+      input.approvalNote !== null &&
+      input.approvalNote !== ''
+    ) {
+      if (input.mode !== 'draft') {
+        throw new BadRequestException(
+          'approval_note is accepted only with mode=draft: it is a note for the human approver and is never sent to the recipient.',
+        );
+      }
+      if (
+        typeof input.approvalNote !== 'string' ||
+        input.approvalNote.length > APPROVAL_NOTE_MAX_CHARS
+      ) {
+        throw new BadRequestException(
+          `approval_note must be plain text of at most ${APPROVAL_NOTE_MAX_CHARS} characters.`,
+        );
+      }
+    }
     // Resolve To/Cc/Bcc (and reply_all) BEFORE the write tx. reply_all reads
     // the live thread (an external provider call) and must not sit inside the
     // interactive transaction — same §3 lesson as the send itself.
@@ -2595,6 +2626,10 @@ export class EmailService {
               draftedBy: input.draftedBy ?? input.externalSource,
               // The credential that staged it, the only one allowed to withdraw.
               stagedByCredential: input.stagedByCredential ?? null,
+              // EO-APPROVAL-NOTE-1: the approver-only note (validated above:
+              // mode=draft, plain text, <= APPROVAL_NOTE_MAX_CHARS). It stays on
+              // the inbox item; the approve send path never reads it.
+              approvalNote: input.approvalNote ? input.approvalNote : null,
               summary: itemSummary,
               ...(Object.keys(inboxPayload).length
                 ? { payload: inboxPayload as unknown as Prisma.InputJsonValue }
@@ -3379,6 +3414,8 @@ export class EmailService {
       send_at: message.sendAt ? message.sendAt.toISOString() : null,
       reviewed_at: item.reviewedAt ? item.reviewedAt.toISOString() : null,
       review_note: item.reviewNote ?? null,
+      // EO-APPROVAL-NOTE-1: the approver-only note staged with this draft.
+      approval_note: item.approvalNote ?? null,
       created_at: item.createdAt.toISOString(),
       updated_at: item.updatedAt.toISOString(),
     };
@@ -4336,7 +4373,11 @@ export class EmailService {
               } else if (current.state === AgentInboxState.WITHDRAWN) {
                 resultById.set(id, { item_id: id, status: 'refused', reason: 'withdrawn' });
               } else {
-                resultById.set(id, { item_id: id, status: 'refused', reason: RECIPIENT_SUPPRESSED });
+                resultById.set(id, {
+                  item_id: id,
+                  status: 'refused',
+                  reason: RECIPIENT_SUPPRESSED,
+                });
               }
               continue;
             }
@@ -8118,6 +8159,8 @@ export class EmailService {
       sentBodySha256?: string | null;
       editedBeforeSend?: boolean | null;
       factualCorrection?: boolean | null;
+      // EO-APPROVAL-NOTE-1: the approver-only note staged with this draft.
+      approvalNote?: string | null;
       createdAt: Date;
     },
     msg: {
@@ -8197,6 +8240,9 @@ export class EmailService {
       reviewed_by_uc_uid: it.reviewedByUcUid ?? null,
       reviewed_at: it.reviewedAt ? it.reviewedAt.toISOString() : null,
       review_note: it.reviewNote ?? null,
+      // EO-APPROVAL-NOTE-1: the approver-only note staged with this draft.
+      // Plain text on the wire; the approval UI must render it as text, never HTML.
+      approval_note: it.approvalNote ?? null,
       created_at: it.createdAt ? it.createdAt.toISOString() : null,
       // Wave 7: EMAIL items now carry payload too (payload.policy — why the
       // gate held the send). Additive: pre-wave EMAIL items had a null payload

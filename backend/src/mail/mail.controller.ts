@@ -154,6 +154,12 @@ class ComposeMailDto {
   /** The INTERNAL message id being replied to (from the thread detail) — the server resolves the real Message-ID/References. */
   @IsOptional() @IsString() @MaxLength(500) in_reply_to?: string;
   @IsOptional() @IsArray() @ArrayMaxSize(100) @IsString({ each: true }) references?: string[];
+  // EO-APPROVAL-NOTE-1: an approver-only note (mode=draft only). This route
+  // always composes with mode='send', so the service refuses it with a fixed
+  // 400 message — it is never silently dropped and never sent to the recipient.
+  // Whitelisted here so the caller sees the service's fixed message, not a
+  // generic forbidNonWhitelisted rejection.
+  @IsOptional() @IsString() @MaxLength(1000) approval_note?: string;
 }
 
 class SetReadDto {
@@ -928,6 +934,8 @@ export class MailController {
       attachments: attachments.length ? attachments : undefined,
       inReplyToMessageId: body.in_reply_to ?? null,
       references: body.references?.length ? body.references : undefined,
+      // This route is mode='send'; a note here is refused by the service (400).
+      approvalNote: body.approval_note ?? null,
     };
     return this.email.composeEmail(
       workspaceId,

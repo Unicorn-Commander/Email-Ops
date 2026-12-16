@@ -520,7 +520,13 @@ export class McpService {
           'thread (everyone except the sending mailbox, matching Outlook Reply-all) then ' +
           'merges any explicit to/cc/bcc. RETURNS the resolved recipient set (to, cc, bcc), ' +
           'the mode actually applied (an unattended send may be downgraded to draft / ' +
-          'pending_approval), and thread_id (the provider conversation id on Gmail/M365).',
+          'pending_approval), and thread_id (the provider conversation id on Gmail/M365). ' +
+          'APPROVER NOTE: with mode=draft you may pass approval_note (plain text, at most ' +
+          '1000 characters) — a note for the HUMAN approver shown on the approval surface as ' +
+          '"Note for the approver (not sent)". It is stored on the agent-inbox item, is ' +
+          'never copied into the message body or headers, and is never sent to the ' +
+          'recipient. With mode=send (or an omitted mode, which defaults to send) it is ' +
+          'refused with a 400 — never silently dropped.',
         inputSchema: {
           workspace_id: z.string().optional(),
           contact_id: z.string().optional(),
@@ -542,6 +548,8 @@ export class McpService {
           attachments: z.array(COMPOSE_ATTACHMENT).max(20).optional(),
           send_at: z.string().optional(),
           kit_id: z.string().max(200).optional(),
+          // EO-APPROVAL-NOTE-1: approver-only note for mode=draft (never sent).
+          approval_note: z.string().max(1000).optional(),
         },
       },
       async (args: any) => wrap(await tools.composeEmail(user, args)),
@@ -929,7 +937,9 @@ export class McpService {
         description:
           'List the agent-inbox queue: agent-drafted messages awaiting human approval ' +
           'before send (mode=draft composes land here), plus NOTICE items from mail rules. ' +
-          'Each item includes its kind, payload, external_source and external_ref (null without an email reference). ' +
+          'Each item includes its kind, payload, external_source and external_ref (null without an email reference), ' +
+          'and approval_note (the approver-only note staged with the draft via compose_email, plain text, ' +
+          'never sent to the recipient; null when none). ' +
           'Defaults to PENDING, at most 200 newest items. message_ids accepts up to 200 message ids ' +
           'and returns visible items regardless of age or state unless state is given. ' +
           'external_source filters by the message source; filters combine, newest first. ' +
@@ -1039,7 +1049,10 @@ export class McpService {
         description:
           'Read one agent-inbox draft by the (external_source, external_ref) tuple THIS caller ' +
           'staged it with, without repeating the compose call. draft.state is pending | approved | ' +
-          'rejected | withdrawn and draft.message_status is the message status. Fenced to the same ' +
+          'rejected | withdrawn and draft.message_status is the message status. draft.approval_note is ' +
+          'the approver-only note staged with the compose call (plain text, never sent to the recipient; ' +
+          'null when none). A replayed compose call returns the EXISTING draft: its approval_note is ' +
+          'the one from the FIRST call. Fenced to the same ' +
           'authenticated credential as withdraw: ok:false when no such draft was staged by this ' +
           'credential. Returns { ok, draft }.',
         inputSchema: {

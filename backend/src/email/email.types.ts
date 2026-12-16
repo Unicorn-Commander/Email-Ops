@@ -201,6 +201,16 @@ export interface ComposeInput {
   /** Deferred delivery for draft mode only; validated to +5m and <=14d. */
   sendAt?: Date | null;
   kitId?: string | null;
+  /**
+   * EO-APPROVAL-NOTE-1. An approver-only note staged WITH the draft
+   * (compose_email `approval_note`, REST `approval_note`). Plain text, max 1000
+   * chars, accepted ONLY with mode=draft: a mode=send request carrying it is
+   * refused 400 (never silently dropped). Stored on the agent-inbox item, shown
+   * on the approval surface as "Note for the approver (not sent)", and NEVER
+   * copied into the message body, headers, or anything handed to the mail
+   * provider. null / empty string means no note.
+   */
+  approvalNote?: string | null;
   /** The Message-ID header of the message being replied to (for In-Reply-To threading). */
   inReplyToMessageId?: string | null;
   /** The References header chain (oldest first). */
@@ -294,6 +304,12 @@ export interface AgentInboxView {
   reviewed_by_uc_uid: string | null;
   reviewed_at: string | null;
   review_note: string | null;
+  /**
+   * EO-APPROVAL-NOTE-1. The approver-only note staged with this draft (see
+   * ComposeInput.approvalNote). Rendered as plain text, never as HTML. Null for
+   * items staged without one and for non-email items.
+   */
+  approval_note: string | null;
   created_at: string | null;
   payload?: Record<string, unknown> | null;
 }
@@ -320,6 +336,8 @@ export interface AgentInboxDraftView {
   send_at: string | null;
   reviewed_at: string | null;
   review_note: string | null;
+  /** EO-APPROVAL-NOTE-1. The approver-only note staged with this draft (plain text, never sent). */
+  approval_note: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -29,6 +29,7 @@ function item(overrides: Partial<AgentInboxItemView>): AgentInboxItemView {
     reviewed_by_uc_uid: null,
     reviewed_at: null,
     review_note: null,
+    approval_note: null,
     created_at: '2026-11-03T23:40:00.000Z',
     ...overrides,
   };

@@ -125,6 +125,9 @@ const INTEGRATION_SPECS = [
   'mailbox-accounts/mailbox-accounts.role-floor.integration.spec.ts',
   // EO-ROLE-FLOOR-1 send-back B3: the send-kit proposal door.
   'agent-inbox/agent-inbox.role-floor.integration.spec.ts',
+  // EO-APPROVAL-NOTE-1: compose_email's approver-only note (draft-only, never
+  // sent) — round-trip, the mode=send 400, the clean approve send, the replay.
+  'email/approval-note.integration.spec.ts',
 ];
 
 const base = {

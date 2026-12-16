@@ -1084,6 +1084,29 @@ describe('EmailOpsTools', () => {
         }),
       );
     });
+
+    it('forwards approval_note to the service (null when absent)', async () => {
+      const composeEmail = jest.fn().mockResolvedValue({ id: 'm1', mode: 'draft' });
+      const t = toolsWith({ composeEmail } as any);
+      await t.composeEmail(user, {
+        ...base,
+        to_address: 'a@acme.test',
+        approval_note: 'Reviewer: the balance figures come from the November statement.',
+      });
+      expect(composeEmail).toHaveBeenCalledWith(
+        'ws-1',
+        expect.anything(),
+        expect.objectContaining({
+          approvalNote: 'Reviewer: the balance figures come from the November statement.',
+        }),
+      );
+      await t.composeEmail(user, { ...base, to_address: 'a@acme.test' });
+      expect(composeEmail).toHaveBeenLastCalledWith(
+        'ws-1',
+        expect.anything(),
+        expect.objectContaining({ approvalNote: null }),
+      );
+    });
   });
 
   describe('application draft tools (withdraw + read by reference)', () => {

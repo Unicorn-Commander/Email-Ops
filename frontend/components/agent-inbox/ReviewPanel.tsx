@@ -63,6 +63,7 @@ import {
 } from '@/lib/api';
 import type { ReviewOutcome } from '@/components/useAgentInbox';
 import { bareAddress, type UseTrustedCorrespondents } from './TrustedCorrespondents';
+import { ApproverNoteBlock } from './ApproverNote';
 import { resolveAgentInboxOpenTarget } from './queue';
 
 // ── Subject: what the panel is reviewing ─────────────────────────────────────
@@ -842,6 +843,12 @@ export function ReviewPanel({
               <CleanupAffectedList item={queueItem} />
             ) : (
               <>
+                {/* EO-APPROVAL-NOTE-1: the agent's note for THIS approver — plain
+                    text, clearly labelled, and never part of the sent message. */}
+                {effectiveItem?.approval_note ? (
+                  <ApproverNoteBlock note={effectiveItem.approval_note} />
+                ) : null}
+
                 {/* Recipient rows — the full envelope, like a draft's header block */}
                 <div className="space-y-1.5 rounded-token border border-subtle bg-surface-base/40 p-3">
                   <AddressRow
