@@ -2281,10 +2281,7 @@ export class EmailService {
           'approval_note is accepted only with mode=draft: it is a note for the human approver and is never sent to the recipient.',
         );
       }
-      if (
-        typeof approvalNote !== 'string' ||
-        approvalNote.length > APPROVAL_NOTE_MAX_CHARS
-      ) {
+      if (typeof approvalNote !== 'string' || approvalNote.length > APPROVAL_NOTE_MAX_CHARS) {
         throw new BadRequestException(
           `approval_note must be plain text of at most ${APPROVAL_NOTE_MAX_CHARS} characters.`,
         );
