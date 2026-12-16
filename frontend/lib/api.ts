@@ -444,6 +444,12 @@ export interface AgentInboxItemView {
   reviewed_by_uc_uid: string | null;
   reviewed_at: string | null;
   review_note: string | null;
+  /**
+   * EO-APPROVAL-NOTE-1: the approver-only note staged with this draft
+   * (compose_email `approval_note`). Plain text — render as text, never as
+   * HTML — and never sent to the recipient. Null when none was staged.
+   */
+  approval_note: string | null;
   created_at: string | null;
   payload?: AgentInboxItemPayload | null;
 }

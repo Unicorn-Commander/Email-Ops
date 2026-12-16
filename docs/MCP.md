@@ -194,7 +194,7 @@ it exists.
 | :--- | :--- | :--- | :--- |
 | `list_threads_with_contact` | List threads with a contact | `workspace_id?`, `contact_id` | Yes |
 | `list_thread_messages` | List thread messages (previews) | `workspace_id?`, `thread_id` | Yes |
-| `compose_email` | Compose outbound email | previous fields plus `attachments?` (`documentId` for a readable Email-Ops document, or `filename`, `contentType`, `contentBase64`; defaults max 5 files / 10 MiB each / 20 MiB total; allowed pdf/png/jpg/txt/csv/md/docx/xlsx), `send_at?` (drafts, +5m to 14d), `kit_id?`, `from_address?` | No |
+| `compose_email` | Compose outbound email | previous fields plus `attachments?` (`documentId` for a readable Email-Ops document, or `filename`, `contentType`, `contentBase64`; defaults max 5 files / 10 MiB each / 20 MiB total; allowed pdf/png/jpg/txt/csv/md/docx/xlsx), `send_at?` (drafts, +5m to 14d), `kit_id?`, `from_address?`, `approval_note?` (<= 1000 chars, `mode=draft` only; an approver-only note shown on the approval surface, never sent to the recipient) | No |
 
 A human caller may not pass `from_address` for an AGENT mailbox. Compose
 refuses that call with "You are not allowed to send as that mailbox." The
@@ -271,12 +271,22 @@ application that drafts.
   person.
 - Result: `{ ok, withdrawn, draft }` where `draft` is `{ item_id, message_id,
   external_source, external_ref, state, message_status, send_at, reviewed_at,
-  review_note, created_at, updated_at }`.
+  review_note, approval_note, created_at, updated_at }`.
 
 `get_agent_inbox_draft` returns the same `draft` shape for one tuple, so the
 application learns a draft's state without repeating the compose call (the only
 per-reference read before this). It is fenced to the same credential: a draft
 this credential did not stage reads `ok: false`.
+
+`approval_note` (null when absent) is the approver-only note a staging
+application attached with `compose_email` (`mode=draft`). It is shown on the
+approval surface so the reviewer sees why the draft was staged, and it is never
+placed in the message body, headers, or anything the mail engine sends: an
+item carrying one still sends exactly the staged message on approval. Compose
+refuses the note with a fixed error when `mode=send` (an omitted `mode`
+defaults to send), and a note over 1000 characters is refused even for a
+draft. A replayed compose against the same `(external_source, external_ref)`
+returns the existing draft and keeps the first note it was staged with.
 
 
 ### Triage & Sender Policy

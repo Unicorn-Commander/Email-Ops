@@ -1260,6 +1260,7 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
           reviewed_by_uc_uid: null,
           reviewed_at: null,
           review_note: null,
+          approval_note: null,
           created_at: createdAt.toISOString(),
           payload: null,
           external_source: 'legal-ops',

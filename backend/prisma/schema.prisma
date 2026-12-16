@@ -1398,6 +1398,13 @@ model AgentInboxItem {
   sentBodySha256    String?
   editedBeforeSend Boolean?
   factualCorrection Boolean?
+  // EO-APPROVAL-NOTE-1: an approver-only note staged WITH the draft by
+  // compose_email (approval_note, mode=draft only). Plain text, max 1000 chars.
+  // It is review-surface metadata: it is NEVER copied into the message body,
+  // headers, or anything handed to the mail provider on approval, and it is not
+  // sent to the recipient. Null for rows staged without one (and for non-email
+  // items).
+  approvalNote    String?
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
 

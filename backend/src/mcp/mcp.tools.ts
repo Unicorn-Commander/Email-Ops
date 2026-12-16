@@ -449,6 +449,10 @@ export class EmailOpsTools {
       from_address?: string;
       send_at?: string;
       kit_id?: string;
+      // EO-APPROVAL-NOTE-1: an approver-only note for the human reviewing a
+      // mode=draft staging. Never sent to the recipient; refused (400) with
+      // mode=send or when omitted mode (which defaults to send).
+      approval_note?: string;
       attachments?: {
         documentId?: string;
         document_id?: string;
@@ -546,6 +550,9 @@ export class EmailOpsTools {
       fromAddress: args.from_address ?? null,
       sendAt: args.send_at ? new Date(args.send_at) : null,
       kitId: args.kit_id ?? null,
+      // EO-APPROVAL-NOTE-1: the approver-only note; the service validates it
+      // (mode=draft only, <= 1000 chars) and stores it on the inbox item.
+      approvalNote: args.approval_note ?? null,
       attachments: args.attachments,
     });
   }

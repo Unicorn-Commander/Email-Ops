@@ -1,0 +1,12 @@
+-- Reverts 20261216000000_agent_inbox_approval_note (run by hand in a
+-- maintenance window; Prisma does not apply down.sql). A manual down leaves
+-- the _prisma_migrations row behind: delete it before `prisma migrate deploy`
+-- re-applies this migration.
+--
+-- The up was additive only: one nullable column, no default, no constraint,
+-- no index, so the previous backend runs unchanged WITH the column in place
+-- (it ignores it) and rolling the application back does not need this file.
+-- Dropping the column throws away every staged approver note: after it a
+-- draft's approver sees no note, and rolling forward again leaves every row
+-- NULL. Use it only to abandon the feature.
+ALTER TABLE "agent_inbox_items" DROP COLUMN IF EXISTS "approvalNote";
