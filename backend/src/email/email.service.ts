@@ -2270,19 +2270,20 @@ export class EmailService {
     // with mode=draft; a mode=send request carrying it is refused with a fixed
     // message (never silently dropped), and the note is never copied into the
     // message body, headers, or anything handed to the mail provider.
-    if (
-      input.approvalNote !== undefined &&
-      input.approvalNote !== null &&
-      input.approvalNote !== ''
-    ) {
+    // EO-APPROVAL-NOTE-2: a whitespace-only note is blank. Trim it, and like an
+    // omitted note it stores as null; a send carrying a blank note is not a
+    // note-carrying send and is not refused.
+    const approvalNote =
+      typeof input.approvalNote === 'string' ? input.approvalNote.trim() : input.approvalNote;
+    if (approvalNote !== undefined && approvalNote !== null && approvalNote !== '') {
       if (input.mode !== 'draft') {
         throw new BadRequestException(
           'approval_note is accepted only with mode=draft: it is a note for the human approver and is never sent to the recipient.',
         );
       }
       if (
-        typeof input.approvalNote !== 'string' ||
-        input.approvalNote.length > APPROVAL_NOTE_MAX_CHARS
+        typeof approvalNote !== 'string' ||
+        approvalNote.length > APPROVAL_NOTE_MAX_CHARS
       ) {
         throw new BadRequestException(
           `approval_note must be plain text of at most ${APPROVAL_NOTE_MAX_CHARS} characters.`,
@@ -2626,10 +2627,11 @@ export class EmailService {
               draftedBy: input.draftedBy ?? input.externalSource,
               // The credential that staged it, the only one allowed to withdraw.
               stagedByCredential: input.stagedByCredential ?? null,
-              // EO-APPROVAL-NOTE-1: the approver-only note (validated above:
-              // mode=draft, plain text, <= APPROVAL_NOTE_MAX_CHARS). It stays on
-              // the inbox item; the approve send path never reads it.
-              approvalNote: input.approvalNote ? input.approvalNote : null,
+              // EO-APPROVAL-NOTE-1/2: the approver-only note (validated above:
+              // mode=draft, plain text, <= APPROVAL_NOTE_MAX_CHARS; blank stores
+              // as null). It stays on the inbox item; the approve send path never
+              // reads it.
+              approvalNote: typeof approvalNote === 'string' && approvalNote ? approvalNote : null,
               summary: itemSummary,
               ...(Object.keys(inboxPayload).length
                 ? { payload: inboxPayload as unknown as Prisma.InputJsonValue }
