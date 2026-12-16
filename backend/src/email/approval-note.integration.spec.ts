@@ -239,4 +239,43 @@ describe('EO-APPROVAL-NOTE-1 — compose_email approval_note (real Postgres, fak
     const listed = await service.listAgentInbox(WS, UC_UID);
     expect(listed.find((entry) => entry.id === item.id)?.approval_note).toBe(first);
   });
+
+  // EO-APPROVAL-NOTE-2 (P3-4): a whitespace-only note is blank, so it stores as
+  // null exactly like an omitted one (the ReviewPanel shows no note block).
+  it('a whitespace-only note on a draft round-trips as null (blank = no note)', async () => {
+    const ref = `note-blank-${randomUUID()}`;
+    const res = await compose(ref, { approvalNote: '   ', stagedByCredential: CREDS });
+    expect(res).toMatchObject({ status: 'pending_approval', mode: 'draft' });
+
+    const item = await prisma.agentInboxItem.findUniqueOrThrow({ where: { messageId: res.id } });
+    expect(item.approvalNote).toBeNull();
+    const message = await prisma.emailMessage.findUniqueOrThrow({ where: { id: res.id } });
+    expect(message.body).toBe('Your plan renews on the first.');
+
+    const listed = await service.listAgentInbox(WS, UC_UID);
+    const row = listed.find((entry) => entry.id === item.id);
+    expect(row).toBeTruthy();
+    expect(row!.approval_note).toBeNull();
+
+    const draft = await service.getAgentInboxDraft(WS, UC_UID, CREDS, SOURCE, ref);
+    expect(draft).toMatchObject({ state: 'pending', message_status: 'pending_approval' });
+    expect(draft!.approval_note).toBeNull();
+  });
+
+  it('a padded note is stored trimmed (leading/trailing whitespace dropped)', async () => {
+    const ref = `note-padded-${randomUUID()}`;
+    const res = await compose(ref, { approvalNote: '  hold for sign-off  ' });
+    const item = await prisma.agentInboxItem.findUniqueOrThrow({ where: { messageId: res.id } });
+    expect(item.approvalNote).toBe('hold for sign-off');
+    const listed = await service.listAgentInbox(WS, UC_UID);
+    expect(listed.find((entry) => entry.id === item.id)?.approval_note).toBe('hold for sign-off');
+  });
+
+  it('a mode=send carrying a whitespace-only note is not refused (blank = no note) and sends', async () => {
+    const ref = `note-send-blank-${randomUUID()}`;
+    const res = await compose(ref, { mode: 'send', approvalNote: '   ' });
+    expect(res).toMatchObject({ status: 'sent' });
+    expect(sendCalls).toHaveLength(1);
+    expect(sendCalls[0].body).toBe('Your plan renews on the first.');
+  });
 });

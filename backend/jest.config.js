@@ -128,6 +128,9 @@ const INTEGRATION_SPECS = [
   // EO-APPROVAL-NOTE-1: compose_email's approver-only note (draft-only, never
   // sent) — round-trip, the mode=send 400, the clean approve send, the replay.
   'email/approval-note.integration.spec.ts',
+  // EO-APPROVAL-NOTE-2 (P2-1): the note never reaches the engine payload on the
+  // bulk / scheduled / standing send paths, and a mode-omitted note request 400s.
+  'email/approval-note-engine-payload.integration.spec.ts',
 ];
 
 const base = {
