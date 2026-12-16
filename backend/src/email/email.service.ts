@@ -4373,11 +4373,7 @@ export class EmailService {
               } else if (current.state === AgentInboxState.WITHDRAWN) {
                 resultById.set(id, { item_id: id, status: 'refused', reason: 'withdrawn' });
               } else {
-                resultById.set(id, {
-                  item_id: id,
-                  status: 'refused',
-                  reason: RECIPIENT_SUPPRESSED,
-                });
+                resultById.set(id, { item_id: id, status: 'refused', reason: RECIPIENT_SUPPRESSED });
               }
               continue;
             }
