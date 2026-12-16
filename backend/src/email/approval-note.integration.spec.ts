@@ -109,6 +109,13 @@ describe('EO-APPROVAL-NOTE-1 — compose_email approval_note (real Postgres, fak
     }
   });
 
+  // The fake engine's captured sends are shared across the suite; reset them
+  // before every test so each test asserts on the hand-offs ITS OWN actions
+  // caused (the approve test is the only one that ever sends).
+  beforeEach(() => {
+    sendCalls.length = 0;
+  });
+
   const compose = (externalRef: string, input: Partial<ComposeInput>): Promise<any> =>
     service.composeEmail(WS, UC_UID, {
       contactId: null,
@@ -203,7 +210,10 @@ describe('EO-APPROVAL-NOTE-1 — compose_email approval_note (real Postgres, fak
     const msg = await prisma.emailMessage.findUnique({ where: { id: res.id } });
     expect(msg?.status).toBe('SENT');
     expect(msg?.body).not.toContain(marker);
-    expect(msg?.bodyHtml).not.toContain(marker);
+    // A plain-text draft stores no HTML body (bodyHtml stays null); null is
+    // not a valid toContain receiver, so collapse it to '' — an existing HTML
+    // body would still have to be marker-free.
+    expect(msg?.bodyHtml ?? '').not.toContain(marker);
   });
 
   it('a replayed compose returns the EXISTING draft and keeps the FIRST note', async () => {
