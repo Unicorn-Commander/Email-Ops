@@ -59,7 +59,7 @@ import {
 } from '../email/reserved-compose-source';
 import { checkComposeEntitlement } from '../email/entitlement';
 import { AgentsService } from '../agents/agents.service';
-import { EmailHealthService } from '../email-health/email-health.service';
+import { EmailHealthService, isHealthOperator } from '../email-health/email-health.service';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { MailboxAccountsService } from '../mailbox-accounts/mailbox-accounts.service';
 import { DispositionService } from '../mail-triage/disposition.service';
@@ -349,7 +349,12 @@ export class EmailOpsTools {
   /** The email-ops health + setup report (engine, mailboxes, queue, agents). */
   async emailHealth(user: User, args: { workspace_id?: string }): Promise<unknown> {
     const workspaceId = await this.resolve(user, args.workspace_id);
-    return this.emailHealthService.getReport(workspaceId, ucUidOf(user as WithWorkspaceClaim));
+    // EO-OPERATOR-HINT-1: a steward renders this report to a human, so the
+    // same operator allow-list gates the env-setting wording here as on the
+    // REST dashboard; a non-operator's report reads customer-plain everywhere.
+    return this.emailHealthService.getReport(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
+      operatorView: isHealthOperator(user?.email),
+    });
   }
 
   /** The registered agent fleet (the registry: keys, autonomy, mailboxes). */
