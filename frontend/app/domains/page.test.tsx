@@ -58,7 +58,15 @@ const domainRow = {
   recordValue: null,
 };
 
-type Mode = 'server-boom' | 'gateway-html' | 'forbidden' | 'invalid' | 'ready';
+type Mode =
+  | 'server-boom'
+  | 'gateway-html'
+  | 'forbidden'
+  | 'invalid'
+  | 'diagnostic-400'
+  | 'conflict-409'
+  | 'conflict-known'
+  | 'ready';
 
 /** Hermetic fixture: no network. Switchable mail-domains responses per mode. */
 function fixture(getMode: () => Mode) {
@@ -95,10 +103,46 @@ function fixture(getMode: () => Mode) {
       return response({ items: [domainRow], count: 1 });
     }
     if (url.endsWith('/verification')) {
+      const mode = getMode();
+      if (mode === 'diagnostic-400') {
+        return response(
+          { message: `zone file parse failed at ns1.resolver.internal.example ${RAW_SERVER_DETAIL}` },
+          400,
+        );
+      }
+      if (mode === 'conflict-409') {
+        return response({ message: `claim row lock timeout on mail_domain dom-1 ${RAW_SERVER_DETAIL}` }, 409);
+      }
+      if (mode === 'conflict-known') {
+        return response(
+          { message: 'Mail domain "example.com" is already bound to another workspace.' },
+          409,
+        );
+      }
       return response({ message: 'Invalid mail domain "not a domain".' }, 400);
     }
     throw new Error(`Unexpected fixture URL: ${url}`);
   }) as typeof fetch;
+}
+
+/** Capture console.error payloads so tests can assert no raw API text is logged. */
+function spyConsoleError(): { lines: string[]; restore: () => void } {
+  const original = console.error;
+  const lines: string[] = [];
+  console.error = (...args: unknown[]) => {
+    lines.push(
+      args
+        .map((a) => {
+          try {
+            return typeof a === 'string' ? a : JSON.stringify(a);
+          } catch {
+            return String(a);
+          }
+        })
+        .join(' '),
+    );
+  };
+  return { lines, restore: () => (console.error = original) };
 }
 
 async function renderPage() {
@@ -120,9 +164,19 @@ async function renderPage() {
 describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
   it('shows one plain retry message when the list fetch fails with a raw server detail', async () => {
     const { screen, waitFor } = testing;
-    fixture(() => 'server-boom');
-    await renderPage();
-    await waitFor(() => assert.ok(screen.getByText('Could not load mail domains.')));
+    const spy = spyConsoleError();
+    try {
+      fixture(() => 'server-boom');
+      await renderPage();
+      await waitFor(() => assert.ok(screen.getByText('Could not load mail domains.')));
+    } finally {
+      spy.restore();
+    }
+    // Nothing raw in the browser console either (FS2-1): status/code summary only.
+    const logged = spy.lines.join('\n');
+    assert.equal(logged.includes('ECONNREFUSED'), false);
+    assert.equal(logged.includes('sk-secret-value'), false);
+    assert.equal(logged.includes('ns1.resolver.internal.example'), false);
     const bodyText = dom.window.document.body.textContent ?? '';
     assert.match(bodyText, /Could not load mail domains\. Please try again\./);
     // The raw transport detail never reaches the customer.
@@ -168,5 +222,64 @@ describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
     const bodyText = dom.window.document.body.textContent ?? '';
     assert.equal(bodyText.includes('POST /'), false);
     assert.equal(bodyText.includes('ApiError'), false);
+  });
+
+  it('shows the plain fallback for an unrecognized 400 carrying diagnostic text (FS2-1)', async () => {
+    const { fireEvent, screen, waitFor } = testing;
+    const spy = spyConsoleError();
+    try {
+      fixture(() => 'diagnostic-400');
+      await renderPage();
+      const generate = await screen.findByRole('button', { name: 'Generate TXT record' });
+      fireEvent.click(generate);
+      await waitFor(() => assert.ok(screen.getByRole('alert')));
+    } finally {
+      spy.restore();
+    }
+    assert.equal(
+      screen.getByRole('alert').textContent,
+      'Could not start verification. Please try again.',
+    );
+    const bodyText = dom.window.document.body.textContent ?? '';
+    assert.equal(bodyText.includes('zone file parse failed'), false);
+    assert.equal(bodyText.includes('sk-secret-value'), false);
+    const logged = spy.lines.join('\n');
+    assert.equal(logged.includes('zone file parse failed'), false);
+    assert.equal(logged.includes('sk-secret-value'), false);
+  });
+
+  it('shows the plain fallback for a 409 carrying diagnostic text (FS2-1)', async () => {
+    const { fireEvent, screen, waitFor } = testing;
+    const spy = spyConsoleError();
+    try {
+      fixture(() => 'conflict-409');
+      await renderPage();
+      const generate = await screen.findByRole('button', { name: 'Generate TXT record' });
+      fireEvent.click(generate);
+      await waitFor(() => assert.ok(screen.getByRole('alert')));
+    } finally {
+      spy.restore();
+    }
+    assert.equal(
+      screen.getByRole('alert').textContent,
+      'Could not start verification. Please try again.',
+    );
+    const bodyText = dom.window.document.body.textContent ?? '';
+    assert.equal(bodyText.includes('claim row lock timeout'), false);
+    assert.equal(bodyText.includes('sk-secret-value'), false);
+    assert.equal(spy.lines.join('\n').includes('sk-secret-value'), false);
+  });
+
+  it('still shows the allowlisted conflict copy when the domain is bound elsewhere', async () => {
+    const { fireEvent, screen, waitFor } = testing;
+    fixture(() => 'conflict-known');
+    await renderPage();
+    const generate = await screen.findByRole('button', { name: 'Generate TXT record' });
+    fireEvent.click(generate);
+    await waitFor(() => assert.ok(screen.getByRole('alert')));
+    assert.equal(
+      screen.getByRole('alert').textContent,
+      'Mail domain "example.com" is already bound to another workspace.',
+    );
   });
 });

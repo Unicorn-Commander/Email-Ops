@@ -16,18 +16,25 @@ import {
 type Load = 'loading' | 'ready' | 'error';
 
 /**
- * EO-FIRST-SEEN-BATCH-1: never render a raw error to a paying customer.
- * Known, user-actionable refusals (access, validation, conflict) keep their
- * specific plain-language text. Anything unrecognized (5xx, transport
- * failures, dev-facing fallbacks like "GET /api/v1/... failed: 502") shows
- * one plain retry message on screen; the raw detail stays in the console.
+ * EO-FIRST-SEEN-BATCH-1 (FS2-1): never render a raw error to a paying customer.
+ * Only exact, allowlisted validation/conflict refusals from the mail-domain
+ * service keep their specific text; 403/404 map to fixed access/not-found
+ * lines. Anything else (unrecognized 4xx diagnostics, 5xx, transport
+ * failures, dev fallbacks like "GET /api/v1/... failed: 502") shows one plain
+ * retry message on screen. Raw API message text is never logged in the
+ * browser; only a status/code summary goes to the console.
  */
+const SAFE_REFUSALS: RegExp[] = [
+  /^Invalid mail domain "[^"]{1,253}"\.$/,
+  /^Invalid mailbox address "[^"]{1,320}"\.$/,
+  /^Mail domain "[^"]{1,253}" is already bound to another workspace\.$/,
+];
+
 function plainRefusalOf(error: ApiError): string | null {
-  const message = typeof error.message === 'string' ? error.message.trim() : '';
-  if (!message || /^(GET|POST|PUT|PATCH|DELETE) /i.test(message)) return null;
   if (error.status === 403) return 'You do not have permission to do that in this workspace.';
   if (error.status === 404) return 'We could not find what you were looking for. It may have been removed.';
-  if (error.status >= 400 && error.status < 500) return message;
+  const message = typeof error.message === 'string' ? error.message.trim() : '';
+  if (message && SAFE_REFUSALS.some((pattern) => pattern.test(message))) return message;
   return null;
 }
 
@@ -35,8 +42,13 @@ function messageOf(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     const refusal = plainRefusalOf(error);
     if (refusal) return refusal;
+    console.error('[mail-domains] request failed', {
+      status: error.status,
+      code: error.code ?? null,
+    });
+  } else {
+    console.error('[mail-domains] request failed', error);
   }
-  console.error('[mail-domains] request failed', error);
   return fallback;
 }
 
