@@ -45,6 +45,9 @@ afterEach(() => {
 const RAW_SERVER_DETAIL =
   'connect ECONNREFUSED 10.20.30.40:53 ns1.resolver.internal.example token=sk-secret-value';
 
+// FS3-1: fake diagnostic carried by a rejected (non-ApiError) transport failure.
+const TRANSPORT_DETAIL = 'ECONNREFUSED 10.0.0.5:5432 SECRET-XYZ';
+
 const domainRow = {
   id: 'dom-1',
   domain: 'example.com',
@@ -66,6 +69,8 @@ type Mode =
   | 'diagnostic-400'
   | 'conflict-409'
   | 'conflict-known'
+  | 'transport-list'
+  | 'transport-verify'
   | 'ready';
 
 /** Hermetic fixture: no network. Switchable mail-domains responses per mode. */
@@ -92,6 +97,7 @@ function fixture(getMode: () => Mode) {
     }
     if (url.endsWith('/mail-domains')) {
       const mode = getMode();
+      if (mode === 'transport-list') throw new Error(`connect ${TRANSPORT_DETAIL} (transport)`);
       if (mode === 'server-boom') return response({ message: RAW_SERVER_DETAIL }, 500);
       if (mode === 'gateway-html') return response('<html><body>Bad Gateway</body></html>', 502, 'text/html');
       if (mode === 'forbidden') {
@@ -104,6 +110,7 @@ function fixture(getMode: () => Mode) {
     }
     if (url.endsWith('/verification')) {
       const mode = getMode();
+      if (mode === 'transport-verify') throw new Error(`connect ${TRANSPORT_DETAIL} (transport)`);
       if (mode === 'diagnostic-400') {
         return response(
           { message: `zone file parse failed at ns1.resolver.internal.example ${RAW_SERVER_DETAIL}` },
@@ -281,5 +288,47 @@ describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
       screen.getByRole('alert').textContent,
       'Mail domain "example.com" is already bound to another workspace.',
     );
+  });
+
+  it('logs no raw diagnostic when the list fetch rejects with a transport Error (FS3-1)', async () => {
+    const { screen, waitFor } = testing;
+    const spy = spyConsoleError();
+    try {
+      fixture(() => 'transport-list');
+      await renderPage();
+      await waitFor(() => assert.ok(screen.getByText('Could not load mail domains.')));
+    } finally {
+      spy.restore();
+    }
+    assert.match(
+      dom.window.document.body.textContent ?? '',
+      /Could not load mail domains\. Please try again\./,
+    );
+    const logged = spy.lines.join('\n');
+    assert.equal(logged.includes('SECRET-XYZ'), false, 'fake diagnostic must not reach the console');
+    assert.equal(logged.includes('ECONNREFUSED'), false);
+    assert.equal(logged.includes('10.0.0.5:5432'), false);
+  });
+
+  it('logs no raw diagnostic when a verification action rejects with a transport Error (FS3-1)', async () => {
+    const { fireEvent, screen, waitFor } = testing;
+    const spy = spyConsoleError();
+    try {
+      fixture(() => 'transport-verify');
+      await renderPage();
+      const generate = await screen.findByRole('button', { name: 'Generate TXT record' });
+      fireEvent.click(generate);
+      await waitFor(() => assert.ok(screen.getByRole('alert')));
+    } finally {
+      spy.restore();
+    }
+    assert.equal(
+      screen.getByRole('alert').textContent,
+      'Could not start verification. Please try again.',
+    );
+    const logged = spy.lines.join('\n');
+    assert.equal(logged.includes('SECRET-XYZ'), false, 'fake diagnostic must not reach the console');
+    assert.equal(logged.includes('ECONNREFUSED'), false);
+    assert.equal(logged.includes('10.0.0.5:5432'), false);
   });
 });

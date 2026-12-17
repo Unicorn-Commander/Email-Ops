@@ -22,7 +22,9 @@ type Load = 'loading' | 'ready' | 'error';
  * lines. Anything else (unrecognized 4xx diagnostics, 5xx, transport
  * failures, dev fallbacks like "GET /api/v1/... failed: 502") shows one plain
  * retry message on screen. Raw API message text is never logged in the
- * browser; only a status/code summary goes to the console.
+ * browser; only a status/code summary goes to the console. Non-ApiError
+ * rejections (transport/runtime failures) can also carry raw diagnostic
+ * text, so that branch logs a fixed summary line and nothing else (FS3-1).
  */
 const SAFE_REFUSALS: RegExp[] = [
   /^Invalid mail domain "[^"]{1,253}"\.$/,
@@ -47,7 +49,9 @@ function messageOf(error: unknown, fallback: string): string {
       code: error.code ?? null,
     });
   } else {
-    console.error('[mail-domains] request failed', error);
+    // FS3-1: a rejected non-ApiError can carry raw diagnostic text in
+    // .message; log a fixed summary only, never the error itself.
+    console.error('[mail-domains] request failed with an unexpected client-side error (details suppressed)');
   }
   return fallback;
 }
