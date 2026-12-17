@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, before, describe, it } from 'node:test';
+import { inspect } from 'node:util';
 import { JSDOM } from 'jsdom';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', {
@@ -132,24 +133,20 @@ function fixture(getMode: () => Mode) {
   }) as typeof fetch;
 }
 
-/** Capture console.error payloads so tests can assert no raw API text is logged. */
-function spyConsoleError(): { lines: string[]; restore: () => void } {
+// Keep the original arguments. JSON.stringify omits non-enumerable Error.message.
+function spyConsoleError() {
   const original = console.error;
-  const lines: string[] = [];
+  const calls: unknown[][] = [];
   console.error = (...args: unknown[]) => {
-    lines.push(
-      args
-        .map((a) => {
-          try {
-            return typeof a === 'string' ? a : JSON.stringify(a);
-          } catch {
-            return String(a);
-          }
-        })
-        .join(' '),
-    );
+    calls.push(args);
   };
-  return { lines, restore: () => (console.error = original) };
+  return { calls, restore: () => (console.error = original) };
+}
+
+function assertOnlyTransportSummary(calls: unknown[][]) {
+  assert.deepEqual(calls, [
+    ['[mail-domains] request failed with an unexpected client-side error (details suppressed)'],
+  ]);
 }
 
 async function renderPage() {
@@ -180,7 +177,7 @@ describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
       spy.restore();
     }
     // Nothing raw in the browser console either (FS2-1): status/code summary only.
-    const logged = spy.lines.join('\n');
+    const logged = inspect(spy.calls);
     assert.equal(logged.includes('ECONNREFUSED'), false);
     assert.equal(logged.includes('sk-secret-value'), false);
     assert.equal(logged.includes('ns1.resolver.internal.example'), false);
@@ -250,7 +247,7 @@ describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
     const bodyText = dom.window.document.body.textContent ?? '';
     assert.equal(bodyText.includes('zone file parse failed'), false);
     assert.equal(bodyText.includes('sk-secret-value'), false);
-    const logged = spy.lines.join('\n');
+    const logged = inspect(spy.calls);
     assert.equal(logged.includes('zone file parse failed'), false);
     assert.equal(logged.includes('sk-secret-value'), false);
   });
@@ -274,7 +271,7 @@ describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
     const bodyText = dom.window.document.body.textContent ?? '';
     assert.equal(bodyText.includes('claim row lock timeout'), false);
     assert.equal(bodyText.includes('sk-secret-value'), false);
-    assert.equal(spy.lines.join('\n').includes('sk-secret-value'), false);
+    assert.equal(inspect(spy.calls).includes('sk-secret-value'), false);
   });
 
   it('still shows the allowlisted conflict copy when the domain is bound elsewhere', async () => {
@@ -304,10 +301,7 @@ describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
       dom.window.document.body.textContent ?? '',
       /Could not load mail domains\. Please try again\./,
     );
-    const logged = spy.lines.join('\n');
-    assert.equal(logged.includes('SECRET-XYZ'), false, 'fake diagnostic must not reach the console');
-    assert.equal(logged.includes('ECONNREFUSED'), false);
-    assert.equal(logged.includes('10.0.0.5:5432'), false);
+    assertOnlyTransportSummary(spy.calls);
   });
 
   it('logs no raw diagnostic when a verification action rejects with a transport Error (FS3-1)', async () => {
@@ -326,9 +320,6 @@ describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
       screen.getByRole('alert').textContent,
       'Could not start verification. Please try again.',
     );
-    const logged = spy.lines.join('\n');
-    assert.equal(logged.includes('SECRET-XYZ'), false, 'fake diagnostic must not reach the console');
-    assert.equal(logged.includes('ECONNREFUSED'), false);
-    assert.equal(logged.includes('10.0.0.5:5432'), false);
+    assertOnlyTransportSummary(spy.calls);
   });
 });
