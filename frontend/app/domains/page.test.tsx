@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict';
+import { afterEach, before, describe, it } from 'node:test';
+import { JSDOM } from 'jsdom';
+
+const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+  url: 'https://example.com/domains',
+});
+Object.assign(globalThis, {
+  window: dom.window,
+  document: dom.window.document,
+  HTMLElement: dom.window.HTMLElement,
+  HTMLInputElement: dom.window.HTMLInputElement,
+  Node: dom.window.Node,
+  Element: dom.window.Element,
+  DocumentFragment: dom.window.DocumentFragment,
+  MutationObserver: dom.window.MutationObserver,
+  IS_REACT_ACT_ENVIRONMENT: true,
+});
+for (const key of ['Event', 'CustomEvent', 'MouseEvent', 'PointerEvent', 'KeyboardEvent'] as const) {
+  Object.defineProperty(globalThis, key, {
+    value: dom.window[key],
+    configurable: true,
+    writable: true,
+  });
+}
+globalThis.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
+// React 19 reads navigator at import; Node 20 (CI) has no global navigator.
+Object.defineProperty(globalThis, 'navigator', {
+  value: dom.window.navigator,
+  configurable: true,
+  writable: true,
+});
+Object.defineProperty(globalThis, 'self', { value: dom.window, configurable: true, writable: true });
+
+let testing: typeof import('@testing-library/react');
+
+before(async () => {
+  testing = await import('@testing-library/react');
+});
+afterEach(() => {
+  testing.cleanup();
+  dom.window.localStorage.clear();
+});
+
+const RAW_SERVER_DETAIL =
+  'connect ECONNREFUSED 10.20.30.40:53 ns1.resolver.internal.example token=sk-secret-value';
+
+const domainRow = {
+  id: 'dom-1',
+  domain: 'example.com',
+  verified: false,
+  verificationRequestedAt: null,
+  verifiedAt: null,
+  lastVerificationCheckAt: null,
+  lastVerificationError: null,
+  recordName: null,
+  recordType: null,
+  recordValue: null,
+};
+
+type Mode = 'server-boom' | 'gateway-html' | 'forbidden' | 'invalid' | 'ready';
+
+/** Hermetic fixture: no network. Switchable mail-domains responses per mode. */
+function fixture(getMode: () => Mode) {
+  const response = (body: unknown, status = 200, type = 'application/json') =>
+    new Response(typeof body === 'string' ? body : JSON.stringify(body), {
+      status,
+      headers: { 'content-type': type },
+    });
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/auth/me/workspaces')) {
+      return response({
+        workspaces: [
+          {
+            workspace_id: 'ws-1',
+            slug: 'acme',
+            display_name: 'Acme',
+            role: 'owner',
+            is_default: true,
+          },
+        ],
+      });
+    }
+    if (url.endsWith('/mail-domains')) {
+      const mode = getMode();
+      if (mode === 'server-boom') return response({ message: RAW_SERVER_DETAIL }, 500);
+      if (mode === 'gateway-html') return response('<html><body>Bad Gateway</body></html>', 502, 'text/html');
+      if (mode === 'forbidden') {
+        return response(
+          { message: 'Mail domain verification requires workspace ADMIN or OWNER role.' },
+          403,
+        );
+      }
+      return response({ items: [domainRow], count: 1 });
+    }
+    if (url.endsWith('/verification')) {
+      return response({ message: 'Invalid mail domain "not a domain".' }, 400);
+    }
+    throw new Error(`Unexpected fixture URL: ${url}`);
+  }) as typeof fetch;
+}
+
+async function renderPage() {
+  const { AppRouterContext } = await import(
+    'next/dist/shared/lib/app-router-context.shared-runtime'
+  );
+  const { ActiveWorkspaceProvider } = await import('../../components/ActiveWorkspaceProvider');
+  const { default: Page } = await import('./page');
+  const router = { push: () => undefined, replace: () => undefined };
+  testing.render(
+    <AppRouterContext.Provider value={router as never}>
+      <ActiveWorkspaceProvider>
+        <Page />
+      </ActiveWorkspaceProvider>
+    </AppRouterContext.Provider>,
+  );
+}
+
+describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
+  it('shows one plain retry message when the list fetch fails with a raw server detail', async () => {
+    const { screen, waitFor } = testing;
+    fixture(() => 'server-boom');
+    await renderPage();
+    await waitFor(() => assert.ok(screen.getByText('Could not load mail domains.')));
+    const bodyText = dom.window.document.body.textContent ?? '';
+    assert.match(bodyText, /Could not load mail domains\. Please try again\./);
+    // The raw transport detail never reaches the customer.
+    assert.equal(bodyText.includes('ECONNREFUSED'), false);
+    assert.equal(bodyText.includes('ns1.resolver.internal.example'), false);
+    assert.equal(bodyText.includes('sk-secret-value'), false);
+    assert.ok(screen.getByRole('button', { name: 'Try again' }));
+  });
+
+  it('hides the dev transport fallback when the gateway returns a non-JSON body', async () => {
+    const { screen, waitFor } = testing;
+    fixture(() => 'gateway-html');
+    await renderPage();
+    await waitFor(() => assert.ok(screen.getByText('Could not load mail domains.')));
+    const bodyText = dom.window.document.body.textContent ?? '';
+    assert.equal(bodyText.includes('failed: 502'), false);
+    assert.equal(bodyText.includes('GET /'), false);
+    assert.match(bodyText, /Could not load mail domains\. Please try again\./);
+  });
+
+  it('keeps a specific plain message for a known access refusal', async () => {
+    const { screen, waitFor } = testing;
+    fixture(() => 'forbidden');
+    await renderPage();
+    await waitFor(() => assert.ok(screen.getByText('Could not load mail domains.')));
+    assert.ok(
+      screen.getByText('You do not have permission to do that in this workspace.'),
+      '403 maps to the specific access copy',
+    );
+    const bodyText = dom.window.document.body.textContent ?? '';
+    assert.equal(bodyText.includes('ADMIN or OWNER role'), false);
+  });
+
+  it('keeps the specific validation text on a refused TXT request and shows no raw error', async () => {
+    const { fireEvent, screen, waitFor } = testing;
+    fixture(() => 'ready');
+    await renderPage();
+    const generate = await screen.findByRole('button', { name: 'Generate TXT record' });
+    fireEvent.click(generate);
+    await waitFor(() => assert.ok(screen.getByRole('alert')));
+    const alert = screen.getByRole('alert');
+    assert.equal(alert.textContent, 'Invalid mail domain "not a domain".');
+    const bodyText = dom.window.document.body.textContent ?? '';
+    assert.equal(bodyText.includes('POST /'), false);
+    assert.equal(bodyText.includes('ApiError'), false);
+  });
+});
