@@ -35,6 +35,26 @@ const INBOUND_FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
  * (a person declined the draft) and WITHDRAWN (the drafting app took it back)
  * are deliberate decisions, not send failures, and are excluded.
  */
+/**
+ * EO-OPERATOR-HINT-1: the health report renders on the customer dashboard, so an
+ * operator env-setting name (EMAIL_OPS_*) must never appear in a detail a
+ * customer reads. The operator audience is an explicit allow-list of account
+ * emails (`EMAIL_OPS_OPERATOR_EMAILS`, comma-separated); everyone else gets
+ * plain customer wording. Wording only — statuses and check logic are untouched.
+ */
+export function isHealthOperator(
+  email: string | null | undefined,
+  allowList: string | undefined = process.env.EMAIL_OPS_OPERATOR_EMAILS,
+): boolean {
+  if (!email || !allowList) return false;
+  const who = email.trim().toLowerCase();
+  return allowList
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+    .includes(who);
+}
+
 const FAILED_SEND_STATUSES: EmailMessageStatus[] = [
   EmailMessageStatus.FAILED,
   EmailMessageStatus.BOUNCED,
@@ -56,7 +76,7 @@ export class EmailHealthService {
    * looks like "no data" rather than a fault. This is the check that refuses to
    * let that be quiet.
    */
-  private federationCheck(): EmailHealthCheck {
+  private federationCheck(operatorView: boolean): EmailHealthCheck {
     const s = this.federationPrincipals.getStatus();
     if (!s.checked) {
       return {
@@ -92,9 +112,13 @@ export class EmailHealthService {
         key: 'federation_principals',
         label: 'Federation principals',
         status: 'warn',
-        detail:
-          `Actors are allow-listed (${s.actors.join(', ')}) but no required (actor, workspace) pairs are ` +
-          `declared, so a missing principal would still fail silently. Set EMAIL_OPS_FEDERATION_REQUIRED_WORKSPACES.`,
+        // EO-OPERATOR-HINT-1: the env-setting hint is operator wording. A
+        // customer reading this row gets the plain outcome; the status and the
+        // check logic are identical for both audiences.
+        detail: operatorView
+          ? `Actors are allow-listed (${s.actors.join(', ')}) but no required (actor, workspace) pairs are ` +
+            `declared, so a missing principal would still fail silently. Set EMAIL_OPS_FEDERATION_REQUIRED_WORKSPACES.`
+          : 'Mail federation is not set up for this workspace yet.',
       };
     }
     if (s.unlistedActorRows.length > 0) {
@@ -117,7 +141,12 @@ export class EmailHealthService {
     };
   }
 
-  async getReport(workspaceId: string, ucUid: string | null): Promise<EmailHealthReport> {
+  async getReport(
+    workspaceId: string,
+    ucUid: string | null,
+    opts: { operatorView?: boolean } = {},
+  ): Promise<EmailHealthReport> {
+    const operatorView = opts.operatorView === true;
     const engineConfigured = this.stalwart.isConfigured();
     const since = new Date(Date.now() - SEVEN_DAYS_MS);
     const inboundSince = new Date(Date.now() - INBOUND_FAILED_WINDOW_MS);
@@ -356,7 +385,7 @@ export class EmailHealthService {
 
     // Federation principals: process-wide (not workspace-scoped), but reported
     // here because this is the surface a steward actually reads.
-    checks.push(this.federationCheck());
+    checks.push(this.federationCheck(operatorView));
 
     const status: EmailHealthReport['status'] = checks.some((c) => c.status === 'fail')
       ? 'degraded'

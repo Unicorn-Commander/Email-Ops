@@ -16,7 +16,7 @@ import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membersh
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
-import { EmailHealthService } from './email-health.service';
+import { EmailHealthService, isHealthOperator } from './email-health.service';
 
 @ApiTags('email-health')
 @ApiBearerAuth()
@@ -33,6 +33,10 @@ export class EmailHealthController {
   })
   @ApiResponse({ status: 200, description: 'The health report.' })
   async get(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
-    return this.health.getReport(workspaceId, ucUidOf(user as WithWorkspaceClaim));
+    // EO-OPERATOR-HINT-1: operator env-setting names stay out of the customer
+    // dashboard; only the operator allow-list (EMAIL_OPS_OPERATOR_EMAILS) sees them.
+    return this.health.getReport(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
+      operatorView: isHealthOperator(user?.email),
+    });
   }
 }

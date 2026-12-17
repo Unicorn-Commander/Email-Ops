@@ -1,7 +1,7 @@
 import { AgentAutonomyLevel, EmailMessageStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { EmailHealthService } from './email-health.service';
+import { EmailHealthService, isHealthOperator } from './email-health.service';
 
 /**
  * EmailHealthService unit tests: the health/setup report over a mocked workspace
@@ -18,8 +18,10 @@ describe('EmailHealthService', () => {
     (service as any).federationPrincipals = {
       getStatus: () => ({ checked: true, error: sentinel }),
     };
-    const detail = (service as any).federationCheck().detail as string;
-    const ref = detail.match(/^The startup check could not run\. Federation health is UNKNOWN\. \(ref ([0-9a-f]{8})\)$/)?.[1];
+    const detail = (service as any).federationCheck(false).detail as string;
+    const ref = detail.match(
+      /^The startup check could not run\. Federation health is UNKNOWN\. \(ref ([0-9a-f]{8})\)$/,
+    )?.[1];
     expect(ref).toBeDefined();
     expect(warn.mock.calls[0][0]).toContain(ref);
     expect(warn.mock.calls[0][0]).toContain(sentinel);
@@ -257,5 +259,110 @@ describe('EmailHealthService', () => {
     expect(r.queue.inbound_failed_24h).toBe(0);
     expect(check(r, 'inbound_failures')?.status).toBe('ok');
     expect(r.status).toBe('ok');
+  });
+
+  // ------------------------------------------- EO-OPERATOR-HINT-1 env-name wording
+
+  /** A federation status in the "actors allow-listed, no REQUIRED pairs" state —
+   *  the one whose operator hint (`Set EMAIL_OPS_FEDERATION_REQUIRED_WORKSPACES.`)
+   *  leaked onto the customer dashboard (KIT-385-WALK1). */
+  function federationWarnService() {
+    const service = Object.create(EmailHealthService.prototype) as EmailHealthService;
+    (service as any).logger = { warn: jest.fn(), error: jest.fn(), log: jest.fn() };
+    (service as any).federationPrincipals = {
+      getStatus: () => ({
+        checked: true,
+        checkedAt: '2026-12-17T00:00:00.000Z',
+        actors: ['customer-ops'],
+        requiredPairs: [],
+        missingRequired: [],
+        unlistedActorRows: [],
+        absentOptional: [],
+        error: null,
+      }),
+    };
+    return service;
+  }
+
+  it('EO-OPERATOR-HINT-1: a normal workspace member does not see the env setting name', () => {
+    const detail = (federationWarnService() as any).federationCheck(false).detail as string;
+    expect(detail).toBe('Mail federation is not set up for this workspace yet.');
+    expect(detail).not.toContain('EMAIL_OPS_');
+    expect(detail).not.toContain('customer-ops');
+  });
+
+  it('EO-OPERATOR-HINT-1: a platform admin still sees the operator setting name', () => {
+    const detail = (federationWarnService() as any).federationCheck(true).detail as string;
+    expect(detail).toContain('EMAIL_OPS_FEDERATION_REQUIRED_WORKSPACES');
+  });
+
+  it('EO-OPERATOR-HINT-1: the same check status for both audiences (wording only)', () => {
+    const customer = (federationWarnService() as any).federationCheck(false);
+    const operator = (federationWarnService() as any).federationCheck(true);
+    expect(customer.status).toBe('warn');
+    expect(operator.status).toBe(customer.status);
+    expect(customer.key).toBe(operator.key);
+  });
+
+  it('EO-OPERATOR-HINT-1: a default getReport (no audience opts) never names an env setting', async () => {
+    const svc = make({
+      engineConfigured: true,
+      mailboxes: [{ emailAddress: 'desk@example.com', isDefault: true }],
+      agents: [],
+      pending: [],
+      failed7d: 0,
+    });
+    (svc as any).federationPrincipals = {
+      getStatus: () => ({
+        checked: true,
+        checkedAt: '2026-12-17T00:00:00.000Z',
+        actors: ['customer-ops'],
+        requiredPairs: [],
+        missingRequired: [],
+        unlistedActorRows: [],
+        absentOptional: [],
+        error: null,
+      }),
+    };
+    const r = await svc.getReport(WS, UID);
+    expect(JSON.stringify(r)).not.toContain('EMAIL_OPS_');
+    expect(check(r, 'federation_principals')?.detail).toBe(
+      'Mail federation is not set up for this workspace yet.',
+    );
+  });
+
+  it('EO-OPERATOR-HINT-1: operatorView getReport keeps the operator hint', async () => {
+    const svc = make({
+      engineConfigured: true,
+      mailboxes: [{ emailAddress: 'desk@example.com', isDefault: true }],
+      agents: [],
+      pending: [],
+      failed7d: 0,
+    });
+    (svc as any).federationPrincipals = {
+      getStatus: () => ({
+        checked: true,
+        checkedAt: '2026-12-17T00:00:00.000Z',
+        actors: ['customer-ops'],
+        requiredPairs: [],
+        missingRequired: [],
+        unlistedActorRows: [],
+        absentOptional: [],
+        error: null,
+      }),
+    };
+    const r = await svc.getReport(WS, UID, { operatorView: true });
+    expect(check(r, 'federation_principals')?.detail).toContain(
+      'EMAIL_OPS_FEDERATION_REQUIRED_WORKSPACES',
+    );
+  });
+
+  it('isHealthOperator matches the allow-list emails, case-insensitively, and defaults deny', () => {
+    expect(
+      isHealthOperator('Aaron@MagicUnicorn.Tech', 'aaron@magicunicorn.tech, ops@example.com'),
+    ).toBe(true);
+    expect(isHealthOperator('member@example.com', 'aaron@magicunicorn.tech')).toBe(false);
+    expect(isHealthOperator('member@example.com', undefined)).toBe(false);
+    expect(isHealthOperator(null, 'aaron@magicunicorn.tech')).toBe(false);
   });
 });
