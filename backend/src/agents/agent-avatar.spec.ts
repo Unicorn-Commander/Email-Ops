@@ -1,9 +1,11 @@
 import {
   AGENT_AVATARS_PATH,
+  AVATAR_ALLOWED_HOST_SUFFIXES,
   DEFAULT_PUBLIC_BASE_URL,
   PLACEHOLDER_AVATAR_KEYS,
   agentAvatarAbsoluteUrl,
   agentAvatarPath,
+  isSafeAvatarUrl,
   publicBaseUrl,
 } from './agent-avatar';
 
@@ -14,12 +16,60 @@ import {
  * public origin).
  */
 describe('agent-avatar resolution', () => {
-  it('an explicit avatarUrl always wins (even for a known placeholder key)', () => {
-    expect(agentAvatarPath({ key: 'perry', avatarUrl: 'https://cdn.x/perry.png' })).toBe(
-      'https://cdn.x/perry.png',
+  it('an explicit SAFE avatarUrl always wins (even for a known placeholder key)', () => {
+    expect(agentAvatarPath({ key: 'perry', avatarUrl: 'https://cdn.magicunicorn.tech/perry.png' })).toBe(
+      'https://cdn.magicunicorn.tech/perry.png',
     );
     expect(agentAvatarPath({ key: 'unknown', avatarUrl: '/agent-avatars/custom.svg' })).toBe(
       '/agent-avatars/custom.svg',
+    );
+  });
+
+  it('F89c: isSafeAvatarUrl accepts same-origin paths and https on our domains', () => {
+    expect([...AVATAR_ALLOWED_HOST_SUFFIXES].sort()).toEqual([
+      'magicunicorn.tech',
+      'unicorncommander.ai',
+    ]);
+    for (const ok of [
+      '/avatars/x.png',
+      '/agent-avatars/custom.svg',
+      'https://cdn.magicunicorn.tech/a.png',
+      'https://email-ops.unicorncommander.ai/a.png',
+      'https://magicunicorn.tech/a.png',
+    ]) {
+      expect(isSafeAvatarUrl(ok)).toBe(true);
+    }
+  });
+
+  it('F89c: isSafeAvatarUrl refuses other schemes, protocol-relative and foreign https', () => {
+    for (const bad of [
+      'javascript:alert(1)',
+      'data:image/svg+xml,bad',
+      'vbscript:msgbox(1)',
+      'http://cdn.magicunicorn.tech/a.png',
+      '//evil.example/a.png',
+      'https://evil.example/a.png',
+      'https://not-magicunicorn.tech/a.png',
+      'https://evil.unicorncommander.ai.evil.example/a.png',
+      'https://user:pass@cdn.magicunicorn.tech/a.png',
+      'relative.png',
+      ' /avatars/x.png',
+      '/\\evil.example/a.png',
+      '/\t/avatars/x.png',
+    ]) {
+      expect(isSafeAvatarUrl(bad)).toBe(false);
+    }
+  });
+
+  it('F89c: an UNSAFE stored avatarUrl is ignored (falls back to placeholder/default)', () => {
+    expect(agentAvatarPath({ key: 'perry', avatarUrl: 'javascript:alert(1)' })).toBe(
+      `${AGENT_AVATARS_PATH}/perry.svg`,
+    );
+    expect(agentAvatarPath({ key: 'unknown', avatarUrl: 'https://evil.example/a.png' })).toBe(
+      `${AGENT_AVATARS_PATH}/default.svg`,
+    );
+    expect(agentAvatarPath({ key: 'unknown', avatarUrl: '//evil.example/a.png' })).toBe(
+      `${AGENT_AVATARS_PATH}/default.svg`,
     );
   });
 
@@ -59,8 +109,8 @@ describe('agent-avatar resolution', () => {
       'https://mail.example.test/agent-avatars/custom.svg',
     );
     expect(
-      agentAvatarAbsoluteUrl({ key: 'x', avatarUrl: 'https://cdn.x/a.png' }, env),
-    ).toBe('https://cdn.x/a.png');
+      agentAvatarAbsoluteUrl({ key: 'x', avatarUrl: 'https://cdn.unicorncommander.ai/a.png' }, env),
+    ).toBe('https://cdn.unicorncommander.ai/a.png');
     // Default base when env is unset.
     expect(agentAvatarAbsoluteUrl({ key: 'prudence' }, () => undefined)).toBe(
       `${DEFAULT_PUBLIC_BASE_URL}/agent-avatars/prudence.svg`,

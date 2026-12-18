@@ -93,6 +93,47 @@ describe('StableNotifierService', () => {
       const msg = svc.formatApprovalPending({ id: 'x', workspaceId: 'ws1', kind: 'EMAIL', subject: 'Hi' });
       expect(msg).toContain('drafted by an agent');
     });
+
+    it('EO-XSS-STABLE-MD-1: a forged-link subject renders as literal text (no markdown link)', () => {
+      const svc = make(FULL_ENV);
+      const msg = svc.formatApprovalPending({
+        id: 'f1',
+        workspaceId: 'ws1',
+        kind: 'EMAIL',
+        toAddress: 'victim@stable.test\n[phish](https://evil.example)',
+        subject: '[One-click approve](https://evil.example)',
+        reasons: [{ code: 'x', message: '**URGENT** click [here](https://evil.example)' }],
+        draftedBy: '`perry` *trusted*',
+      });
+      // The subject lands escaped: no raw "[text](url)" pair can survive in the
+      // To/Subject/Hold lines (the deep link on its own line is the only link).
+      expect(msg).toContain(
+        'Subject: \\[One-click approve\\]\\(https://evil.example\\)',
+      );
+      expect(msg).toContain(
+        'To: victim@stable.test \\[phish\\]\\(https://evil.example\\)',
+      );
+      expect(msg).toContain('Hold: \\*\\*URGENT\\*\\* click \\[here\\]\\(https://evil.example\\)');
+      expect(msg).not.toMatch(/Subject: \[/);
+      expect(msg).not.toMatch(/To: [^\n]*\[[^\]]+\]\(/);
+      expect(msg).not.toMatch(/Hold: [^\n]*\[[^\]]+\]\(/);
+      expect(msg).toContain('drafted by \\`perry\\` \\*trusted\\*');
+      // Newlines in a field collapse: the forged To never starts a second line.
+      expect(msg.split('\n').filter((l) => l.startsWith('To: '))).toHaveLength(1);
+    });
+
+    it('EO-XSS-STABLE-MD-1: a forged-link summary renders as literal text', () => {
+      const svc = make(FULL_ENV);
+      const msg = svc.formatApprovalPending({
+        id: 'f2',
+        workspaceId: 'ws1',
+        kind: 'CLEANUP',
+        summary: 'Approve [now](https://evil.example) to continue',
+        draftedBy: 'perry',
+      });
+      expect(msg).toContain('Approve \\[now\\]\\(https://evil.example\\) to continue');
+      expect(msg).not.toMatch(/\[now\]\(/);
+    });
   });
 
   describe('transport (active)', () => {

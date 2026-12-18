@@ -46,9 +46,11 @@ export function RichTextEditor({
   }
 
   function link() {
-    const url = window.prompt('Link URL');
-    if (!url?.trim()) return;
-    command('createLink', url.trim());
+    const url = window.prompt('Link URL')?.trim();
+    // EO-XSS-3: only plain web/mail links — a javascript:/data:/vbscript: URL
+    // in a prompt would otherwise become a live <a href> in this origin's DOM.
+    if (!url || !/^(https?:\/\/|mailto:)/i.test(url)) return;
+    command('createLink', url);
   }
 
   return (

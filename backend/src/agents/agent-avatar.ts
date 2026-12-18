@@ -48,12 +48,47 @@ export function publicBaseUrl(getEnv: EnvGetter = defaultGetter): string {
 }
 
 /**
+ * F89c: the hosts an ABSOLUTE avatar URL may use. A stored avatarUrl is rendered
+ * by the cockpit chips (an <img src>) and embedded in outbound mail, so it may
+ * only point at a same-origin app path or HTTPS on our own domains — never a
+ * third-party origin, never another scheme.
+ */
+export const AVATAR_ALLOWED_HOST_SUFFIXES: ReadonlySet<string> = new Set([
+  'magicunicorn.tech',
+  'unicorncommander.ai',
+]);
+
+/**
+ * F89c: the ONE stored-avatarUrl rule, shared by the REST doors (create/update,
+ * which 400 on a refusal) and the resolver below (which falls back). Accepts an
+ * app-relative path (a single leading /) or https without credentials on
+ * *.magicunicorn.tech / *.unicorncommander.ai.
+ */
+export function isSafeAvatarUrl(value: string): boolean {
+  if (/\s|[\\\x00-\x1f\x7f]/.test(value)) return false;
+  if (value.startsWith('/') && !value.startsWith('//')) return true;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) return false;
+    const host = url.hostname.toLowerCase();
+    for (const suffix of AVATAR_ALLOWED_HOST_SUFFIXES) {
+      if (host === suffix || host.endsWith(`.${suffix}`)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The resolution rule, app-relative form (unless avatarUrl is already absolute):
- * avatarUrl → known per-key placeholder → default.svg.
+ * avatarUrl → known per-key placeholder → default.svg. F89c: a stored avatarUrl
+ * that fails isSafeAvatarUrl is IGNORED (legacy rows never render unsafe values)
+ * and resolution falls through to the placeholder/default.
  */
 export function agentAvatarPath(agent: { key?: string | null; avatarUrl?: string | null }): string {
   const own = agent.avatarUrl?.trim();
-  if (own) return own;
+  if (own && isSafeAvatarUrl(own)) return own;
   const key = agent.key?.trim().toLowerCase() ?? '';
   if (key && PLACEHOLDER_AVATAR_KEYS.has(key)) {
     return `${AGENT_AVATARS_PATH}/${key}.svg`;

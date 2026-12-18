@@ -21,6 +21,7 @@
  */
 
 import { Injectable, Logger, Optional } from '@nestjs/common';
+import { escapeStableMarkdown } from './stable-markdown';
 
 type EnvGetter = (key: string) => string | undefined;
 
@@ -113,22 +114,25 @@ export class StableNotifierService {
 
   /** The compact markdown for a freshly-staged approval. Pure — unit-tested. */
   formatApprovalPending(item: ApprovalPendingNotice): string {
-    const who = (item.draftedBy ?? '').trim() || 'an agent';
-    const lines = [`📥 Approval needed — ${this.kindLabel(item.kind)} drafted by ${who}`];
+    // EO-XSS-STABLE-MD-1: every outside-controlled field is markdown-escaped
+    // (a forged `[text](url)` in a subject must render as literal text).
+    const who = escapeStableMarkdown((item.draftedBy ?? '').trim()) || 'an agent';
+    const kind = escapeStableMarkdown(this.kindLabel(item.kind));
+    const lines = [`📥 Approval needed — ${kind} drafted by ${who}`];
 
-    const to = (item.toAddress ?? '').trim();
-    const subject = (item.subject ?? '').trim();
+    const to = escapeStableMarkdown((item.toAddress ?? '').trim());
+    const subject = escapeStableMarkdown((item.subject ?? '').trim());
     if (to || subject) {
       const parts: string[] = [];
       if (to) parts.push(`To: ${to}`);
       if (subject) parts.push(`Subject: ${subject}`);
       lines.push(parts.join(' · '));
     } else {
-      const summary = (item.summary ?? '').trim();
+      const summary = escapeStableMarkdown((item.summary ?? '').trim());
       if (summary) lines.push(summary);
     }
 
-    const reason = item.reasons?.[0]?.message?.trim();
+    const reason = item.reasons?.[0] ? escapeStableMarkdown(item.reasons[0].message?.trim()) : '';
     if (reason) lines.push(`Hold: ${reason}`);
 
     lines.push(item.approvalUrl || AGENT_INBOX_DEEP_LINK);
