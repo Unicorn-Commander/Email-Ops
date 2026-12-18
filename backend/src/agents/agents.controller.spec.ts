@@ -101,10 +101,10 @@ describe('AgentsController (delegation + RBAC gate)', () => {
     const updateAgent = jest.fn().mockResolvedValue({ id: 'a1' });
     const ctl = make({ updateAgent });
     await ctl.update(WS, user(), WorkspaceRole.OWNER, 'a1', {
-      avatar_url: 'https://cdn.x/perry.png',
+      avatar_url: 'https://cdn.magicunicorn.tech/perry.png',
     } as never);
     expect(updateAgent).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'a1', {
-      avatarUrl: 'https://cdn.x/perry.png',
+      avatarUrl: 'https://cdn.magicunicorn.tech/perry.png',
     });
     await ctl.update(WS, user(), WorkspaceRole.OWNER, 'a1', { avatar_url: null } as never);
     expect(updateAgent).toHaveBeenLastCalledWith(WS, 'kc-sub-aaron', 'a1', { avatarUrl: null });
@@ -115,6 +115,9 @@ describe('AgentsController (delegation + RBAC gate)', () => {
     'data:image/svg+xml,bad',
     'http://example.com/a.png',
     '//example.com/a.png',
+    '//evil.example/a.png', // F89c: protocol-relative
+    'https://evil.example/a.png', // F89c: https on a FOREIGN host
+    'https://not-unicorncommander.ai/a.png', // F89c: look-alike suffix
     '/\\example.com/a.png',
     '/\t/example.com/a.png',
     'https://user:pass@example.com/a.png',
@@ -144,6 +147,31 @@ describe('AgentsController (delegation + RBAC gate)', () => {
       avatar_url: ' ',
     } as never);
     expect(updateAgent).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'a1', { avatarUrl: null });
+  });
+
+  it('F89c: a same-origin path and an https-on-our-domain avatar_url are accepted through the door', async () => {
+    const authorizeAndCreateAgent = jest
+      .fn()
+      .mockResolvedValue({ status: 'created', agent: { id: 'a1' } });
+    await make({ authorizeAndCreateAgent }).create(WS, user(), WorkspaceRole.OWNER, {
+      key: 'perry',
+      display_name: 'Perry',
+      avatar_url: '/avatars/x.png',
+    } as never);
+    expect(authorizeAndCreateAgent).toHaveBeenCalledWith(
+      WS,
+      'kc-sub-aaron',
+      WorkspaceRole.OWNER,
+      expect.objectContaining({ avatarUrl: '/avatars/x.png' }),
+    );
+
+    const updateAgent = jest.fn().mockResolvedValue({ id: 'a1' });
+    await make({ updateAgent }).update(WS, user(), WorkspaceRole.OWNER, 'a1', {
+      avatar_url: 'https://cdn.unicorncommander.ai/perry.png',
+    } as never);
+    expect(updateAgent).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'a1', {
+      avatarUrl: 'https://cdn.unicorncommander.ai/perry.png',
+    });
   });
 
   it('POST create is BLOCKED (403) when the provisioning policy denies — service never reached', async () => {

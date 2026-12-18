@@ -566,9 +566,9 @@ describe('AgentReplyService', () => {
   });
 
   it('agents.avatarUrl WINS when set: absolute passes through; relative is rooted on EMAIL_OPS_PUBLIC_BASE_URL', async () => {
-    const abs = make({ agent: { ...AGENT_ROW, avatarUrl: 'https://cdn.x/concierge.png' } });
+    const abs = make({ agent: { ...AGENT_ROW, avatarUrl: 'https://cdn.magicunicorn.tech/concierge.png' } });
     await abs.svc.draftReplyForInbound('ws1', MAILBOX, MSG);
-    expect(abs.compose.mock.calls[0][2].bodyHtml).toContain('src="https://cdn.x/concierge.png"');
+    expect(abs.compose.mock.calls[0][2].bodyHtml).toContain('src="https://cdn.magicunicorn.tech/concierge.png"');
 
     process.env.EMAIL_OPS_PUBLIC_BASE_URL = 'https://mail.example.test/';
     try {

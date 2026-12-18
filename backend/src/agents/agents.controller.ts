@@ -53,23 +53,23 @@ import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { ProvisionDecision } from '../provisioning/provisioning-policy';
+import { isSafeAvatarUrl } from './agent-avatar';
 import { AgentsService } from './agents.service';
 import { BindMailboxInput, CreateAgentInput, UpdateAgentInput } from './agents.types';
 import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 
-/** https or app-relative only; a blank value clears the avatar, as it always rendered. */
+/**
+ * F89c: app-relative (a single leading /) or https on our own domains only
+ * (isSafeAvatarUrl); a blank value clears the avatar, as it always rendered.
+ */
 function safeAvatarUrl(value: string | null): string | null {
   if (value == null || !value.trim()) return null;
-  if (/[\s\\\x00-\x1f\x7f]/.test(value))
-    throw new BadRequestException('avatar_url must be HTTPS or app-relative.');
-  if (value.startsWith('/') && !value.startsWith('//')) return value;
-  try {
-    const url = new URL(value);
-    if (url.protocol === 'https:' && !url.username && !url.password) return value;
-  } catch {
-    /* invalid URL */
+  if (!isSafeAvatarUrl(value)) {
+    throw new BadRequestException(
+      'avatar_url must be HTTPS on a magicunicorn.tech or unicorncommander.ai host, or an app-relative path.',
+    );
   }
-  throw new BadRequestException('avatar_url must be HTTPS or app-relative.');
+  return value;
 }
 
 /** Body for POST (create). Snake_case keys (the wire vocabulary). */
