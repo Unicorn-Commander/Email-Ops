@@ -28,6 +28,7 @@ import { BUSINESS_TIME_ZONE } from '../common/business-time';
 import { PrismaService } from '../prisma/prisma.service';
 import { WORKER_HEARTBEAT_NAMES, WorkerHeartbeatRegistry } from '../health/worker-heartbeats';
 import { notifySweepEnabled } from './notify.flags';
+import { escapeStableMarkdown } from './stable-markdown';
 import { AGENT_INBOX_DEEP_LINK, StableNotifierService } from './stable-notifier.service';
 
 /** An item must be at least this old before it escalates. */
@@ -275,9 +276,11 @@ export class StaleApprovalSweepService {
   /** One item's bullet: its summary (or a kind fallback) + its own age. */
   private bulletLine(r: SweepRow, now: Date): string {
     const age = humanAge(now.getTime() - r.createdAt.getTime());
-    const label =
-      (r.summary ?? '').trim() ||
-      `${(r.kind ?? 'item').toLowerCase()} from ${(r.draftedBy ?? 'an agent').trim() || 'an agent'}`;
+    // EO-XSS-STABLE-MD-1: summary/kind/draftedBy are outside-controlled.
+    const summary = escapeStableMarkdown((r.summary ?? '').trim());
+    const kind = escapeStableMarkdown((r.kind ?? 'item').toLowerCase());
+    const by = escapeStableMarkdown((r.draftedBy ?? '').trim()) || 'an agent';
+    const label = summary || `${kind} from ${by}`;
     return `${label} (${age})`;
   }
 }

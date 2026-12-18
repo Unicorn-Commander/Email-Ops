@@ -119,6 +119,43 @@ describe('StaleApprovalSweepService', () => {
       expect(values).toEqual([NOW.toISOString(), 'a', 'ws1', null]);
     });
 
+    it('EO-XSS-STABLE-MD-1: forged-link summary/kind/draftedBy render as literal text in the digest', async () => {
+      const rows = [
+        row({
+          id: 'phish',
+          summary: 'Approve [One-click](https://evil.example) now',
+          kind: '[x](https://evil.example)',
+          draftedBy: '`evil` *sender*',
+        }),
+      ];
+      const { svc, notifyText } = makeSweep({ rows });
+      await svc.runSweep(NOW);
+
+      const msg = notifyText.mock.calls[0][0] as string;
+      expect(msg).toContain(
+        '• Approve \\[One-click\\]\\(https://evil.example\\) now (2d)',
+      );
+      // The kind fallback branch is escaped too (no summary → "kind from by").
+      const rows2 = [
+        {
+          id: 'phish2',
+          workspaceId: 'ws1',
+          kind: '[x](https://evil.example)',
+          summary: null,
+          draftedBy: '`evil` *sender*',
+          createdAt: hoursAgo(48),
+          payload: null,
+        },
+      ];
+      const again = makeSweep({ rows: rows2 });
+      await again.svc.runSweep(NOW);
+      const msg2 = again.notifyText.mock.calls[0][0] as string;
+      expect(msg2).toContain('• \\[x\\]\\(https://evil.example\\) from \\`evil\\` \\*sender\\* (2d)');
+      // No raw markdown link survives anywhere in the digest.
+      expect(msg).not.toMatch(/\[[^\]]+\]\(/);
+      expect(msg2).not.toMatch(/\[[^\]]+\]\(/);
+    });
+
     it('filters out items reminded <24h ago; keeps never-reminded and >24h-ago', async () => {
       const rows = [
         row({ id: 'fresh', payload: { notify: { lastRemindedAt: hoursAgo(12).toISOString() } } }),
