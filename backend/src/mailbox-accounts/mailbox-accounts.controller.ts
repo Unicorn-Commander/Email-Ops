@@ -366,9 +366,18 @@ export class MailboxAccountsController {
       id,
     );
     if (!profile) throw new NotFoundException('Mailbox not found in this workspace.');
+    // F89b: RFC 6266 — filename* carries the exact UTF-8 name percent-encoded;
+    // the plain filename fallback is restricted to [A-Za-z0-9._-] so a name
+    // with quotes or CRLF can never break out of the header.
+    const fallbackName =
+      profile.filename.replace(/[^A-Za-z0-9._-]/g, '_') || 'profile.mobileconfig';
+    const encodedName = encodeURIComponent(profile.filename).replace(
+      /['()*]/g,
+      (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
     res.set({
       'Content-Type': 'application/x-apple-aspen-config',
-      'Content-Disposition': `attachment; filename="${profile.filename}"`,
+      'Content-Disposition': `attachment; filename="${fallbackName}"; filename*=UTF-8''${encodedName}`,
       'Content-Length': String(Buffer.byteLength(profile.xml)),
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "sandbox; default-src 'none'",

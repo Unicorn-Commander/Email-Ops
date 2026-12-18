@@ -58,6 +58,37 @@ describe('MailboxAccountsController (device connection)', () => {
     expect(res.send).toHaveBeenCalledWith(xml);
   });
 
+  it('F89b: a mailbox name with quotes/CRLF/non-ASCII yields an RFC 6266-safe Content-Disposition', async () => {
+    const xml = '<plist></plist>';
+    const dangerous = 'bo"b\r\nX-Injected: evil\nc-dé.mobileconfig';
+    const buildOwnAppleMobileconfig = jest.fn().mockResolvedValue({ filename: dangerous, xml });
+    const res = { set: jest.fn(), send: jest.fn() } as any;
+    await make({ buildOwnAppleMobileconfig }).mobileconfig(WS, user(), 'mb-1', res);
+
+    const cd: string = res.set.mock.calls[0][0]['Content-Disposition'];
+    // The header value itself must carry NO raw CR/LF (no injection) and the
+    // plain filename fallback must stay inside [A-Za-z0-9._-].
+    expect(cd).not.toMatch(/[\r\n]/);
+    expect(cd).toMatch(/^attachment; filename="[A-Za-z0-9._-]+"; filename\*=UTF-8''[^"\r\n]*$/);
+    const [, fallback, encoded] = cd.match(/^attachment; filename="([^"]*)"; filename\*=UTF-8''(.*)$/) ?? [];
+    expect(fallback).toBe('bo_b__X-Injected__evil_c-d_.mobileconfig');
+    // filename* is the exact name, UTF-8 percent-encoded (RFC 5987 form).
+    expect(decodeURIComponent(encoded)).toBe(dangerous);
+    expect(encoded).not.toMatch(/["\\\r\n]/);
+  });
+
+  it('F89b: a plain ASCII filename still yields a working dual-form header', async () => {
+    const xml = '<plist></plist>';
+    const buildOwnAppleMobileconfig = jest
+      .fn()
+      .mockResolvedValue({ filename: 'aaron-fabrikam-email.mobileconfig', xml });
+    const res = { set: jest.fn(), send: jest.fn() } as any;
+    await make({ buildOwnAppleMobileconfig }).mobileconfig(WS, user(), 'mb-1', res);
+    expect(res.set.mock.calls[0][0]['Content-Disposition']).toBe(
+      "attachment; filename=\"aaron-fabrikam-email.mobileconfig\"; filename*=UTF-8''aaron-fabrikam-email.mobileconfig",
+    );
+  });
+
   it('GET connection delegates with the caller ucUid and returns settings', async () => {
     const getOwnConnectionSettings = jest.fn().mockResolvedValue({
       email: 'aaron@example.test',
