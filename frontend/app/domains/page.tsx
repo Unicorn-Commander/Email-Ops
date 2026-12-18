@@ -15,9 +15,44 @@ import {
 
 type Load = 'loading' | 'ready' | 'error';
 
+/**
+ * EO-FIRST-SEEN-BATCH-1 (FS2-1): never render a raw error to a paying customer.
+ * Only exact, allowlisted validation/conflict refusals from the mail-domain
+ * service keep their specific text; 403/404 map to fixed access/not-found
+ * lines. Anything else (unrecognized 4xx diagnostics, 5xx, transport
+ * failures, dev fallbacks like "GET /api/v1/... failed: 502") shows one plain
+ * retry message on screen. Raw API message text is never logged in the
+ * browser; only a status/code summary goes to the console. Non-ApiError
+ * rejections (transport/runtime failures) can also carry raw diagnostic
+ * text, so that branch logs a fixed summary line and nothing else (FS3-1).
+ */
+const SAFE_REFUSALS: RegExp[] = [
+  /^Invalid mail domain "[^"]{1,253}"\.$/,
+  /^Invalid mailbox address "[^"]{1,320}"\.$/,
+  /^Mail domain "[^"]{1,253}" is already bound to another workspace\.$/,
+];
+
+function plainRefusalOf(error: ApiError): string | null {
+  if (error.status === 403) return 'You do not have permission to do that in this workspace.';
+  if (error.status === 404) return 'We could not find what you were looking for. It may have been removed.';
+  const message = typeof error.message === 'string' ? error.message.trim() : '';
+  if (message && SAFE_REFUSALS.some((pattern) => pattern.test(message))) return message;
+  return null;
+}
+
 function messageOf(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.message;
-  if (error instanceof Error) return error.message;
+  if (error instanceof ApiError) {
+    const refusal = plainRefusalOf(error);
+    if (refusal) return refusal;
+    console.error('[mail-domains] request failed', {
+      status: error.status,
+      code: error.code ?? null,
+    });
+  } else {
+    // FS3-1: a rejected non-ApiError can carry raw diagnostic text in
+    // .message; log a fixed summary only, never the error itself.
+    console.error('[mail-domains] request failed with an unexpected client-side error (details suppressed)');
+  }
   return fallback;
 }
 
@@ -59,7 +94,7 @@ export default function MailDomainsPage() {
         setLoad('ready');
       } catch (err) {
         if (guard401(err)) return;
-        setError(messageOf(err, 'Could not load mail domains.'));
+        setError(messageOf(err, 'Could not load mail domains. Please try again.'));
         setLoad('error');
       }
     },
@@ -83,7 +118,7 @@ export default function MailDomainsPage() {
       await requestMailDomainVerification(workspaceId, domain.id);
       await fetchFor(workspaceId, true);
     } catch (err) {
-      if (!guard401(err)) setError(messageOf(err, `Could not start verification for ${domain.domain}.`));
+      if (!guard401(err)) setError(messageOf(err, 'Could not start verification. Please try again.'));
     } finally {
       setBusy(null);
     }
@@ -97,7 +132,7 @@ export default function MailDomainsPage() {
       const updated = await checkMailDomainVerification(workspaceId, domain.id);
       setItems((current) => current.map((item) => (item.id === updated.id ? updated : item)));
     } catch (err) {
-      if (!guard401(err)) setError(messageOf(err, `Could not check ${domain.domain}.`));
+      if (!guard401(err)) setError(messageOf(err, 'Could not check the record. Please try again.'));
     } finally {
       setBusy(null);
     }
