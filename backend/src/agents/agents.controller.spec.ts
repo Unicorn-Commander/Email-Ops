@@ -223,6 +223,58 @@ describe('AgentsController (delegation + RBAC gate)', () => {
     expect(tx.agent.create).not.toHaveBeenCalled();
   });
 
+  it('EO-165-P3(b): the REAL provisioning policy denies a MEMBER mailbox bind (403) and agentMailbox.create is never reached', async () => {
+    // EO-165-P3(b): the sibling test above covers the AGENT create door. This
+    // one covers the MAILBOX door (agentMailbox.edit): the REAL
+    // ProvisioningPolicyService + REAL AgentsService over a fake tx, so the
+    // actual bindMailbox policy decision is under test.
+    const tx = {
+      provisioningPolicy: {
+        findUnique: jest.fn().mockResolvedValue({
+          humanMailboxCreateMode: 'MANAGER',
+          humanMailboxEditMode: 'MANAGER',
+          agentMailboxCreateMode: 'ADMIN_ONLY',
+          agentMailboxEditMode: 'ADMIN_ONLY', // a MEMBER sits below this rung -> deny
+          agentCreateMode: 'MANAGER',
+          agentEditMode: 'MANAGER',
+          approverMinRole: WorkspaceRole.ADMIN,
+          allowSelfServiceOwnMailbox: false,
+          maxAgentsPerWorkspace: null,
+          maxMailboxesPerWorkspace: null,
+        }),
+      },
+      agent: { findFirst: jest.fn(), findFirstOrThrow: jest.fn(), count: jest.fn() },
+      agentMailbox: {
+        findFirst: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(),
+        update: jest.fn(),
+        updateMany: jest.fn(),
+        delete: jest.fn(),
+      },
+      mailboxAccount: { findFirst: jest.fn() },
+    };
+    const prisma = {
+      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: typeof tx) => unknown) =>
+        fn(tx),
+      ),
+    } as unknown as PrismaService;
+    const ctl = new AgentsController(
+      new AgentsService(prisma),
+      new ProvisioningPolicyService(prisma),
+    );
+    await expect(
+      ctl.bindMailbox(WS, user(), WorkspaceRole.MEMBER, 'a1', {
+        mailbox_account_id: 'mb1',
+        is_primary: true,
+      } as never),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    // The gate denied before the service ran: no binding was written, the agent
+    // was never even looked up.
+    expect(tx.agentMailbox.create).not.toHaveBeenCalled();
+    expect(tx.agent.findFirst).not.toHaveBeenCalled();
+  });
+
   it('GET :id maps a missing agent to 404', async () => {
     const getAgent = jest.fn().mockResolvedValue(null);
     await expect(make({ getAgent }).get(WS, user(), 'nope')).rejects.toBeInstanceOf(
