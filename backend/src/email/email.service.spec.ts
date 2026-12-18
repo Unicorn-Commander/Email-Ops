@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { ConflictException } from '@nestjs/common';
+import { MailController } from '../mail/mail.controller';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
@@ -25,6 +26,7 @@ import {
   EmailMessageStatus,
   AgentInboxState,
   MessageDisposition,
+  User,
   WorkspaceRole,
 } from '@prisma/client';
 import { TEST_DATABASE_URL } from '../../test/test-db';
@@ -1460,6 +1462,7 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
           textBody: null,
           messageIdHeader: null,
           references: null,
+          rawBlobId: 'internal-raw-message-example',
           isUnread: false,
           flagged: false,
           attachments: [],
@@ -1490,6 +1493,17 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
         expect(m).toHaveProperty('preview');
         expect(m).not.toHaveProperty('body');
       }
+
+      const response = await new MailController(service).thread(
+        WS,
+        { keycloakId: UC_UID } as User,
+        row.mailboxAccountId!,
+        tid,
+      );
+      const json = JSON.stringify(response);
+      expect(response.messages.map((m) => m.id)).toEqual(ids);
+      expect(json).not.toMatch(/"(?:raw_blob_id|rawBlobId)"\s*:/);
+      expect(json).not.toContain('internal-raw-message-example');
     });
   });
 
