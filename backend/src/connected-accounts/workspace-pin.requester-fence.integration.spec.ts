@@ -21,7 +21,10 @@ import { ConnectedAccountsEnginePort } from './connected-accounts.port';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 
 /**
- * EO-VIEWER-WRITE-FIX-1 send-back r2: two real-HTTP cases against the verify DB.
+ * EO-VIEWER-WRITE-FIX-1 send-back r2 + r3: real-HTTP cases against the verify DB.
+ *
+ * Fixture (per the brief, send-back r3): the pin user is a MEMBER of A
+ * (non-default) and a VIEWER of B (their DEFAULT).
  *
  * P2 (workspace pinning): the MEMBER floor is checked in the GUARDED workspace
  * (the X-Workspace-Id / resolved one), but executeCleanup / organize /
@@ -29,17 +32,27 @@ import { TEST_DATABASE_URL } from '../../test/test-db';
  * service — a floor pass in A wrote the batch (or minted the presigned URL) in
  * B. The guarded workspace is now passed explicitly into the service; these
  * cases are RED if that reverts to the single-argument resolveWorkspace(user):
- *   - MEMBER of A (non-default) + B (default), header A: the staged batch row
- *     lands in A; with no header it still lands in B (legacy fallback intact)
+ *   - MEMBER of A (non-default) + VIEWER of B (default), header A: the staged
+ *     batch row lands in A; with no header (so B, where the caller is a
+ *     VIEWER) execute answers 403 — the floor
  *   - archive-download pinned to A 404s on a B batch id; the A batch of the
  *     guarded workspace still gets its presigned URL; the no-header default B
- *     does NOT mint a URL for an A batch
+ *     does NOT mint a URL for an A batch (403 there: the floor)
  *
  * Class B (requester fence): undoBatch + getArchiveDownloadUrl looked the batch
  * up by id + workspace + provider only, so any MEMBER of the workspace could
  * undo / download another member's batch. The lookups now also require
  * requestedByUcUid == the caller: a batch the caller did not request answers
  * the same 404 as a nonexistent one; the requester's own path is unchanged.
+ *
+ * r3 (undo/restore/activity pinning): those three routes carried no guard and
+ * ignored X-Workspace-Id (the service resolved the caller's default), so a
+ * batch staged in A under header A 404ed on undo/restore. They now run under
+ * WorkspaceMembershipGuard (MEMBER floor on undo/restore; the guard alone on
+ * the activity read) with the guarded workspace passed into undoBatch /
+ * listCleanupActivity: header-A undo and restore find the header-A batch,
+ * header-B undo of it 404s (for a MEMBER of B) or 403s (the floor, for the
+ * pin's VIEWER seat in B), and header-A activity lists it.
  *
  * Real HTTP + real guards + the REAL cleaner service (broker, engine and
  * archive storage faked) against the verify DB; the batch rows these tests
@@ -59,6 +72,7 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
   const wsX = randomUUID(); // the requester-fence workspace
   const tag = randomUUID().slice(0, 8);
   let pin: any;
+  let bUser: any;
   let xUser: any;
   let yUser: any;
   const prev = {
@@ -113,13 +127,18 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
         },
       });
     pin = await mkUser('pin');
+    bUser = await mkUser('b');
     xUser = await mkUser('x');
     yUser = await mkUser('y');
     await prisma.membership.createMany({
       data: [
-        // pin: MEMBER of A (the non-default pin target) and B (the default).
+        // pin (the brief's fixture): MEMBER of A (the non-default pin target)
+        // and a VIEWER of B (the default) — a floor pass in A must not write
+        // in B, and no header resolves to B where the floor then refuses.
         { userKey: pin.keycloakId, workspaceId: wsA, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE },
-        { userKey: pin.keycloakId, workspaceId: wsB, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
+        { userKey: pin.keycloakId, workspaceId: wsB, role: WorkspaceRole.VIEWER, status: MembershipStatus.ACTIVE, isDefault: true },
+        // bUser: a plain MEMBER of B (the cross-workspace 404 caller).
+        { userKey: bUser.keycloakId, workspaceId: wsB, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
         // x and y: both plain MEMBERs of X; x's is the default.
         { userKey: xUser.keycloakId, workspaceId: wsX, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
         { userKey: yUser.keycloakId, workspaceId: wsX, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE },
@@ -162,7 +181,7 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
       await prisma.cleanupBatch.deleteMany({ where: { workspaceId: { in: [wsA, wsB, wsX] } } });
       await prisma.membership.deleteMany({ where: { workspaceId: { in: [wsA, wsB, wsX] } } });
       await prisma.workspace.deleteMany({ where: { id: { in: [wsA, wsB, wsX] } } });
-      await prisma.user.deleteMany({ where: { id: { in: [pin?.id, xUser?.id, yUser?.id] } } });
+      await prisma.user.deleteMany({ where: { id: { in: [pin?.id, bUser?.id, xUser?.id, yUser?.id] } } });
       await prisma.$disconnect();
     }
     for (const [name, value] of Object.entries({
@@ -224,7 +243,7 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
   }
 
   describe('P2: the write lands in the guarded workspace, not the caller default', () => {
-    it('MEMBER of non-default A + default B, header A: the staged batch row lands in A, not B', async () => {
+    it('MEMBER of non-default A + VIEWER of default B, header A: the staged batch row lands in A, not B', async () => {
       const res = await call(pin, 'POST', '/connected-accounts/gmail/cleanup/execute', executeBody(), wsA);
       expect(res.status).toBe(201);
       const body = await res.json();
@@ -237,12 +256,11 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
       expect(inDefault).toBe(0);
     });
 
-    it('the same call with no header keeps the legacy default: the batch lands in B', async () => {
+    it('the same call with no header resolves the default B, where the floor refuses a VIEWER: 403', async () => {
       const res = await call(pin, 'POST', '/connected-accounts/gmail/cleanup/execute', executeBody());
-      expect(res.status).toBe(201);
-      const body = await res.json();
-      const batch = await prisma.cleanupBatch.findUnique({ where: { id: body.batch_id } });
-      expect(batch?.workspaceId).toBe(wsB);
+      expect(res.status).toBe(403);
+      const inDefault = await prisma.cleanupBatch.count({ where: { workspaceId: wsB } });
+      expect(inDefault).toBe(0);
     });
 
     it('archive-download pinned to the guarded A 404s on a B batch id (no cross-workspace URL)', async () => {
@@ -278,14 +296,79 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
       );
     });
 
-    it('archive-download with no header (default B) does not mint a URL for an A batch', async () => {
+    it('archive-download with no header (default B) does not mint a URL for an A batch: 403 there', async () => {
       const batchA = await liveArchiveBatch(wsA, pin.keycloakId);
       const res = await call(
         pin,
         'GET',
         `/connected-accounts/gmail/cleanup/${batchA.id}/archive-download`,
       );
+      // No header resolves the default B; the pin user is a VIEWER there, so
+      // the MEMBER floor refuses before the lookup (a B batch id would 404).
+      expect(res.status).toBe(403);
+    });
+  });
+
+  describe('send-back r3: undo / restore / activity run in the guarded workspace', () => {
+    let batchA: any;
+
+    beforeAll(async () => {
+      // The reviewer's repro, fixed: execute under header A, then the batch
+      // must be reachable for undo/restore/activity under header A.
+      const res = await call(pin, 'POST', '/connected-accounts/gmail/cleanup/execute', executeBody(), wsA);
+      expect(res.status).toBe(201);
+      const body = await res.json();
+      batchA = await prisma.cleanupBatch.findUnique({ where: { id: body.batch_id } });
+      expect(batchA?.workspaceId).toBe(wsA);
+    });
+
+    it('header-A undo finds the header-A batch (honest trash answer, no 404)', async () => {
+      const res = await call(pin, 'POST', '/connected-accounts/gmail/undo', { batchId: batchA.id }, wsA);
+      expect(res.status).toBe(201);
+      const body = await res.json();
+      expect(body.batch_id).toBe(batchA.id);
+      // A staged trash batch has no live archive: the honest "it is in Trash".
+      expect(body.status).toBe('rejected');
+    });
+
+    it('header-A restore finds the header-A batch the same way', async () => {
+      const res = await call(
+        pin,
+        'POST',
+        `/connected-accounts/gmail/cleanup/${batchA.id}/restore`,
+        undefined,
+        wsA,
+      );
+      expect(res.status).toBe(201);
+      const body = await res.json();
+      expect(body.batch_id).toBe(batchA.id);
+      expect(body.status).toBe('rejected');
+    });
+
+    it('header-B undo by the pin user (a VIEWER in B) is 403 under the MEMBER floor', async () => {
+      const res = await call(pin, 'POST', '/connected-accounts/gmail/undo', { batchId: batchA.id }, wsB);
+      expect(res.status).toBe(403);
+    });
+
+    it('header-B undo by a MEMBER of B 404s on the A batch (no cross-workspace reach)', async () => {
+      const res = await call(bUser, 'POST', '/connected-accounts/gmail/undo', { batchId: batchA.id }, wsB);
       expect(res.status).toBe(404);
+      const ghost = await call(bUser, 'POST', '/connected-accounts/gmail/undo', { batchId: randomUUID() }, wsB);
+      expect(ghost.status).toBe(404);
+    });
+
+    it('header-A activity lists the header-A batch', async () => {
+      const res = await call(pin, 'GET', '/connected-accounts/gmail/cleanup/activity', undefined, wsA);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.items.map((item: any) => item.id)).toContain(batchA.id);
+    });
+
+    it('header-B activity (a VIEWER read) does not list the A batch', async () => {
+      const res = await call(pin, 'GET', '/connected-accounts/gmail/cleanup/activity', undefined, wsB);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.items.map((item: any) => item.id)).not.toContain(batchA.id);
     });
   });
 

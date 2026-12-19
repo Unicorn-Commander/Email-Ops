@@ -677,8 +677,14 @@ export class ConnectedAccountsService {
     user: User,
     provider: ConnectedProvider,
     batchId: string,
+    targetWorkspaceId?: string,
   ): Promise<CleanupExecutionResult> {
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO-VIEWER-WRITE-FIX-1 send-back r3 (P2): the guarded REST routes and the
+    // MCP tool pass the workspace the request was authorized in (the X-
+    // Workspace-Id tier), so a batch staged in A is undone in A — not in the
+    // caller's default, which used to swallow the header. Callers without a
+    // target keep the legacy resolveWorkspace(user) fallback.
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
 
     const batch = await this.prisma.withWorkspace(
@@ -1156,8 +1162,14 @@ export class ConnectedAccountsService {
     return result;
   }
 
-  async listCleanupActivity(user: User, provider: ConnectedProvider): Promise<CleanupBatchView[]> {
-    const workspaceId = await this.resolveWorkspace(user);
+  async listCleanupActivity(
+    user: User,
+    provider: ConnectedProvider,
+    targetWorkspaceId?: string,
+  ): Promise<CleanupBatchView[]> {
+    // EO-VIEWER-WRITE-FIX-1 send-back r3 (P2): list the activity of the guarded
+    // workspace (the X-Workspace-Id tier), not the caller's default.
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
     const rows = await this.prisma.withWorkspace(
       workspaceId,

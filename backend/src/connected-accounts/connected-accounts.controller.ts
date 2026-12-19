@@ -32,7 +32,6 @@ import {
   CleanupExecutionResult,
   CleanupMode,
   CleanupPlanResult,
-  CleanupWriteMode,
   ConnectedProvider,
 } from './connected-accounts.types';
 import { checkCleanerEntitlement } from './entitlement';
@@ -283,33 +282,45 @@ export class ConnectedAccountsController {
   }
 
   @Post(':provider/undo')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Undo a cleanup batch (audit state update; best-effort revert semantics).',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no batch undo.' })
   async undo(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupUndoBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.undoBatch(user, provider, body.batchId);
+    // EO-VIEWER-WRITE-FIX-1 send-back r3 (P2): undo the batch in the guarded
+    // workspace — a batch staged in A is not reachable (404) from B.
+    return this.connectedAccounts.undoBatch(user, provider, body.batchId, workspaceId);
   }
 
   @Post(':provider/cleanup/:batchId/restore')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Restore a cleanup batch from a live cloud archive.',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no batch restore.' })
   async restore(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Param('batchId') batchId: string,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.undoBatch(user, provider, batchId);
+    // EO-VIEWER-WRITE-FIX-1 send-back r3 (P2): same guard + workspace pin as
+    // undo — the restore runs in the workspace the floor passed in.
+    return this.connectedAccounts.undoBatch(user, provider, batchId, workspaceId);
   }
 
   @Get(':provider/cleanup/:batchId/archive-download')
@@ -334,14 +345,21 @@ export class ConnectedAccountsController {
   }
 
   @Get(':provider/cleanup/activity')
+  @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({
     summary: 'List recent cleanup activity batches for the provider.',
   })
-  async activity(@CurrentUser() user: User, @Param('provider') providerParam: string) {
+  async activity(
+    @CurrentUser() user: User,
+    @Param('provider') providerParam: string,
+    @Req() req: Request & { workspaceId?: string },
+  ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    // Reads: the membership guard is enough (a VIEWER sees their own history);
+    // the workspace pin makes the X-Workspace-Id header decide what is listed.
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return { items: await this.connectedAccounts.listCleanupActivity(user, provider) };
+    return { items: await this.connectedAccounts.listCleanupActivity(user, provider, workspaceId) };
   }
 
   private resolveWorkspace(user: User, req?: { workspaceId?: unknown }): Promise<string> {

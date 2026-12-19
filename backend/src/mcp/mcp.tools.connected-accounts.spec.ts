@@ -158,6 +158,16 @@ describe('ConnectedAccountsTools', () => {
     );
   });
 
+  it('undoes a batch in the resolved workspace (send-back r3: workspace_id is forwarded)', async () => {
+    const entitled = { ...user, __entitlements: ['email-ops'] } as User;
+    await expect(
+      tools().undoBatch(entitled, { provider: 'gmail', batch_id: 'batch-1' }),
+    ).resolves.toEqual(expect.objectContaining({ status: 'undone' }));
+    // Reverting to the three-argument undoBatch(user, provider, batch_id) turns
+    // this red: the resolved workspace must travel with the call.
+    expect(connectedAccounts.undoBatch).toHaveBeenCalledWith(entitled, 'gmail', 'batch-1', 'ws-1');
+  });
+
   describe('EO-COST-2d: unsubscribe_sender sender_group cap via the MCP tool path', () => {
     it('forwards a sender_group over 50 to the service, which refuses it', async () => {
       const entitled = { ...user, __entitlements: ['email-ops'] } as User;
