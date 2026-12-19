@@ -162,14 +162,21 @@ export class ConnectedAccountsController {
   }
 
   @Post(':provider/analyze')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Run a read-only inbox analysis for a linked provider account.',
   })
   @ApiResponse({ status: 200, description: 'Analysis, or a degrade-clean unavailable result.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
-  async analyze(@CurrentUser() user: User, @Param('provider') providerParam: string) {
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no analysis run.' })
+  async analyze(
+    @CurrentUser() user: User,
+    @Param('provider') providerParam: string,
+    @Req() req: Request & { workspaceId?: string },
+  ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     return this.connectedAccounts.analyzeInbox(user, provider);
   }
@@ -289,16 +296,20 @@ export class ConnectedAccountsController {
   }
 
   @Get(':provider/cleanup/:batchId/archive-download')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Create a short-lived presigned archive download URL.',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no presigned URL.' })
   async archiveDownload(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Param('batchId') batchId: string,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     return this.connectedAccounts.getArchiveDownloadUrl(user, provider, batchId);
   }

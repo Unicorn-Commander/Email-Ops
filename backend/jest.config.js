@@ -140,6 +140,9 @@ const INTEGRATION_SPECS = [
   // EO-VIEWER-WRITE-FIX-1 (F-1): cleanup/execute + organize are floored to
   // workspace MEMBERs; a VIEWER never reaches the cleaner service.
   'connected-accounts/cleanup.role-floor.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 (F-3): analyze + archive-download are floored to
+  // workspace MEMBERs; no analysis compute, no presigned URL for a VIEWER.
+  'connected-accounts/analyze.role-floor.integration.spec.ts',
 ];
 
 const base = {
