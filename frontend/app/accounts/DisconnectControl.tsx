@@ -22,8 +22,7 @@ const FAILURE_COPY: Record<string, string> = {
   broker_rejected: 'Your provider refused to disconnect this account. Nothing was changed.',
   mailbox_update_failed:
     'The provider link was removed, but the mailbox record could not be marked inactive. Try again.',
-  refresh_token_clear_failed:
-    'The provider link was removed and the mailbox was marked inactive, but the saved refresh token could not be cleared. Try again.',
+  refresh_token_clear_failed: 'We could not clear your saved sign-in. Nothing else was changed.',
   owner_unknown: 'This account has no identity to match a mailbox. Nothing was changed.',
 };
 
@@ -155,8 +154,8 @@ export function DisconnectControl({
           </p>
           <p>
             {result.refresh_token_cleared
-              ? 'The saved sign-in refresh token was cleared because no other provider link uses it. Sign out and back in before you connect an account again.'
-              : 'The saved sign-in refresh token was kept. It is still used for your sign-in or another linked provider.'}
+              ? 'Your saved sign-in was cleared because no other provider link uses it. Sign out and back in before you connect an account again.'
+              : 'Your saved sign-in was kept. It is still used for your sign-in or another linked provider.'}
           </p>
         </div>
       ) : null}

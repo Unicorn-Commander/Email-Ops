@@ -113,7 +113,12 @@ describe('Accounts disconnect', () => {
       const status = await screen.findByRole('status');
       assert.match(status.textContent ?? '', /1 mailbox record was marked inactive/);
       assert.match(status.textContent ?? '', /Mail at Gmail was not deleted/);
-      assert.match(status.textContent ?? '', /refresh token was kept/);
+      assert.equal(
+        status.textContent?.includes('Your saved sign-in was kept.'),
+        true,
+        'success copy should say saved sign-in was kept',
+      );
+      assert.equal(status.textContent?.toLowerCase().includes('refresh token'), false);
       assert.equal(status.textContent?.includes('\u2014'), false);
       assert.equal(status.textContent?.includes('\u2013'), false);
       assert.deepEqual(calls, ['gmail']);
@@ -145,7 +150,7 @@ describe('Accounts disconnect', () => {
     assert.equal(screen.queryByRole('dialog'), null);
   });
 
-  it('shows the broker-down result and does not show success', async () => {
+  it('shows the provider-sign-in-down failure copy without the word broker', async () => {
     const { fireEvent, screen } = testing;
     const { calls, refreshed } = renderControl('gmail', true, async () => {
       throw new ApiError(
@@ -157,7 +162,11 @@ describe('Accounts disconnect', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Disconnect Gmail' }));
     const alert = await screen.findByRole('alert');
-    assert.match(alert.textContent ?? '', /Nothing was changed/);
+    assert.equal(
+      alert.textContent,
+      'Your provider sign-in service is unavailable. Nothing was changed. Try again.',
+    );
+    assert.equal(alert.textContent?.toLowerCase().includes('broker'), false);
     assert.equal(alert.textContent?.includes('\u2014'), false);
     assert.equal(screen.queryByRole('status'), null);
     assert.deepEqual(calls, ['gmail']);
