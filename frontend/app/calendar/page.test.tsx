@@ -216,4 +216,17 @@ describe('Calendar zero-mailbox empty state (EO-FIRST-RUN-BATCH-1 E2)', () => {
     const link = screen.getByRole('link', { name: 'Connect a mailbox' });
     assert.equal(link.getAttribute('href'), '/accounts');
   });
+
+  it('shows no codename anywhere, including the event editor dialog', async () => {
+    const { fireEvent, screen, waitFor } = testing;
+    fixture([]);
+    await renderPage();
+    await waitFor(() => assert.ok(screen.getByText('Personal')));
+    assert.equal((document.body.textContent ?? '').includes('Davis'), false);
+    fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+    await waitFor(() =>
+      assert.ok(screen.getByText('Your changes are saved to the selected calendar.')),
+    );
+    assert.equal((document.body.textContent ?? '').includes('Davis'), false);
+  });
 });

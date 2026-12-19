@@ -642,7 +642,7 @@ function LegacyCalendarPage() {
         open={editor !== null}
         onOpenChange={(open) => { if (!open && !saving) setEditor(null); }}
         title={editor?.id ? 'Edit event' : 'Create event'}
-        description="Your changes are saved to the selected Davis calendar."
+        description="Your changes are saved to the selected calendar."
         className="max-w-lg"
         footer={editor?.id ? <Button variant="danger" size="sm" onClick={() => void remove()} disabled={saving}>Cancel event</Button> : undefined}
       >
