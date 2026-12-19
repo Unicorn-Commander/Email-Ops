@@ -411,7 +411,14 @@ export class ConnectedAccountsService {
         },
         freesBytes: selectedSafe.reduce((sum, row) => sum + row.size_bytes, 0),
       };
-      return this.stageCleanupRequestWithPlan(user, provider, mode, action, stagedPlan, workspaceId);
+      return this.stageCleanupRequestWithPlan(
+        user,
+        provider,
+        mode,
+        action,
+        stagedPlan,
+        workspaceId,
+      );
     }
 
     if (

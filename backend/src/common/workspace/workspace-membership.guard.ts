@@ -94,8 +94,8 @@ export class WorkspaceMembershipGuard implements CanActivate {
    * requested workspace."). It now resolves the caller's own default ACTIVE
    * membership — the isDefault one else the oldest active, the same choice the
    * cockpit makes (ActiveWorkspaceProvider.tsx: stored id ?? is_default ??
-    * first) and resolveAndAuthorize already makes for a no-target request
-    * (membership.service.ts:229-231). It fires only when no param, header or
+   * first) and resolveAndAuthorize already makes for a no-target request
+   * (membership.service.ts:229-231). It fires only when no param, header or
    * claim is present; every workspace-scoped route carries a :workspaceId
    * param, so their resolution is unchanged. A caller with no active
    * membership at all keeps the bootstrap fallback and fails closed (403; the

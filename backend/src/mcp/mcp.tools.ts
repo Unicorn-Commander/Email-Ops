@@ -1701,7 +1701,12 @@ export class ConnectedAccountsTools {
     }
     // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): plan in the resolved workspace
     // (honours an explicit workspace_id), not the caller's default.
-    return this.connectedAccounts.planCleanup(user, args.provider, args.criteria ?? {}, workspaceId);
+    return this.connectedAccounts.planCleanup(
+      user,
+      args.provider,
+      args.criteria ?? {},
+      workspaceId,
+    );
   }
 
   async cleanTrash(

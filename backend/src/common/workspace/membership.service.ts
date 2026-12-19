@@ -149,8 +149,8 @@ export class MembershipService implements OnModuleInit {
    * (listActiveMemberships orders isDefault desc, createdAt asc). That is the
    * same choice the cockpit makes (components/ActiveWorkspaceProvider.tsx:
    * stored id ?? is_default ?? first, over the list_my_workspaces order) and
-    * the one resolveAndAuthorize already makes for a no-target request
-    * (:229-231). Returns null when the caller has no active membership at all
+   * the one resolveAndAuthorize already makes for a no-target request
+   * (:229-231). Returns null when the caller has no active membership at all
    * — the guard then keeps the bootstrap fallback and fails closed.
    */
   async ownDefaultWorkspaceId(user: Pick<User, 'id' | 'keycloakId'>): Promise<string | null> {
