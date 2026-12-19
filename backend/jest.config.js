@@ -143,6 +143,9 @@ const INTEGRATION_SPECS = [
   // EO-VIEWER-WRITE-FIX-1 (F-3): analyze + archive-download are floored to
   // workspace MEMBERs; no analysis compute, no presigned URL for a VIEWER.
   'connected-accounts/analyze.role-floor.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 (F-2): the calendar-devices / calendar / spaces
+  // write routes are floored to workspace MEMBERs.
+  'calendar-spaces.role-floor.integration.spec.ts',
 ];
 
 const base = {
