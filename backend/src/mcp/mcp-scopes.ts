@@ -155,12 +155,17 @@ export interface PatTaggedIdentity {
 /**
  * EO-ROLE-FLOOR-1: the MCP tools that MUTATE mail (send, draft, move, flags,
  * folders, rules, triage/sender-policy, trusted correspondents, snooze,
- * schedule). A HUMAN session or a PAT holder acting through these must hold the
- * workspace's MEMBER floor, exactly like the REST routes decorated with
- * @RequireWorkspaceRole(WorkspaceRole.MEMBER). An AGENT-originated principal
- * (client credentials / federation, no PAT) keeps its current path: mode=draft
- * stages into the agent inbox for a human approver — that flow and
- * resolveSendMailbox are deliberately untouched here.
+ * schedule) plus the seven EO-MCP-CLEANER-FLOOR-1 cleaner tools (plan_cleanup,
+ * analyze_inbox, clean_trash, clean_delete, organize_messages,
+ * unsubscribe_sender, undo_batch). A HUMAN session or a PAT holder acting
+ * through these must hold the workspace's MEMBER floor, exactly like the REST
+ * routes decorated with @RequireWorkspaceRole(WorkspaceRole.MEMBER). An
+ * AGENT-originated principal (client credentials / federation, no PAT) keeps
+ * its current path: mode=draft stages into the agent inbox for a human
+ * approver; that flow and resolveSendMailbox are deliberately untouched here.
+ * analyze_inbox and plan_cleanup are read-only previews held to the MEMBER
+ * floor to match the REST cleaner routes, which require MEMBER even for
+ * analyze / plan.
  */
 export const MCP_MAIL_MUTATING_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
   'compose_email',

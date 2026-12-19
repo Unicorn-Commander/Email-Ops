@@ -316,20 +316,28 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
       },
     );
 
-    it('a VIEWER PAT calling clean_delete is refused (scopes pass, the role floor does not)', async () => {
-      const { service, calls } = setup(WorkspaceRole.VIEWER);
-      // The PAT carries cleaner:run, so the PAT scope fence passes and it is
-      // the MEMBER floor that refuses.
-      const viewerPat = patUser('viewer-cleaner-pat') as User & {
-        __patAuth: { scopes: string[] };
-      };
-      viewerPat.__patAuth.scopes = [...viewerPat.__patAuth.scopes, 'cleaner:run'];
-      const h = await handlers(service, viewerPat);
-      await expect(
-        h['clean_delete']({ workspace_id: WS, provider: 'gmail', criteria: {} }),
-      ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
-      expect(calls['stageCleanupRequest']).toBeUndefined();
-    });
+    // EO-MCP-FLOOR-TESTS-1: the PAT refusal is proven PER TOOL, not just for
+    // clean_delete: every one of the seven names in the typed cleanerCases list
+    // above must refuse a VIEWER's PAT (cleaner:run passes the scope fence, the
+    // MEMBER floor does not) with zero calls reaching the connectedAccounts
+    // fake. Removing a name from MCP_MAIL_MUTATING_TOOLS drops its refusal and
+    // fails exactly that case.
+    it.each(cleanerCases)(
+      'a VIEWER PAT calling %s is refused (scopes pass, the role floor does not)',
+      async (tool, args, bodyCall) => {
+        const { service, calls } = setup(WorkspaceRole.VIEWER);
+        const viewerPat = patUser(`viewer-cleaner-pat-${tool}`) as User & {
+          __patAuth: { scopes: string[] };
+        };
+        viewerPat.__patAuth.scopes = [...viewerPat.__patAuth.scopes, 'cleaner:run'];
+        const h = await handlers(service, viewerPat);
+        await expect(h[tool](args)).rejects.toMatchObject({
+          status: 403,
+          message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+        });
+        expect(calls[bodyCall]).toBeUndefined();
+      },
+    );
 
     it.each(cleanerCases)(
       'a MEMBER human calling %s still reaches the tool body',

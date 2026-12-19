@@ -222,8 +222,11 @@ export class McpService {
           // right after the workspace seam and before any tool body. A
           // VIEWER's compose_email (mode=send AND mode=draft), drafts, move,
           // flags, rules, snooze or schedule_send is refused with the fixed
-          // 403 before a row is written; agent-origin callers keep the
-          // agent-inbox path (see isAgentOriginatedMcpPrincipal).
+          // 403 before a row is written; the EO-MCP-CLEANER-FLOOR-1 cleaner
+          // tools (plan_cleanup, analyze_inbox, clean_trash, clean_delete,
+          // organize_messages, unsubscribe_sender, undo_batch) hit the same
+          // floor. Agent-origin callers keep the agent-inbox path (see
+          // isAgentOriginatedMcpPrincipal).
           await enforceMcpMailRoleFloor(this.membership, identity, name, args[0]);
           return handler(...args);
         });
@@ -2008,15 +2011,20 @@ export async function enforceMcpWorkspaceWritable(
  * EO-ROLE-FLOOR-1: the MCP mail role floor, run in the dispatch wrapper right
  * after the workspace seam and before any tool body. A HUMAN session or a PAT
  * holder that mutates mail (MCP_MAIL_MUTATING_TOOLS: compose_email in BOTH
- * modes, drafts, move, flags, folders, rules, triage, snooze, schedule_send)
+ * modes, drafts, move, flags, folders, rules, triage, snooze, schedule_send,
+ * and the EO-MCP-CLEANER-FLOOR-1 cleaner tools plan_cleanup, analyze_inbox,
+ * clean_trash, clean_delete, organize_messages, unsubscribe_sender, undo_batch)
  * must hold an ACTIVE MEMBER-or-above membership in the workspace the tool
- * acts in — the same floor the REST routes enforce via
+ * acts in, the same floor the REST routes enforce via
  * @RequireWorkspaceRole(WorkspaceRole.MEMBER). resolveWithRole is the SAME
  * resolution the tool body and the REST guard use (PAT-bound, membership-
  * checked, fail-closed VIEWER), so the floor cannot be steered around a
  * workspace_id arg. An AGENT-originated principal (client credentials /
  * federation, no PAT) is skipped: its send path stays the agent-inbox flow
  * (mode=draft staged for a human approver), which this change does not touch.
+ * analyze_inbox and plan_cleanup are read-only previews held to the MEMBER
+ * floor to match the REST cleaner routes, which require MEMBER for analyze and
+ * plan as well.
  */
 export async function enforceMcpMailRoleFloor(
   membership: Pick<MembershipService, 'resolveWithRole'>,
