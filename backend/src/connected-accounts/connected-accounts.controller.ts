@@ -6,8 +6,10 @@ import {
   Get,
   Param,
   Post,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import { Request } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import {
   ArrayMaxSize,
@@ -18,10 +20,12 @@ import {
   IsOptional,
   IsString,
 } from 'class-validator';
-import { User } from '@prisma/client';
+import { User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { MembershipService } from '../common/workspace/membership.service';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
+import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ConnectedAccountsService } from './connected-accounts.service';
 import {
@@ -188,19 +192,23 @@ export class ConnectedAccountsController {
   }
 
   @Post(':provider/cleanup/execute')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary:
       'Stage (default) or execute a cleanup plan as trash or delete. Immediate execution requires confirm=true; permanent delete also requires confirm_token=ARCHIVE. Verified archive-before-purge is preserved on the execute path.',
   })
   @ApiResponse({ status: 200, description: 'The cleanup execution (or staged) result.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: the engine write is never staged.' })
   async execute(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupExecuteBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ): Promise<CleanupExecutionResult> {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     return this.connectedAccounts.executeCleanup(user, provider, body.plan, body.mode, {
       confirm: body.confirm === true,
@@ -209,16 +217,20 @@ export class ConnectedAccountsController {
   }
 
   @Post(':provider/organize')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Organize messages by label/archive semantics (degrade-clean audit batch).',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no label/archive write.' })
   async organize(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupOrganizeBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     const criteria = {
       ...(body.criteria ?? {
@@ -302,8 +314,18 @@ export class ConnectedAccountsController {
     return { items: await this.connectedAccounts.listCleanupActivity(user, provider) };
   }
 
-  private resolveWorkspace(user: User): Promise<string> {
-    return this.membership.resolveAndAuthorize(user, null);
+  private resolveWorkspace(
+    user: User,
+    req?: { workspaceId?: unknown },
+  ): Promise<string> {
+    // EO-VIEWER-WRITE-FIX-1 (F-1/F-3): when the WorkspaceMembershipGuard
+    // resolved the workspace (stashed on req.workspaceId), the handler must
+    // run in the SAME workspace the role floor was checked in — otherwise a
+    // request naming a second membership would floor-check workspace A and
+    // write in workspace B. Routes without the guard keep the old behavior.
+    const stashed = req?.workspaceId;
+    const explicit = typeof stashed === 'string' && stashed.trim() ? stashed : null;
+    return this.membership.resolveAndAuthorize(user, explicit);
   }
 
   private async requireCleanerEntitlement(user: User, workspaceId: string): Promise<void> {

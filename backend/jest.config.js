@@ -137,6 +137,9 @@ const INTEGRATION_SPECS = [
   // EO-VIEWER-WRITE-FIX-1 (F-0): the unaddressed assistant chat resolves the
   // caller's own default workspace, not the bootstrap default.
   'connected-accounts/assistant.chat-own-default.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 (F-1): cleanup/execute + organize are floored to
+  // workspace MEMBERs; a VIEWER never reaches the cleaner service.
+  'connected-accounts/cleanup.role-floor.integration.spec.ts',
 ];
 
 const base = {
