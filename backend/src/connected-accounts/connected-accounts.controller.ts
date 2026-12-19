@@ -207,7 +207,10 @@ export class ConnectedAccountsController {
   })
   @ApiResponse({ status: 200, description: 'The cleanup execution (or staged) result.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
-  @ApiResponse({ status: 403, description: 'Viewer or no membership: the engine write is never staged.' })
+  @ApiResponse({
+    status: 403,
+    description: 'Viewer or no membership: the engine write is never staged.',
+  })
   async execute(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
@@ -325,10 +328,7 @@ export class ConnectedAccountsController {
     return { items: await this.connectedAccounts.listCleanupActivity(user, provider) };
   }
 
-  private resolveWorkspace(
-    user: User,
-    req?: { workspaceId?: unknown },
-  ): Promise<string> {
+  private resolveWorkspace(user: User, req?: { workspaceId?: unknown }): Promise<string> {
     // EO-VIEWER-WRITE-FIX-1 (F-1/F-3): when the WorkspaceMembershipGuard
     // resolved the workspace (stashed on req.workspaceId), the handler must
     // run in the SAME workspace the role floor was checked in — otherwise a
