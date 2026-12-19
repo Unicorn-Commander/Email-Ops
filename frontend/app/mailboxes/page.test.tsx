@@ -73,6 +73,8 @@ type Mode = 'no-verified-domain' | 'verified-domain' | 'domains-forbidden' | 'cr
 
 /** Hermetic fixture: no network. Switchable domain state per mode. */
 function fixture(getMode: () => Mode) {
+  // Counts settled /mail-domains calls so assertions never race the fetch.
+  const calls = { domains: 0 };
   const response = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status });
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -102,6 +104,7 @@ function fixture(getMode: () => Mode) {
       });
     }
     if (url.endsWith('/mail-domains')) {
+      calls.domains += 1;
       const mode = getMode();
       if (mode === 'domains-forbidden') {
         return response({ message: 'Mail domain listing requires workspace ADMIN or OWNER role.' }, 403);
@@ -120,6 +123,14 @@ function fixture(getMode: () => Mode) {
     }
     throw new Error(`Unexpected fixture URL: ${url}`);
   }) as typeof fetch;
+  return calls;
+}
+
+/** Wait until the domains fixture has been called and its result settled. */
+async function settleDomains(calls: { domains: number }) {
+  await testing.waitFor(() => assert.equal(calls.domains, 1));
+  // One more tick so the state update from the resolved fetch has rendered.
+  await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
 async function renderPage() {
@@ -141,9 +152,10 @@ async function renderPage() {
 describe('Mailboxes day-one dead ends (EO-FIRST-RUN-BATCH-1 E1)', () => {
   it('disables New mailbox and shows the plain notice when no domain is bound and verified', async () => {
     const { screen, waitFor } = testing;
-    fixture(() => 'no-verified-domain');
+    const calls = fixture(() => 'no-verified-domain');
     await renderPage();
     await waitFor(() => assert.ok(screen.getByText('No mailboxes yet.')));
+    await settleDomains(calls);
     const bodyText = dom.window.document.body.textContent ?? '';
     assert.ok(bodyText.includes(NOTICE_TEXT), 'plain notice is shown');
     assert.equal(bodyText.includes('not bound and verified for this workspace'), false);
@@ -159,9 +171,10 @@ describe('Mailboxes day-one dead ends (EO-FIRST-RUN-BATCH-1 E1)', () => {
 
   it('keeps New mailbox enabled when a verified domain exists', async () => {
     const { screen, waitFor } = testing;
-    fixture(() => 'verified-domain');
+    const calls = fixture(() => 'verified-domain');
     await renderPage();
     await waitFor(() => assert.ok(screen.getByText('No mailboxes yet.')));
+    await settleDomains(calls);
     const bodyText = dom.window.document.body.textContent ?? '';
     assert.equal(bodyText.includes(NOTICE_TEXT), false);
     const heroNew = screen.getAllByRole('button', { name: 'New mailbox' })[0];
@@ -170,18 +183,20 @@ describe('Mailboxes day-one dead ends (EO-FIRST-RUN-BATCH-1 E1)', () => {
 
   it('does not disable on a guess when the domains call fails', async () => {
     const { screen, waitFor } = testing;
-    fixture(() => 'domains-forbidden');
+    const calls = fixture(() => 'domains-forbidden');
     await renderPage();
     await waitFor(() => assert.ok(screen.getByText('No mailboxes yet.')));
+    await settleDomains(calls);
     const heroNew = screen.getAllByRole('button', { name: 'New mailbox' })[0];
     assert.equal(heroNew.hasAttribute('disabled'), false);
   });
 
   it('maps the raw unbound-domain 403 in the dialog to the plain notice', async () => {
     const { fireEvent, screen, waitFor } = testing;
-    fixture(() => 'create-unbound-403');
+    const calls = fixture(() => 'create-unbound-403');
     await renderPage();
     await waitFor(() => assert.ok(screen.getByText('No mailboxes yet.')));
+    await settleDomains(calls);
     fireEvent.click(screen.getAllByRole('button', { name: 'New mailbox' })[0]);
     const email = await screen.findByLabelText('Email address');
     fireEvent.change(email, { target: { value: 'ops@acme.test' } });
