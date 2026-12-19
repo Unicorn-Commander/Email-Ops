@@ -122,7 +122,7 @@ const CLEANUP_AGENT_KEY = 'email-ops-agent';
 function safeBrokerUnavailable(): ServiceUnavailableException {
   return new ServiceUnavailableException({
     code: 'broker_unavailable',
-    message: 'The identity broker is unavailable. Try again in a moment.',
+    message: 'Your connected account is unavailable right now. Try again in a moment.',
   });
 }
 
