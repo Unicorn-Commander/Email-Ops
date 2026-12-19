@@ -77,8 +77,19 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
     stranger = await mkUser('stranger');
     await prisma.membership.createMany({
       data: [
-        { userKey: member.keycloakId, workspaceId: ws, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
-        { userKey: viewer.keycloakId, workspaceId: ws, role: WorkspaceRole.VIEWER, status: MembershipStatus.ACTIVE },
+        {
+          userKey: member.keycloakId,
+          workspaceId: ws,
+          role: WorkspaceRole.MEMBER,
+          status: MembershipStatus.ACTIVE,
+          isDefault: true,
+        },
+        {
+          userKey: viewer.keycloakId,
+          workspaceId: ws,
+          role: WorkspaceRole.VIEWER,
+          status: MembershipStatus.ACTIVE,
+        },
       ],
     });
     const config = new ConfigService({
@@ -108,7 +119,9 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
     if (prisma) {
       await prisma.membership.deleteMany({ where: { workspaceId: ws } });
       await prisma.workspace.deleteMany({ where: { id: ws } });
-      await prisma.user.deleteMany({ where: { id: { in: [member?.id, viewer?.id, stranger?.id] } } });
+      await prisma.user.deleteMany({
+        where: { id: { in: [member?.id, viewer?.id, stranger?.id] } },
+      });
       await prisma.$disconnect();
     }
     for (const [name, value] of Object.entries({

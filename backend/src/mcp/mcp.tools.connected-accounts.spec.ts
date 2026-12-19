@@ -178,30 +178,30 @@ describe('ConnectedAccountsTools', () => {
       await expect(
         tools().unsubscribeSender(entitled, { provider: 'gmail', sender_group: senders }),
       ).rejects.toThrow('senderGroup must include at most 50 senders.');
-       expect(connectedAccounts.stageCleanupRequest).toHaveBeenCalledWith(
-         entitled,
-         'gmail',
-         'unsubscribe',
-         'UNSUBSCRIBE',
-         { senderGroup: senders },
-         'ws-1',
-       );
-     });
+      expect(connectedAccounts.stageCleanupRequest).toHaveBeenCalledWith(
+        entitled,
+        'gmail',
+        'unsubscribe',
+        'UNSUBSCRIBE',
+        { senderGroup: senders },
+        'ws-1',
+      );
+    });
 
-     it('forwards a sender_group at exactly 50 to the service, which accepts it', async () => {
+    it('forwards a sender_group at exactly 50 to the service, which accepts it', async () => {
       const entitled = { ...user, __entitlements: ['email-ops'] } as User;
       const senders = Array.from({ length: 50 }, (_, i) => `sender${i}@example.com`);
       await expect(
         tools().unsubscribeSender(entitled, { provider: 'gmail', sender_group: senders }),
       ).resolves.toEqual(expect.objectContaining({ status: 'pending', staged: true }));
-       expect(connectedAccounts.stageCleanupRequest).toHaveBeenCalledWith(
-         entitled,
-         'gmail',
-         'unsubscribe',
-         'UNSUBSCRIBE',
-         { senderGroup: senders },
-         'ws-1',
-       );
-     });
-   });
+      expect(connectedAccounts.stageCleanupRequest).toHaveBeenCalledWith(
+        entitled,
+        'gmail',
+        'unsubscribe',
+        'UNSUBSCRIBE',
+        { senderGroup: senders },
+        'ws-1',
+      );
+    });
+  });
 });

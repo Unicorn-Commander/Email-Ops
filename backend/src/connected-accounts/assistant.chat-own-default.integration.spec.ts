@@ -67,7 +67,11 @@ describe('EO-VIEWER-WRITE-FIX-1 F-0: unaddressed assistant chat resolves the cal
     await prisma.$connect();
     await prisma.workspace.createMany({
       data: [
-        { id: bootstrapWs, slug: `bootstrap-f0-${tag}`, displayName: 'Bootstrap F-0 test workspace' },
+        {
+          id: bootstrapWs,
+          slug: `bootstrap-f0-${tag}`,
+          displayName: 'Bootstrap F-0 test workspace',
+        },
         { id: ownWs, slug: `own-f0-${tag}`, displayName: 'Own F-0 test workspace' },
         { id: secondWs, slug: `second-f0-${tag}`, displayName: 'Second F-0 test workspace' },
       ],
@@ -87,10 +91,32 @@ describe('EO-VIEWER-WRITE-FIX-1 F-0: unaddressed assistant chat resolves the cal
     bootstrapMember = await mkUser('bootstrap');
     await prisma.membership.createMany({
       data: [
-        { userKey: member.keycloakId, workspaceId: ownWs, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
-        { userKey: member.keycloakId, workspaceId: secondWs, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE },
-        { userKey: viewer.keycloakId, workspaceId: ownWs, role: WorkspaceRole.VIEWER, status: MembershipStatus.ACTIVE },
-        { userKey: bootstrapMember.keycloakId, workspaceId: bootstrapWs, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
+        {
+          userKey: member.keycloakId,
+          workspaceId: ownWs,
+          role: WorkspaceRole.MEMBER,
+          status: MembershipStatus.ACTIVE,
+          isDefault: true,
+        },
+        {
+          userKey: member.keycloakId,
+          workspaceId: secondWs,
+          role: WorkspaceRole.MEMBER,
+          status: MembershipStatus.ACTIVE,
+        },
+        {
+          userKey: viewer.keycloakId,
+          workspaceId: ownWs,
+          role: WorkspaceRole.VIEWER,
+          status: MembershipStatus.ACTIVE,
+        },
+        {
+          userKey: bootstrapMember.keycloakId,
+          workspaceId: bootstrapWs,
+          role: WorkspaceRole.MEMBER,
+          status: MembershipStatus.ACTIVE,
+          isDefault: true,
+        },
       ],
     });
     const config = new ConfigService({
@@ -150,7 +176,11 @@ describe('EO-VIEWER-WRITE-FIX-1 F-0: unaddressed assistant chat resolves the cal
       'Content-Type': 'application/json',
     };
     if (workspaceHeader) headers['X-Workspace-Id'] = workspaceHeader;
-    return fetch(origin + '/assistant/chat', { method: 'POST', headers, body: JSON.stringify(body) });
+    return fetch(origin + '/assistant/chat', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
   }
 
   it('MEMBER of own workspace, NOT of the bootstrap, no header = 200, engine runs', async () => {

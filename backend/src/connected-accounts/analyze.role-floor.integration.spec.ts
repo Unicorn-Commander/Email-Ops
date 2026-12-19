@@ -75,8 +75,19 @@ describe('EO-VIEWER-WRITE-FIX-1 F-3: analyze + archive-download are floored to M
     stranger = await mkUser('stranger');
     await prisma.membership.createMany({
       data: [
-        { userKey: member.keycloakId, workspaceId: ws, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
-        { userKey: viewer.keycloakId, workspaceId: ws, role: WorkspaceRole.VIEWER, status: MembershipStatus.ACTIVE },
+        {
+          userKey: member.keycloakId,
+          workspaceId: ws,
+          role: WorkspaceRole.MEMBER,
+          status: MembershipStatus.ACTIVE,
+          isDefault: true,
+        },
+        {
+          userKey: viewer.keycloakId,
+          workspaceId: ws,
+          role: WorkspaceRole.VIEWER,
+          status: MembershipStatus.ACTIVE,
+        },
       ],
     });
     const config = new ConfigService({
@@ -106,7 +117,9 @@ describe('EO-VIEWER-WRITE-FIX-1 F-3: analyze + archive-download are floored to M
     if (prisma) {
       await prisma.membership.deleteMany({ where: { workspaceId: ws } });
       await prisma.workspace.deleteMany({ where: { id: ws } });
-      await prisma.user.deleteMany({ where: { id: { in: [member?.id, viewer?.id, stranger?.id] } } });
+      await prisma.user.deleteMany({
+        where: { id: { in: [member?.id, viewer?.id, stranger?.id] } },
+      });
       await prisma.$disconnect();
     }
     for (const [name, value] of Object.entries({
@@ -137,7 +150,11 @@ describe('EO-VIEWER-WRITE-FIX-1 F-3: analyze + archive-download are floored to M
     expect(analyze.status).toBe(201);
     expect(await analyze.json()).toEqual({ unread: 3 });
     expect(service.analyzeInbox).toHaveBeenCalledTimes(1);
-    const download = await call(member, 'GET', '/connected-accounts/gmail/cleanup/batch-f3/archive-download');
+    const download = await call(
+      member,
+      'GET',
+      '/connected-accounts/gmail/cleanup/batch-f3/archive-download',
+    );
     expect(download.status).toBe(200);
     expect(await download.json()).toEqual({ url: 'https://archive.example.test/presigned' });
     expect(service.getArchiveDownloadUrl).toHaveBeenCalledTimes(1);
@@ -147,7 +164,11 @@ describe('EO-VIEWER-WRITE-FIX-1 F-3: analyze + archive-download are floored to M
     const analyze = await call(viewer, 'POST', '/connected-accounts/gmail/analyze');
     expect(analyze.status).toBe(403);
     expect((await analyze.json()).message).toBe(WORKSPACE_ROLE_FLOOR_MESSAGE);
-    const download = await call(viewer, 'GET', '/connected-accounts/gmail/cleanup/batch-f3/archive-download');
+    const download = await call(
+      viewer,
+      'GET',
+      '/connected-accounts/gmail/cleanup/batch-f3/archive-download',
+    );
     expect(download.status).toBe(403);
     expect((await download.json()).message).toBe(WORKSPACE_ROLE_FLOOR_MESSAGE);
     expect(service.analyzeInbox).not.toHaveBeenCalled();
@@ -158,7 +179,11 @@ describe('EO-VIEWER-WRITE-FIX-1 F-3: analyze + archive-download are floored to M
     const analyze = await call(stranger, 'POST', '/connected-accounts/gmail/analyze');
     expect(analyze.status).toBe(403);
     expect((await analyze.json()).error).toBe('no_workspace_access');
-    const download = await call(stranger, 'GET', '/connected-accounts/gmail/cleanup/batch-f3/archive-download');
+    const download = await call(
+      stranger,
+      'GET',
+      '/connected-accounts/gmail/cleanup/batch-f3/archive-download',
+    );
     expect(download.status).toBe(403);
     expect((await download.json()).error).toBe('no_workspace_access');
     expect(service.analyzeInbox).not.toHaveBeenCalled();

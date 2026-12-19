@@ -92,11 +92,25 @@ describe('EO-VIEWER-WRITE-FIX-1 F-2: calendar + spaces writes are floored to MEM
     stranger = await mkUser('stranger');
     await prisma.membership.createMany({
       data: [
-        { userKey: member.keycloakId, workspaceId: ws, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
-        { userKey: viewer.keycloakId, workspaceId: ws, role: WorkspaceRole.VIEWER, status: MembershipStatus.ACTIVE },
+        {
+          userKey: member.keycloakId,
+          workspaceId: ws,
+          role: WorkspaceRole.MEMBER,
+          status: MembershipStatus.ACTIVE,
+          isDefault: true,
+        },
+        {
+          userKey: viewer.keycloakId,
+          workspaceId: ws,
+          role: WorkspaceRole.VIEWER,
+          status: MembershipStatus.ACTIVE,
+        },
       ],
     });
-    const config = new ConfigService({ JWT_SECRET: 'f2-tests-only', EMAIL_OPS_TENANCY_ENABLED: 'true' });
+    const config = new ConfigService({
+      JWT_SECRET: 'f2-tests-only',
+      EMAIL_OPS_TENANCY_ENABLED: 'true',
+    });
     auth = new AuthService(new JwtService({ secret: 'f2-tests-only' }), prisma);
     const mod = await Test.createTestingModule({
       controllers: [SpacesController, CalendarController, CalendarDevicesController],
@@ -123,10 +137,15 @@ describe('EO-VIEWER-WRITE-FIX-1 F-2: calendar + spaces writes are floored to MEM
     if (prisma) {
       await prisma.membership.deleteMany({ where: { workspaceId: ws } });
       await prisma.workspace.deleteMany({ where: { id: ws } });
-      await prisma.user.deleteMany({ where: { id: { in: [member?.id, viewer?.id, stranger?.id] } } });
+      await prisma.user.deleteMany({
+        where: { id: { in: [member?.id, viewer?.id, stranger?.id] } },
+      });
       await prisma.$disconnect();
     }
-    for (const [name, value] of Object.entries({ DATABASE_URL: prev.db, ADMIN_DATABASE_URL: prev.admin })) {
+    for (const [name, value] of Object.entries({
+      DATABASE_URL: prev.db,
+      ADMIN_DATABASE_URL: prev.admin,
+    })) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
@@ -138,7 +157,13 @@ describe('EO-VIEWER-WRITE-FIX-1 F-2: calendar + spaces writes are floored to MEM
     }
   });
 
-  async function call(user: any, method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
+  async function call(
+    user: any,
+    method: string,
+    path: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) {
     const token = (await auth.generateTokenForUser(user)).access_token;
     return fetch(origin + path, {
       method,
@@ -165,13 +190,33 @@ describe('EO-VIEWER-WRITE-FIX-1 F-2: calendar + spaces writes are floored to MEM
       ['DELETE', `/workspaces/${ws}/spaces/space-f2`, undefined, undefined],
       ['PUT', `/workspaces/${ws}/spaces/space-f2/mailboxes`, { mailbox_ids: [] }, undefined],
       ['PUT', `/workspaces/${ws}/spaces/space-f2/agents`, { agent_ids: [] }, undefined],
-      ['POST', `/workspaces/${ws}/calendar/calendars`, { display_name: 'F-2 viewer calendar', timezone: 'UTC' }, undefined],
-      ['PATCH', `/workspaces/${ws}/calendar/calendars/cal-f2`, { display_name: 'renamed' }, { 'if-match': 'etag-1' }],
-      ['DELETE', `/workspaces/${ws}/calendar/calendars/cal-f2`, undefined, { 'if-match': 'etag-1' }],
+      [
+        'POST',
+        `/workspaces/${ws}/calendar/calendars`,
+        { display_name: 'F-2 viewer calendar', timezone: 'UTC' },
+        undefined,
+      ],
+      [
+        'PATCH',
+        `/workspaces/${ws}/calendar/calendars/cal-f2`,
+        { display_name: 'renamed' },
+        { 'if-match': 'etag-1' },
+      ],
+      [
+        'DELETE',
+        `/workspaces/${ws}/calendar/calendars/cal-f2`,
+        undefined,
+        { 'if-match': 'etag-1' },
+      ],
       ['POST', `/workspaces/${ws}/calendar/events`, eventBody, undefined],
       ['PATCH', `/workspaces/${ws}/calendar/events/evt-f2`, eventBody, undefined],
       ['DELETE', `/workspaces/${ws}/calendar/events/evt-f2`, undefined, undefined],
-      ['POST', `/workspaces/${ws}/calendar/devices`, { label: 'F-2 viewer phone', mailboxId: 'mb-f2' }, undefined],
+      [
+        'POST',
+        `/workspaces/${ws}/calendar/devices`,
+        { label: 'F-2 viewer phone', mailboxId: 'mb-f2' },
+        undefined,
+      ],
       ['DELETE', `/workspaces/${ws}/calendar/devices/dev-f2`, undefined, undefined],
     ];
     for (const [method, path, body, extra] of paths) {
@@ -185,22 +230,32 @@ describe('EO-VIEWER-WRITE-FIX-1 F-2: calendar + spaces writes are floored to MEM
   });
 
   it('MEMBER, no header: the writes run (spaces, calendar event, device key)', async () => {
-    const space = await call(member, 'POST', `/workspaces/${ws}/spaces`, { name: 'F-2 member space' });
+    const space = await call(member, 'POST', `/workspaces/${ws}/spaces`, {
+      name: 'F-2 member space',
+    });
     expect(space.status).toBe(201);
     expect(spaces.createSpace).toHaveBeenCalledTimes(1);
     const event = await call(member, 'POST', `/workspaces/${ws}/calendar/events`, eventBody);
     expect(event.status).toBe(201);
     expect(calendar.createEvent).toHaveBeenCalledTimes(1);
-    const device = await call(member, 'POST', `/workspaces/${ws}/calendar/devices`, { label: 'F-2 member phone', mailboxId: 'mb-f2' });
+    const device = await call(member, 'POST', `/workspaces/${ws}/calendar/devices`, {
+      label: 'F-2 member phone',
+      mailboxId: 'mb-f2',
+    });
     expect(device.status).toBe(201);
     expect(devices.create).toHaveBeenCalledTimes(1);
   });
 
   it('zero membership: the writes 403 no_workspace_access, no service call', async () => {
-    const space = await call(stranger, 'POST', `/workspaces/${ws}/spaces`, { name: 'F-2 stranger space' });
+    const space = await call(stranger, 'POST', `/workspaces/${ws}/spaces`, {
+      name: 'F-2 stranger space',
+    });
     expect(space.status).toBe(403);
     expect((await space.json()).error).toBe('no_workspace_access');
-    const device = await call(stranger, 'POST', `/workspaces/${ws}/calendar/devices`, { label: 'F-2 stranger phone', mailboxId: 'mb-f2' });
+    const device = await call(stranger, 'POST', `/workspaces/${ws}/calendar/devices`, {
+      label: 'F-2 stranger phone',
+      mailboxId: 'mb-f2',
+    });
     expect(device.status).toBe(403);
     expect((await device.json()).error).toBe('no_workspace_access');
     for (const fake of [spaces, devices]) {
