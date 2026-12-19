@@ -29,7 +29,11 @@ jest.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
 const WS = '00000000-0000-4000-8000-00000000000b';
 
 function humanUser(roleTag: string): User {
-  return { id: `u-${roleTag}`, keycloakId: `kc-${roleTag}`, email: `${roleTag}@example.test` } as unknown as User;
+  return {
+    id: `u-${roleTag}`,
+    keycloakId: `kc-${roleTag}`,
+    email: `${roleTag}@example.test`,
+  } as unknown as User;
 }
 // A person's PAT (EO-TOK-2): carries the row + scopes; the FLOOR keys off the
 // owner's workspace role, not the scopes.
@@ -86,10 +90,31 @@ function setup(role: WorkspaceRole) {
       return { id: 'kit-1', state: 'PROPOSED' };
     }),
   };
+  // EO-MCP-CLEANER-FLOOR-1: the seven cleaner tools land on this fake. A
+  // refused VIEWER must never bump a counter here (the floor runs first); a
+  // allowed MEMBER must see the body run exactly once.
+  const connectedAccounts: any = {
+    analyzeInbox: jest.fn(async () => {
+      bump('analyzeInbox');
+      return { analyzed: true };
+    }),
+    planCleanup: jest.fn(async () => {
+      bump('planCleanup');
+      return { plan: [], protected: [] };
+    }),
+    stageCleanupRequest: jest.fn(async () => {
+      bump('stageCleanupRequest');
+      return { status: 'pending_approval' };
+    }),
+    undoBatch: jest.fn(async () => {
+      bump('undoBatch');
+      return { status: 'undone' };
+    }),
+  };
   const service = new McpService(
     membership,
     email,
-    {} as never, // connectedAccounts
+    connectedAccounts,
     {} as never, // agents
     {} as never, // health
     {} as never, // policy
@@ -137,16 +162,19 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
   it.each([
     ['VIEWER human, mode=send', WorkspaceRole.VIEWER, 'send'],
     ['VIEWER human, mode=draft', WorkspaceRole.VIEWER, 'draft'],
-  ] as const)('%s compose_email is refused with the fixed 403 before the body', async (_label, role, mode) => {
-    const { service, calls } = setup(role);
-    const h = await handlers(service, humanUser(`human-${role}-${mode}`));
-    const before = calls['composeEmail'] ?? 0;
-    await expect(h['compose_email'](composeArgs(mode))).rejects.toMatchObject({
-      status: 403,
-      message: WORKSPACE_ROLE_FLOOR_MESSAGE,
-    });
-    expect(calls['composeEmail'] ?? 0).toBe(before);
-  });
+  ] as const)(
+    '%s compose_email is refused with the fixed 403 before the body',
+    async (_label, role, mode) => {
+      const { service, calls } = setup(role);
+      const h = await handlers(service, humanUser(`human-${role}-${mode}`));
+      const before = calls['composeEmail'] ?? 0;
+      await expect(h['compose_email'](composeArgs(mode))).rejects.toMatchObject({
+        status: 403,
+        message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+      });
+      expect(calls['composeEmail'] ?? 0).toBe(before);
+    },
+  );
 
   it('a VIEWER PAT calling compose_email is refused (scopes pass, the role floor does not)', async () => {
     const { service, calls } = setup(WorkspaceRole.VIEWER);
@@ -162,7 +190,12 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
     const { service, calls } = setup(WorkspaceRole.VIEWER);
     const h = await handlers(service, humanUser('viewer-2'));
     await expect(
-      h['move_to_folder']({ workspace_id: WS, mailbox_id: 'mb-1', thread_id: 't1', folder: 'archive' }),
+      h['move_to_folder']({
+        workspace_id: WS,
+        mailbox_id: 'mb-1',
+        thread_id: 't1',
+        folder: 'archive',
+      }),
     ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
     await expect(
       h['set_read']({ workspace_id: WS, mailbox_id: 'mb-1', thread_id: 't1', read: true }),
@@ -190,7 +223,10 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
     'a VIEWER %s principal calling propose_send_kit is refused before the body',
     async (kind) => {
       const { service, calls } = setup(WorkspaceRole.VIEWER);
-      const h = await handlers(service, kind === 'pat' ? patUser('viewer-kit-pat') : humanUser('viewer-kit'));
+      const h = await handlers(
+        service,
+        kind === 'pat' ? patUser('viewer-kit-pat') : humanUser('viewer-kit'),
+      );
       await expect(h['propose_send_kit'](kitArgs)).rejects.toMatchObject({
         status: 403,
         message: WORKSPACE_ROLE_FLOOR_MESSAGE,
@@ -238,5 +274,80 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
     const h = await handlers(service, clientUser());
     await expect(h['compose_email'](composeArgs('draft'))).resolves.toBeDefined();
     expect(calls['composeEmail']).toBe(1);
+  });
+
+  // EO-MCP-CLEANER-FLOOR-1: the seven MCP cleaner tools do over MCP what REST
+  // has refused since PR 238 (@RequireWorkspaceRole(MEMBER) on the cleaner
+  // routes). An ACTIVE VIEWER human/PAT must get the same fixed 403 before the
+  // tool body runs; a MEMBER keeps the existing path (staging / preview).
+  describe('EO-MCP-CLEANER-FLOOR-1 cleaner tools member floor', () => {
+    const cleanerCases = [
+      ['analyze_inbox', { workspace_id: WS, provider: 'gmail' }, 'analyzeInbox'],
+      ['plan_cleanup', { workspace_id: WS, provider: 'gmail', criteria: {} }, 'planCleanup'],
+      ['clean_trash', { workspace_id: WS, provider: 'gmail', criteria: {} }, 'stageCleanupRequest'],
+      [
+        'clean_delete',
+        { workspace_id: WS, provider: 'gmail', criteria: {} },
+        'stageCleanupRequest',
+      ],
+      [
+        'organize_messages',
+        { workspace_id: WS, provider: 'gmail', criteria: {} },
+        'stageCleanupRequest',
+      ],
+      [
+        'unsubscribe_sender',
+        { workspace_id: WS, provider: 'gmail', sender_group: ['deals@example.test'] },
+        'stageCleanupRequest',
+      ],
+      ['undo_batch', { workspace_id: WS, provider: 'gmail', batch_id: 'batch-1' }, 'undoBatch'],
+    ] as const;
+
+    it.each(cleanerCases)(
+      'a VIEWER human calling %s is refused with the fixed 403 before the body',
+      async (tool, args, bodyCall) => {
+        const { service, calls } = setup(WorkspaceRole.VIEWER);
+        const h = await handlers(service, humanUser(`viewer-${tool}`));
+        await expect(h[tool](args)).rejects.toMatchObject({
+          status: 403,
+          message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+        });
+        expect(calls[bodyCall]).toBeUndefined();
+      },
+    );
+
+    it('a VIEWER PAT calling clean_delete is refused (scopes pass, the role floor does not)', async () => {
+      const { service, calls } = setup(WorkspaceRole.VIEWER);
+      // The PAT carries cleaner:run, so the PAT scope fence passes and it is
+      // the MEMBER floor that refuses.
+      const viewerPat = patUser('viewer-cleaner-pat') as User & {
+        __patAuth: { scopes: string[] };
+      };
+      viewerPat.__patAuth.scopes = [...viewerPat.__patAuth.scopes, 'cleaner:run'];
+      const h = await handlers(service, viewerPat);
+      await expect(
+        h['clean_delete']({ workspace_id: WS, provider: 'gmail', criteria: {} }),
+      ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
+      expect(calls['stageCleanupRequest']).toBeUndefined();
+    });
+
+    it.each(cleanerCases)(
+      'a MEMBER human calling %s still reaches the tool body',
+      async (tool, args, bodyCall) => {
+        const { service, calls } = setup(WorkspaceRole.MEMBER);
+        const h = await handlers(service, humanUser(`member-${tool}`));
+        await expect(h[tool](args)).resolves.toBeDefined();
+        expect(calls[bodyCall]).toBe(1);
+      },
+    );
+
+    it('an agent-originated plan_cleanup still reaches the tool body (agent path kept)', async () => {
+      const { service, calls } = setup(WorkspaceRole.VIEWER);
+      const h = await handlers(service, clientUser());
+      await expect(
+        h['plan_cleanup']({ workspace_id: WS, provider: 'gmail', criteria: {} }),
+      ).resolves.toBeDefined();
+      expect(calls['planCleanup']).toBe(1);
+    });
   });
 });
