@@ -8,7 +8,7 @@ import { Tooltip } from '@/components/Tooltip';
 import { useConnectedAccounts } from '@/components/ConnectedAccountsProvider';
 import { useInboxStats } from '@/components/useInboxStats';
 import { RichTextEditor } from '@/components/mail/RichTextEditor';
-import { formatBytes, providerMeta, storagePercent } from '@/lib/cleaner-model';
+import { formatBytes, linkedAccountLabel, providerMeta, storagePercent } from '@/lib/cleaner-model';
 import {
   fetchProfile,
   getProviderLinkUrl,
@@ -701,7 +701,9 @@ function AccountCard({
               </Badge>
             </div>
             <p className="mt-1 font-mono text-xs text-tertiary">
-              {account.linked ? `${account.provider}@broker.email-ops.local` : 'No mailbox linked yet'}
+              {account.linked
+                ? linkedAccountLabel(account.provider, selfEmail)
+                : 'No mailbox linked yet'}
             </p>
           </div>
         </div>

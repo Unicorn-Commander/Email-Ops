@@ -37,6 +37,20 @@ export function providerMeta(provider: ConnectedProvider): ProviderMeta {
   return PROVIDER_META[provider];
 }
 
+/**
+ * EO-FIRST-RUN-BATCH-1 (E3): the linked-account label a buyer sees on
+ * /accounts. Never the internal broker hostname: the provider name, plus the
+ * real account email when the app knows it.
+ */
+export function linkedAccountLabel(
+  provider: ConnectedProvider,
+  email: string | null | undefined,
+): string {
+  const label = PROVIDER_META[provider].label;
+  const trimmed = typeof email === 'string' ? email.trim() : '';
+  return trimmed ? `${label} - ${trimmed}` : label;
+}
+
 export function normalizedAccounts(accounts: LinkedAccountView[]): LinkedAccountView[] {
   const byProvider = new Map(accounts.map((account) => [account.provider, account]));
   return PROVIDERS.map((provider) => byProvider.get(provider) ?? { provider, linked: false });
