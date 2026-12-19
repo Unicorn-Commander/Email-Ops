@@ -29,7 +29,11 @@ jest.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
 const WS = '00000000-0000-4000-8000-00000000000b';
 
 function humanUser(roleTag: string): User {
-  return { id: `u-${roleTag}`, keycloakId: `kc-${roleTag}`, email: `${roleTag}@example.test` } as unknown as User;
+  return {
+    id: `u-${roleTag}`,
+    keycloakId: `kc-${roleTag}`,
+    email: `${roleTag}@example.test`,
+  } as unknown as User;
 }
 // A person's PAT (EO-TOK-2): carries the row + scopes; the FLOOR keys off the
 // owner's workspace role, not the scopes.
@@ -158,16 +162,19 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
   it.each([
     ['VIEWER human, mode=send', WorkspaceRole.VIEWER, 'send'],
     ['VIEWER human, mode=draft', WorkspaceRole.VIEWER, 'draft'],
-  ] as const)('%s compose_email is refused with the fixed 403 before the body', async (_label, role, mode) => {
-    const { service, calls } = setup(role);
-    const h = await handlers(service, humanUser(`human-${role}-${mode}`));
-    const before = calls['composeEmail'] ?? 0;
-    await expect(h['compose_email'](composeArgs(mode))).rejects.toMatchObject({
-      status: 403,
-      message: WORKSPACE_ROLE_FLOOR_MESSAGE,
-    });
-    expect(calls['composeEmail'] ?? 0).toBe(before);
-  });
+  ] as const)(
+    '%s compose_email is refused with the fixed 403 before the body',
+    async (_label, role, mode) => {
+      const { service, calls } = setup(role);
+      const h = await handlers(service, humanUser(`human-${role}-${mode}`));
+      const before = calls['composeEmail'] ?? 0;
+      await expect(h['compose_email'](composeArgs(mode))).rejects.toMatchObject({
+        status: 403,
+        message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+      });
+      expect(calls['composeEmail'] ?? 0).toBe(before);
+    },
+  );
 
   it('a VIEWER PAT calling compose_email is refused (scopes pass, the role floor does not)', async () => {
     const { service, calls } = setup(WorkspaceRole.VIEWER);
@@ -183,7 +190,12 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
     const { service, calls } = setup(WorkspaceRole.VIEWER);
     const h = await handlers(service, humanUser('viewer-2'));
     await expect(
-      h['move_to_folder']({ workspace_id: WS, mailbox_id: 'mb-1', thread_id: 't1', folder: 'archive' }),
+      h['move_to_folder']({
+        workspace_id: WS,
+        mailbox_id: 'mb-1',
+        thread_id: 't1',
+        folder: 'archive',
+      }),
     ).rejects.toMatchObject({ status: 403, message: WORKSPACE_ROLE_FLOOR_MESSAGE });
     await expect(
       h['set_read']({ workspace_id: WS, mailbox_id: 'mb-1', thread_id: 't1', read: true }),
@@ -211,7 +223,10 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
     'a VIEWER %s principal calling propose_send_kit is refused before the body',
     async (kind) => {
       const { service, calls } = setup(WorkspaceRole.VIEWER);
-      const h = await handlers(service, kind === 'pat' ? patUser('viewer-kit-pat') : humanUser('viewer-kit'));
+      const h = await handlers(
+        service,
+        kind === 'pat' ? patUser('viewer-kit-pat') : humanUser('viewer-kit'),
+      );
       await expect(h['propose_send_kit'](kitArgs)).rejects.toMatchObject({
         status: 403,
         message: WORKSPACE_ROLE_FLOOR_MESSAGE,
@@ -270,8 +285,16 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
       ['analyze_inbox', { workspace_id: WS, provider: 'gmail' }, 'analyzeInbox'],
       ['plan_cleanup', { workspace_id: WS, provider: 'gmail', criteria: {} }, 'planCleanup'],
       ['clean_trash', { workspace_id: WS, provider: 'gmail', criteria: {} }, 'stageCleanupRequest'],
-      ['clean_delete', { workspace_id: WS, provider: 'gmail', criteria: {} }, 'stageCleanupRequest'],
-      ['organize_messages', { workspace_id: WS, provider: 'gmail', criteria: {} }, 'stageCleanupRequest'],
+      [
+        'clean_delete',
+        { workspace_id: WS, provider: 'gmail', criteria: {} },
+        'stageCleanupRequest',
+      ],
+      [
+        'organize_messages',
+        { workspace_id: WS, provider: 'gmail', criteria: {} },
+        'stageCleanupRequest',
+      ],
       [
         'unsubscribe_sender',
         { workspace_id: WS, provider: 'gmail', sender_group: ['deals@example.test'] },
