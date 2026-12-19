@@ -1,6 +1,6 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { User, WorkspaceRole } from '@prisma/client';
+import { Membership, User, WorkspaceRole } from '@prisma/client';
 import { MembershipService } from './membership.service';
 import { defaultWorkspaceId, WithWorkspaceClaim } from './workspace.util';
 import { NoWorkspaceAccessException } from '../../auth/no-workspace-access.exception';
@@ -47,11 +47,13 @@ export class WorkspaceMembershipGuard implements CanActivate {
       throw new ForbiddenException('Authentication required.');
     }
 
-    const requested = await this.resolveRequestedWorkspace(req, user);
+    const { requested, memberships } = await this.resolveRequestedWorkspace(req, user);
 
     let resolved: Awaited<ReturnType<MembershipService['resolveWithRole']>>;
     try {
-      resolved = await this.membership.resolveWithRole(user, requested);
+      // EO-GUARD-P3-2: hand the F-0 list (when this request loaded one) to the
+      // resolve so the guarded request queries memberships once, not three.
+      resolved = await this.membership.resolveWithRole(user, requested, memberships);
     } catch (error) {
       if (
         error instanceof ForbiddenException &&
@@ -100,19 +102,28 @@ export class WorkspaceMembershipGuard implements CanActivate {
    * param, so their resolution is unchanged. A caller with no active
    * membership at all keeps the bootstrap fallback and fails closed (403; the
    * handler and the engine never run).
+   *
+   * Also returns the ACTIVE membership list this call loaded (EO-GUARD-P3-2):
+   * the F-0 tier loads one via ownDefaultWorkspace, and canActivate hands it
+   * to resolveWithRole so the resolve does not load the same list again.
+   * `memberships` is null when an explicit tier (param/header/claim) or the
+   * PAT-bound short-circuit answered first and no list was loaded.
    */
   private async resolveRequestedWorkspace(
     req: { params?: Record<string, unknown>; headers?: Record<string, unknown> },
     user: User & Partial<WithWorkspaceClaim>,
-  ): Promise<string> {
+  ): Promise<{ requested: string; memberships: Membership[] | null }> {
     const explicit =
       req?.params?.workspaceId ?? req?.params?.workspace_id ?? req?.headers?.['x-workspace-id'];
-    if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+    if (typeof explicit === 'string' && explicit.trim()) {
+      return { requested: explicit.trim(), memberships: null };
+    }
     const claim = user?.__workspaceClaim;
-    if (typeof claim === 'string' && claim.trim()) return claim.trim();
-    const own = await this.membership.ownDefaultWorkspaceId(user);
-    if (own) return own;
-    return defaultWorkspaceId();
+    if (typeof claim === 'string' && claim.trim()) {
+      return { requested: claim.trim(), memberships: null };
+    }
+    const own = await this.membership.ownDefaultWorkspace(user);
+    return { requested: own.workspaceId ?? defaultWorkspaceId(), memberships: own.memberships };
   }
 
   /** The @RequireWorkspaceRole floor declared on the handler (or its class). */

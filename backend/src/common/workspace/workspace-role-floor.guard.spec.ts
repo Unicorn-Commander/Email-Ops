@@ -45,8 +45,10 @@ function setup(role: WorkspaceRole, handlerName: keyof FixtureController, method
     assertWorkspaceWritable: jest.fn().mockResolvedValue(undefined),
     // EO-VIEWER-WRITE-FIX-1 (F-0): unaddressed-request fallback tier; these
     // cases pass no workspace param/header/claim, so the guard DOES consult
-    // it. The null mock keeps the bootstrap fallback for them.
-    ownDefaultWorkspaceId: jest.fn().mockResolvedValue(null),
+    // it. The null workspace keeps the bootstrap fallback for them; the empty
+    // list mirrors a caller with no active membership (EO-GUARD-P3-2 hands
+    // that list on to resolveWithRole).
+    ownDefaultWorkspace: jest.fn().mockResolvedValue({ workspaceId: null, memberships: [] }),
   };
   const req: any = { user: { id: 'u-1' } as User, method, headers: {}, params: {} };
   const context = {
