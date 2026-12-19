@@ -39,16 +39,13 @@ export function providerMeta(provider: ConnectedProvider): ProviderMeta {
 
 /**
  * EO-FIRST-RUN-BATCH-1 (E3): the linked-account label a buyer sees on
- * /accounts. Never the internal broker hostname: the provider name, plus the
- * real account email when the app knows it.
+ * /accounts. Provider name only: the connected-account record carries no email
+ * of its own, and the signed-in profile address is NOT necessarily the Gmail
+ * or Microsoft address, so no address is shown until the backend returns the
+ * linked account's own email.
  */
-export function linkedAccountLabel(
-  provider: ConnectedProvider,
-  email: string | null | undefined,
-): string {
-  const label = PROVIDER_META[provider].label;
-  const trimmed = typeof email === 'string' ? email.trim() : '';
-  return trimmed ? `${label} - ${trimmed}` : label;
+export function providerName(provider: ConnectedProvider): string {
+  return PROVIDER_META[provider].label;
 }
 
 export function normalizedAccounts(accounts: LinkedAccountView[]): LinkedAccountView[] {

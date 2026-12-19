@@ -8,7 +8,7 @@ import { Tooltip } from '@/components/Tooltip';
 import { useConnectedAccounts } from '@/components/ConnectedAccountsProvider';
 import { useInboxStats } from '@/components/useInboxStats';
 import { RichTextEditor } from '@/components/mail/RichTextEditor';
-import { formatBytes, linkedAccountLabel, providerMeta, storagePercent } from '@/lib/cleaner-model';
+import { formatBytes, providerMeta, providerName, storagePercent } from '@/lib/cleaner-model';
 import {
   fetchProfile,
   getProviderLinkUrl,
@@ -81,8 +81,9 @@ export default function AccountsPage() {
             Connected Accounts
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-tertiary">
-            Provider access lives in the Keycloak broker. This screen lists token health and
-            scopes, and never deletes mail. Disconnecting access deletes no messages.
+            Your provider connections are managed through your sign-in. This screen lists
+            connection health and scopes, and never deletes mail. Disconnecting access deletes no
+            messages.
           </p>
           {error && <p className="mt-3 text-xs text-danger">{error}</p>}
         </div>
@@ -697,12 +698,12 @@ function AccountCard({
               <h2 className="text-lg font-semibold text-primary">{meta.mailboxLabel}</h2>
               <Badge variant="accent">{meta.shortLabel}</Badge>
               <Badge variant={account.linked ? 'success' : 'warning'} dot>
-                {account.linked ? 'token valid' : 'not linked'}
+                {account.linked ? 'Connected' : 'Not connected'}
               </Badge>
             </div>
             <p className="mt-1 font-mono text-xs text-tertiary">
               {account.linked
-                ? linkedAccountLabel(account.provider, selfEmail)
+                ? providerName(account.provider)
                 : 'No mailbox linked yet'}
             </p>
           </div>
@@ -746,8 +747,8 @@ function AccountCard({
           <Tooltip
             content={
               account.linked
-                ? `Re-run the ${meta.shortLabel} sign-in to refresh the broker token. This is the fix when reading or analysis stops working. Deletes nothing.`
-                : `Sign in with ${meta.shortLabel} via the identity broker and grant mail consent`
+                ? `Reconnect your ${meta.shortLabel} account if reading or analysis stops working. This refreshes your sign-in. Deletes nothing.`
+                : `Sign in with ${meta.shortLabel} through your account and grant mail consent`
             }
             bubbleClassName="max-w-[300px]"
           >
@@ -836,7 +837,7 @@ function ScopeChip({ label, state }: { label: string; state: 'on' | 'off' | 'loc
     <Tooltip
       content={
         state === 'on'
-          ? 'Active. The linked broker token grants this access'
+          ? 'Active. Your connection grants this access'
           : state === 'locked'
             ? 'Hard privacy rail: analysis reads headers and metadata only, never message bodies'
             : 'Not granted yet. Link the account to enable this'
@@ -853,7 +854,7 @@ function ScopeChip({ label, state }: { label: string; state: 'on' | 'off' | 'loc
           <span className="text-xs font-medium text-primary">{label}</span>
         </div>
         <p className="mt-1 text-[11px] text-tertiary">
-          {state === 'on' ? 'Granted by broker' : state === 'locked' ? 'Privacy rail' : 'Pending'}
+          {state === 'on' ? 'Granted' : state === 'locked' ? 'Privacy rail' : 'Pending'}
         </p>
       </div>
     </Tooltip>

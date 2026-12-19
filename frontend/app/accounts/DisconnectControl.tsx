@@ -16,10 +16,10 @@ const REVOKE_URL: Record<ConnectedProvider, string> = {
 };
 
 const FAILURE_COPY: Record<string, string> = {
-  broker_unavailable: 'The identity broker is unavailable. Nothing was changed. Try again.',
+  broker_unavailable: 'Your provider sign-in service is unavailable. Nothing was changed. Try again.',
   sso_session_expired:
     'Your sign-in session expired. Sign out and back in, then try Disconnect again. Nothing was changed.',
-  broker_rejected: 'The identity broker refused to unlink this account. Nothing was changed.',
+  broker_rejected: 'Your provider refused to disconnect this account. Nothing was changed.',
   mailbox_update_failed:
     'The provider link was removed, but the mailbox record could not be marked inactive. Try again.',
   refresh_token_clear_failed:
@@ -146,7 +146,7 @@ export function DisconnectControl({
       {result ? (
         <div role="status" className="mt-2 space-y-1 text-xs leading-5 text-secondary">
           <p>
-            Disconnected {meta.label}. The broker link for your account is{' '}
+            Disconnected {meta.label}. The connection from your sign-in is{' '}
             {result.broker === 'already_absent' ? 'already removed' : 'removed'}.{' '}
             {result.mailboxes_deactivated === 1
               ? '1 mailbox record was marked inactive.'
