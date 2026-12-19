@@ -67,7 +67,10 @@ export function checkMailboxHostingEntitlement(
     return {
       allowed: false,
       mode,
-      reason: `not entitled: your plan includes ${mailboxLimit} hosted mailboxes; add more in Billing.`,
+      // EO-FIRST-RUN-BATCH-1 (E6): the app has no Billing surface, so the old
+      // 'add more in Billing' pointer was a dead end. No pricing URL is quoted
+      // here because the app does not carry one; see REPORT.md.
+      reason: `not entitled: your plan does not include this; your plan includes ${mailboxLimit} hosted mailboxes.`,
     };
   }
 
