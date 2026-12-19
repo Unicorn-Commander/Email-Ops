@@ -98,10 +98,17 @@ export class WorkspaceMembershipGuard implements CanActivate {
    * cockpit makes (ActiveWorkspaceProvider.tsx: stored id ?? is_default ??
    * first) and resolveAndAuthorize already makes for a no-target request
    * (membership.service.ts:229-231). It fires only when no param, header or
-   * claim is present; every workspace-scoped route carries a :workspaceId
-   * param, so their resolution is unchanged. A caller with no active
-   * membership at all keeps the bootstrap fallback and fails closed (403; the
-   * handler and the engine never run).
+   * claim is present. It changes only the guarded routes that carry NO
+   * :workspaceId path param: POST /assistant/chat and the connected-accounts
+   * provider routes (stats, analyze, cleanup plan/execute, organize,
+   * unsubscribe, undo, restore, archive-download, cleanup activity). Every
+   * other guarded route carries the param (mail, calendar, calendar-devices,
+   * spaces, workspaces/:workspaceId/* and the rest), so their resolution is
+   * unchanged. With tenancy off, a header-less request to such a route now
+   * resolves the caller's own default membership before the bootstrap
+   * workspace (a non-bootstrap target stays membership-checked, as before).
+   * A caller with no active membership at all keeps the bootstrap fallback,
+   * which the MEMBER-floored routes refuse before the handler or engine runs.
    *
    * Also returns the ACTIVE membership list this call loaded (EO-GUARD-P3-2):
    * the F-0 tier loads one via ownDefaultWorkspace, and canActivate hands it
