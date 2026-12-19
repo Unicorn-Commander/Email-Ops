@@ -393,7 +393,7 @@ function LegacyCalendarPage() {
         setCalendarId(DEMO_CALENDAR_ID);
         setEvents(DEMO_EVENTS);
         setLoad('ready');
-        setError('Davis is not reachable in this development environment; fictional demo fixtures are shown.');
+        setError('The calendar service is not reachable in this development environment; fictional demo fixtures are shown.');
       } else {
         setLoad('error');
         setError(errorMessage(loadError, 'Could not load the calendar.'));
@@ -432,7 +432,7 @@ function LegacyCalendarPage() {
           setDemoMode(true);
           setEvents(DEMO_EVENTS);
           setLoad('ready');
-          setError('Davis is not reachable in this development environment; fictional demo fixtures are shown.');
+          setError('The calendar service is not reachable in this development environment; fictional demo fixtures are shown.');
         } else {
           setLoad('error');
           setError(errorMessage(loadError, 'Could not load events.'));
