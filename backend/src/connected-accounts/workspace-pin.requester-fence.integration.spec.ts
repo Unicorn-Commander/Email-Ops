@@ -75,6 +75,7 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
   let bUser: any;
   let xUser: any;
   let yUser: any;
+  let abUser: any;
   const prev = {
     db: process.env.DATABASE_URL,
     admin: process.env.ADMIN_DATABASE_URL,
@@ -130,6 +131,7 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
     bUser = await mkUser('b');
     xUser = await mkUser('x');
     yUser = await mkUser('y');
+    abUser = await mkUser('ab');
     await prisma.membership.createMany({
       data: [
         // pin (the brief's fixture): MEMBER of A (the non-default pin target)
@@ -142,6 +144,10 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
         // x and y: both plain MEMBERs of X; x's is the default.
         { userKey: xUser.keycloakId, workspaceId: wsX, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
         { userKey: yUser.keycloakId, workspaceId: wsX, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE },
+        // abUser (EO238 W4): a MEMBER of both A (default) and B, so only the
+        // workspace pin (not the requester fence or the floor) can 404 them.
+        { userKey: abUser.keycloakId, workspaceId: wsA, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
+        { userKey: abUser.keycloakId, workspaceId: wsB, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE },
       ],
     });
     const config = new ConfigService({
@@ -181,7 +187,7 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
       await prisma.cleanupBatch.deleteMany({ where: { workspaceId: { in: [wsA, wsB, wsX] } } });
       await prisma.membership.deleteMany({ where: { workspaceId: { in: [wsA, wsB, wsX] } } });
       await prisma.workspace.deleteMany({ where: { id: { in: [wsA, wsB, wsX] } } });
-      await prisma.user.deleteMany({ where: { id: { in: [pin?.id, bUser?.id, xUser?.id, yUser?.id] } } });
+      await prisma.user.deleteMany({ where: { id: { in: [pin?.id, bUser?.id, xUser?.id, yUser?.id, abUser?.id] } } });
       await prisma.$disconnect();
     }
     for (const [name, value] of Object.entries({
@@ -407,6 +413,18 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
       expect(res.status).toBe(404);
       const ghost = await call(bUser, 'POST', '/connected-accounts/gmail/undo', { batchId: randomUUID() }, wsB);
       expect(ghost.status).toBe(404);
+    });
+
+    it('EO238 W4: a MEMBER of both A and B undoing their OWN A batch under header B 404s (the pin alone)', async () => {
+      const staged = await call(abUser, 'POST', '/connected-accounts/gmail/cleanup/execute', executeBody(), wsA);
+      expect(staged.status).toBe(201);
+      const ownA = (await staged.json()).batch_id;
+      const res = await call(abUser, 'POST', '/connected-accounts/gmail/undo', { batchId: ownA }, wsB);
+      expect(res.status).toBe(404);
+      // Positive control: the same caller, the same batch, header A finds it.
+      const inA = await call(abUser, 'POST', '/connected-accounts/gmail/undo', { batchId: ownA }, wsA);
+      expect(inA.status).toBe(201);
+      expect((await inA.json()).batch_id).toBe(ownA);
     });
 
     it('header-A activity lists the header-A batch', async () => {
