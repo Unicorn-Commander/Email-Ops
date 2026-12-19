@@ -131,6 +131,9 @@ const INTEGRATION_SPECS = [
   // EO-APPROVAL-NOTE-2 (P2-1): the note never reaches the engine payload on the
   // bulk / scheduled / standing send paths, and a mode-omitted note request 400s.
   'email/approval-note-engine-payload.integration.spec.ts',
+  // EO-CHAT-FIX-1: POST /assistant/chat is fenced to workspace MEMBERs (real
+  // guards + memberships; zero-membership and VIEWER never reach the engine).
+  'connected-accounts/assistant.chat-fence.integration.spec.ts',
 ];
 
 const base = {
