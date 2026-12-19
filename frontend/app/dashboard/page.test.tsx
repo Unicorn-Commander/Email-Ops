@@ -44,13 +44,18 @@ afterEach(() => {
 const SWEEP_LINE = 'Last sweep freed estimated storage safely.';
 const NEUTRAL_LINE = 'Nothing needs your attention right now.';
 
+/** Calls to the cleanup-activity endpoint, so assertions wait for the fetch. */
+let activityCalls = 0;
+
 /** Hermetic fixture: linked account, clean stats, switchable cleanup activity. */
 function fixture(activityItems: unknown[]) {
+  activityCalls = 0;
   dom.window.localStorage.setItem('user', JSON.stringify({ id: 'u-1', email: 'dana@example.com' }));
   const response = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes('/connected-accounts/gmail/cleanup/activity')) {
+      activityCalls += 1;
       return response({ items: activityItems });
     }
     if (url.includes('/connected-accounts/gmail/stats')) {
@@ -91,36 +96,60 @@ async function renderPage() {
   );
 }
 
+/** A cleanup batch as the activity endpoint returns it (states from the API). */
+function batch(state: string) {
+  return {
+    id: `batch-${state}`,
+    provider: 'gmail',
+    action: 'trash',
+    mode: 'trash',
+    state,
+    summary: 'Trashed 30 threads',
+    params: '',
+    result: '',
+    backup_ref: null,
+    undoable: false,
+  };
+}
+
+/** Wait until the cleanup-activity fixture has been called and settled. */
+async function settleActivity() {
+  await testing.waitFor(() => assert.ok(activityCalls >= 1));
+  // One more tick so the state update from the resolved fetch has rendered.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+/** Render with the given activity items and return the settled page text. */
+async function renderWithActivity(activityItems: unknown[]): Promise<string> {
+  const { screen, waitFor } = testing;
+  fixture(activityItems);
+  await renderPage();
+  await waitFor(() => assert.ok(screen.getByText(/Inbox's clean\. Nothing needs you\./)));
+  await settleActivity();
+  return dom.window.document.body.textContent ?? '';
+}
+
 describe('Dashboard AllClear sweep copy (EO-FIRST-RUN-BATCH-1 E5)', () => {
   it('never claims a sweep on an inbox that has none', async () => {
-    const { screen, waitFor } = testing;
-    fixture([]);
-    await renderPage();
-    await waitFor(() => assert.ok(screen.getByText(/Inbox's clean\. Nothing needs you\./)));
-    const bodyText = dom.window.document.body.textContent ?? '';
+    const bodyText = await renderWithActivity([]);
     assert.equal(bodyText.includes(SWEEP_LINE), false);
     assert.ok(bodyText.includes(NEUTRAL_LINE));
   });
 
-  it('keeps the sweep line once cleanup activity exists', async () => {
-    const { screen, waitFor } = testing;
-    fixture([
-      {
-        id: 'batch-1',
-        provider: 'gmail',
-        action: 'trash',
-        mode: 'trash',
-        state: 'done',
-        summary: 'Trashed 30 threads',
-        params: '',
-        result: '',
-        backup_ref: null,
-        undoable: false,
-      },
-    ]);
-    await renderPage();
-    await waitFor(() => assert.ok(screen.getByText(/Inbox's clean\. Nothing needs you\./)));
-    const bodyText = dom.window.document.body.textContent ?? '';
+  for (const state of ['pending', 'rejected', 'failed', 'undone', 'canceled']) {
+    it(`shows the neutral line when the only batch is ${state}`, async () => {
+      const bodyText = await renderWithActivity([batch(state)]);
+      assert.equal(
+        bodyText.includes(SWEEP_LINE),
+        false,
+        `a ${state} batch freed nothing, so no sweep claim`,
+      );
+      assert.ok(bodyText.includes(NEUTRAL_LINE));
+    });
+  }
+
+  it('keeps the sweep line once a completed batch exists', async () => {
+    const bodyText = await renderWithActivity([batch('completed')]);
     assert.ok(bodyText.includes(SWEEP_LINE));
     assert.equal(bodyText.includes(NEUTRAL_LINE), false);
   });

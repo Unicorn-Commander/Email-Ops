@@ -25,7 +25,8 @@ export default function DashboardPage() {
   const percent = storagePercent(stats);
 
   // E5: "Last sweep freed..." may only claim a sweep when one actually ran.
-  // Cleanup activity is the app's record of sweeps; failures read as none.
+  // Only completed batches freed anything; pending, rejected, failed, undone
+  // and canceled batches freed nothing in the end. Failures read as none.
   const [sweepRuns, setSweepRuns] = useState(0);
   useEffect(() => {
     if (!activeAccount.linked) {
@@ -35,7 +36,8 @@ export default function DashboardPage() {
     let alive = true;
     void cleanupActivity(activeProvider)
       .then((result) => {
-        if (alive) setSweepRuns((result.items ?? []).length);
+        if (alive)
+          setSweepRuns((result.items ?? []).filter((item) => item.state === 'completed').length);
       })
       .catch(() => {
         if (alive) setSweepRuns(0);
@@ -54,7 +56,7 @@ export default function DashboardPage() {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge variant={activeAccount.linked ? 'success' : 'warning'} dot>
-                  {activeAccount.linked ? 'broker linked' : 'connect needed'}
+                  {activeAccount.linked ? 'Mailbox connected' : 'Connect a mailbox'}
                 </Badge>
                 <Badge variant="protected">metadata only</Badge>
               </div>
@@ -326,7 +328,7 @@ function NeedsYouQueue({
           tone: 'warning',
           glyph: 'plug',
           title: 'Connect a provider mailbox',
-          subtitle: 'Broker sign-in is required before any scan starts.',
+          subtitle: 'Connect a provider mailbox before any scan starts.',
           count: '1',
           href: '/accounts',
           rows: ['Scopes are shown before fetch.', 'No message content is read.'],
@@ -362,7 +364,7 @@ function NeedsYouQueue({
           subtitle: unavailableReason,
           count: '!',
           href: '/accounts',
-          rows: ['Reconnect through the broker.', 'The cleaner engine may be dormant.'],
+          rows: ['Reconnect your mailbox from Accounts.', 'The cleaner engine may be dormant.'],
         }
       : null,
   ];
