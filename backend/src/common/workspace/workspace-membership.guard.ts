@@ -2,7 +2,7 @@ import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@
 import { Reflector } from '@nestjs/core';
 import { User, WorkspaceRole } from '@prisma/client';
 import { MembershipService } from './membership.service';
-import { resolveWorkspaceId, defaultWorkspaceId, WithWorkspaceClaim } from './workspace.util';
+import { defaultWorkspaceId, WithWorkspaceClaim } from './workspace.util';
 import { NoWorkspaceAccessException } from '../../auth/no-workspace-access.exception';
 import { roleAtLeast } from './role-rank';
 import {
@@ -15,7 +15,9 @@ import {
  *
  * Addressing precedence for the requested workspace (D4):
  *   path param `workspaceId`/`workspace_id` → `X-Workspace-Id` header →
- *   `workspace_id` claim (surfaced as req.user.__workspaceClaim).
+ *   `workspace_id` claim (surfaced as req.user.__workspaceClaim) →
+ *   the caller's own default ACTIVE membership (EO-VIEWER-WRITE-FIX-1, F-0) →
+ *   the configured bootstrap default.
  *
  * Behavior is gated by EMAIL_OPS_TENANCY_ENABLED (default OFF) inside
  * MembershipService.resolveAndAuthorize:
@@ -45,11 +47,7 @@ export class WorkspaceMembershipGuard implements CanActivate {
       throw new ForbiddenException('Authentication required.');
     }
 
-    const requested =
-      req?.params?.workspaceId ??
-      req?.params?.workspace_id ??
-      req?.headers?.['x-workspace-id'] ??
-      resolveWorkspaceId(user, defaultWorkspaceId());
+    const requested = await this.resolveRequestedWorkspace(req, user);
 
     let resolved: Awaited<ReturnType<MembershipService['resolveWithRole']>>;
     try {
@@ -83,6 +81,38 @@ export class WorkspaceMembershipGuard implements CanActivate {
     req.workspaceId = workspaceId;
     req.workspaceRole = role;
     return true;
+  }
+
+  /**
+   * The workspace a request addresses (D4 precedence). The first three tiers
+   * are explicit addressing and are unchanged. The fourth tier — EO-VIEWER-
+   * WRITE-FIX-1 (F-0), found on dogfood (EO-CUT-F412) — is for routes that
+   * address NO workspace: POST /assistant/chat (the cockpit's buffered
+   * fallback, frontend/components/mail/AgentChat.tsx:205-215, which sends no
+   * X-Workspace-Id) used to fall through to the BOOTSTRAP default, 403-ing a
+   * customer whose membership is in their own workspace ("Not a member of the
+   * requested workspace."). It now resolves the caller's own default ACTIVE
+   * membership — the isDefault one else the oldest active, the same choice the
+   * cockpit makes (ActiveWorkspaceProvider.tsx: stored id ?? is_default ??
+   * first) and resolveAndAuthorize already makes for a no-target request
+   * (membership.service.ts:229-231). It fires only when no param, header or
+   * claim is present; every workspace-scoped route carries a :workspaceId
+   * param, so their resolution is unchanged. A caller with no active
+   * membership at all keeps the bootstrap fallback and fails closed (403; the
+   * handler and the engine never run).
+   */
+  private async resolveRequestedWorkspace(
+    req: { params?: Record<string, unknown>; headers?: Record<string, unknown> },
+    user: User & Partial<WithWorkspaceClaim>,
+  ): Promise<string> {
+    const explicit =
+      req?.params?.workspaceId ?? req?.params?.workspace_id ?? req?.headers?.['x-workspace-id'];
+    if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+    const claim = user?.__workspaceClaim;
+    if (typeof claim === 'string' && claim.trim()) return claim.trim();
+    const own = await this.membership.ownDefaultWorkspaceId(user);
+    if (own) return own;
+    return defaultWorkspaceId();
   }
 
   /** The @RequireWorkspaceRole floor declared on the handler (or its class). */

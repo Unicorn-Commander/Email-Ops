@@ -26,10 +26,11 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import { User } from '@prisma/client';
+import { User, WorkspaceRole } from '@prisma/client';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
@@ -308,6 +309,7 @@ export class CalendarController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('calendars')
   async createCalendar(
     @ResolvedWorkspace() workspaceId: string,
@@ -335,6 +337,7 @@ export class CalendarController {
     return this.calendar.getCalendar(workspaceId, personUid(user, request), request, calendarId);
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Patch('calendars/:calendarId')
   async updateCalendar(
     @ResolvedWorkspace() workspaceId: string,
@@ -356,6 +359,7 @@ export class CalendarController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete('calendars/:calendarId')
   async deleteCalendar(
     @ResolvedWorkspace() workspaceId: string,
@@ -437,6 +441,7 @@ export class CalendarController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('events')
   async createEvent(
     @ResolvedWorkspace() workspaceId: string,
@@ -452,6 +457,7 @@ export class CalendarController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Patch('events/:eventId')
   async updateEvent(
     @ResolvedWorkspace() workspaceId: string,
@@ -472,6 +478,7 @@ export class CalendarController {
     );
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete('events/:eventId')
   async deleteEvent(
     @ResolvedWorkspace() workspaceId: string,

@@ -134,6 +134,22 @@ const INTEGRATION_SPECS = [
   // EO-CHAT-FIX-1: POST /assistant/chat is fenced to workspace MEMBERs (real
   // guards + memberships; zero-membership and VIEWER never reach the engine).
   'connected-accounts/assistant.chat-fence.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 (F-0): the unaddressed assistant chat resolves the
+  // caller's own default workspace, not the bootstrap default.
+  'connected-accounts/assistant.chat-own-default.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 (F-1): cleanup/execute + organize are floored to
+  // workspace MEMBERs; a VIEWER never reaches the cleaner service.
+  'connected-accounts/cleanup.role-floor.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 (F-3): analyze + archive-download are floored to
+  // workspace MEMBERs; no analysis compute, no presigned URL for a VIEWER.
+  'connected-accounts/analyze.role-floor.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 (F-2): the calendar-devices / calendar / spaces
+  // write routes are floored to workspace MEMBERs.
+  'calendar-spaces.role-floor.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 send-back r2: guarded cleanup writes land in the
+  // guarded workspace (not the caller default) + the undo / archive-download
+  // requester fence (real cleaner service, real batch rows).
+  'connected-accounts/workspace-pin.requester-fence.integration.spec.ts',
 ];
 
 const base = {

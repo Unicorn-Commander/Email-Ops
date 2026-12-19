@@ -15,12 +15,13 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Allow, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
-import { User } from '@prisma/client';
+import { User, WorkspaceRole } from '@prisma/client';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { CalendarDevicesService } from './calendar-devices.service';
 import { CalendarService } from './calendar.service';
@@ -96,6 +97,7 @@ export class CalendarDevicesController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post()
   @Throttle({ short: { ttl: 60_000, limit: 5 }, long: { ttl: 3_600_000, limit: 30 } })
   async create(
@@ -126,6 +128,7 @@ export class CalendarDevicesController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':id')
   @Throttle({ short: { ttl: 60_000, limit: 5 }, long: { ttl: 3_600_000, limit: 30 } })
   async revoke(

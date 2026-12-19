@@ -142,6 +142,26 @@ export class MembershipService implements OnModuleInit {
   }
 
   /**
+   * EO-VIEWER-WRITE-FIX-1 (F-0): the workspace a request that addresses NONE
+   * should run in. For a PAT, the workspace it is bound to (EO-TOK-2 — the
+   * same override resolveAndAuthorize applies); otherwise the caller's own
+   * default ACTIVE membership — the `isDefault` one else the oldest active
+   * (listActiveMemberships orders isDefault desc, createdAt asc). That is the
+   * same choice the cockpit makes (components/ActiveWorkspaceProvider.tsx:
+   * stored id ?? is_default ?? first, over the list_my_workspaces order) and
+   * the one resolveAndAuthorize already makes for a no-target request
+   * (:229-231). Returns null when the caller has no active membership at all
+   * — the guard then keeps the bootstrap fallback and fails closed.
+   */
+  async ownDefaultWorkspaceId(user: Pick<User, 'id' | 'keycloakId'>): Promise<string | null> {
+    const bound = (user as { __patAuth?: { workspaceId?: string } }).__patAuth?.workspaceId;
+    if (typeof bound === 'string' && bound.trim()) return bound.trim();
+    const memberships = await this.listActiveMemberships(user);
+    const def = memberships.find((m) => m.isDefault) ?? memberships[0];
+    return def ? def.workspaceId : null;
+  }
+
+  /**
    * Resolve the workspace a request should run in for `user`, and ensure the
    * user is an active member of it.
    *

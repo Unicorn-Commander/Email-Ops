@@ -6,8 +6,10 @@ import {
   Get,
   Param,
   Post,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import { Request } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import {
   ArrayMaxSize,
@@ -18,17 +20,18 @@ import {
   IsOptional,
   IsString,
 } from 'class-validator';
-import { User } from '@prisma/client';
+import { User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { MembershipService } from '../common/workspace/membership.service';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
+import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { ConnectedAccountsService } from './connected-accounts.service';
 import {
   CleanupExecutionResult,
   CleanupMode,
   CleanupPlanResult,
-  CleanupWriteMode,
   ConnectedProvider,
 } from './connected-accounts.types';
 import { checkCleanerEntitlement } from './entitlement';
@@ -145,80 +148,123 @@ export class ConnectedAccountsController {
   }
 
   @Get(':provider/stats')
+  @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({
     summary: 'Read aggregate inbox stats for a linked provider account.',
   })
   @ApiResponse({ status: 200, description: 'Stats, or a degrade-clean unavailable result.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
-  async stats(@CurrentUser() user: User, @Param('provider') providerParam: string) {
+  async stats(
+    @CurrentUser() user: User,
+    @Param('provider') providerParam: string,
+    @Req() req?: Request & { workspaceId?: string },
+  ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO238 round W3: a read, so the membership guard alone (VIEWER is fine);
+    // the guarded workspace honours X-Workspace-Id for the SKU check.
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     return this.connectedAccounts.getInboxStats(user, provider);
   }
 
   @Post(':provider/analyze')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Run a read-only inbox analysis for a linked provider account.',
   })
   @ApiResponse({ status: 200, description: 'Analysis, or a degrade-clean unavailable result.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
-  async analyze(@CurrentUser() user: User, @Param('provider') providerParam: string) {
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no analysis run.' })
+  async analyze(
+    @CurrentUser() user: User,
+    @Param('provider') providerParam: string,
+    @Req() req: Request & { workspaceId?: string },
+  ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     return this.connectedAccounts.analyzeInbox(user, provider);
   }
 
   @Post(':provider/cleanup/plan')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Build a dry-run cleanup plan with protected and safe rows separated.',
   })
   @ApiResponse({ status: 200, description: 'The cleanup plan.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no plan compute.' })
   async plan(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupPlanBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO238 round W3: plan runs engine compute, so it takes the same MEMBER
+    // floor as analyze, in the guarded workspace (X-Workspace-Id honoured).
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.planCleanup(user, provider, body.criteria ?? {});
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): pin the plan to the resolved
+    // workspace so the service never re-resolves to the caller's default.
+    return this.connectedAccounts.planCleanup(user, provider, body.criteria ?? {}, workspaceId);
   }
 
   @Post(':provider/cleanup/execute')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary:
       'Stage (default) or execute a cleanup plan as trash or delete. Immediate execution requires confirm=true; permanent delete also requires confirm_token=ARCHIVE. Verified archive-before-purge is preserved on the execute path.',
   })
   @ApiResponse({ status: 200, description: 'The cleanup execution (or staged) result.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
+  @ApiResponse({
+    status: 403,
+    description: 'Viewer or no membership: the engine write is never staged.',
+  })
   async execute(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupExecuteBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ): Promise<CleanupExecutionResult> {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.executeCleanup(user, provider, body.plan, body.mode, {
-      confirm: body.confirm === true,
-      confirmToken: body.confirm_token ?? null,
-    });
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): the batch is written in the
+    // GUARDED workspace (the one the MEMBER floor passed in), never in the
+    // caller's default resolved by the service.
+    return this.connectedAccounts.executeCleanup(
+      user,
+      provider,
+      body.plan,
+      body.mode,
+      {
+        confirm: body.confirm === true,
+        confirmToken: body.confirm_token ?? null,
+      },
+      workspaceId,
+    );
   }
 
   @Post(':provider/organize')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Organize messages by label/archive semantics (degrade-clean audit batch).',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no label/archive write.' })
   async organize(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupOrganizeBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     const criteria = {
       ...(body.criteria ?? {
@@ -228,82 +274,125 @@ export class ConnectedAccountsController {
       // Surface-level messageIds wins when present so the UI selection is honoured.
       ...(Array.isArray(body.messageIds) ? { messageIds: body.messageIds } : {}),
     };
-    return this.connectedAccounts.organize(user, provider, criteria);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): organize batch lands in the
+    // guarded workspace, not the caller's default.
+    return this.connectedAccounts.organize(user, provider, criteria, workspaceId);
   }
 
   @Post(':provider/unsubscribe')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Unsubscribe from a sender group (audit batch; degrade-clean if no engine write).',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no unsubscribe staged.' })
   async unsubscribe(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupUnsubscribeBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.unsubscribe(user, provider, body.senderGroup);
+    // EO238 round W1: an unsubscribe is outward-facing (mail or a third-party
+    // POST on approve), so it takes the same MEMBER floor and workspace pin as
+    // execute: the batch is staged in the guarded workspace.
+    return this.connectedAccounts.unsubscribe(user, provider, body.senderGroup, workspaceId);
   }
 
   @Post(':provider/undo')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Undo a cleanup batch (audit state update; best-effort revert semantics).',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no batch undo.' })
   async undo(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupUndoBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.undoBatch(user, provider, body.batchId);
+    // EO-VIEWER-WRITE-FIX-1 send-back r3 (P2): undo the batch in the guarded
+    // workspace — a batch staged in A is not reachable (404) from B.
+    return this.connectedAccounts.undoBatch(user, provider, body.batchId, workspaceId);
   }
 
   @Post(':provider/cleanup/:batchId/restore')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Restore a cleanup batch from a live cloud archive.',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no batch restore.' })
   async restore(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Param('batchId') batchId: string,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.undoBatch(user, provider, batchId);
+    // EO-VIEWER-WRITE-FIX-1 send-back r3 (P2): same guard + workspace pin as
+    // undo — the restore runs in the workspace the floor passed in.
+    return this.connectedAccounts.undoBatch(user, provider, batchId, workspaceId);
   }
 
   @Get(':provider/cleanup/:batchId/archive-download')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Create a short-lived presigned archive download URL.',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no presigned URL.' })
   async archiveDownload(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Param('batchId') batchId: string,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.getArchiveDownloadUrl(user, provider, batchId);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): the presigned URL is minted
+    // against the batch in the guarded workspace (a foreign batch id 404s).
+    return this.connectedAccounts.getArchiveDownloadUrl(user, provider, batchId, workspaceId);
   }
 
   @Get(':provider/cleanup/activity')
+  @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({
     summary: 'List recent cleanup activity batches for the provider.',
   })
-  async activity(@CurrentUser() user: User, @Param('provider') providerParam: string) {
+  async activity(
+    @CurrentUser() user: User,
+    @Param('provider') providerParam: string,
+    @Req() req: Request & { workspaceId?: string },
+  ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    // Reads: the membership guard is enough (any member, VIEWER included, sees
+    // only the batches they requested; the service applies the requester
+    // fence); the workspace pin makes the X-Workspace-Id header decide which
+    // workspace is listed.
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return { items: await this.connectedAccounts.listCleanupActivity(user, provider) };
+    return { items: await this.connectedAccounts.listCleanupActivity(user, provider, workspaceId) };
   }
 
-  private resolveWorkspace(user: User): Promise<string> {
-    return this.membership.resolveAndAuthorize(user, null);
+  private resolveWorkspace(user: User, req?: { workspaceId?: unknown }): Promise<string> {
+    // EO-VIEWER-WRITE-FIX-1 (F-1/F-3): when the WorkspaceMembershipGuard
+    // resolved the workspace (stashed on req.workspaceId), the handler must
+    // run in the SAME workspace the role floor was checked in — otherwise a
+    // request naming a second membership would floor-check workspace A and
+    // write in workspace B. Routes without the guard keep the old behavior.
+    const stashed = req?.workspaceId;
+    const explicit = typeof stashed === 'string' && stashed.trim() ? stashed : null;
+    return this.membership.resolveAndAuthorize(user, explicit);
   }
 
   private async requireCleanerEntitlement(user: User, workspaceId: string): Promise<void> {

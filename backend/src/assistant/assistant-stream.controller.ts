@@ -503,7 +503,9 @@ export class AssistantStreamController {
     user: User,
     a: RawAction,
   ): Promise<StagedCleanup> {
-    void workspaceId; // the service re-resolves the workspace from the user claim
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): stage in the SESSION workspace
+    // (the one the MEMBER floor was checked in), not the user's default —
+    // mirrors stageNativeCleanup, which already pins its workspace.
     const rawAction = String(a.action ?? 'TRASH')
       .trim()
       .toUpperCase();
@@ -558,6 +560,7 @@ export class AssistantStreamController {
         mapped.mode,
         mapped.action,
         criteria,
+        workspaceId,
       );
       const count = result.plan?.counts?.safe ?? 0;
       const bytes = result.plan?.freesBytes ?? 0;

@@ -1699,7 +1699,14 @@ export class ConnectedAccountsTools {
     if (!gate.allowed) {
       throw new ForbiddenException(gate.reason);
     }
-    return this.connectedAccounts.planCleanup(user, args.provider, args.criteria ?? {});
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): plan in the resolved workspace
+    // (honours an explicit workspace_id), not the caller's default.
+    return this.connectedAccounts.planCleanup(
+      user,
+      args.provider,
+      args.criteria ?? {},
+      workspaceId,
+    );
   }
 
   async cleanTrash(
@@ -1721,6 +1728,7 @@ export class ConnectedAccountsTools {
       'trash',
       'TRASH',
       args.criteria ?? {},
+      workspaceId,
     );
   }
 
@@ -1743,6 +1751,7 @@ export class ConnectedAccountsTools {
       'delete',
       args.provider === 'gmail' ? 'TRASH' : 'DELETE',
       args.criteria ?? {},
+      workspaceId,
     );
   }
 
@@ -1765,6 +1774,7 @@ export class ConnectedAccountsTools {
       'archive',
       'ORGANIZE',
       args.criteria ?? {},
+      workspaceId,
     );
   }
 
@@ -1787,6 +1797,7 @@ export class ConnectedAccountsTools {
       'unsubscribe',
       'UNSUBSCRIBE',
       { senderGroup: args.sender_group },
+      workspaceId,
     );
   }
 
@@ -1799,7 +1810,9 @@ export class ConnectedAccountsTools {
     if (!gate.allowed) {
       throw new ForbiddenException(gate.reason);
     }
-    return this.connectedAccounts.undoBatch(user, args.provider, args.batch_id);
+    // EO-VIEWER-WRITE-FIX-1 send-back r3 (P2): undo in the resolved workspace
+    // (honours an explicit workspace_id), not the caller's default.
+    return this.connectedAccounts.undoBatch(user, args.provider, args.batch_id, workspaceId);
   }
 
   private async cleanerGate(user: User, workspaceId: string) {

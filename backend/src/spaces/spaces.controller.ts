@@ -38,9 +38,10 @@ import {
   MaxLength,
   MinLength,
 } from 'class-validator';
-import { SpaceVisibility, User } from '@prisma/client';
+import { SpaceVisibility, User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
@@ -134,6 +135,7 @@ export class SpacesController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post()
   @ApiOperation({ summary: 'Create a space (personal by default; team = shared).' })
   @ApiResponse({ status: 201, description: 'The created space.' })
@@ -152,6 +154,7 @@ export class SpacesController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Patch(':id')
   @ApiOperation({ summary: 'Rename / recolor / reorder / re-scope a space.' })
   @ApiResponse({ status: 200, description: 'The updated space.' })
@@ -183,6 +186,7 @@ export class SpacesController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete(':id')
   @ApiOperation({ summary: 'Delete a space (owner-only for personal).' })
   @ApiResponse({ status: 200, description: 'Deleted.' })
@@ -205,6 +209,7 @@ export class SpacesController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put(':id/mailboxes')
   @ApiOperation({ summary: "Replace the space's mailbox membership set." })
   @ApiResponse({ status: 200, description: 'The updated space.' })
@@ -229,6 +234,7 @@ export class SpacesController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Put(':id/agents')
   @ApiOperation({ summary: "Replace the space's agent membership set." })
   @ApiResponse({ status: 200, description: 'The updated space.' })
