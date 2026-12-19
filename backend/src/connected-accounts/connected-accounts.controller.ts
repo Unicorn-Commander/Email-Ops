@@ -362,8 +362,10 @@ export class ConnectedAccountsController {
     @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    // Reads: the membership guard is enough (a VIEWER sees their own history);
-    // the workspace pin makes the X-Workspace-Id header decide what is listed.
+    // Reads: the membership guard is enough (any member, VIEWER included, sees
+    // only the batches they requested; the service applies the requester
+    // fence); the workspace pin makes the X-Workspace-Id header decide which
+    // workspace is listed.
     const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     return { items: await this.connectedAccounts.listCleanupActivity(user, provider, workspaceId) };

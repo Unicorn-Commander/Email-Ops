@@ -435,6 +435,15 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
       expect(body.batch_id).toBe(batchX.id);
     });
 
+    it('EO238 W2: another MEMBER of the same workspace does not see the batch in activity; the requester does', async () => {
+      const denied = await call(yUser, 'GET', '/connected-accounts/gmail/cleanup/activity', undefined, wsX);
+      expect(denied.status).toBe(200);
+      expect((await denied.json()).items.map((item: any) => item.id)).not.toContain(batchX.id);
+      const own = await call(xUser, 'GET', '/connected-accounts/gmail/cleanup/activity', undefined, wsX);
+      expect(own.status).toBe(200);
+      expect((await own.json()).items.map((item: any) => item.id)).toContain(batchX.id);
+    });
+
     it('another MEMBER cannot mint a presigned URL for a batch they did not request', async () => {
       const live = await liveArchiveBatch(wsX, xUser.keycloakId);
       const denied = await call(

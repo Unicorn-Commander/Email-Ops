@@ -1180,7 +1180,10 @@ export class ConnectedAccountsService {
       ucUidOf(user as WithWorkspaceClaim),
       (tx) =>
         tx.cleanupBatch.findMany({
-          where: { workspaceId, provider },
+          // EO238 round W2 (Class B): the caller's own batches only, the same
+          // requester fence as undo and archive-download. Another member's
+          // sender lists and queries are not listed.
+          where: { workspaceId, provider, requestedByUcUid: ucUidOf(user as WithWorkspaceClaim) },
           orderBy: { createdAt: 'desc' },
           take: 25,
         }),
