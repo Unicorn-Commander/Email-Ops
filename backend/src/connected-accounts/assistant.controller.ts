@@ -1,7 +1,10 @@
 import { BadRequestException, Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
+import { WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { ConnectedAccountsEnginePort } from './connected-accounts.port';
 
 const MAX_CONTEXT_BYTES = 32 * 1024; // 32 KB serialized cap on the context blob
@@ -36,18 +39,25 @@ export function assertContextSize(context: Record<string, unknown> | undefined):
 /**
  * The conversational agent surface for the Email-Ops cockpit. A thin proxy to
  * the Cleaner Engine's LLM chat endpoint (which fronts the LiteLLM gateway) so
- * the operator can ask about their inbox and get agentic help. Auth is the same
- * session bearer as the rest of the cockpit; no new capability is exposed —
- * this only reaches the already-running engine.
+ * the operator can ask about their inbox and get agentic help.
+ *
+ * EO-CHAT-FIX-1: every turn spends inference compute, so a signed-in identity
+ * alone is not enough. The route sits behind the same WorkspaceMembershipGuard
+ * as its workspace-scoped twin (assistant-stream.controller.ts). The guard
+ * resolves the workspace by its usual precedence (X-Workspace-Id header, then
+ * the workspace claim / bootstrap default), fails closed for a caller with no
+ * active membership, and the MEMBER floor refuses a VIEWER before the handler
+ * (and the engine) is ever reached.
  */
 @ApiTags('assistant')
 @ApiBearerAuth()
 @Controller('assistant')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
 export class AssistantController {
   constructor(private readonly engine: ConnectedAccountsEnginePort) {}
 
   @Post('chat')
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @HttpCode(200)
   @ApiOperation({ summary: 'Send a message to the Email-Ops assistant and get a reply.' })
   @ApiResponse({ status: 200, description: 'The assistant reply, or an unavailable note.' })
