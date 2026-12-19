@@ -27,6 +27,16 @@ export interface MailDomainVerificationChallenge {
 const domainsBase = (workspaceId: string) =>
   `/workspaces/${encodeURIComponent(workspaceId)}/mail-domains`;
 
+/**
+ * EO-FIRST-RUN-BATCH-1 (E1): the backend refuses to create a mailbox whose
+ * address domain is not bound and verified for the workspace. This predicate
+ * recognizes that specific refusal so callers can show the plain
+ * NoVerifiedDomainNotice instead of the raw 403 text.
+ */
+export function isUnboundDomainRefusal(message: string): boolean {
+  return /is not bound and verified for this workspace/.test(message);
+}
+
 export async function listMailDomains(
   workspaceId: string,
   token?: string,

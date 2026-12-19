@@ -48,6 +48,8 @@ import {
   type MailboxView,
   type UpdateMailboxBody,
 } from '@/lib/mailboxApi';
+import { isUnboundDomainRefusal, listMailDomains } from '@/lib/mailDomainsApi';
+import { NoVerifiedDomainNotice } from '@/components/NoVerifiedDomainNotice';
 import {
   getProvisioningPolicy,
   setProvisioningPolicy,
@@ -121,6 +123,8 @@ function messageOf(err: unknown, fallback: string): string {
   return fallback;
 }
 
+
+
 /** Result of a create/update — lets the caller show inline feedback. */
 interface MutationOutcome {
   ok: boolean;
@@ -137,6 +141,10 @@ export default function MailboxesPage() {
   const [load, setLoad] = useState<Load>('loading');
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  // E1: does the workspace have a bound AND verified mail domain? null means
+  // unknown (domains call pending or not permitted for this role) and never
+  // disables the button; only a settled `false` does.
+  const [hasVerifiedDomain, setHasVerifiedDomain] = useState<boolean | null>(null);
 
   // A 401 anywhere means the session lapsed — bounce to login (suite pattern).
   const guard401 = useCallback(
@@ -163,6 +171,14 @@ export default function MailboxesPage() {
         setError(messageOf(err, 'Could not load mailboxes.'));
         setLoad('error');
       }
+      // E1: read the domain state from the same domains call the domains page
+      // uses. A failure leaves the state unknown; it never blocks the page.
+      try {
+        const domains = await listMailDomains(ws.workspace_id);
+        setHasVerifiedDomain(domains.items.some((domain) => domain.verified));
+      } catch {
+        setHasVerifiedDomain(null);
+      }
     },
     [guard401],
   );
@@ -176,6 +192,7 @@ export default function MailboxesPage() {
     if (!activeWorkspace) {
       setWorkspace(null);
       setHasWorkspace(false);
+      setHasVerifiedDomain(null);
       // Settle only once the org layer resolved (no membership → no mailboxes).
       if (workspaceLoad !== 'loading') setLoad('ready');
       return;
@@ -223,6 +240,11 @@ export default function MailboxesPage() {
 
   const activeCount = useMemo(() => items.filter((m) => m.active).length, [items]);
 
+  // E1: with no bound and verified domain, on-domain mailbox creation cannot
+  // succeed, so the New mailbox button is disabled and the plain notice is
+  // shown instead of letting the buyer hit the raw backend 403.
+  const noVerifiedDomain = hasVerifiedDomain === false;
+
   // Active rows stay in the owner groups; parked rows remain visible in their
   // own registry group without leaking into the active sending surface.
   const groups = useMemo(
@@ -245,8 +267,15 @@ export default function MailboxesPage() {
         loading={load === 'loading'}
         onRefresh={() => void refresh()}
         onNew={() => setCreateOpen(true)}
-        disableNew={load !== 'ready' || !workspace}
+        disableNew={load !== 'ready' || !workspace || noVerifiedDomain}
       />
+
+      {noVerifiedDomain && (
+        <Card padded className="border-warning/30 bg-warning-subtle">
+          <p className="text-sm font-medium text-primary">No verified domain is connected yet.</p>
+          <NoVerifiedDomainNotice className="mt-1 text-sm leading-6 text-tertiary" />
+        </Card>
+      )}
 
       <EmailHealthPanel />
 
@@ -257,7 +286,7 @@ export default function MailboxesPage() {
       ) : load === 'error' ? (
         <ErrorState message={error} onRetry={() => void refresh()} />
       ) : items.length === 0 ? (
-        <EmptyState onNew={() => setCreateOpen(true)} />
+        <EmptyState onNew={() => setCreateOpen(true)} disableNew={noVerifiedDomain} />
       ) : (
         <div className="space-y-6">
           {groups.map((group) => (
@@ -569,6 +598,9 @@ function CreateMailboxDialog({
   const [makeDefault, setMakeDefault] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  // E1: true when the backend refused because the address's domain is not
+  // bound and verified; the raw 403 text is never shown.
+  const [unboundDomain, setUnboundDomain] = useState(false);
 
   function reset() {
     setEmail('');
@@ -578,6 +610,7 @@ function CreateMailboxDialog({
     setPostmarkLane(false);
     setMakeDefault(true);
     setFormError(null);
+    setUnboundDomain(false);
     setSubmitting(false);
   }
 
@@ -608,14 +641,21 @@ function CreateMailboxDialog({
       reset();
       onClose();
     } else {
-      // Friendlier copy for the two governed failures.
-      const friendly =
-        res.status === 409
-          ? 'A mailbox with that address already exists in this workspace.'
-          : res.status === 403
-            ? res.error ?? 'The provisioning policy does not allow you to create this mailbox.'
-            : res.error ?? 'Could not create the mailbox.';
-      setFormError(friendly);
+      // Friendlier copy for the two governed failures. E1: the domain-not-bound
+      // 403 maps to the same plain notice the domains page shows; the raw
+      // backend text never reaches the screen.
+      if (res.status === 403 && res.error && isUnboundDomainRefusal(res.error)) {
+        setUnboundDomain(true);
+        setFormError(null);
+      } else {
+        const friendly =
+          res.status === 409
+            ? 'A mailbox with that address already exists in this workspace.'
+            : res.status === 403
+              ? res.error ?? 'The provisioning policy does not allow you to create this mailbox.'
+              : res.error ?? 'Could not create the mailbox.';
+        setFormError(friendly);
+      }
       setSubmitting(false);
     }
   }
@@ -726,6 +766,7 @@ function CreateMailboxDialog({
           </span>
         </label>
 
+        {unboundDomain && <NoVerifiedDomainNotice className="text-xs leading-5 text-tertiary" />}
         {formError && <p className="text-xs text-danger">{formError}</p>}
       </form>
     </Dialog>
@@ -1033,7 +1074,7 @@ function ListSkeleton() {
   );
 }
 
-function EmptyState({ onNew }: { onNew: () => void }) {
+function EmptyState({ onNew, disableNew }: { onNew: () => void; disableNew?: boolean }) {
   return (
     <Card padded className="overflow-hidden border-info/30 bg-info-subtle ring-1 ring-info/20">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -1057,7 +1098,7 @@ function EmptyState({ onNew }: { onNew: () => void }) {
             </p>
           </div>
         </div>
-        <Button onClick={onNew} className="shrink-0">
+        <Button onClick={onNew} disabled={disableNew} className="shrink-0">
           New mailbox
         </Button>
       </div>
