@@ -113,7 +113,7 @@ describe('effective Email-Ops entitlement resolver', () => {
       expect(mailbox.allowed).toBe(allowed);
       if (!allowed && current >= limit) {
         expect(mailbox.reason).toContain(
-          `your plan includes ${limit} hosted mailboxes; add more in Billing`,
+          `Your plan includes ${limit} hosted mailboxes, and this workspace has reached that limit.`,
         );
       }
     },

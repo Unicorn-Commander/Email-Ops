@@ -100,7 +100,7 @@ export class CalendarDevicesService {
       );
     } catch (error) {
       if (error instanceof CalendarBridgeError && error.status === 409) {
-        throw new ConflictException('The Davis mailbox is not ready for a device key.');
+        throw new ConflictException('This mailbox is not ready for a device key yet.');
       }
       throw new ServiceUnavailableException('The calendar device-key service is unavailable.');
     }
@@ -177,7 +177,7 @@ export class CalendarDevicesService {
     } catch {
       // Do not mark the local row revoked unless Davis confirmed it. The row
       // remains visible so the operator can retry the idempotent revoke.
-      throw new BadGatewayException('The Davis device-key revoke could not be confirmed.');
+      throw new BadGatewayException('We could not confirm the key was revoked. Try again.');
     }
 
     try {
@@ -197,7 +197,7 @@ export class CalendarDevicesService {
       // Davis already confirmed the revoke, but the local marker is still
       // missing. Keeping the row visible makes a retry safe and observable.
       throw new ServiceUnavailableException(
-        'Davis revoked the key, but Email-Ops could not record it.',
+        'The key was revoked, but we could not record it. Try again.',
       );
     }
   }
@@ -241,7 +241,7 @@ export class CalendarDevicesService {
   private assertDavisMailbox(provider: string): void {
     if (!['james', 'stalwart'].includes(provider.toLowerCase())) {
       throw new BadRequestException(
-        'Calendar device keys are available only for a Davis-backed mailbox.',
+        'Device keys work only for a mailbox with a calendar.',
       );
     }
   }

@@ -1,10 +1,11 @@
 'use client';
 
 import Link from 'next/link';
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Badge, Button, Card, Skeleton, SkeletonText, cn } from '@/components/ui';
 import { useConnectedAccounts } from '@/components/ConnectedAccountsProvider';
 import { useInboxStats } from '@/components/useInboxStats';
+import { cleanupActivity } from '@/lib/api';
 import {
   estimateReclaimableBytes,
   formatBytes,
@@ -23,6 +24,29 @@ export default function DashboardPage() {
   const reclaimable = estimateReclaimableBytes(stats);
   const percent = storagePercent(stats);
 
+  // E5: "Last sweep freed..." may only claim a sweep when one actually ran.
+  // Only completed batches freed anything; pending, rejected, failed, undone
+  // and canceled batches freed nothing in the end. Failures read as none.
+  const [sweepRuns, setSweepRuns] = useState(0);
+  useEffect(() => {
+    if (!activeAccount.linked) {
+      setSweepRuns(0);
+      return;
+    }
+    let alive = true;
+    void cleanupActivity(activeProvider)
+      .then((result) => {
+        if (alive)
+          setSweepRuns((result.items ?? []).filter((item) => item.state === 'completed').length);
+      })
+      .catch(() => {
+        if (alive) setSweepRuns(0);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeAccount.linked, activeProvider]);
+
   return (
     <div className="space-y-7">
       <header className="relative overflow-hidden rounded-[20px] border border-subtle bg-surface-raised shadow-token">
@@ -32,7 +56,7 @@ export default function DashboardPage() {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge variant={activeAccount.linked ? 'success' : 'warning'} dot>
-                  {activeAccount.linked ? 'broker linked' : 'connect needed'}
+                  {activeAccount.linked ? 'Mailbox connected' : 'Connect a mailbox'}
                 </Badge>
                 <Badge variant="protected">metadata only</Badge>
               </div>
@@ -92,6 +116,7 @@ export default function DashboardPage() {
         loading={load === 'loading'}
         stats={stats}
         unavailableReason={unavailableReason}
+        swept={sweepRuns > 0}
       />
     </div>
   );
@@ -279,11 +304,13 @@ function NeedsYouQueue({
   loading,
   stats,
   unavailableReason,
+  swept,
 }: {
   linked: boolean;
   loading: boolean;
   stats: ReturnType<typeof useInboxStats>['stats'];
   unavailableReason: string | null;
+  swept: boolean;
 }) {
   type QueueItem = {
     tone: QueueTone;
@@ -301,7 +328,7 @@ function NeedsYouQueue({
           tone: 'warning',
           glyph: 'plug',
           title: 'Connect a provider mailbox',
-          subtitle: 'Broker sign-in is required before any scan starts.',
+          subtitle: 'Connect a provider mailbox before any scan starts.',
           count: '1',
           href: '/accounts',
           rows: ['Scopes are shown before fetch.', 'No message content is read.'],
@@ -337,7 +364,7 @@ function NeedsYouQueue({
           subtitle: unavailableReason,
           count: '!',
           href: '/accounts',
-          rows: ['Reconnect through the broker.', 'The cleaner engine may be dormant.'],
+          rows: ['Reconnect your mailbox from Accounts.', 'The cleaner engine may be dormant.'],
         }
       : null,
   ];
@@ -365,7 +392,7 @@ function NeedsYouQueue({
           ))}
         </div>
       ) : items.length === 0 ? (
-        <AllClear />
+        <AllClear swept={swept} />
       ) : (
         <div className="grid gap-3 lg:grid-cols-2">
           {items.map((item) => (
@@ -432,7 +459,7 @@ function QueueCard({
   );
 }
 
-function AllClear() {
+function AllClear({ swept }: { swept: boolean }) {
   return (
     <Card padded className="overflow-hidden border-success/30 bg-success-subtle ring-1 ring-success/20">
       <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
@@ -451,9 +478,11 @@ function AllClear() {
           </div>
           <div>
             <p className="text-base font-semibold text-primary">Inbox&apos;s clean. Nothing needs you.</p>
+            {/* E5: claim a freed-storage sweep only when one actually ran. */}
             <p className="mt-1 text-sm text-tertiary">
-              Last sweep freed estimated storage safely. Run analysis again when you want a fresh
-              read-only scan.
+              {swept
+                ? 'Last sweep freed estimated storage safely. Run analysis again when you want a fresh read-only scan.'
+                : 'Nothing needs your attention right now. Run analysis when you want a fresh read-only scan.'}
             </p>
           </div>
         </div>

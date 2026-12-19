@@ -412,7 +412,7 @@ export class CalendarService {
     const mailbox = await this.visibleMailbox(workspaceId, ucUid, mailboxId);
     if (!mailbox) throw new NotFoundException('Mailbox not found in this workspace.');
     if (!['james', 'stalwart'].includes(mailbox.provider.toLowerCase())) {
-      throw new BadRequestException('Calendar is available only for a Davis-backed mailbox.');
+      throw new BadRequestException('This mailbox has no calendar yet.');
     }
     return mailbox;
   }
@@ -421,7 +421,7 @@ export class CalendarService {
     const credential = await this.credentials.resolve(mailbox.workspaceId, mailbox);
     if (!credential) {
       throw new ServiceUnavailableException(
-        'Calendar mailbox credentials are not configured. A Davis app-key bridge is required before the calendar can connect.',
+        'This mailbox is missing the credentials the calendar needs to connect. Try again after setup finishes.',
       );
     }
     return credential;

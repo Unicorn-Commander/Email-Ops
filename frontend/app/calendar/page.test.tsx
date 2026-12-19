@@ -187,3 +187,46 @@ describe('Calendar mailbox failures (EO-SILENT-F4)', () => {
     );
   });
 });
+
+describe('Calendar zero-mailbox empty state (EO-FIRST-RUN-BATCH-1 E2)', () => {
+  it('renders a connect-mailbox empty state with no codename and no Try again', async () => {
+    const { screen, waitFor } = testing;
+    const response = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/auth/me/workspaces')) {
+        return response({
+          workspaces: [
+            { workspace_id: WS, slug: 'acme', display_name: 'Acme', role: 'OWNER', is_default: true },
+          ],
+        });
+      }
+      if (url.includes('/settings')) return response({ calendar_backend: 'legacy' });
+      if (url.includes('/mailboxes')) return response({ items: [], count: 0 });
+      throw new Error(`Unexpected fixture URL: ${url}`);
+    }) as typeof fetch;
+    await renderPage();
+    await waitFor(() =>
+      assert.ok(screen.getByText('Connect a mailbox to use the calendar.')),
+    );
+    const bodyText = document.body.textContent ?? '';
+    assert.equal(bodyText.includes('Davis'), false);
+    assert.equal(screen.queryByRole('button', { name: 'Try again' }), null);
+    assert.equal(bodyText.includes('Calendar unavailable'), false);
+    const link = screen.getByRole('link', { name: 'Connect a mailbox' });
+    assert.equal(link.getAttribute('href'), '/accounts');
+  });
+
+  it('shows no codename anywhere, including the event editor dialog', async () => {
+    const { fireEvent, screen, waitFor } = testing;
+    fixture([]);
+    await renderPage();
+    await waitFor(() => assert.ok(screen.getByText('Personal')));
+    assert.equal((document.body.textContent ?? '').includes('Davis'), false);
+    fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+    await waitFor(() =>
+      assert.ok(screen.getByText('Your changes are saved to the selected calendar.')),
+    );
+    assert.equal((document.body.textContent ?? '').includes('Davis'), false);
+  });
+});

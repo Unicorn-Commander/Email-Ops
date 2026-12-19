@@ -16,14 +16,13 @@ const REVOKE_URL: Record<ConnectedProvider, string> = {
 };
 
 const FAILURE_COPY: Record<string, string> = {
-  broker_unavailable: 'The identity broker is unavailable. Nothing was changed. Try again.',
+  broker_unavailable: 'Your provider sign-in service is unavailable. Nothing was changed. Try again.',
   sso_session_expired:
     'Your sign-in session expired. Sign out and back in, then try Disconnect again. Nothing was changed.',
-  broker_rejected: 'The identity broker refused to unlink this account. Nothing was changed.',
+  broker_rejected: 'Your provider refused to disconnect this account. Nothing was changed.',
   mailbox_update_failed:
     'The provider link was removed, but the mailbox record could not be marked inactive. Try again.',
-  refresh_token_clear_failed:
-    'The provider link was removed and the mailbox was marked inactive, but the saved refresh token could not be cleared. Try again.',
+  refresh_token_clear_failed: 'We could not clear your saved sign-in. Nothing else was changed.',
   owner_unknown: 'This account has no identity to match a mailbox. Nothing was changed.',
 };
 
@@ -146,7 +145,7 @@ export function DisconnectControl({
       {result ? (
         <div role="status" className="mt-2 space-y-1 text-xs leading-5 text-secondary">
           <p>
-            Disconnected {meta.label}. The broker link for your account is{' '}
+            Disconnected {meta.label}. The connection from your sign-in is{' '}
             {result.broker === 'already_absent' ? 'already removed' : 'removed'}.{' '}
             {result.mailboxes_deactivated === 1
               ? '1 mailbox record was marked inactive.'
@@ -155,8 +154,8 @@ export function DisconnectControl({
           </p>
           <p>
             {result.refresh_token_cleared
-              ? 'The saved sign-in refresh token was cleared because no other provider link uses it. Sign out and back in before you connect an account again.'
-              : 'The saved sign-in refresh token was kept. It is still used for your sign-in or another linked provider.'}
+              ? 'Your saved sign-in was cleared because no other provider link uses it. Sign out and back in before you connect an account again.'
+              : 'Your saved sign-in was kept. It is still used for your sign-in or another linked provider.'}
           </p>
         </div>
       ) : null}

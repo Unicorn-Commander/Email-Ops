@@ -67,7 +67,10 @@ export function checkMailboxHostingEntitlement(
     return {
       allowed: false,
       mode,
-      reason: `not entitled: your plan includes ${mailboxLimit} hosted mailboxes; add more in Billing.`,
+      // EO-FIRST-RUN-BATCH-1 (E6): plain refusal copy. The app has no Billing
+      // surface and no pricing URL, so the old 'add more in Billing' pointer
+      // was a dead end; the number stays because it is the buyer's own limit.
+      reason: `Your plan includes ${mailboxLimit} hosted mailboxes, and this workspace has reached that limit.`,
     };
   }
 

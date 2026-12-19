@@ -37,6 +37,17 @@ export function providerMeta(provider: ConnectedProvider): ProviderMeta {
   return PROVIDER_META[provider];
 }
 
+/**
+ * EO-FIRST-RUN-BATCH-1 (E3): the linked-account label a buyer sees on
+ * /accounts. Provider name only: the connected-account record carries no email
+ * of its own, and the signed-in profile address is NOT necessarily the Gmail
+ * or Microsoft address, so no address is shown until the backend returns the
+ * linked account's own email.
+ */
+export function providerName(provider: ConnectedProvider): string {
+  return PROVIDER_META[provider].label;
+}
+
 export function normalizedAccounts(accounts: LinkedAccountView[]): LinkedAccountView[] {
   const byProvider = new Map(accounts.map((account) => [account.provider, account]));
   return PROVIDERS.map((provider) => byProvider.get(provider) ?? { provider, linked: false });

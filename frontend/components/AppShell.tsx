@@ -19,6 +19,7 @@ import { MailIconNav } from './mail/MailIconNav';
 import { AccountMenu } from './account/AccountMenu';
 import { ResizableEdge } from './ResizableEdge';
 import { shellRailPane, usePaneWidth } from '@/state/paneWidths';
+import { agentRailStatusRows } from '@/lib/agentRailStatus';
 import { useAgentInboxPendingCount } from './useAgentInbox';
 import { useAgentControls } from './useAgentControls';
 import {
@@ -288,27 +289,7 @@ function AgentRail({ paused, onPause }: { paused: boolean; onPause: () => void }
     [filter, items],
   );
   const rows = useMemo(
-    () => [
-      {
-        tone: activeAccount.linked ? 'success' : 'warning',
-        title: activeAccount.linked ? 'Broker token available' : 'Provider sign-in needed',
-        body: activeAccount.linked
-          ? `${meta.label} can be analyzed through the broker token.`
-          : `${meta.label} has no linked broker token yet.`,
-      },
-      {
-        tone: 'info',
-        title: 'Read fence active',
-        body: 'Dashboard and insights call stats/analyze only. No cleanup tools are mounted here.',
-      },
-      {
-        tone: paused ? 'warning' : 'success',
-        title: paused ? 'Agents paused globally' : 'Agent in observe mode',
-        body: paused
-          ? 'Autonomous work is stopped until resumed.'
-          : 'The agent can log observations and stage review, not execute writes.',
-      },
-    ],
+    () => agentRailStatusRows({ linked: activeAccount.linked, providerLabel: meta.label, paused }),
     [activeAccount.linked, meta.label, paused],
   );
 

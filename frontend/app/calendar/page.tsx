@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useActiveWorkspace } from '@/components/ActiveWorkspaceProvider';
 import {
@@ -41,7 +42,7 @@ import {
 } from '@/components/mail/icons';
 
 type CalendarMode = 'month' | 'week' | 'day' | 'agenda';
-type LoadState = 'loading' | 'ready' | 'error' | 'empty';
+type LoadState = 'loading' | 'ready' | 'error' | 'empty' | 'no-mailbox';
 
 const DISPLAY_TIMEZONE = 'America/New_York';
 const DEMO_MAILBOX_ID = 'demo-mailbox';
@@ -333,7 +334,12 @@ function LegacyCalendarPage() {
         (mailbox) => mailbox.active && ['james', 'stalwart'].includes((mailbox.provider ?? 'stalwart').toLowerCase()),
       );
       setMailboxes(available);
-      if (available.length === 0) throw new Error('No Davis-backed mailbox is available in this workspace.');
+      if (available.length === 0) {
+        // EO-FIRST-RUN-BATCH-1 (E2): zero mailboxes is an empty state with a
+        // route forward, not an error with a useless Try again.
+        setLoad('no-mailbox');
+        return;
+      }
       const results = await Promise.all(available.map(async (mailbox) => {
         try {
           const result = await listCalendars(workspaceId, mailbox.id);
@@ -367,7 +373,10 @@ function LegacyCalendarPage() {
             (!!user?.id && result.mailbox.owner_key === user.id)),
       );
       const selected = available.find((mailbox) => mailbox.id === storedMailboxId) ?? ownWithCalendar?.mailbox ?? results.find((result) => result.calendars.length > 0)?.mailbox ?? available.find((mailbox) => mailbox.owner_kind === 'HUMAN') ?? available[0];
-      if (!selected) throw new Error('No Davis-backed mailbox is available in this workspace.');
+      if (!selected) {
+        setLoad('no-mailbox');
+        return;
+      }
       const selectedCalendars = byMailbox[selected.id] ?? [];
       setMailboxId(selected.id);
       if (storedMailboxId || user?.email) writeStoredCalendarMailbox(workspaceId, selected.id);
@@ -384,7 +393,7 @@ function LegacyCalendarPage() {
         setCalendarId(DEMO_CALENDAR_ID);
         setEvents(DEMO_EVENTS);
         setLoad('ready');
-        setError('Davis is not reachable in this development environment; fictional demo fixtures are shown.');
+        setError('The calendar service is not reachable in this development environment; fictional demo fixtures are shown.');
       } else {
         setLoad('error');
         setError(errorMessage(loadError, 'Could not load the calendar.'));
@@ -423,7 +432,7 @@ function LegacyCalendarPage() {
           setDemoMode(true);
           setEvents(DEMO_EVENTS);
           setLoad('ready');
-          setError('Davis is not reachable in this development environment; fictional demo fixtures are shown.');
+          setError('The calendar service is not reachable in this development environment; fictional demo fixtures are shown.');
         } else {
           setLoad('error');
           setError(errorMessage(loadError, 'Could not load events.'));
@@ -550,7 +559,7 @@ function LegacyCalendarPage() {
           </div>
           <h1 className="mt-3 text-3xl font-semibold tracking-[-0.02em] text-primary">Your calendar</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-tertiary">
-            Day, week, month, and agenda views for the Davis calendar attached to your workspace mailbox.
+            Day, week, month, and agenda views for the calendar attached to your workspace mailbox.
             Times display in {DISPLAY_TIMEZONE} and are stored as UTC.
           </p>
           {error && <p role="status" className="mt-3 text-sm text-warning">{error}</p>}
@@ -576,6 +585,17 @@ function LegacyCalendarPage() {
         </Card>
       ) : load === 'loading' ? (
         <CalendarSkeleton />
+      ) : load === 'no-mailbox' ? (
+        <Card padded>
+          <p className="text-sm font-medium text-primary">Connect a mailbox to use the calendar.</p>
+          <p className="mt-1 text-sm text-tertiary">
+            The calendar works off a mailbox in this workspace.{' '}
+            <Link href="/accounts" className="text-accent hover:underline">
+              Connect a mailbox
+            </Link>{' '}
+            and return here.
+          </p>
+        </Card>
       ) : load === 'error' ? (
         <Card padded>
           <p className="text-sm font-medium text-danger">Calendar unavailable</p>
@@ -622,7 +642,7 @@ function LegacyCalendarPage() {
         open={editor !== null}
         onOpenChange={(open) => { if (!open && !saving) setEditor(null); }}
         title={editor?.id ? 'Edit event' : 'Create event'}
-        description="Your changes are saved to the selected Davis calendar."
+        description="Your changes are saved to the selected calendar."
         className="max-w-lg"
         footer={editor?.id ? <Button variant="danger" size="sm" onClick={() => void remove()} disabled={saving}>Cancel event</Button> : undefined}
       >

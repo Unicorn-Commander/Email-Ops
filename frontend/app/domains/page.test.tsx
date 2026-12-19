@@ -72,7 +72,9 @@ type Mode =
   | 'conflict-known'
   | 'transport-list'
   | 'transport-verify'
-  | 'ready';
+  | 'ready'
+  | 'ready-empty'
+  | 'ready-verified';
 
 /** Hermetic fixture: no network. Switchable mail-domains responses per mode. */
 function fixture(getMode: () => Mode) {
@@ -107,6 +109,8 @@ function fixture(getMode: () => Mode) {
           403,
         );
       }
+      if (mode === 'ready-empty') return response({ items: [], count: 0 });
+      if (mode === 'ready-verified') return response({ items: [{ ...domainRow, verified: true }], count: 1 });
       return response({ items: [domainRow], count: 1 });
     }
     if (url.endsWith('/verification')) {
@@ -302,6 +306,49 @@ describe('Mail domains error copy (EO-FIRST-SEEN-BATCH-1)', () => {
       /Could not load mail domains\. Please try again\./,
     );
     assertOnlyTransportSummary(spy.calls);
+  });
+
+  it('empty list shows the plain ask-us notice instead of the admin-only workflow (E1)', async () => {
+    const { screen, waitFor } = testing;
+    fixture(() => 'ready-empty');
+    await renderPage();
+    await waitFor(() =>
+      assert.ok(screen.getByText('No mail domains are bound to this workspace.')),
+    );
+    const bodyText = dom.window.document.body.textContent ?? '';
+    assert.equal(bodyText.includes('mail-engine administration workflow'), false);
+    assert.match(
+      bodyText,
+      /To create a new mailbox on your own domain, ask us to connect the domain for you\./,
+    );
+    assert.equal(screen.getByRole('link', { name: 'ask us' }).getAttribute('href'), '/help');
+    assert.equal(
+      screen
+        .getByRole('link', {
+          name: 'Connecting a mailbox you already have (Gmail or Microsoft 365) needs no domain step.',
+        })
+        .getAttribute('href'),
+      '/accounts',
+    );
+  });
+
+  it('unverified domains show the notice; a verified domain does not (E1)', async () => {
+    const { screen, waitFor } = testing;
+    fixture(() => 'ready');
+    await renderPage();
+    await waitFor(() => assert.ok(screen.getByText('example.com')));
+    assert.match(
+      dom.window.document.body.textContent ?? '',
+      /ask us to connect the domain for you/,
+    );
+    testing.cleanup();
+    fixture(() => 'ready-verified');
+    await renderPage();
+    await waitFor(() => assert.ok(screen.getByText('example.com')));
+    assert.equal(
+      (dom.window.document.body.textContent ?? '').includes('ask us to connect the domain'),
+      false,
+    );
   });
 
   it('logs no raw diagnostic when a verification action rejects with a transport Error (FS3-1)', async () => {

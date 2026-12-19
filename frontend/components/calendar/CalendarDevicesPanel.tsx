@@ -161,7 +161,7 @@ export function CalendarDevicesPanel({
               </h2>
               <p className="mt-1 max-w-2xl text-sm leading-6 text-tertiary">
                 Create a separate revocable key for each phone or desktop
-                calendar client. Davis shows each secret once.
+                calendar client. We show each secret once.
               </p>
             </div>
           </div>
@@ -183,7 +183,7 @@ export function CalendarDevicesPanel({
             </p>
           ) : !core && mailboxes.length === 0 ? (
             <p className="text-sm text-tertiary">
-              Add an active Davis-backed mailbox before creating a device key.
+              Connect a mailbox before creating a device key.
             </p>
           ) : (
             <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] lg:items-end">

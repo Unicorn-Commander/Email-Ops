@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Badge, Button, Card, Skeleton, SkeletonText } from '@/components/ui';
+import { NoVerifiedDomainNotice } from '@/components/NoVerifiedDomainNotice';
 import { useActiveWorkspace } from '@/components/ActiveWorkspaceProvider';
 import { ApiError } from '@/lib/api';
 import { isAdminRole } from '@/lib/workspacesApi';
@@ -198,12 +199,15 @@ export default function MailDomainsPage() {
       ) : items.length === 0 ? (
         <Card padded>
           <p className="font-medium text-primary">No mail domains are bound to this workspace.</p>
-          <p className="mt-1 text-sm text-tertiary">
-            Bind a domain through the mail-engine administration workflow, then return here to verify it.
-          </p>
+          <NoVerifiedDomainNotice className="mt-1 text-sm leading-6 text-tertiary" />
         </Card>
       ) : (
         <div className="space-y-3">
+          {!items.some((domain) => domain.verified) && (
+            <Card padded className="border-warning/30 bg-warning-subtle">
+              <NoVerifiedDomainNotice className="text-sm leading-6 text-tertiary" />
+            </Card>
+          )}
           {items.map((domain) => (
             <DomainCard
               key={domain.id}
