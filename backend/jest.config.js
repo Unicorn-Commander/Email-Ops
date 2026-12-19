@@ -134,6 +134,9 @@ const INTEGRATION_SPECS = [
   // EO-CHAT-FIX-1: POST /assistant/chat is fenced to workspace MEMBERs (real
   // guards + memberships; zero-membership and VIEWER never reach the engine).
   'connected-accounts/assistant.chat-fence.integration.spec.ts',
+  // EO-VIEWER-WRITE-FIX-1 (F-0): the unaddressed assistant chat resolves the
+  // caller's own default workspace, not the bootstrap default.
+  'connected-accounts/assistant.chat-own-default.integration.spec.ts',
 ];
 
 const base = {

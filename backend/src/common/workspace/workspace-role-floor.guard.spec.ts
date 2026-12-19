@@ -43,6 +43,9 @@ function setup(role: WorkspaceRole, handlerName: keyof FixtureController, method
   const membership = {
     resolveWithRole: jest.fn().mockResolvedValue({ workspaceId: 'ws-1', role }),
     assertWorkspaceWritable: jest.fn().mockResolvedValue(undefined),
+    // EO-VIEWER-WRITE-FIX-1 (F-0): unaddressed-request fallback; these cases
+    // always pass a workspaceId param, so the guard never consults it.
+    ownDefaultWorkspaceId: jest.fn().mockResolvedValue(null),
   };
   const req: any = { user: { id: 'u-1' } as User, method, headers: {}, params: {} };
   const context = {
