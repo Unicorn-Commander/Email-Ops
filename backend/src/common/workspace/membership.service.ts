@@ -154,11 +154,27 @@ export class MembershipService implements OnModuleInit {
    * — the guard then keeps the bootstrap fallback and fails closed.
    */
   async ownDefaultWorkspaceId(user: Pick<User, 'id' | 'keycloakId'>): Promise<string | null> {
+    return (await this.ownDefaultWorkspace(user)).workspaceId;
+  }
+
+  /**
+   * EO-GUARD-P3-2: ownDefaultWorkspaceId plus the ACTIVE list it loaded, so
+   * the guard can hand the SAME list to resolveWithRole and the header-less
+   * guarded request stops querying memberships three times (the list here,
+   * the membership re-check in resolveAndAuthorize, the role lookup in
+   * resolveWithRole). `memberships` is null when the PAT-bound short-circuit
+   * (EO-TOK-2) applied and no list was loaded.
+   */
+  async ownDefaultWorkspace(
+    user: Pick<User, 'id' | 'keycloakId'>,
+  ): Promise<{ workspaceId: string | null; memberships: Membership[] | null }> {
     const bound = (user as { __patAuth?: { workspaceId?: string } }).__patAuth?.workspaceId;
-    if (typeof bound === 'string' && bound.trim()) return bound.trim();
+    if (typeof bound === 'string' && bound.trim()) {
+      return { workspaceId: bound.trim(), memberships: null };
+    }
     const memberships = await this.listActiveMemberships(user);
     const def = memberships.find((m) => m.isDefault) ?? memberships[0];
-    return def ? def.workspaceId : null;
+    return { workspaceId: def ? def.workspaceId : null, memberships };
   }
 
   /**
@@ -174,8 +190,18 @@ export class MembershipService implements OnModuleInit {
    *    the user actually belongs to, else 403.
    *
    * @param requestedWorkspaceId optional explicit target (from path/header/claim).
+   * @param activeMemberships EO-GUARD-P3-2: the caller's ACTIVE list pre-loaded
+   *   moments ago by the guard's own-default tier (ownDefaultWorkspace). When
+   *   non-empty it is authoritative for this request and the membership queries
+   *   below are skipped; empty/absent keeps the existing fetch, so the JIT
+   *   seeding (ensureSeededMembership) and the customer-ops declaration can
+   *   still add the row they create before the check runs.
    */
-  async resolveAndAuthorize(user: User, requestedWorkspaceId?: string | null): Promise<string> {
+  async resolveAndAuthorize(
+    user: User,
+    requestedWorkspaceId?: string | null,
+    activeMemberships?: Membership[] | null,
+  ): Promise<string> {
     const fallback = this.bootstrapWorkspaceId;
 
     // EO-TOK-2: a PAT acts in the ONE workspace recorded at mint. No requested
@@ -198,7 +224,14 @@ export class MembershipService implements OnModuleInit {
       // ACTIVE membership, exactly like tenancy on.
       const asked = requestedWorkspaceId?.trim();
       if (!asked || asked === fallback) return fallback;
-      if (await this.isActiveMember(user, asked)) return asked;
+      // EO-GUARD-P3-2: a pre-loaded non-empty list decides the same question
+      // isActiveMember would (same userKey, one row per userKey_workspaceId,
+      // ACTIVE filter) without the extra query.
+      const member =
+        activeMemberships && activeMemberships.length > 0
+          ? activeMemberships.some((m) => m.workspaceId === asked)
+          : await this.isActiveMember(user, asked);
+      if (member) return asked;
       this.logger.warn(
         `403 workspace access for user ${user.id} (tenancy off): not a member of ${asked}`,
       );
@@ -209,7 +242,13 @@ export class MembershipService implements OnModuleInit {
     await this.ensureSeededMembership(user);
     await this.ensureCustomerOpsPrincipal(user, requestedWorkspaceId);
 
-    const memberships = await this.listActiveMemberships(user);
+    // EO-GUARD-P3-2: reuse the guard's pre-loaded list when it is non-empty;
+    // with an empty one the seeding / declaration above may have created the
+    // very row this check needs, so fetch as before.
+    const memberships =
+      activeMemberships && activeMemberships.length > 0
+        ? activeMemberships
+        : await this.listActiveMemberships(user);
     if (memberships.length === 0) {
       this.logger.warn(
         `403 workspace access for ${user.email} (${MembershipService.membershipKey(user)}): no active membership`,
@@ -240,12 +279,25 @@ export class MembershipService implements OnModuleInit {
    * EO171-R2-3: with the tenancy flag OFF this used to return OWNER for every
    * caller, so any member could manage grants, provisioning and agents. The
    * flag no longer changes the role: it is always the membership's.
+   *
+   * @param activeMemberships EO-GUARD-P3-2: the guard's pre-loaded ACTIVE list
+   *   (ownDefaultWorkspace). When it contains the resolved workspace, the role
+   *   comes off that row (the list is ACTIVE by construction, exactly what the
+   *   findUnique below verified) and no extra query runs; otherwise the lookup
+   *   below stands (explicit addressing, PAT-bound and empty-list paths).
    */
   async resolveWithRole(
     user: User,
     requestedWorkspaceId?: string | null,
+    activeMemberships?: Membership[] | null,
   ): Promise<{ workspaceId: string; role: WorkspaceRole }> {
-    const workspaceId = await this.resolveAndAuthorize(user, requestedWorkspaceId);
+    const workspaceId = await this.resolveAndAuthorize(
+      user,
+      requestedWorkspaceId,
+      activeMemberships,
+    );
+    const fromList = activeMemberships?.find((m) => m.workspaceId === workspaceId);
+    if (fromList) return { workspaceId, role: fromList.role };
     const userKey = MembershipService.membershipKey(user);
     const m = await this.prisma.membership.findUnique({
       where: { userKey_workspaceId: { userKey, workspaceId } },

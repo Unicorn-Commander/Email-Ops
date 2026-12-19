@@ -34,10 +34,18 @@ describe('WorkspaceMembershipGuard — own-default fallback (EO-VIEWER-WRITE-FIX
         status: 'ACTIVE',
       }),
       assertWorkspaceWritable: jest.fn().mockResolvedValue(undefined),
-      // Mirrors the real method's PAT short-circuit (EO-TOK-2).
-      ownDefaultWorkspaceId: jest.fn(
-        async (u: any) => u?.__patAuth?.workspaceId ?? extra.own ?? null,
-      ),
+      // Mirrors the real method's PAT short-circuit (EO-TOK-2): the bound
+      // workspace resolves without loading a list (memberships stays null);
+      // a non-PAT caller gets the own default plus the one list the guard
+      // reuses instead of re-querying (EO-GUARD-P3-2).
+      ownDefaultWorkspace: jest.fn(async (u: any) => {
+        const bound = u?.__patAuth?.workspaceId;
+        if (bound) return { workspaceId: bound, memberships: null };
+        return {
+          workspaceId: extra.own ?? null,
+          memberships: extra.own ? [{ workspaceId: extra.own }] : [],
+        };
+      }),
     };
     const guard = new WorkspaceMembershipGuard(membership as never);
     const req: any = {
@@ -57,8 +65,13 @@ describe('WorkspaceMembershipGuard — own-default fallback (EO-VIEWER-WRITE-FIX
   it('no param, no header, no claim: resolves the caller own default, not the bootstrap fallback', async () => {
     const { guard, membership, context } = setup({ own: 'ws-own' });
     await expect(guard.canActivate(context)).resolves.toBe(true);
-    expect(membership.ownDefaultWorkspaceId).toHaveBeenCalledTimes(1);
-    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-own');
+    expect(membership.ownDefaultWorkspace).toHaveBeenCalledTimes(1);
+    // EO-GUARD-P3-2: the F-0 list is handed to the resolve for reuse.
+    expect(membership.resolveWithRole).toHaveBeenCalledWith(
+      expect.anything(),
+      'ws-own',
+      [{ workspaceId: 'ws-own' }],
+    );
   });
 
   it('no param, no header, no claim, no own membership: keeps the bootstrap fallback', async () => {
@@ -67,21 +80,22 @@ describe('WorkspaceMembershipGuard — own-default fallback (EO-VIEWER-WRITE-FIX
     expect(membership.resolveWithRole).toHaveBeenCalledWith(
       expect.anything(),
       DEFAULT_WORKSPACE_FALLBACK,
+      [],
     );
   });
 
   it('an X-Workspace-Id header still wins over the own default', async () => {
     const { guard, membership, context } = setup({ header: 'ws-header', own: 'ws-own' });
     await expect(guard.canActivate(context)).resolves.toBe(true);
-    expect(membership.ownDefaultWorkspaceId).not.toHaveBeenCalled();
-    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-header');
+    expect(membership.ownDefaultWorkspace).not.toHaveBeenCalled();
+    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-header', null);
   });
 
   it('a workspace claim still wins over the own default', async () => {
     const { guard, membership, context } = setup({ claim: 'ws-claim', own: 'ws-own' });
     await expect(guard.canActivate(context)).resolves.toBe(true);
-    expect(membership.ownDefaultWorkspaceId).not.toHaveBeenCalled();
-    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-claim');
+    expect(membership.ownDefaultWorkspace).not.toHaveBeenCalled();
+    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-claim', null);
   });
 
   it('a :workspaceId path param still wins over everything', async () => {
@@ -91,8 +105,8 @@ describe('WorkspaceMembershipGuard — own-default fallback (EO-VIEWER-WRITE-FIX
       own: 'ws-own',
     });
     await expect(guard.canActivate(context)).resolves.toBe(true);
-    expect(membership.ownDefaultWorkspaceId).not.toHaveBeenCalled();
-    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-param');
+    expect(membership.ownDefaultWorkspace).not.toHaveBeenCalled();
+    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-param', null);
   });
 
   it('a PAT keeps acting in its one bound workspace (EO-TOK-2)', async () => {
@@ -101,8 +115,8 @@ describe('WorkspaceMembershipGuard — own-default fallback (EO-VIEWER-WRITE-FIX
       own: 'ws-own',
     });
     await expect(guard.canActivate(context)).resolves.toBe(true);
-    expect(membership.ownDefaultWorkspaceId).toHaveBeenCalledTimes(1);
-    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-pat');
+    expect(membership.ownDefaultWorkspace).toHaveBeenCalledTimes(1);
+    expect(membership.resolveWithRole).toHaveBeenCalledWith(expect.anything(), 'ws-pat', null);
   });
 });
 
@@ -150,5 +164,113 @@ describe('MembershipService.ownDefaultWorkspaceId (EO-VIEWER-WRITE-FIX-1 F-0)', 
     await expect(
       svc.ownDefaultWorkspaceId({ id: 'u-1', keycloakId: 'kc-1' } as any),
     ).resolves.toBeNull();
+  });
+});
+
+describe('MembershipService.ownDefaultWorkspace (EO-GUARD-P3-2 list reuse)', () => {
+  function setup(rows: any[]) {
+    const prisma = { membership: { findMany: jest.fn().mockResolvedValue(rows) } };
+    const svc = new MembershipService(prisma as never, new ConfigService());
+    return { svc, findMany: prisma.membership.findMany };
+  }
+
+  it('a PAT resolves to its bound workspace with no list loaded (EO-TOK-2)', async () => {
+    const { svc, findMany } = setup([]);
+    await expect(
+      svc.ownDefaultWorkspace({
+        id: 'u-1',
+        keycloakId: 'kc-1',
+        __patAuth: { workspaceId: 'ws-pat' },
+      } as any),
+    ).resolves.toEqual({ workspaceId: 'ws-pat', memberships: null });
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it('returns the own default plus the exact list it loaded', async () => {
+    const rows = [
+      { workspaceId: 'ws-old', isDefault: false, createdAt: new Date(1) },
+      { workspaceId: 'ws-def', isDefault: true, createdAt: new Date(2) },
+    ];
+    const { svc } = setup(rows);
+    await expect(svc.ownDefaultWorkspace({ id: 'u-1', keycloakId: 'kc-1' } as any)).resolves.toEqual(
+      { workspaceId: 'ws-def', memberships: rows },
+    );
+  });
+
+  it('returns the empty list when there is no active membership', async () => {
+    const { svc, findMany } = setup([]);
+    await expect(svc.ownDefaultWorkspace({ id: 'u-1', keycloakId: 'kc-1' } as any)).resolves.toEqual(
+      { workspaceId: null, memberships: [] },
+    );
+    expect(findMany).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WorkspaceMembershipGuard — one membership list per header-less request (EO-GUARD-P3-2)', () => {
+  const saved = process.env.EMAIL_OPS_TENANCY_ENABLED;
+
+  beforeAll(() => {
+    process.env.EMAIL_OPS_TENANCY_ENABLED = 'false';
+  });
+
+  afterAll(() => {
+    if (saved === undefined) delete process.env.EMAIL_OPS_TENANCY_ENABLED;
+    else process.env.EMAIL_OPS_TENANCY_ENABLED = saved;
+  });
+
+  it('reuses the F-0 list: the list loads once and the role comes off it (no findUnique)', async () => {
+    const findMany = jest.fn().mockResolvedValue([
+      { workspaceId: 'ws-own', isDefault: true, role: WorkspaceRole.MEMBER },
+    ]);
+    const findUnique = jest.fn();
+    const svc = new MembershipService(
+      { membership: { findMany, findUnique } } as never,
+      new ConfigService(),
+    );
+    const guard = new WorkspaceMembershipGuard(svc);
+    const req: any = {
+      user: { id: 'u-1', keycloakId: 'kc-1' } as User,
+      method: 'POST',
+      headers: {},
+      params: {},
+    };
+    const context: any = { switchToHttp: () => ({ getRequest: () => req }) };
+
+    await expect(guard.canActivate(context)).resolves.toBe(true);
+    expect(req.workspaceId).toBe('ws-own');
+    expect(req.workspaceRole).toBe(WorkspaceRole.MEMBER);
+    // Before this fix the same request ran three membership queries: the
+    // list here, isActiveMember in resolveAndAuthorize, the role findUnique
+    // in resolveWithRole. Now: one list, zero findUniques.
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(findUnique).not.toHaveBeenCalled();
+  });
+
+  it('an explicit X-Workspace-Id header keeps the old query shape (list + role lookup)', async () => {
+    const findMany = jest.fn().mockResolvedValue([
+      { workspaceId: 'ws-own', isDefault: true, role: WorkspaceRole.MEMBER },
+    ]);
+    const findUnique = jest
+      .fn()
+      .mockResolvedValue({ workspaceId: 'ws-header', status: 'ACTIVE', role: WorkspaceRole.MEMBER });
+    const svc = new MembershipService(
+      { membership: { findMany, findUnique } } as never,
+      new ConfigService(),
+    );
+    const guard = new WorkspaceMembershipGuard(svc);
+    const req: any = {
+      user: { id: 'u-1', keycloakId: 'kc-1' } as User,
+      method: 'GET',
+      headers: { 'x-workspace-id': 'ws-header' },
+      params: {},
+    };
+    const context: any = { switchToHttp: () => ({ getRequest: () => req }) };
+
+    await expect(guard.canActivate(context)).resolves.toBe(true);
+    expect(req.workspaceId).toBe('ws-header');
+    // No F-0 list was loaded for explicit addressing, so the resolve queries
+    // as before (isActiveMember via findUnique, then the role findUnique).
+    expect(findMany).not.toHaveBeenCalled();
+    expect(findUnique).toHaveBeenCalledTimes(2);
   });
 });

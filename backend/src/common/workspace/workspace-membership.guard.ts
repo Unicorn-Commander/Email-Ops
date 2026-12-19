@@ -1,6 +1,6 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { User, WorkspaceRole } from '@prisma/client';
+import { Membership, User, WorkspaceRole } from '@prisma/client';
 import { MembershipService } from './membership.service';
 import { defaultWorkspaceId, WithWorkspaceClaim } from './workspace.util';
 import { NoWorkspaceAccessException } from '../../auth/no-workspace-access.exception';
@@ -47,11 +47,13 @@ export class WorkspaceMembershipGuard implements CanActivate {
       throw new ForbiddenException('Authentication required.');
     }
 
-    const requested = await this.resolveRequestedWorkspace(req, user);
+    const { requested, memberships } = await this.resolveRequestedWorkspace(req, user);
 
     let resolved: Awaited<ReturnType<MembershipService['resolveWithRole']>>;
     try {
-      resolved = await this.membership.resolveWithRole(user, requested);
+      // EO-GUARD-P3-2: hand the F-0 list (when this request loaded one) to the
+      // resolve so the guarded request queries memberships once, not three.
+      resolved = await this.membership.resolveWithRole(user, requested, memberships);
     } catch (error) {
       if (
         error instanceof ForbiddenException &&
@@ -96,23 +98,39 @@ export class WorkspaceMembershipGuard implements CanActivate {
    * cockpit makes (ActiveWorkspaceProvider.tsx: stored id ?? is_default ??
    * first) and resolveAndAuthorize already makes for a no-target request
    * (membership.service.ts:229-231). It fires only when no param, header or
-   * claim is present; every workspace-scoped route carries a :workspaceId
-   * param, so their resolution is unchanged. A caller with no active
-   * membership at all keeps the bootstrap fallback and fails closed (403; the
-   * handler and the engine never run).
+   * claim is present. It changes only the guarded routes that carry NO
+   * :workspaceId path param: POST /assistant/chat and the connected-accounts
+   * provider routes (stats, analyze, cleanup plan/execute, organize,
+   * unsubscribe, undo, restore, archive-download, cleanup activity). Every
+   * other guarded route carries the param (mail, calendar, calendar-devices,
+   * spaces, workspaces/:workspaceId/* and the rest), so their resolution is
+   * unchanged. With tenancy off, a header-less request to such a route now
+   * resolves the caller's own default membership before the bootstrap
+   * workspace (a non-bootstrap target stays membership-checked, as before).
+   * A caller with no active membership at all keeps the bootstrap fallback,
+   * which the MEMBER-floored routes refuse before the handler or engine runs.
+   *
+   * Also returns the ACTIVE membership list this call loaded (EO-GUARD-P3-2):
+   * the F-0 tier loads one via ownDefaultWorkspace, and canActivate hands it
+   * to resolveWithRole so the resolve does not load the same list again.
+   * `memberships` is null when an explicit tier (param/header/claim) or the
+   * PAT-bound short-circuit answered first and no list was loaded.
    */
   private async resolveRequestedWorkspace(
     req: { params?: Record<string, unknown>; headers?: Record<string, unknown> },
     user: User & Partial<WithWorkspaceClaim>,
-  ): Promise<string> {
+  ): Promise<{ requested: string; memberships: Membership[] | null }> {
     const explicit =
       req?.params?.workspaceId ?? req?.params?.workspace_id ?? req?.headers?.['x-workspace-id'];
-    if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+    if (typeof explicit === 'string' && explicit.trim()) {
+      return { requested: explicit.trim(), memberships: null };
+    }
     const claim = user?.__workspaceClaim;
-    if (typeof claim === 'string' && claim.trim()) return claim.trim();
-    const own = await this.membership.ownDefaultWorkspaceId(user);
-    if (own) return own;
-    return defaultWorkspaceId();
+    if (typeof claim === 'string' && claim.trim()) {
+      return { requested: claim.trim(), memberships: null };
+    }
+    const own = await this.membership.ownDefaultWorkspace(user);
+    return { requested: own.workspaceId ?? defaultWorkspaceId(), memberships: own.memberships };
   }
 
   /** The @RequireWorkspaceRole floor declared on the handler (or its class). */
