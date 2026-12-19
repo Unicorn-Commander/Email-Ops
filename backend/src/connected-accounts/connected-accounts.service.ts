@@ -630,8 +630,11 @@ export class ConnectedAccountsService {
     user: User,
     provider: ConnectedProvider,
     senderGroup: string[],
+    targetWorkspaceId?: string,
   ): Promise<CleanupExecutionResult> {
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO238 round W1: stage in the guarded workspace (REST route); callers
+    // without a target keep the legacy resolveWorkspace(user) fallback.
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
     await this.assertAgentWriteAllowed(
       workspaceId,
@@ -654,7 +657,7 @@ export class ConnectedAccountsService {
     // Prefer a plan scoped to the senders so the audit batch has a truthful preview.
     const fromQuery = senders.map((s) => `from:${s}`).join(' OR ');
     const criteria: CleanupCriteria = { senderGroup: senders, query: fromQuery };
-    const plan = await this.planCleanup(user, provider, criteria);
+    const plan = await this.planCleanup(user, provider, criteria, workspaceId);
 
     // STAGE, never fire. Unsubscribing is irreversible and OUTWARD-FACING: the
     // one-click branch POSTs to a third-party endpoint, and the mailto branch
@@ -670,6 +673,7 @@ export class ConnectedAccountsService {
       'unsubscribe',
       CleanupActionKind.UNSUBSCRIBE,
       plan,
+      workspaceId,
     );
   }
 

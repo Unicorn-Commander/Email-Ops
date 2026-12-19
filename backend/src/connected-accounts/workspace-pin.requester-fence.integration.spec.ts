@@ -309,6 +309,40 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
     });
   });
 
+  describe('EO238 W1: unsubscribe is staged in the guarded workspace', () => {
+    it('MEMBER of non-default A + VIEWER of default B, header A: the unsubscribe batch lands in A', async () => {
+      const res = await call(
+        pin,
+        'POST',
+        '/connected-accounts/gmail/unsubscribe',
+        { senderGroup: [`promo-${tag}@example.test`] },
+        wsA,
+      );
+      expect(res.status).toBe(201);
+      const body = await res.json();
+      expect(body.status).toBe('pending');
+      expect(body.staged).toBe(true);
+      const batch = await prisma.cleanupBatch.findUnique({ where: { id: body.batch_id } });
+      expect(batch?.workspaceId).toBe(wsA);
+      expect(batch?.action).toBe(CleanupActionKind.UNSUBSCRIBE);
+      const inDefault = await prisma.cleanupBatch.count({
+        where: { workspaceId: wsB, action: CleanupActionKind.UNSUBSCRIBE },
+      });
+      expect(inDefault).toBe(0);
+    });
+
+    it('the same call with no header resolves the default B, where the floor refuses a VIEWER: 403', async () => {
+      const res = await call(pin, 'POST', '/connected-accounts/gmail/unsubscribe', {
+        senderGroup: [`promo-${tag}@example.test`],
+      });
+      expect(res.status).toBe(403);
+      const inDefault = await prisma.cleanupBatch.count({
+        where: { workspaceId: wsB, action: CleanupActionKind.UNSUBSCRIBE },
+      });
+      expect(inDefault).toBe(0);
+    });
+  });
+
   describe('send-back r3: undo / restore / activity run in the guarded workspace', () => {
     let batchA: any;
 

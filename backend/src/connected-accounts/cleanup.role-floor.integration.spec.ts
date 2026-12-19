@@ -49,6 +49,7 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
   const service = {
     executeCleanup: jest.fn(async () => ({ status: 'staged', batchId: 'batch-f1' })),
     organize: jest.fn(async () => ({ ok: true, moved: 0 })),
+    unsubscribe: jest.fn(async () => ({ status: 'pending', staged: true })),
   };
 
   beforeAll(async () => {
@@ -121,6 +122,7 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
   beforeEach(() => {
     service.executeCleanup.mockClear();
     service.organize.mockClear();
+    service.unsubscribe.mockClear();
   });
 
   async function call(user: any, path: string, body?: unknown) {
@@ -158,6 +160,29 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
     expect(res.status).toBe(403);
     expect((await res.json()).message).toBe(WORKSPACE_ROLE_FLOOR_MESSAGE);
     expect(service.organize).not.toHaveBeenCalled();
+  });
+
+  it('EO238 W1: VIEWER, no header = 403 with the fixed role-floor message, unsubscribe never staged', async () => {
+    const res = await call(viewer, '/connected-accounts/gmail/unsubscribe', {
+      senderGroup: ['promo@example.test'],
+    });
+    expect(res.status).toBe(403);
+    expect((await res.json()).message).toBe(WORKSPACE_ROLE_FLOOR_MESSAGE);
+    expect(service.unsubscribe).not.toHaveBeenCalled();
+  });
+
+  it('EO238 W1: MEMBER, no header = 201 and unsubscribe is staged in the guarded workspace', async () => {
+    const res = await call(member, '/connected-accounts/gmail/unsubscribe', {
+      senderGroup: ['promo@example.test'],
+    });
+    expect(res.status).toBe(201);
+    expect(service.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(service.unsubscribe).toHaveBeenCalledWith(
+      expect.anything(),
+      'gmail',
+      ['promo@example.test'],
+      ws,
+    );
   });
 
   it('zero membership, no header = 403 no_workspace_access, nothing is staged', async () => {

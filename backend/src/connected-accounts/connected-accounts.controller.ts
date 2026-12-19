@@ -267,18 +267,25 @@ export class ConnectedAccountsController {
   }
 
   @Post(':provider/unsubscribe')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Unsubscribe from a sender group (audit batch; degrade-clean if no engine write).',
   })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no unsubscribe staged.' })
   async unsubscribe(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupUnsubscribeBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.unsubscribe(user, provider, body.senderGroup);
+    // EO238 round W1: an unsubscribe is outward-facing (mail or a third-party
+    // POST on approve), so it takes the same MEMBER floor and workspace pin as
+    // execute: the batch is staged in the guarded workspace.
+    return this.connectedAccounts.unsubscribe(user, provider, body.senderGroup, workspaceId);
   }
 
   @Post(':provider/undo')
