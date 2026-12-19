@@ -186,6 +186,22 @@ export const MCP_MAIL_MUTATING_TOOLS: ReadonlySet<McpToolName> = new Set<McpTool
   // fixed 403. Agent-originated principals keep the agent-inbox path.
   'propose_send_kit',
   'request_standing_approval',
+  // EO-MCP-CLEANER-FLOOR-1: the seven cleaner tools. REST has required an
+  // ACTIVE MEMBER on every cleaner route since EO-VIEWER-WRITE-FIX-1 (PR 238:
+  // @RequireWorkspaceRole(MEMBER) on analyze / cleanup/plan / cleanup/execute /
+  // organize / unsubscribe / undo); over MCP an ACTIVE VIEWER could still do
+  // what REST refused. Same MEMBER floor now, same fixed 403. Agent-originated
+  // principals keep the agent-inbox staging path (isAgentOriginatedMcpPrincipal
+  // is checked before the floor), and analyze_inbox / plan_cleanup stay
+  // lock-exempt previews in MCP_LOCK_EXEMPT_TOOLS: the two sets gate different
+  // things (workspace lifecycle vs. caller role).
+  'plan_cleanup',
+  'analyze_inbox',
+  'clean_trash',
+  'clean_delete',
+  'organize_messages',
+  'unsubscribe_sender',
+  'undo_batch',
 ]);
 
 /**
