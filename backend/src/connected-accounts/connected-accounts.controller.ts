@@ -148,14 +148,21 @@ export class ConnectedAccountsController {
   }
 
   @Get(':provider/stats')
+  @UseGuards(WorkspaceMembershipGuard)
   @ApiOperation({
     summary: 'Read aggregate inbox stats for a linked provider account.',
   })
   @ApiResponse({ status: 200, description: 'Stats, or a degrade-clean unavailable result.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
-  async stats(@CurrentUser() user: User, @Param('provider') providerParam: string) {
+  async stats(
+    @CurrentUser() user: User,
+    @Param('provider') providerParam: string,
+    @Req() req?: Request & { workspaceId?: string },
+  ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO238 round W3: a read, so the membership guard alone (VIEWER is fine);
+    // the guarded workspace honours X-Workspace-Id for the SKU check.
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     return this.connectedAccounts.getInboxStats(user, provider);
   }
@@ -181,18 +188,24 @@ export class ConnectedAccountsController {
   }
 
   @Post(':provider/cleanup/plan')
+  @UseGuards(WorkspaceMembershipGuard)
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @ApiOperation({
     summary: 'Build a dry-run cleanup plan with protected and safe rows separated.',
   })
   @ApiResponse({ status: 200, description: 'The cleanup plan.' })
   @ApiResponse({ status: 403, description: 'Caller lacks the email-ops cleaner SKU.' })
+  @ApiResponse({ status: 403, description: 'Viewer or no membership: no plan compute.' })
   async plan(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
     @Body() body: CleanupPlanBodyDto,
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO238 round W3: plan runs engine compute, so it takes the same MEMBER
+    // floor as analyze, in the guarded workspace (X-Workspace-Id honoured).
+    const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
     // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): pin the plan to the resolved
     // workspace so the service never re-resolves to the caller's default.

@@ -343,6 +343,24 @@ describe('send-back r2: guarded cleanup writes stay in the guarded workspace + r
     });
   });
 
+  describe('EO238 W3: cleanup/plan runs in the guarded workspace under the MEMBER floor', () => {
+    it('header A (pin is a MEMBER of A) = 201 with the plan; no header (VIEWER of default B) = 403', async () => {
+      const res = await call(
+        pin,
+        'POST',
+        '/connected-accounts/gmail/cleanup/plan',
+        { criteria: { query: 'category:promotions' } },
+        wsA,
+      );
+      expect(res.status).toBe(201);
+      expect((await res.json()).safe.map((row: any) => row.id)).toContain(promoMessage.id);
+      const noHeader = await call(pin, 'POST', '/connected-accounts/gmail/cleanup/plan', {
+        criteria: { query: 'category:promotions' },
+      });
+      expect(noHeader.status).toBe(403);
+    });
+  });
+
   describe('send-back r3: undo / restore / activity run in the guarded workspace', () => {
     let batchA: any;
 

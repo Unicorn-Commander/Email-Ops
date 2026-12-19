@@ -50,6 +50,8 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
     executeCleanup: jest.fn(async () => ({ status: 'staged', batchId: 'batch-f1' })),
     organize: jest.fn(async () => ({ ok: true, moved: 0 })),
     unsubscribe: jest.fn(async () => ({ status: 'pending', staged: true })),
+    planCleanup: jest.fn(async () => ({ protected: [], safe: [] })),
+    getInboxStats: jest.fn(async () => ({ available: true, provider: 'gmail' })),
   };
 
   beforeAll(async () => {
@@ -123,6 +125,8 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
     service.executeCleanup.mockClear();
     service.organize.mockClear();
     service.unsubscribe.mockClear();
+    service.planCleanup.mockClear();
+    service.getInboxStats.mockClear();
   });
 
   async function call(user: any, path: string, body?: unknown) {
@@ -132,6 +136,13 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body ?? {}),
     });
+  }
+
+  async function get(user: any, path: string, workspaceHeader?: string) {
+    const token = (await auth.generateTokenForUser(user)).access_token;
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+    if (workspaceHeader) headers['X-Workspace-Id'] = workspaceHeader;
+    return fetch(origin + path, { method: 'GET', headers });
   }
 
   it('MEMBER, no header = 201 and the write is staged (the happy path is intact)', async () => {
@@ -183,6 +194,33 @@ describe('EO-VIEWER-WRITE-FIX-1 F-1: cleanup/execute + organize are floored to M
       ['promo@example.test'],
       ws,
     );
+  });
+
+  it('EO238 W3: VIEWER, no header = 403 on cleanup/plan (engine compute), planCleanup never called', async () => {
+    const res = await call(viewer, '/connected-accounts/gmail/cleanup/plan', { criteria: {} });
+    expect(res.status).toBe(403);
+    expect((await res.json()).message).toBe(WORKSPACE_ROLE_FLOOR_MESSAGE);
+    expect(service.planCleanup).not.toHaveBeenCalled();
+  });
+
+  it('EO238 W3: MEMBER, no header = 201 on cleanup/plan, pinned to the guarded workspace', async () => {
+    const res = await call(member, '/connected-accounts/gmail/cleanup/plan', { criteria: {} });
+    expect(res.status).toBe(201);
+    expect(service.planCleanup).toHaveBeenCalledWith(expect.anything(), 'gmail', {}, ws);
+  });
+
+  it('EO238 W3: stats is a read, so a VIEWER still gets 200', async () => {
+    const res = await get(viewer, '/connected-accounts/gmail/stats');
+    expect(res.status).toBe(200);
+    expect(service.getInboxStats).toHaveBeenCalledTimes(1);
+  });
+
+  it('EO238 W3: stats honours X-Workspace-Id: a header naming a workspace the caller is not in = 403', async () => {
+    const res = await get(member, '/connected-accounts/gmail/stats', randomUUID());
+    expect(res.status).toBe(403);
+    expect(service.getInboxStats).not.toHaveBeenCalled();
+    const own = await get(member, '/connected-accounts/gmail/stats', ws);
+    expect(own.status).toBe(200);
   });
 
   it('zero membership, no header = 403 no_workspace_access, nothing is staged', async () => {
