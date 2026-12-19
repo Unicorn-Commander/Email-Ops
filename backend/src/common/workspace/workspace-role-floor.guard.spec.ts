@@ -43,8 +43,9 @@ function setup(role: WorkspaceRole, handlerName: keyof FixtureController, method
   const membership = {
     resolveWithRole: jest.fn().mockResolvedValue({ workspaceId: 'ws-1', role }),
     assertWorkspaceWritable: jest.fn().mockResolvedValue(undefined),
-    // EO-VIEWER-WRITE-FIX-1 (F-0): unaddressed-request fallback; these cases
-    // always pass a workspaceId param, so the guard never consults it.
+    // EO-VIEWER-WRITE-FIX-1 (F-0): unaddressed-request fallback tier; these
+    // cases pass no workspace param/header/claim, so the guard DOES consult
+    // it. The null mock keeps the bootstrap fallback for them.
     ownDefaultWorkspaceId: jest.fn().mockResolvedValue(null),
   };
   const req: any = { user: { id: 'u-1' } as User, method, headers: {}, params: {} };

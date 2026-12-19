@@ -43,6 +43,10 @@ describe('EO-VIEWER-WRITE-FIX-1 F-0: unaddressed assistant chat resolves the cal
   let auth: AuthService;
   const bootstrapWs = randomUUID();
   const ownWs = randomUUID();
+  // A SECOND workspace the member belongs to, which is NOT their default: the
+  // only way to prove the X-Workspace-Id header actually WINS over the default
+  // (sending the default as the header would be indistinguishable).
+  const secondWs = randomUUID();
   const tag = randomUUID().slice(0, 8);
   let member: any;
   let viewer: any;
@@ -65,6 +69,7 @@ describe('EO-VIEWER-WRITE-FIX-1 F-0: unaddressed assistant chat resolves the cal
       data: [
         { id: bootstrapWs, slug: `bootstrap-f0-${tag}`, displayName: 'Bootstrap F-0 test workspace' },
         { id: ownWs, slug: `own-f0-${tag}`, displayName: 'Own F-0 test workspace' },
+        { id: secondWs, slug: `second-f0-${tag}`, displayName: 'Second F-0 test workspace' },
       ],
     });
     const mkUser = (who: string) =>
@@ -83,6 +88,7 @@ describe('EO-VIEWER-WRITE-FIX-1 F-0: unaddressed assistant chat resolves the cal
     await prisma.membership.createMany({
       data: [
         { userKey: member.keycloakId, workspaceId: ownWs, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
+        { userKey: member.keycloakId, workspaceId: secondWs, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE },
         { userKey: viewer.keycloakId, workspaceId: ownWs, role: WorkspaceRole.VIEWER, status: MembershipStatus.ACTIVE },
         { userKey: bootstrapMember.keycloakId, workspaceId: bootstrapWs, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE, isDefault: true },
       ],
@@ -113,8 +119,10 @@ describe('EO-VIEWER-WRITE-FIX-1 F-0: unaddressed assistant chat resolves the cal
   afterAll(async () => {
     await app?.close();
     if (prisma) {
-      await prisma.membership.deleteMany({ where: { workspaceId: { in: [bootstrapWs, ownWs] } } });
-      await prisma.workspace.deleteMany({ where: { id: { in: [bootstrapWs, ownWs] } } });
+      await prisma.membership.deleteMany({
+        where: { workspaceId: { in: [bootstrapWs, ownWs, secondWs] } },
+      });
+      await prisma.workspace.deleteMany({ where: { id: { in: [bootstrapWs, ownWs, secondWs] } } });
       await prisma.user.deleteMany({
         where: { id: { in: [member?.id, viewer?.id, stranger?.id, bootstrapMember?.id] } },
       });
@@ -166,10 +174,21 @@ describe('EO-VIEWER-WRITE-FIX-1 F-0: unaddressed assistant chat resolves the cal
     expect(engine.chat).not.toHaveBeenCalled();
   });
 
-  it('explicit X-Workspace-Id still wins (addressing precedence unchanged)', async () => {
-    const res = await chat(member, { message: 'summarize my unread' }, ownWs);
+  it('explicit X-Workspace-Id still wins: a header naming the member second workspace beats their default', async () => {
+    // secondWs is a membership the member holds but is NOT their default — if
+    // the header were ignored, resolution would land in ownWs and this case
+    // would pass for the wrong reason. The engine runs in the header workspace.
+    const res = await chat(member, { message: 'summarize my unread' }, secondWs);
     expect(res.status).toBe(200);
     expect(engine.chat).toHaveBeenCalledTimes(1);
+  });
+
+  it('explicit X-Workspace-Id naming a workspace the member is not in = 403, engine never called', async () => {
+    // The header is explicit addressing, not a membership grant: naming a
+    // workspace outside the member's memberships is refused (tenancy on).
+    const res = await chat(member, { message: 'summarize my unread' }, bootstrapWs);
+    expect(res.status).toBe(403);
+    expect(engine.chat).not.toHaveBeenCalled();
   });
 
   it('a bootstrap member with no header = 200 (the dogfood path is unchanged)', async () => {
