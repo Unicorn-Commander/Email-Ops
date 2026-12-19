@@ -195,7 +195,9 @@ export class ConnectedAccountsController {
     const provider = this.provider(providerParam);
     const workspaceId = await this.resolveWorkspace(user);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.planCleanup(user, provider, body.criteria ?? {});
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): pin the plan to the resolved
+    // workspace so the service never re-resolves to the caller's default.
+    return this.connectedAccounts.planCleanup(user, provider, body.criteria ?? {}, workspaceId);
   }
 
   @Post(':provider/cleanup/execute')
@@ -220,10 +222,20 @@ export class ConnectedAccountsController {
     const provider = this.provider(providerParam);
     const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.executeCleanup(user, provider, body.plan, body.mode, {
-      confirm: body.confirm === true,
-      confirmToken: body.confirm_token ?? null,
-    });
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): the batch is written in the
+    // GUARDED workspace (the one the MEMBER floor passed in), never in the
+    // caller's default resolved by the service.
+    return this.connectedAccounts.executeCleanup(
+      user,
+      provider,
+      body.plan,
+      body.mode,
+      {
+        confirm: body.confirm === true,
+        confirmToken: body.confirm_token ?? null,
+      },
+      workspaceId,
+    );
   }
 
   @Post(':provider/organize')
@@ -250,7 +262,9 @@ export class ConnectedAccountsController {
       // Surface-level messageIds wins when present so the UI selection is honoured.
       ...(Array.isArray(body.messageIds) ? { messageIds: body.messageIds } : {}),
     };
-    return this.connectedAccounts.organize(user, provider, criteria);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): organize batch lands in the
+    // guarded workspace, not the caller's default.
+    return this.connectedAccounts.organize(user, provider, criteria, workspaceId);
   }
 
   @Post(':provider/unsubscribe')
@@ -314,7 +328,9 @@ export class ConnectedAccountsController {
     const provider = this.provider(providerParam);
     const workspaceId = await this.resolveWorkspace(user, req);
     await this.requireCleanerEntitlement(user, workspaceId);
-    return this.connectedAccounts.getArchiveDownloadUrl(user, provider, batchId);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): the presigned URL is minted
+    // against the batch in the guarded workspace (a foreign batch id 404s).
+    return this.connectedAccounts.getArchiveDownloadUrl(user, provider, batchId, workspaceId);
   }
 
   @Get(':provider/cleanup/activity')

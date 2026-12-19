@@ -313,8 +313,11 @@ export class ConnectedAccountsService {
     user: User,
     provider: ConnectedProvider,
     criteria: CleanupCriteria,
+    targetWorkspaceId?: string,
   ): Promise<CleanupPlanResult> {
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): plan in the guarded workspace
+    // when the caller provides one (REST routes); legacy resolve otherwise.
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
 
     const accessToken = await this.safeBrokerToken(user, provider);
@@ -357,8 +360,14 @@ export class ConnectedAccountsService {
     plan: CleanupPlanResult,
     mode: CleanupMode,
     options: CleanupExecutionOptions = {},
+    targetWorkspaceId?: string,
   ): Promise<CleanupExecutionResult> {
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): the guarded REST routes pass the
+    // workspace the role floor was checked in (the guard's resolved
+    // req.workspaceId), so the write lands in the SAME workspace the floor
+    // passed in. Callers without a target (MCP/chat, the approve path) keep the
+    // legacy resolveWorkspace(user) fallback.
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
 
     const accessToken = await this.safeBrokerToken(user, provider);
@@ -382,7 +391,12 @@ export class ConnectedAccountsService {
       // Re-plan from criteria for a fresh protection gate, then INTERSECT with
       // the client's explicit selection so the staged batch (and later approve)
       // only touch what the human picked — never re-expand to the full plan.
-      const serverPlan = await this.planCleanup(user, provider, plan.criteria as CleanupCriteria);
+      const serverPlan = await this.planCleanup(
+        user,
+        provider,
+        plan.criteria as CleanupCriteria,
+        workspaceId,
+      );
       const safeIds = new Set(serverPlan.safe.map((row) => row.id));
       const selected = (Array.isArray(plan.safe) ? plan.safe : [])
         .map((row) => row.id)
@@ -397,7 +411,7 @@ export class ConnectedAccountsService {
         },
         freesBytes: selectedSafe.reduce((sum, row) => sum + row.size_bytes, 0),
       };
-      return this.stageCleanupRequestWithPlan(user, provider, mode, action, stagedPlan);
+      return this.stageCleanupRequestWithPlan(user, provider, mode, action, stagedPlan, workspaceId);
     }
 
     if (
@@ -410,7 +424,12 @@ export class ConnectedAccountsService {
       );
     }
 
-    const serverPlan = await this.planCleanup(user, provider, plan.criteria as CleanupCriteria);
+    const serverPlan = await this.planCleanup(
+      user,
+      provider,
+      plan.criteria as CleanupCriteria,
+      workspaceId,
+    );
     const safeIds = new Set(serverPlan.safe.map((row) => row.id));
     // Only the ids the client EXPLICITLY selected, intersected with what the fresh
     // server plan still considers safe. An empty selection means "nothing" — it must
@@ -534,11 +553,14 @@ export class ConnectedAccountsService {
     user: User,
     provider: ConnectedProvider,
     criteria: CleanupCriteria,
+    targetWorkspaceId?: string,
   ): Promise<CleanupExecutionResult> {
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): same workspace pin as
+    // executeCleanup — the batch lands in the guarded workspace.
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
     const accessToken = await this.requireAccessToken(user, provider);
-    const plan = await this.planCleanup(user, provider, criteria);
+    const plan = await this.planCleanup(user, provider, criteria, workspaceId);
     // Honour explicit message selection from the UI. An empty selection is a
     // no-op (never fall back to archiving the entire plan). When no selection
     // key is present at all, keep the legacy "all safe rows" behaviour so MCP
@@ -657,7 +679,15 @@ export class ConnectedAccountsService {
       ucUidOf(user as WithWorkspaceClaim),
       (tx) =>
         tx.cleanupBatch.findFirst({
-          where: { id: batchId, workspaceId, provider },
+          where: {
+            id: batchId,
+            workspaceId,
+            provider,
+            // EO-VIEWER-WRITE-FIX-1 send-back r2 (Class B): a batch the caller
+            // did not request answers the same 404 as a nonexistent one — a
+            // member of the workspace cannot undo/download another member's.
+            requestedByUcUid: ucUidOf(user as WithWorkspaceClaim),
+          },
         }),
     );
     if (!batch) {
@@ -813,8 +843,12 @@ export class ConnectedAccountsService {
     mode: CleanupWriteMode,
     action: CleanupActionKind,
     criteria: CleanupCriteria,
+    targetWorkspaceId?: string,
   ): Promise<CleanupExecutionResult> {
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): the MCP tools pass the workspace
+    // they already resolved+authorized (honouring an explicit workspace_id);
+    // callers without one keep the legacy resolveWorkspace(user) fallback.
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
     const requestedByUcUid = ucUidOf(user as WithWorkspaceClaim);
     await this.assertAgentWriteAllowed(workspaceId, requestedByUcUid, CLEANUP_AGENT_KEY);
@@ -823,16 +857,18 @@ export class ConnectedAccountsService {
       throw new ForbiddenException(`no linked ${provider} account: sign in via ${provider} first`);
     }
 
-    const plan = await this.planCleanup(user, provider, criteria);
+    const plan = await this.planCleanup(user, provider, criteria, workspaceId);
     // When the caller passed an explicit selection, narrow the staged plan so
     // approval cannot re-expand to the full safe set.
     const narrowed = this.narrowPlanToSelection(plan, criteria);
-    return this.stageCleanupRequestWithPlan(user, provider, mode, action, narrowed);
+    return this.stageCleanupRequestWithPlan(user, provider, mode, action, narrowed, workspaceId);
   }
 
   /**
    * Stage a pre-built plan (already selection-narrowed when needed). Shared by
-   * MCP criteria staging and REST execute-without-confirm.
+   * MCP criteria staging and REST execute-without-confirm. targetWorkspaceId
+   * pins the stage to the guarded workspace (send-back r2, P2); callers without
+   * one keep the legacy resolveWorkspace(user) fallback.
    */
   private async stageCleanupRequestWithPlan(
     user: User,
@@ -840,8 +876,9 @@ export class ConnectedAccountsService {
     mode: CleanupWriteMode,
     action: CleanupActionKind,
     plan: CleanupPlanResult,
+    targetWorkspaceId?: string,
   ): Promise<CleanupExecutionResult> {
-    const workspaceId = await this.resolveWorkspace(user);
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
     const requestedByUcUid = ucUidOf(user as WithWorkspaceClaim);
 
@@ -1132,15 +1169,27 @@ export class ConnectedAccountsService {
     user: User,
     provider: ConnectedProvider,
     batchId: string,
+    targetWorkspaceId?: string,
   ): Promise<{ url: string; expires_in_seconds: number }> {
-    const workspaceId = await this.resolveWorkspace(user);
+    // EO-VIEWER-WRITE-FIX-1 send-back r2 (P2): the presigned URL is minted
+    // against the batch in the GUARDED workspace, not the caller's default —
+    // a batch id from another workspace 404s here instead of resolving.
+    const workspaceId = targetWorkspaceId ?? (await this.resolveWorkspace(user));
     await this.requireCleanerEntitlement(user, workspaceId);
     const batch = await this.prisma.withWorkspace(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       (tx) =>
         tx.cleanupBatch.findFirst({
-          where: { id: batchId, workspaceId, provider },
+          where: {
+            id: batchId,
+            workspaceId,
+            provider,
+            // EO-VIEWER-WRITE-FIX-1 send-back r2 (Class B): a batch the caller
+            // did not request answers the same 404 as a nonexistent one — a
+            // member of the workspace cannot undo/download another member's.
+            requestedByUcUid: ucUidOf(user as WithWorkspaceClaim),
+          },
         }),
     );
     if (!batch || !this.archiveLive(batch)) {
