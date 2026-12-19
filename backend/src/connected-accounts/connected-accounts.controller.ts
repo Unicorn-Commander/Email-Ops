@@ -157,7 +157,7 @@ export class ConnectedAccountsController {
   async stats(
     @CurrentUser() user: User,
     @Param('provider') providerParam: string,
-    @Req() req?: Request & { workspaceId?: string },
+    @Req() req: Request & { workspaceId?: string },
   ) {
     const provider = this.provider(providerParam);
     // EO238 round W3: a read, so the membership guard alone (VIEWER is fine);
