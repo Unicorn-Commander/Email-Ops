@@ -111,6 +111,31 @@ function setup(role: WorkspaceRole) {
       return { status: 'undone' };
     }),
   };
+  // EO-WRITEGATE-FIX-1 EW-3: the three MCP calendar event tools land on this
+  // fake. A refused VIEWER must never bump a counter here (the floor runs
+  // first); an allowed MEMBER must see the body run exactly once.
+  const calendar: any = {
+    calendarBackend: jest.fn(async () => {
+      bump('calendarBackend');
+      return 'legacy';
+    }),
+    createEvent: jest.fn(async () => {
+      bump('createEvent');
+      return { event_id: 'evt-1' };
+    }),
+    updateEvent: jest.fn(async () => {
+      bump('updateEvent');
+      return { event_id: 'evt-1' };
+    }),
+    deleteEvent: jest.fn(async () => {
+      bump('deleteEvent');
+      return { ok: true };
+    }),
+    stageCalendarAction: jest.fn(async () => {
+      bump('stageCalendarAction');
+      return { status: 'pending_notice' };
+    }),
+  };
   const service = new McpService(
     membership,
     email,
@@ -129,9 +154,9 @@ function setup(role: WorkspaceRole) {
     {} as never, // mailRules
     {} as never, // trustedCorrespondents
     {} as never, // suppressions
-    {} as never, // calendar
+    calendar,
   );
-  return { service, membership, calls };
+  return { service, membership, calls, calendar };
 }
 
 async function handlers(service: McpService, user: User) {
@@ -356,6 +381,86 @@ describe('EO-ROLE-FLOOR-1 MCP mail role floor', () => {
         h['plan_cleanup']({ workspace_id: WS, provider: 'gmail', criteria: {} }),
       ).resolves.toBeDefined();
       expect(calls['planCleanup']).toBe(1);
+    });
+  });
+
+  // EO-WRITEGATE-FIX-1 EW-3: the three MCP calendar event tools were missing
+  // from MCP_MAIL_MUTATING_TOOLS, so a VIEWER human/PAT reached them over MCP
+  // while REST (POST/PATCH/DELETE events, EO-VIEWER-WRITE-FIX-1 F-2) refused:
+  // with approved=true the body writes the calendar backend directly. Same
+  // MEMBER floor now, same fixed 403; the agent NOTICE-draft staging path is
+  // untouched.
+  describe('EO-WRITEGATE-FIX-1 EW-3 calendar event tools member floor', () => {
+    const eventFields = {
+      workspace_id: WS,
+      mailbox_id: 'mb-1',
+      calendar_id: 'cal-1',
+      summary: 'floor probe',
+      start: '2026-12-20T10:00:00Z',
+      end: '2026-12-20T11:00:00Z',
+      approved: true,
+    };
+    const eventCases = [
+      ['create_event', eventFields, 'createEvent'],
+      ['update_event', { ...eventFields, event_id: 'evt-1' }, 'updateEvent'],
+      [
+        'cancel_event',
+        {
+          workspace_id: WS,
+          mailbox_id: 'mb-1',
+          calendar_id: 'cal-1',
+          event_id: 'evt-1',
+          approved: true,
+        },
+        'deleteEvent',
+      ],
+    ] as const;
+
+    it.each(eventCases)(
+      'a VIEWER human calling %s is refused with the fixed 403 before the body',
+      async (tool, args, bodyCall) => {
+        const { service, calls } = setup(WorkspaceRole.VIEWER);
+        const h = await handlers(service, humanUser(`viewer-${tool}`));
+        await expect(h[tool](args)).rejects.toMatchObject({
+          status: 403,
+          message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+        });
+        expect(calls[bodyCall]).toBeUndefined();
+        expect(calls['calendarBackend']).toBeUndefined();
+      },
+    );
+
+    it.each(eventCases)(
+      'a VIEWER PAT calling %s is refused (scopes pass, the role floor does not)',
+      async (tool, args, bodyCall) => {
+        const { service, calls } = setup(WorkspaceRole.VIEWER);
+        const h = await handlers(service, patUser(`viewer-event-pat-${tool}`));
+        await expect(h[tool](args)).rejects.toMatchObject({
+          status: 403,
+          message: WORKSPACE_ROLE_FLOOR_MESSAGE,
+        });
+        expect(calls[bodyCall]).toBeUndefined();
+        expect(calls['calendarBackend']).toBeUndefined();
+      },
+    );
+
+    it.each(eventCases)(
+      'a MEMBER human calling %s still reaches the tool body',
+      async (tool, args, bodyCall) => {
+        const { service, calls } = setup(WorkspaceRole.MEMBER);
+        const h = await handlers(service, humanUser(`member-${tool}`));
+        await expect(h[tool](args)).resolves.toBeDefined();
+        expect(calls[bodyCall]).toBe(1);
+      },
+    );
+
+    it('an agent-originated create_event still stages the NOTICE draft (agent path kept)', async () => {
+      const { service, calls } = setup(WorkspaceRole.VIEWER);
+      const h = await handlers(service, clientUser());
+      const { approved: _approved, ...draftArgs } = eventFields;
+      await expect(h['create_event'](draftArgs)).resolves.toBeDefined();
+      expect(calls['stageCalendarAction']).toBe(1);
+      expect(calls['createEvent']).toBeUndefined();
     });
   });
 });

@@ -1998,7 +1998,10 @@ export async function enforceMcpWorkspaceWritable(
  * clean_trash, clean_delete, organize_messages, unsubscribe_sender, undo_batch)
  * must hold an ACTIVE MEMBER-or-above membership in the workspace the tool
  * acts in, the same floor the REST routes enforce via
- * @RequireWorkspaceRole(WorkspaceRole.MEMBER). resolveWithRole is the SAME
+ * @RequireWorkspaceRole(WorkspaceRole.MEMBER). EO-WRITEGATE-FIX-1 (EW-3) adds
+ * the calendar event tools create_event / update_event / cancel_event, whose
+ * REST twins are MEMBER-floored since EO-VIEWER-WRITE-FIX-1 (F-2).
+ * resolveWithRole is the SAME
  * resolution the tool body and the REST guard use (PAT-bound, membership-
  * checked, fail-closed VIEWER), so the floor cannot be steered around a
  * workspace_id arg. An AGENT-originated principal (client credentials /
