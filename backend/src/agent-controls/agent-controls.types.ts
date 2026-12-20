@@ -48,4 +48,10 @@ export interface AgentMetricsView {
   awaiting: number;
   /** The window these counts cover, in days (echoed for the caller). */
   window_days: number;
+  /**
+   * EO-SWALLOWED-EMPTY-FIX-1 (F4, additive): false ONLY when the metrics read
+   * FAILED (DB error) and the zeros are a degradation, not real counters.
+   * Absent on every successful read — success responses are unchanged.
+   */
+  available?: boolean;
 }

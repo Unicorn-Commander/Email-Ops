@@ -202,9 +202,10 @@ export class AgentControlsService {
    *
    * Every predicate carries an explicit `workspaceId` (defense-in-depth: RLS is
    * inert under the owner role today, so the predicate is the real tenant fence —
-   * the command-center hardening lesson). Degrade-clean: any failure logs and
-   * returns zeros; this endpoint NEVER 500s (empty/zero on no data or on error).
-   */
+     * the command-center hardening lesson). Degrade-clean: any failure logs and
+    * returns zeros with `available: false` (EO-SWALLOWED-EMPTY-FIX-1 F4), so a
+    * DB outage never renders as real zero counters; this endpoint NEVER 500s.
+    */
   async getMetrics(
     workspaceId: string,
     ucUid: string | null,
@@ -247,10 +248,12 @@ export class AgentControlsService {
       });
     } catch (err) {
       // Never surface a 500 for a metrics widget — degrade to zeros, log for ops.
+      // EO-SWALLOWED-EMPTY-FIX-1 (F4): the zeros carry available:false so the
+      // rail can say "could not load" instead of rendering an outage as truth.
       this.logger.warn(
         `agent-metrics failed for workspace=${workspaceId}: ${(err as Error).message}`,
       );
-      return { triaged: 0, sent: 0, awaiting: 0, window_days: window };
+      return { triaged: 0, sent: 0, awaiting: 0, window_days: window, available: false };
     }
   }
 

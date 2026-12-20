@@ -1809,6 +1809,12 @@ export interface AgentMetrics {
   sent: number;
   awaiting: number;
   window_days: number;
+  /**
+   * EO-SWALLOWED-EMPTY-FIX-1 (F4, additive): false = the metrics read FAILED
+   * server-side and the zeros are a degradation, not real counters.
+   * Absent on every successful read.
+   */
+  available?: boolean;
 }
 
 /**

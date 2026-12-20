@@ -201,8 +201,12 @@ export function AgentRail({
 
   // Triaged/Sent are now REAL server-side counts over a 7d window (was a client
   // proxy of activity-feed volume). Awaiting stays the exact live pending queue.
-  const triaged = metrics?.triaged ?? 0;
-  const sent = metrics?.sent ?? 0;
+  // EO-SWALLOWED-EMPTY-FIX-1 (F4): available:false = the server-side read
+  // FAILED; render "could not load" instead of passing the zeroed counters off
+  // as truth. Awaiting is the local live queue, unaffected.
+  const metricsUnavailable = metrics?.available === false;
+  const triaged = metricsUnavailable ? 'n/a' : (metrics?.triaged ?? 0);
+  const sent = metricsUnavailable ? 'n/a' : (metrics?.sent ?? 0);
 
   // The dial targets one agent: prefer the one bound to the open mailbox, else the
   // first active agent, else the first agent.
@@ -331,13 +335,21 @@ export function AgentRail({
             <Stat
               n={triaged}
               label="Triaged"
-              hint="Threads agents filed into folders in the last 7 days — your own triage isn't counted"
+              hint={
+                metricsUnavailable
+                  ? 'Counters could not load right now (server error) - retry shortly'
+                  : "Threads agents filed into folders in the last 7 days — your own triage isn't counted"
+              }
             />
             <span className="my-2.5 w-px bg-border-subtle" />
             <Stat
               n={sent}
               label="Sent"
-              hint="Agent sends in the last 7 days — autonomous sends plus drafts you approved"
+              hint={
+                metricsUnavailable
+                  ? 'Counters could not load right now (server error) - retry shortly'
+                  : 'Agent sends in the last 7 days — autonomous sends plus drafts you approved'
+              }
             />
             <span className="my-2.5 w-px bg-border-subtle" />
             <Stat
@@ -429,14 +441,24 @@ export function AgentRail({
   );
 }
 
-function Stat({ n, label, warn, hint }: { n: number; label: string; warn?: boolean; hint?: string }) {
+function Stat({
+  n,
+  label,
+  warn,
+  hint,
+}: {
+  n: number | string;
+  label: string;
+  warn?: boolean;
+  hint?: string;
+}) {
   return (
     <Tooltip content={hint} disabled={!hint}>
       <div className="flex-1 px-1 py-2 text-center" tabIndex={hint ? 0 : undefined}>
         <div
           className={cn(
             'text-[19px] font-bold leading-none tracking-[-0.02em] mono',
-            warn && n > 0 ? 'text-warning' : 'text-primary',
+            warn && typeof n === 'number' && n > 0 ? 'text-warning' : 'text-primary',
           )}
         >
           {n}
