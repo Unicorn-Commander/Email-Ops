@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../prisma/prisma.service';
-import { User, InvitationStatus } from '@prisma/client';
+import { User, InvitationStatus, MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
 import { resolveUserAccess, describeAccessList } from './access-list';
 import { encrypt, isEncryptionConfigured } from '../connected-accounts/crypto';
 import { DEFAULT_WORKSPACE_FALLBACK } from '../common/workspace/workspace.util';
@@ -693,6 +693,53 @@ export class AuthService implements OnModuleInit {
       throw new UnauthorizedException('User account is inactive');
     }
     return user;
+  }
+
+  /**
+   * EO-GATEWAY-MEMBER-JIT-1 flag. DEFAULT OFF, so production behaviour is
+   * unchanged until the operator turns it on. Read per call, like
+   * `allowKeycloakRebind`.
+   */
+  private static gatewayMemberJitEnabled(): boolean {
+    const raw = process.env.EMAIL_OPS_GATEWAY_MEMBER_JIT_ENABLED;
+    return raw === 'true' || raw === '1';
+  }
+
+  /**
+   * EO-GATEWAY-MEMBER-JIT-1 rule (1): a Brigade gateway PERSON token, the way
+   * this app already decides today. Reached only from the Brigade-trusted-
+   * issuer branch of `validateJwtPayload` (verified signature + trusted
+   * issuer) and only after the federation-actor branch declined the token,
+   * so what remains to check here is: `act.client_id` is exactly `brigade`,
+   * the token is NOT an agent actor (no `act.sub` starting `agent:`), and the
+   * `sub` is non-empty and not an email. Anything else keeps the read-only
+   * resolution exactly as it was.
+   */
+  static isBrigadeGatewayPersonToken(payload: any): boolean {
+    const sub = trimmedClaim(payload?.sub);
+    if (!sub || sub.includes('@')) return false;
+    if (trimmedClaim(payload?.act?.client_id) !== 'brigade') return false;
+    const actorSub = trimmedClaim(payload?.act?.sub);
+    return !(actorSub && actorSub.startsWith('agent:'));
+  }
+
+  /**
+   * EO-GATEWAY-MEMBER-JIT-1 condition (2): the workspace named by the verified
+   * token's workspace claim, ONLY when this app's own control-plane
+   * provisioning record says it belongs to an Ops-Center org — the
+   * `Workspace.opsCenterOrgId` column that
+   * `provisioning/workspace-provisioning.service.ts` `createOrGet` writes
+   * (workspace id = the Ops-Center org id). A workspace with no such link
+   * (one created inside the app) is never joined this way: null.
+   */
+  private async gatewayProvisionedWorkspace(payload: any): Promise<string | null> {
+    const workspaceId = AuthService.workspaceClaimOf(payload);
+    if (!workspaceId) return null;
+    const workspace = await this.prisma.workspace.findUnique({
+      where: { id: workspaceId },
+      select: { id: true, opsCenterOrgId: true },
+    });
+    return workspace?.opsCenterOrgId ? workspace.id : null;
   }
 
   /**
