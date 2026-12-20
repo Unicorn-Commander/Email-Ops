@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, UseFilters, UseGuards, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, Logger, Post, UseFilters, UseGuards, Req, Res } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiProperty } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
 import { IsEmail, IsString, MinLength } from 'class-validator';
@@ -28,6 +28,8 @@ export class LocalLoginDto {
 @ApiTags('auth')
 @Controller('auth')
 export class AuthController {
+  private readonly logger = new Logger(AuthController.name);
+
   constructor(
     private readonly authService: AuthService,
     private readonly configService: ConfigService,
@@ -163,9 +165,20 @@ export class AuthController {
     // Resolve the avatar photo. It is captured at login, but already-signed-in
     // users may have no stored value yet — live-fetch the Keycloak userinfo
     // claim once and cache it so the photo appears without a forced re-login.
+    // EO-SWALLOWED-EMPTY-FIX-1 (F6): a FAILED broker userinfo read is still
+    // not fatal (profile stays 200, the UI falls back to initials) but it is
+    // now logged and surfaced as avatarUnavailable, so a persistent broker
+    // outage is visible to the caller instead of a silently missing photo.
     let avatarUrl = user.avatarUrl ?? null;
+    let avatarUnavailable = false;
     if (!avatarUrl) {
-      avatarUrl = await this.broker.getUserAvatarUrl(user).catch(() => null);
+      avatarUrl = await this.broker.getUserAvatarUrl(user).catch((err: Error) => {
+        this.logger.warn(
+          `auth/me: broker userinfo avatar read failed for user=${user.id}: ${err?.message ?? err}`,
+        );
+        avatarUnavailable = true;
+        return null;
+      });
       if (avatarUrl) {
         await this.prisma.user
           .update({ where: { id: user.id }, data: { avatarUrl } })
@@ -179,6 +192,9 @@ export class AuthController {
       firstName: user.firstName,
       lastName: user.lastName,
       avatarUrl,
+      // Additive (F6): present only when the avatar read FAILED; the profile
+      // itself succeeded, only the photo could not be resolved this time.
+      ...(avatarUnavailable ? { avatarUnavailable: true } : {}),
       isActive: user.isActive,
       lastLoginAt: user.lastLoginAt,
       createdAt: user.createdAt,

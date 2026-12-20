@@ -91,4 +91,63 @@ describe('AuthController current-user profile', () => {
     );
     expect(response).not.toHaveProperty('picture');
   });
+
+  it('EO-SWALLOWED-EMPTY-FIX-1 (F6): a FAILED broker avatar read is surfaced, not silently swallowed', async () => {
+    const controller = new AuthController(
+      {} as any,
+      {} as any,
+      {} as any,
+      { getUserAvatarUrl: jest.fn().mockRejectedValue(new Error('userinfo 503')) } as any,
+      { user: { update: jest.fn() } } as any,
+    );
+    const user = {
+      id: 'avatar-user-2',
+      email: 'casey@example.test',
+      username: 'casey',
+      firstName: 'Casey',
+      lastName: 'Example',
+      avatarUrl: null,
+      isActive: true,
+      lastLoginAt: null,
+      createdAt: new Date('2026-11-05T12:00:00.000Z'),
+    } as any;
+
+    const response = await controller.getMe(user);
+
+    // Still a 200 profile (the sign-in decision is untouched), but the failed
+    // avatar read is now an explicit signal instead of a silent null.
+    expect(response.avatarUrl).toBeNull();
+    expect(response).toHaveProperty('avatarUnavailable', true);
+  });
+
+  it('EO-SWALLOWED-EMPTY-FIX-1 (F6): a successful avatar resolve stays the old shape (no new field)', async () => {
+    const update = jest.fn().mockResolvedValue(undefined);
+    const controller = new AuthController(
+      {} as any,
+      {} as any,
+      {} as any,
+      { getUserAvatarUrl: jest.fn().mockResolvedValue('https://cdn.example.test/avatars/casey.png') } as any,
+      { user: { update } } as any,
+    );
+    const user = {
+      id: 'avatar-user-3',
+      email: 'casey@example.test',
+      username: 'casey',
+      firstName: 'Casey',
+      lastName: 'Example',
+      avatarUrl: null,
+      isActive: true,
+      lastLoginAt: null,
+      createdAt: new Date('2026-11-05T12:00:00.000Z'),
+    } as any;
+
+    const response = await controller.getMe(user);
+
+    expect(response.avatarUrl).toBe('https://cdn.example.test/avatars/casey.png');
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'avatar-user-3' },
+      data: { avatarUrl: 'https://cdn.example.test/avatars/casey.png' },
+    });
+    expect(response).not.toHaveProperty('avatarUnavailable');
+  });
 });
