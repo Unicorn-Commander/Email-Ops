@@ -8,13 +8,14 @@
  * re-authenticates per call).
  */
 
-import { All, Controller, Logger, Req, Res, UseGuards } from '@nestjs/common';
+import { All, Controller, Logger, Req, Res, UseFilters, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Request, Response } from 'express';
 import { ExplicitCredentialGuard } from '../auth/guards/explicit-credential.guard';
-import { setMcpUnauthorizedHeader } from '../auth/oauth-discovery/mcp-auth-header';
+import { MCP_TOKEN_HINT, setMcpUnauthorizedHeader } from '../auth/oauth-discovery/mcp-auth-header';
 import { McpService } from './mcp.service';
+import { McpUnauthorizedHintFilter } from './mcp-unauthorized-hint.filter';
 import { User } from '@prisma/client';
 
 @ApiTags('mcp')
@@ -25,6 +26,8 @@ import { User } from '@prisma/client';
 // is the send-lane budget and is too tight for agent reads, so MCP gets a
 // higher short/long pair. The per-IP ceiling (`ip`) still applies.
 @Throttle({ short: { ttl: 60000, limit: 60 }, long: { ttl: 3600000, limit: 600 } })
+// MCP-401-TOKEN-HINT-1: one hint line in every 401 body this endpoint returns.
+@UseFilters(McpUnauthorizedHintFilter)
 @Controller('mcp')
 export class McpController {
   private readonly logger = new Logger(McpController.name);
@@ -43,7 +46,9 @@ export class McpController {
     const user = req.user as User | undefined;
     if (!user) {
       setMcpUnauthorizedHeader(req, res);
-      res.status(401).json({ error: 'unauthenticated' });
+      // MCP-401-TOKEN-HINT-1: written here (not by the filter) — this path
+      // answers the request directly and throws no exception.
+      res.status(401).json({ error: 'unauthenticated', token_hint: MCP_TOKEN_HINT });
       return;
     }
 

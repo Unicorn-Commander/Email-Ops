@@ -8,6 +8,15 @@ import {
 
 export const MCP_REALM = 'email-ops-mcp';
 
+/**
+ * MCP-401-TOKEN-HINT-1: the customer-facing line every 401 body from the MCP
+ * endpoint carries, telling the caller (a person or their AI) where a token
+ * comes from. The real menu path is Settings → Agent tokens (the card on the
+ * /settings page: frontend/app/settings/page.tsx; the help page says the same).
+ */
+export const MCP_TOKEN_HINT =
+  "Create a token in Email-Ops > Settings > Agent tokens, or sign in through your AI client's connector.";
+
 /** True when the request carries a non-empty Bearer credential. */
 export function hasBearerToken(request: Request): boolean {
   const value = request.headers?.authorization ?? (request.headers as any)?.Authorization;
