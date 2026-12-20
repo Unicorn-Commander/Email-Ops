@@ -420,7 +420,9 @@ export class EmailOpsTools {
     // EO-SWALLOWED-EMPTY-FIX-1 (F5): when the live engine read FAILED the list
     // is SoR-only — tell the agent instead of silently answering 200 with a
     // merged list missing every engine-held thread. Success shape unchanged.
-    return res.engineUnavailable ? { threads: res.threads, engine_unavailable: true } : { threads: res.threads };
+    return res.engineUnavailable
+      ? { threads: res.threads, engine_unavailable: true }
+      : { threads: res.threads };
   }
 
   async listThreadMessages(

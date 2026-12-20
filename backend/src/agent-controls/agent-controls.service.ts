@@ -202,10 +202,10 @@ export class AgentControlsService {
    *
    * Every predicate carries an explicit `workspaceId` (defense-in-depth: RLS is
    * inert under the owner role today, so the predicate is the real tenant fence —
-     * the command-center hardening lesson). Degrade-clean: any failure logs and
-    * returns zeros with `available: false` (EO-SWALLOWED-EMPTY-FIX-1 F4), so a
-    * DB outage never renders as real zero counters; this endpoint NEVER 500s.
-    */
+   * the command-center hardening lesson). Degrade-clean: any failure logs and
+   * returns zeros with `available: false` (EO-SWALLOWED-EMPTY-FIX-1 F4), so a
+   * DB outage never renders as real zero counters; this endpoint NEVER 500s.
+   */
   async getMetrics(
     workspaceId: string,
     ucUid: string | null,
