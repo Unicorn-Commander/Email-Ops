@@ -26,6 +26,15 @@ export interface SpaceView {
   mailbox_ids: string[];
   /** The agents that belong to this Space (the membership set). */
   agent_ids: string[];
+  /**
+   * EO-SPACE-CLAIM-UI-1: whether THIS caller may set this Space to PERSONAL.
+   * True for a PERSONAL space (the flip is a no-op for its owner, who is the
+   * only one who sees it) and for a TEAM space when the caller created it or
+   * holds the ADMIN workspace role — exactly the rule the PATCH check in
+   * `SpacesService.updateSpace` enforces (one shared helper, never copied).
+   * The creator id itself is never exposed on the wire.
+   */
+  can_make_personal: boolean;
 }
 
 /** Create input (service-level). visibility defaults to PERSONAL. */

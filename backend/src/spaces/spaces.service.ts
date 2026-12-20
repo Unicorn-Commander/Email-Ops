@@ -61,7 +61,11 @@ export class SpacesService {
    * the caller, resolved keycloakId-OR-id) + ALL the workspace's TEAM spaces.
    * Sorted by sortOrder then name.
    */
-  async listSpaces(workspaceId: string, ucUid: string | null): Promise<SpaceView[]> {
+  async listSpaces(
+    workspaceId: string,
+    ucUid: string | null,
+    callerOpts: { isAdmin?: boolean } = {},
+  ): Promise<SpaceView[]> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const { ownerIds } = await this.resolveCaller(tx, ucUid);
       const spaces = await tx.space.findMany({
@@ -75,7 +79,10 @@ export class SpacesService {
         orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       });
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      return this.toViews(tx, spaces, visibleSets(scope));
+      return this.toViews(tx, spaces, visibleSets(scope), {
+        ownerIds,
+        isAdmin: callerOpts.isAdmin === true,
+      });
     });
   }
 
@@ -86,26 +93,30 @@ export class SpacesService {
     workspaceId: string,
     ucUid: string | null,
     input: CreateSpaceInput,
+    callerOpts: { isAdmin?: boolean } = {},
   ): Promise<SpaceView> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const visibility = input.visibility ?? SpaceVisibility.PERSONAL;
-      const { canonicalKey } = await this.resolveCaller(tx, ucUid);
+      const caller = await this.resolveCaller(tx, ucUid);
 
       const data: Prisma.SpaceUncheckedCreateInput = {
         workspaceId,
         name: input.name,
         visibility,
-        ownerKey: visibility === SpaceVisibility.PERSONAL ? canonicalKey : null,
+        ownerKey: visibility === SpaceVisibility.PERSONAL ? caller.canonicalKey : null,
         // EO-WRITEGATE-FIX-1 (EW-1): the creator is recorded for BOTH
         // visibilities and never rewritten — the TEAM->PERSONAL claim fence
         // needs it even though a TEAM space has no owner.
-        createdByKey: canonicalKey,
+        createdByKey: caller.canonicalKey,
         color: input.color ?? null,
         icon: input.icon ?? null,
       };
       const created = await tx.space.create({ data });
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      return this.toViewOne(tx, created, visibleSets(scope));
+      return this.toViewOne(tx, created, visibleSets(scope), {
+        ownerIds: caller.ownerIds,
+        isAdmin: callerOpts.isAdmin === true,
+      });
     });
   }
 
@@ -137,12 +148,13 @@ export class SpacesService {
         // EO-WRITEGATE-FIX-1 (EW-1): TEAM→PERSONAL claims the shared space
         // (ownerKey re-stamped to the caller, it disappears from everyone
         // else's switcher). Any MEMBER could do that to any TEAM space; now
-        // only the space's creator or a workspace admin may.
+        // only the space's creator or a workspace admin may. EO-SPACE-CLAIM-UI-1:
+        // the `can_make_personal` view flag reads the SAME helper, so the UI
+        // offer and this 403 can never drift apart.
         if (
           patch.visibility === SpaceVisibility.PERSONAL &&
           existing.visibility === SpaceVisibility.TEAM &&
-          !(!!existing.createdByKey && caller.ownerIds.includes(existing.createdByKey)) &&
-          callerOpts.isAdmin !== true
+          !this.mayMakePersonal(existing, caller, callerOpts.isAdmin === true)
         ) {
           throw new ForbiddenException(
             'Only the space creator or a workspace admin can move a team space to personal.',
@@ -157,7 +169,10 @@ export class SpacesService {
       }
       const fresh = await tx.space.findFirstOrThrow({ where: { id: existing.id } });
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      return this.toViewOne(tx, fresh, visibleSets(scope));
+      return this.toViewOne(tx, fresh, visibleSets(scope), {
+        ownerIds: caller.ownerIds,
+        isAdmin: callerOpts.isAdmin === true,
+      });
     });
   }
 
@@ -179,11 +194,13 @@ export class SpacesService {
     ucUid: string | null,
     id: string,
     mailboxIds: string[],
+    callerOpts: { isAdmin?: boolean } = {},
   ): Promise<SpaceView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const space = await tx.space.findFirst({ where: { id, workspaceId } });
       if (!space) return null;
-      this.assertCanModify(space, await this.resolveCaller(tx, ucUid));
+      const caller = await this.resolveCaller(tx, ucUid);
+      this.assertCanModify(space, caller);
 
       const ids = [...new Set(mailboxIds)];
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
@@ -200,7 +217,10 @@ export class SpacesService {
         });
       }
       const fresh = await tx.space.findFirstOrThrow({ where: { id } });
-      return this.toViewOne(tx, fresh, visibleSets(scope));
+      return this.toViewOne(tx, fresh, visibleSets(scope), {
+        ownerIds: caller.ownerIds,
+        isAdmin: callerOpts.isAdmin === true,
+      });
     });
   }
 
@@ -210,11 +230,13 @@ export class SpacesService {
     ucUid: string | null,
     id: string,
     agentIds: string[],
+    callerOpts: { isAdmin?: boolean } = {},
   ): Promise<SpaceView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const space = await tx.space.findFirst({ where: { id, workspaceId } });
       if (!space) return null;
-      this.assertCanModify(space, await this.resolveCaller(tx, ucUid));
+      const caller = await this.resolveCaller(tx, ucUid);
+      this.assertCanModify(space, caller);
 
       const ids = [...new Set(agentIds)];
       const callerScope = await resolveMailboxScope(tx, workspaceId, ucUid);
@@ -227,7 +249,10 @@ export class SpacesService {
       }
       const fresh = await tx.space.findFirstOrThrow({ where: { id } });
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
-      return this.toViewOne(tx, fresh, visibleSets(scope));
+      return this.toViewOne(tx, fresh, visibleSets(scope), {
+        ownerIds: caller.ownerIds,
+        isAdmin: callerOpts.isAdmin === true,
+      });
     });
   }
 
@@ -263,6 +288,25 @@ export class SpacesService {
   /** True iff this PERSONAL space is owned by the caller. */
   private isOwner(space: Pick<Space, 'ownerKey'>, caller: ResolvedCaller): boolean {
     return !!space.ownerKey && caller.ownerIds.includes(space.ownerKey);
+  }
+
+  /**
+   * EO-SPACE-CLAIM-UI-1: THE single TEAM->PERSONAL eligibility rule (the one
+   * SpacesService.updateSpace enforces with its 403, EO-WRITEGATE-FIX-1 EW-1)
+   * as a predicate, shared by the PATCH check and the `can_make_personal` view
+   * flag so the two can never drift apart. True for a PERSONAL space (the flip
+   * is a no-op — the assertCanModify owner fence still applies) and for a TEAM
+   * space when the caller created it (`createdByKey`, among the caller's owner
+   * ids) or holds the ADMIN workspace role. Legacy TEAM rows with no recorded
+   * creator are admin-only. The creator id itself never reaches the wire.
+   */
+  private mayMakePersonal(
+    space: Pick<Space, 'visibility' | 'createdByKey'>,
+    caller: { ownerIds: string[] },
+    isAdmin: boolean,
+  ): boolean {
+    if (space.visibility !== SpaceVisibility.TEAM) return true;
+    return (!!space.createdByKey && caller.ownerIds.includes(space.createdByKey)) || isAdmin;
   }
 
   /** Owner-only for PERSONAL; any member for TEAM (the v1 edit/delete rule). */
@@ -325,6 +369,7 @@ export class SpacesService {
     tx: WorkspaceTxClient,
     spaces: Space[],
     visible: VisibleSets = { mailboxIds: null, agentIds: null },
+    claim: { ownerIds: string[]; isAdmin: boolean },
   ): Promise<SpaceView[]> {
     const { mailboxIds: visibleMailboxIds, agentIds: visibleAgentIds } = visible;
     if (spaces.length === 0) return [];
@@ -352,6 +397,7 @@ export class SpacesService {
         (agBy.get(s.id) ?? []).filter(
           (agentId) => !visibleAgentIds || visibleAgentIds.has(agentId),
         ),
+        claim,
       ),
     );
   }
@@ -359,7 +405,8 @@ export class SpacesService {
   private async toViewOne(
     tx: WorkspaceTxClient,
     space: Space,
-    visible: VisibleSets = { mailboxIds: null, agentIds: null },
+    visible: VisibleSets,
+    claim: { ownerIds: string[]; isAdmin: boolean },
   ): Promise<SpaceView> {
     const { mailboxIds: visibleMailboxIds, agentIds: visibleAgentIds } = visible;
     const [mbLinks, agLinks] = await Promise.all([
@@ -374,10 +421,16 @@ export class SpacesService {
       agLinks
         .map((l) => l.agentId)
         .filter((agentId) => !visibleAgentIds || visibleAgentIds.has(agentId)),
+      claim,
     );
   }
 
-  private toView(space: Space, mailboxIds: string[], agentIds: string[]): SpaceView {
+  private toView(
+    space: Space,
+    mailboxIds: string[],
+    agentIds: string[],
+    claim: { ownerIds: string[]; isAdmin: boolean },
+  ): SpaceView {
     return {
       id: space.id,
       name: space.name,
@@ -387,6 +440,7 @@ export class SpacesService {
       sort_order: space.sortOrder,
       mailbox_ids: mailboxIds,
       agent_ids: agentIds,
+      can_make_personal: this.mayMakePersonal(space, claim, claim.isAdmin),
     };
   }
 
