@@ -53,6 +53,11 @@ export function __resetUserinfoCacheForTests(): void {
   userinfoCache.clear();
 }
 
+// EO-GATEWAY-MEMBER-JIT-1 (CLFT-1217A-383 item 4): canonical-UUID shape of the
+// token's ops_center_org_id claim.
+const UUID_CLAIM_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
 function trimmedClaim(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -740,6 +745,15 @@ export class AuthService implements OnModuleInit {
    * `provisioning/workspace-provisioning.service.ts` `createOrGet` writes
    * (workspace id = the Ops-Center org id). A workspace with no such link
    * (one created inside the app) is never joined this way: null.
+   *
+   * CLFT-1217A-383 item 4: the membership write must rest on THIS app's own
+   * comparison, not only on Brigade's word. Once the workspace is found, the
+   * token's `ops_center_org_id` claim (the org Brigade's membership answer
+   * was for, lane BR-GATEWAY-ORG-CLAIM-1) must be a non-empty canonical UUID
+   * whose lower-cased form equals the lower-cased `opsCenterOrgId` of the
+   * provisioning record. No claim, an unparsable claim, no `opsCenterOrgId`
+   * on the record, or a different org: JIT does not apply - null, with one
+   * WARNING carrying a reason code only (no person ids, no email, no token).
    */
   private async gatewayProvisionedWorkspace(payload: any): Promise<string | null> {
     const workspaceId = AuthService.workspaceClaimOf(payload);
@@ -748,7 +762,27 @@ export class AuthService implements OnModuleInit {
       where: { id: workspaceId },
       select: { id: true, opsCenterOrgId: true },
     });
-    return workspace?.opsCenterOrgId ? workspace.id : null;
+    if (!workspace) return null;
+    const orgClaim = trimmedClaim(payload?.ops_center_org_id);
+    if (!workspace.opsCenterOrgId) {
+      this.logger.warn(
+        'Brigade gateway member JIT not applied: code=gateway_member_org_claim_missing (nothing written)',
+      );
+      return null;
+    }
+    if (!orgClaim || !UUID_CLAIM_RE.test(orgClaim)) {
+      this.logger.warn(
+        'Brigade gateway member JIT not applied: code=gateway_member_org_claim_missing (nothing written)',
+      );
+      return null;
+    }
+    if (orgClaim.toLowerCase() !== workspace.opsCenterOrgId.toLowerCase()) {
+      this.logger.warn(
+        'Brigade gateway member JIT not applied: code=gateway_member_org_claim_mismatch (nothing written)',
+      );
+      return null;
+    }
+    return workspace.id;
   }
 
   /**

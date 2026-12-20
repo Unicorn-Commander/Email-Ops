@@ -27,6 +27,7 @@ function personToken(overrides: Record<string, unknown> = {}) {
     sub: SUB,
     email: EMAIL,
     workspace_id: WS,
+    ops_center_org_id: ORG,
     act: { client_id: 'brigade' },
     ...overrides,
   };
@@ -235,6 +236,79 @@ describe('EO-GATEWAY-MEMBER-JIT-1: gateway person token JIT user + membership', 
       expect(state.users).toHaveLength(0);
       expect(state.memberships).toHaveLength(0);
     }
+  });
+
+  it('flag on + provisioned workspace + matching ops_center_org_id (upper-case too): user + MEMBER created', async () => {
+    for (const claim of [ORG, ORG.toUpperCase()]) {
+      const { prisma, state } = makeDb();
+      const service = makeService(prisma);
+      const resolved = await service.validateJwtPayload(
+        personToken({ ops_center_org_id: claim }),
+      );
+      expect(resolved).toMatchObject({ keycloakId: SUB, isActive: true });
+      expect(state.users).toHaveLength(1);
+      expect(state.memberships).toHaveLength(1);
+      expect(state.memberships[0]).toMatchObject({
+        userKey: SUB,
+        workspaceId: WS,
+        role: 'MEMBER',
+        status: 'ACTIVE',
+      });
+    }
+  });
+
+  it.each([
+    ['no claim', undefined],
+    ['an unparsable claim', 'not-a-uuid'],
+    ['a claim naming a different org', '0190a000-7e57-7000-8000-00000000f999'],
+  ])('flag on but %s: JIT does not apply, refused as today, nothing written', async (label, claim) => {
+    const { prisma, state, transaction } = makeDb();
+    const service = makeService(prisma);
+    const warn = jest.spyOn((service as any).logger, 'warn');
+
+    await expect(
+      service.validateJwtPayload(personToken({ ops_center_org_id: claim })),
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
+    expect(transaction).not.toHaveBeenCalled();
+    expect(state.users).toHaveLength(0);
+    expect(state.memberships).toHaveLength(0);
+
+    const orgWarnings = warn.mock.calls
+      .map((call) => String(call[0]))
+      .filter(
+        (line) =>
+          line.includes('gateway_member_org_claim_missing') ||
+          line.includes('gateway_member_org_claim_mismatch'),
+      );
+    expect(orgWarnings).toHaveLength(1);
+    expect(orgWarnings[0]).not.toContain(EMAIL);
+    expect(orgWarnings[0]).not.toContain(ORG);
+    expect(orgWarnings[0]).not.toContain(SUB);
+    if (label === 'a claim naming a different org') {
+      expect(orgWarnings[0]).toContain('gateway_member_org_claim_mismatch');
+    } else {
+      expect(orgWarnings[0]).toContain('gateway_member_org_claim_missing');
+    }
+  });
+
+  it('an existing active user (keycloakId = sub) with no membership + a wrong org claim: no membership created', async () => {
+    const existingUser = {
+      id: 'user-8',
+      email: 'other.address@example.com',
+      username: 'other.address@example.com',
+      keycloakId: SUB,
+      isActive: true,
+    };
+    const { prisma, state, userCreate, membershipCreate } = makeDb({ users: [existingUser] });
+    const service = makeService(prisma);
+
+    const resolved = await service.validateJwtPayload(
+      personToken({ ops_center_org_id: '0190a000-7e57-7000-8000-00000000f999' }),
+    );
+    expect(resolved).toMatchObject({ id: 'user-8' });
+    expect(userCreate).not.toHaveBeenCalled();
+    expect(membershipCreate).not.toHaveBeenCalled();
+    expect(state.memberships).toHaveLength(0);
   });
 
   it('an agent-actor token (act.sub agent:...) keeps the unchanged path and writes nothing', async () => {
