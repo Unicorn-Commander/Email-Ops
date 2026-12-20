@@ -252,6 +252,7 @@ export class CalendarController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('feed-links')
   async issueFeedLink(
     @ResolvedWorkspace() workspaceId: string,
@@ -270,6 +271,7 @@ export class CalendarController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('feed-links/:feedId/rotate')
   async rotateFeedLink(
     @ResolvedWorkspace() workspaceId: string,
@@ -290,6 +292,7 @@ export class CalendarController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Delete('feed-links/:feedId')
   async revokeFeedLink(
     @ResolvedWorkspace() workspaceId: string,

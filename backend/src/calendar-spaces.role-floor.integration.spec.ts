@@ -26,9 +26,11 @@ import { TEST_DATABASE_URL } from '../test/test-db';
  * PUT mailboxes/agents routes sit under WorkspaceMembershipGuard but had NO
  * role floor — a workspace VIEWER could enroll/revoke device keys, create /
  * patch / delete calendars and events, and create / rename / delete spaces.
- * Every one of those handlers now carries @RequireWorkspaceRole(MEMBER): a
- * VIEWER (or a caller with no membership) gets a 403 before the service is
- * ever called.
+  * Every one of those handlers now carries @RequireWorkspaceRole(MEMBER): a
+  * VIEWER (or a caller with no membership) gets a 403 before the service is
+  * ever called. EO-WRITEGATE-FIX-1 (EW-4) extends the same floor to the three
+  * calendar feed-link writes (POST feed-links, POST rotate, DELETE feed-link):
+  * a VIEWER minting an externally readable feed URL is a shared-data write.
  *
  * Real HTTP + real guards against the verify DB; the spaces / calendar /
  * device services are faked with call counters. Fictional data only.
@@ -63,6 +65,10 @@ describe('EO-VIEWER-WRITE-FIX-1 F-2: calendar + spaces writes are floored to MEM
     calendarBackend: jest.fn(async () => 'legacy'),
     enrollDevice: jest.fn(async () => ({ ok: true })),
     revokeDevice: jest.fn(async () => ({ ok: true })),
+    // EO-WRITEGATE-FIX-1 EW-4: the externally readable feed-link mints.
+    issueFeedLink: jest.fn(async () => ({ feedId: 'feed-f2' })),
+    rotateFeedLink: jest.fn(async () => ({ feedId: 'feed-f2' })),
+    revokeFeedLink: jest.fn(async () => ({ ok: true })),
   };
   const devices = {
     create: jest.fn(async () => ({ id: 'dev-f2' })),
@@ -218,6 +224,26 @@ describe('EO-VIEWER-WRITE-FIX-1 F-2: calendar + spaces writes are floored to MEM
         undefined,
       ],
       ['DELETE', `/workspaces/${ws}/calendar/devices/dev-f2`, undefined, undefined],
+      // EO-WRITEGATE-FIX-1 EW-4: a VIEWER must not mint / rotate / revoke the
+      // externally readable calendar feed URLs either.
+      [
+        'POST',
+        `/workspaces/${ws}/calendar/feed-links`,
+        { label: 'F-2 viewer feed', calendar_ids: ['cal-f2'], mode: 'busy' },
+        undefined,
+      ],
+      [
+        'POST',
+        `/workspaces/${ws}/calendar/feed-links/feed-f2/rotate`,
+        undefined,
+        { 'if-match': 'etag-1' },
+      ],
+      [
+        'DELETE',
+        `/workspaces/${ws}/calendar/feed-links/feed-f2`,
+        undefined,
+        { 'if-match': 'etag-1' },
+      ],
     ];
     for (const [method, path, body, extra] of paths) {
       const res = await call(viewer, method, path, body, extra ?? {});
@@ -244,6 +270,14 @@ describe('EO-VIEWER-WRITE-FIX-1 F-2: calendar + spaces writes are floored to MEM
     });
     expect(device.status).toBe(201);
     expect(devices.create).toHaveBeenCalledTimes(1);
+    // EO-WRITEGATE-FIX-1 EW-4: the MEMBER keeps the feed-link mint.
+    const feed = await call(member, 'POST', `/workspaces/${ws}/calendar/feed-links`, {
+      label: 'F-2 member feed',
+      calendar_ids: ['cal-f2'],
+      mode: 'busy',
+    });
+    expect(feed.status).toBe(201);
+    expect(calendar.issueFeedLink).toHaveBeenCalledTimes(1);
   });
 
   it('zero membership: the writes 403 no_workspace_access, no service call', async () => {
