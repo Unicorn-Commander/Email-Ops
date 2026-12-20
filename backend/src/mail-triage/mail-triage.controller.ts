@@ -25,7 +25,13 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
 import { IsBoolean, IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
-import { MessageDisposition, SenderPolicyKind, SenderPolicyScope, User, WorkspaceRole } from '@prisma/client';
+import {
+  MessageDisposition,
+  SenderPolicyKind,
+  SenderPolicyScope,
+  User,
+  WorkspaceRole,
+} from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
