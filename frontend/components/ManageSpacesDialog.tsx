@@ -21,7 +21,7 @@ import { useSpaces } from '@/components/useSpaces';
 import { listAgents, type AgentView } from '@/lib/api';
 import { listMailMailboxes, type MailboxPick } from '@/lib/mailApi';
 import { agentLabel } from '@/lib/agents';
-import type { SpaceVisibility, UpdateSpaceBody } from '@/lib/spacesApi';
+import type { SpaceView, SpaceVisibility, UpdateSpaceBody } from '@/lib/spacesApi';
 
 /** A small, tasteful palette for the optional accent color. */
 const COLOR_SWATCHES = [
@@ -34,6 +34,31 @@ const COLOR_SWATCHES = [
   '#22d3ee',
   '#94a3b8',
 ];
+
+/**
+ * EO-SPACE-CLAIM-UI-1: since PR #255 the backend refuses a TEAM->PERSONAL flip
+ * (which CLAIMS the shared space) by anyone but the space's creator or a
+ * workspace admin. The dialog shows this one sentence wherever the toggle is
+ * closed to the caller, and maps a late PATCH 403 to the same sentence instead
+ * of the raw error.
+ */
+export const SPACE_CLAIM_DENIED_MESSAGE =
+  'Only the space creator or a workspace admin can make a team space personal.';
+
+/** True when the personal flip on this TEAM space is closed to the caller
+ * (the backend's `can_make_personal` flag; a personal space is always true). */
+export function isPersonalClaimBlocked(space: SpaceView | null): boolean {
+  return !!space && space.visibility === 'team' && space.can_make_personal === false;
+}
+
+/** Save-step failure text: a 403 claim refusal renders the plain sentence. */
+export function spaceSaveErrorMessage(
+  outcome: { error?: string; status?: number },
+  fallback: string,
+): string {
+  if (outcome.status === 403) return SPACE_CLAIM_DENIED_MESSAGE;
+  return outcome.error ?? fallback;
+}
 
 /** True when a ticked set differs from the persisted id list (membership dirty check). */
 function setsDiffer(sel: Set<string>, arr: string[]): boolean {
@@ -75,6 +100,10 @@ export function ManageSpacesDialog({
     () => (selectedId ? items.find((s) => s.id === selectedId) ?? null : null),
     [selectedId, items],
   );
+
+  // EO-SPACE-CLAIM-UI-1: the personal flip is closed to non-creator non-admins
+  // on a TEAM space (the backend's can_make_personal flag, PR #255's rule).
+  const claimBlocked = isPersonalClaimBlocked(editing);
 
   // In "manage" mode, default to the first space once the list loads.
   useEffect(() => {
@@ -204,7 +233,9 @@ export function ManageSpacesDialog({
     if (Object.keys(body).length > 0) {
       const r = await update(editing.id, body);
       if (!r.ok) {
-        setFormError(r.error ?? 'Could not save the space.');
+        // EO-SPACE-CLAIM-UI-1: a 403 here is the claim refusal - show the same
+        // plain sentence the disabled toggle shows, not the raw error.
+        setFormError(spaceSaveErrorMessage(r, 'Could not save the space.'));
         setBusy(null);
         return;
       }
@@ -340,23 +371,11 @@ export function ManageSpacesDialog({
           </Field>
 
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field
-              label="Visibility"
-              hint={
-                visibility === 'team'
-                  ? 'Shared with everyone in the workspace.'
-                  : 'Only you can see this space.'
-              }
-            >
-              <Select
-                value={visibility}
-                onChange={(e) => setVisibility(e.target.value as SpaceVisibility)}
-                aria-label="Visibility"
-              >
-                <option value="personal">Personal</option>
-                <option value="team">Team</option>
-              </Select>
-            </Field>
+            <VisibilityField
+              visibility={visibility}
+              onChange={setVisibility}
+              claimBlocked={claimBlocked}
+            />
             <Field label="Icon" hint="Optional — a short emoji shown beside the name.">
               <Input
                 value={icon}
@@ -467,6 +486,45 @@ function Field({
       {children}
       {hint && <span className="mt-1 block text-[11px] leading-5 text-muted">{hint}</span>}
     </label>
+  );
+}
+
+/**
+ * EO-SPACE-CLAIM-UI-1: the Personal | Team picker. When the caller may not
+ * claim a TEAM space (`can_make_personal` false), the picker is disabled and
+ * the one-line reason replaces the hint, so the 403 is explained up front
+ * instead of being walked into.
+ */
+export function VisibilityField({
+  visibility,
+  onChange,
+  claimBlocked,
+}: {
+  visibility: SpaceVisibility;
+  onChange: (next: SpaceVisibility) => void;
+  claimBlocked: boolean;
+}) {
+  return (
+    <Field
+      label="Visibility"
+      hint={
+        claimBlocked
+          ? SPACE_CLAIM_DENIED_MESSAGE
+          : visibility === 'team'
+            ? 'Shared with everyone in the workspace.'
+            : 'Only you can see this space.'
+      }
+    >
+      <Select
+        value={visibility}
+        onChange={(e) => onChange(e.target.value as SpaceVisibility)}
+        disabled={claimBlocked}
+        aria-label="Visibility"
+      >
+        <option value="personal">Personal</option>
+        <option value="team">Team</option>
+      </Select>
+    </Field>
   );
 }
 
