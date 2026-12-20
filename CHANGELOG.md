@@ -6,6 +6,7 @@ of record (`email-ops.example.com`).
 ## Unreleased
 
 ### Fixed
+- Frontend avatar resolver (EO-AVATAR-FE-HOSTS-1): `frontend/components/AgentAvatar.tsx` no longer renders an absolute `avatarUrl` on ANY HTTPS host; it now applies the same allow-list as the backend (app-relative path, or HTTPS without credentials on `magicunicorn.dev`, `magicunicorn.tech` or `unicorncommander.ai` and their subdomains), so a third-party URL stored by any path falls back to the per-key placeholder in the cockpit chips too, and a backend spec asserts the two host lists stay in sync.
 - Agent avatarUrl allow-list (EO-AVATAR-DEV-HOST-1): the dogfood origin `magicunicorn.dev` (and its subdomains, HTTPS only — the same exact-host-or-subdomain rule as `magicunicorn.tech` and `unicorncommander.ai`) is now an allowed host for an agent's absolute `avatarUrl`. Since PR #236 four dogfood agents rendered the placeholder and re-saving their existing URL answered 400. No rule was loosened: `http://magicunicorn.dev/...` and look-alikes like `magicunicorn.dev.evil.example` stay refused. Production had no affected agents.
 
 ### Changed
