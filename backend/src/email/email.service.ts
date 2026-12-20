@@ -666,12 +666,17 @@ export class EmailService {
    * The mailbox threads with a contact: the live Stalwart threads (when the
    * engine is configured) UNION the workspace's own outbound thread rows (the
    * SoR), deduped by thread id, newest-first. Viewer-level (no dual SKU).
+   *
+   * EO-SWALLOWED-EMPTY-FIX-1 (F5): when the live engine read FAILS the merged
+   * list silently holds only the workspace SoR rows. The MCP tool answer must
+   * not hide that, so the read reports `engineUnavailable: true` alongside the
+   * partial list; a completed read (incl. unconfigured) never sets it.
    */
   async listThreadsWithContact(
     workspaceId: string,
     ucUid: string | null,
     contactId: string,
-  ): Promise<ThreadView[]> {
+  ): Promise<{ threads: ThreadView[]; engineUnavailable: boolean }> {
     // Resolve the scope + mailbox + address FIRST (outside the transaction) so
     // the engine call (listThreads) does not hold a DB connection across its
     // latency (Kit F92, no-timeout sweep). The transaction only does the SoR
@@ -692,10 +697,15 @@ export class EmailService {
     );
 
     // Live Stalwart threads (degrade-clean: [] when unconfigured), OUTSIDE the
-    // transaction so the engine latency does not hold a DB connection.
+    // transaction so the engine latency does not hold a DB connection. A null
+    // result = the engine call FAILED (EO-SWALLOWED-EMPTY-FIX-1 F5) — the
+    // merged list below is then SoR-only and the caller flags it.
     let live: StalwartThread[] = [];
+    let engineUnavailable = false;
     if (mailbox && address) {
-      live = await this.stalwart.listThreads(mailbox.emailAddress, address);
+      const liveRes = await this.stalwart.listThreads(mailbox.emailAddress, address);
+      if (liveRes === null) engineUnavailable = true;
+      else live = liveRes;
     }
 
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
@@ -746,7 +756,7 @@ export class EmailService {
           ],
         });
       }
-      return [...byThread.values()];
+      return { threads: [...byThread.values()], engineUnavailable };
     });
   }
 

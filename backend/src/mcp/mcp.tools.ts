@@ -410,14 +410,17 @@ export class EmailOpsTools {
   async listThreadsWithContact(
     user: User,
     args: { workspace_id?: string; contact_id: string },
-  ): Promise<{ threads: unknown[] }> {
+  ): Promise<{ threads: unknown[]; engine_unavailable?: true }> {
     const workspaceId = await this.resolve(user, args.workspace_id);
-    const threads = await this.email.listThreadsWithContact(
+    const res = await this.email.listThreadsWithContact(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       args.contact_id,
     );
-    return { threads };
+    // EO-SWALLOWED-EMPTY-FIX-1 (F5): when the live engine read FAILED the list
+    // is SoR-only — tell the agent instead of silently answering 200 with a
+    // merged list missing every engine-held thread. Success shape unchanged.
+    return res.engineUnavailable ? { threads: res.threads, engine_unavailable: true } : { threads: res.threads };
   }
 
   async listThreadMessages(

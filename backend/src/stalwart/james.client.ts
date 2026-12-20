@@ -516,7 +516,7 @@ export class JamesClient extends StalwartPort {
 
   // --- StalwartPort implementation ----------------------------------------
 
-  async listThreads(mailbox: string, address: string): Promise<StalwartThread[]> {
+  async listThreads(mailbox: string, address: string): Promise<StalwartThread[] | null> {
     if (!this.jmapUrl) return [];
     // Standard JMAP against the MAILBOX's own (delegated) account: query
     // collapsed-by-thread (one representative email per thread) filtered by the
@@ -561,7 +561,11 @@ export class JamesClient extends StalwartPort {
       ],
       mailbox,
     );
-    if (!responses) return [];
+    // EO-SWALLOWED-EMPTY-FIX-1 (F5): null responses = the JMAP call FAILED.
+    // That is NOT "no threads with this contact" — flag it so the MCP read
+    // stops answering with a silently-incomplete 200. [] stays the
+    // completed-read / unconfigured answer.
+    if (!responses) return null;
     const emails = this.named(responses, 'Email/get')?.list;
     if (!Array.isArray(emails)) return [];
     const threadList = this.named(responses, 'Thread/get')?.list;

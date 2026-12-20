@@ -262,7 +262,7 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
   });
 
   it("member B never reads A's HUMAN mailbox: no live call with A's address, no A rows", async () => {
-    const threads = await service.listThreadsWithContact(WS, B, CONTACT);
+    const { threads } = await service.listThreadsWithContact(WS, B, CONTACT);
     expect(stalwart.listThreadsCalls).not.toContain(A_ADDR);
     expect(threads.map((t) => t.id)).not.toContain('thr-a');
     expect(threads.map((t) => t.id)).not.toContain(`live-${A_ADDR}`);
@@ -270,13 +270,13 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
   });
 
   it('member B still gets the shared mailbox they may act through', async () => {
-    const threads = await service.listThreadsWithContact(WS, B, CONTACT);
+    const { threads } = await service.listThreadsWithContact(WS, B, CONTACT);
     expect(stalwart.listThreadsCalls).toEqual([SHARED_ADDR]);
     expect(threads.map((t) => t.id).sort()).toEqual([`live-${SHARED_ADDR}`, 'thr-shared'].sort());
   });
 
   it('member A sees their own HUMAN mailbox threads', async () => {
-    const threads = await service.listThreadsWithContact(WS, A, CONTACT);
+    const { threads } = await service.listThreadsWithContact(WS, A, CONTACT);
     expect(stalwart.listThreadsCalls).toEqual([A_ADDR]);
     const ids = threads.map((t) => t.id);
     expect(ids).toContain('thr-a');
@@ -287,7 +287,7 @@ describe('EmailService.listThreadsWithContact: HUMAN-mailbox fence (integration)
     ['OWNER', O],
     ['ALL-scope member', M],
   ])('governed %s: never reads A HUMAN mailbox, still gets the shared one', async (_n, uid) => {
-    const threads = await service.listThreadsWithContact(WS, uid, CONTACT);
+    const { threads } = await service.listThreadsWithContact(WS, uid, CONTACT);
     expect(stalwart.listThreadsCalls).toEqual([SHARED_ADDR]);
     expect(threads.map((t) => t.id).sort()).toEqual([`live-${SHARED_ADDR}`, 'thr-shared'].sort());
     const open = await service.listThreadMessages(WS, uid, 'thr-shared');

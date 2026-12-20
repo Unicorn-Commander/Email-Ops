@@ -182,11 +182,12 @@ export class StalwartClient extends StalwartPort {
 
   // --- StalwartPort implementation ---------------------------------------
 
-  async listThreads(mailbox: string, address: string): Promise<StalwartThread[]> {
+  async listThreads(mailbox: string, address: string): Promise<StalwartThread[] | null> {
     if (!this.jmapUrl) return [];
     // Email/query filtered by participant, then Thread/get + Email/get for the
     // representative subject/snippet. We issue a compact chained request and map
-    // whatever the node returns; an unconfigured/invalid response degrades to [].
+    // whatever the node returns; an unconfigured response degrades to [].
+    // EO-SWALLOWED-EMPTY-FIX-1 (F5): a FAILED call is null, not a silent [].
     const responses = await this.jmap([
       [
         'Email/query',
@@ -194,7 +195,7 @@ export class StalwartClient extends StalwartPort {
         '0',
       ],
     ]);
-    if (!responses) return [];
+    if (!responses) return null;
     // Stalwart returns thread/email projections; we accept a tolerant shape so a
     // live node maps without a brittle exact-schema dependency. The reference
     // node returns `threads` on the structured response in our fronting adapter.
