@@ -568,8 +568,28 @@ export interface MailboxCounts {
   address: string;
   inbox_unread: number;
   inbox_total: number;
-  /** Set when this mailbox's engine read failed; counts may be stale/zero. */
-  error?: string | null;
+  /**
+   * Set when this mailbox's engine read failed; the zeroed counts are NOT
+   * truth. The backend sends `true` (EO-SWALLOWED-EMPTY-FIX-1 F1 makes the
+   * frontend honor it); older/other shapes may send a message string.
+   */
+  error?: boolean | string | null;
+}
+
+/**
+ * EO-SWALLOWED-EMPTY-FIX-1 (F1): did THIS mailbox's counts read fail? A failed
+ * row must never render its zeros as "0 unread".
+ */
+export function mailboxCountsFailed(c: Pick<MailboxCounts, 'error'>): boolean {
+  return Boolean(c.error);
+}
+
+/**
+ * EO-SWALLOWED-EMPTY-FIX-1 (F1): the badge value — the unread count on a
+ * completed read, null (UNKNOWN, not zero) when the read failed.
+ */
+export function unreadBadgeOf(c: Pick<MailboxCounts, 'error' | 'inbox_unread'>): number | null {
+  return mailboxCountsFailed(c) ? null : c.inbox_unread;
 }
 
 export interface MailCountsResponse {

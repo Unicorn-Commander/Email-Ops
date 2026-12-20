@@ -38,7 +38,12 @@ import { Tooltip } from '@/components/Tooltip';
 import { HelpHintBar } from '@/components/mail/HelpHintBar';
 import { LiveUnavailableNotice } from '@/components/mail/LiveUnavailableNotice';
 import { MailUnavailableView } from '@/components/mail/MailUnavailableView';
-import { isMailReadUnavailable, type MailReadStatus } from '@/lib/mailApi';
+import {
+  isMailReadUnavailable,
+  mailboxCountsFailed,
+  unreadBadgeOf,
+  type MailReadStatus,
+} from '@/lib/mailApi';
 import { useActiveSpace } from '@/components/ActiveSpaceProvider';
 import { useUiCommands } from '@/components/UiCommandProvider';
 import { useMailboxCollapsed, useRailCollapsed } from '@/state/uiCollapse';
@@ -778,15 +783,26 @@ export default function MailPage() {
   );
 
   // Per-mailbox unread badges (Wave-2 counts endpoint; null = hidden).
+  // EO-SWALLOWED-EMPTY-FIX-1 (F1): a row whose read FAILED (error:true) maps to
+  // null = UNKNOWN, and the rows render "!" instead of passing zeros off as
+  // "0 unread". The total skips failed rows (undercount, never a fake zero).
   const unreadByMailbox = useMemo(() => {
     if (!mail.counts) return null;
-    return new Map(mail.counts.map((c) => [c.mailbox_id, c.inbox_unread]));
+    return new Map(mail.counts.map((c) => [c.mailbox_id, unreadBadgeOf(c)]));
+  }, [mail.counts]);
+  /** Mailboxes whose counts read FAILED — their badge shows "!", not a zero. */
+  const countsFailedIds = useMemo(() => {
+    if (!mail.counts) return null;
+    return new Set(mail.counts.filter((c) => mailboxCountsFailed(c)).map((c) => c.mailbox_id));
   }, [mail.counts]);
   const totalUnread = useMemo(() => {
     if (!mail.counts) return null;
     const visible = activeSpace ? new Set(visibleMailboxes.map((m) => m.id)) : null;
     return mail.counts.reduce(
-      (sum, c) => (visible && !visible.has(c.mailbox_id) ? sum : sum + c.inbox_unread),
+      (sum, c) =>
+        visible && !visible.has(c.mailbox_id)
+          ? sum
+          : sum + (mailboxCountsFailed(c) ? 0 : c.inbox_unread),
       0,
     );
   }, [mail.counts, activeSpace, visibleMailboxes]);
@@ -1420,6 +1436,7 @@ export default function MailPage() {
                 onSelect={mail.selectMailbox}
                 showAllInboxes={showAllInboxes}
                 unreadByMailbox={unreadByMailbox}
+                countsFailedIds={countsFailedIds}
                 totalUnread={totalUnread}
                 folder={mail.folder}
                 onSelectFolder={mail.selectFolder}
@@ -1449,6 +1466,7 @@ export default function MailPage() {
                 onMailboxDisconnected={() => void mail.refresh()}
                 showAllInboxes={showAllInboxes}
                 unreadByMailbox={unreadByMailbox}
+                countsFailedIds={countsFailedIds}
                 totalUnread={totalUnread}
                 folder={mail.folder}
                 onSelectFolder={mail.selectFolder}
@@ -1978,6 +1996,7 @@ function FoldersColumn({
   onMailboxDisconnected,
   showAllInboxes,
   unreadByMailbox,
+  countsFailedIds,
   totalUnread,
   folder,
   onSelectFolder,
@@ -2004,7 +2023,9 @@ function FoldersColumn({
   onSelect: (id: string) => void;
   onMailboxDisconnected: () => void;
   showAllInboxes: boolean;
-  unreadByMailbox: Map<string, number> | null;
+  unreadByMailbox: Map<string, number | null> | null;
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F1): mailboxes whose counts read FAILED. */
+  countsFailedIds?: Set<string> | null;
   totalUnread: number | null;
   folder: MailFolder;
   onSelectFolder: (folder: MailFolder) => void;
@@ -2069,6 +2090,7 @@ function FoldersColumn({
             name={mb.display_name?.trim() || mb.email_address}
             sub={mb.email_address}
             count={unread}
+            countError={countsFailedIds?.has(mb.id) ?? false}
             action={
               mb.provider === 'external_imap' && workspaceId ? (
                 <ExternalImapDisconnect
@@ -2221,6 +2243,7 @@ function AccountButton({
   name,
   sub,
   count,
+  countError,
   action,
 }: {
   active: boolean;
@@ -2230,9 +2253,11 @@ function AccountButton({
   name: string;
   sub: string;
   count: number | null;
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F1): this mailbox's counts read FAILED. */
+  countError?: boolean;
   action?: ReactNode;
 }) {
-  const unread = count != null && count > 0;
+  const unread = !countError && count != null && count > 0;
   return (
     <div className="mx-2 my-px flex items-start gap-1">
       <button
@@ -2260,10 +2285,11 @@ function AccountButton({
         <span
           className={cn(
             'shrink-0 text-[11px] font-semibold mono',
-            unread ? 'text-accent' : 'text-tertiary',
+            countError ? 'text-warning' : unread ? 'text-accent' : 'text-tertiary',
           )}
+          title={countError ? 'Unread count could not load - the mail engine is unreachable' : undefined}
         >
-          {count == null ? '-' : count > 999 ? '999+' : count}
+          {countError ? '!' : count == null ? '-' : count > 999 ? '999+' : count}
         </span>
       </button>
       {action && <div className="shrink-0 pt-1">{action}</div>}
@@ -2284,6 +2310,7 @@ function FoldersRail({
   onSelect,
   showAllInboxes,
   unreadByMailbox,
+  countsFailedIds,
   totalUnread,
   folder,
   onSelectFolder,
@@ -2302,7 +2329,9 @@ function FoldersRail({
   selectedId: string | null;
   onSelect: (id: string) => void;
   showAllInboxes: boolean;
-  unreadByMailbox: Map<string, number> | null;
+  unreadByMailbox: Map<string, number | null> | null;
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F1): mailboxes whose counts read FAILED. */
+  countsFailedIds?: Set<string> | null;
   totalUnread: number | null;
   folder: MailFolder;
   onSelectFolder: (folder: MailFolder) => void;
@@ -2352,6 +2381,7 @@ function FoldersRail({
             initial={(name.trim()[0] || '?').toUpperCase()}
             title={`${name} · ${mb.email_address}`}
             unread={unreadByMailbox?.get(mb.id) ?? null}
+            unreadError={countsFailedIds?.has(mb.id) ?? false}
           />
         );
       })}
@@ -2479,6 +2509,7 @@ function RailAvatar({
   initial,
   title,
   unread,
+  unreadError,
 }: {
   active: boolean;
   onClick: () => void;
@@ -2487,8 +2518,10 @@ function RailAvatar({
   initial: string;
   title: string;
   unread: number | null;
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F1): this mailbox's counts read FAILED. */
+  unreadError?: boolean;
 }) {
-  const hasUnread = unread != null && unread > 0;
+  const hasUnread = !unreadError && unread != null && unread > 0;
   return (
     <Tooltip content={title} side="right">
     <button
@@ -2513,7 +2546,15 @@ function RailAvatar({
       >
         {initial}
       </span>
-      {hasUnread && (
+      {unreadError && (
+        <span
+          className="absolute right-0 top-0 grid h-[15px] min-w-[15px] place-items-center rounded-lg border-2 border-surface-raised bg-warning px-[3px] text-[9px] font-bold leading-none text-white mono"
+          title="Unread count could not load - the mail engine is unreachable"
+        >
+          !
+        </span>
+      )}
+      {!unreadError && hasUnread && (
         <span className="absolute right-0 top-0 grid h-[15px] min-w-[15px] place-items-center rounded-lg border-2 border-surface-raised bg-accent px-[3px] text-[9px] font-bold leading-none text-white mono">
           {unread > 99 ? '99+' : unread}
         </span>
