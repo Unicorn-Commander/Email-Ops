@@ -95,7 +95,7 @@ describe('invitation-aware first login and atomic acceptance', () => {
   });
   it('does not trust federation or machine claims for invitation-only JIT', async () => {
     const f = await fixture();
-    for (const patch of [{ iss: 'https://brigade.unicorncommander.ai' },
+    for (const patch of [{ iss: 'https://brigade.unicorncommander.ai', workspace_id: 'ws-brigade' },
       { client_id: 'email-ops' }, { clientId: 'email-ops' }, { act: { client_id: 'service' } }]) {
       await expect(auth.validateJwtPayload({ iss: 'https://auth.unicorncommander.ai/realms/uchub',
         sub: randomUUID(), email: f.invitedEmail, email_verified: true, ...patch })).rejects.toThrow();

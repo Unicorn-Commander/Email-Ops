@@ -315,6 +315,8 @@ describe('AuthService.validateJwtPayload — issuer normalization + federation r
     const { service } = makeService(null);
     const principal = await service.validateJwtPayload({
       iss: 'https://brigade.unicorncommander.ai/',
+      // EO-BRIGADE-NOCLAIM-1: a Brigade token must carry a workspace claim.
+      workspace_id: 'ws-brigade',
       act: { client_id: 'customer-ops' },
       // no email / human identity → federation-actor branch
     });
@@ -331,6 +333,7 @@ describe('AuthService.validateJwtPayload — issuer normalization + federation r
     const { service, prisma } = makeService(human);
     const resolved = await service.validateJwtPayload({
       iss: 'https://brigade.unicorncommander.ai/',
+      workspace_id: 'ws-brigade',
       sub: 'kc-h',
       email: 'h@itest.test',
     });
@@ -347,6 +350,7 @@ describe('AuthService.validateJwtPayload — issuer normalization + federation r
     await expect(
       service.validateJwtPayload({
         iss: 'https://brigade.unicorncommander.ai',
+        workspace_id: 'ws-brigade',
         act: { client_id: 'rogue-app' },
       }),
     ).rejects.toBeInstanceOf(UnauthorizedException);

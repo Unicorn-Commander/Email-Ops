@@ -32,6 +32,7 @@ export const DEFAULT_WORKSPACE_FALLBACK = '0190a000-7e57-7000-8000-00000000e001'
 // only — surfaced off the verified token, never an HTTP header.
 export type WithWorkspaceClaim = User & {
   __workspaceClaim?: string | null;
+  __brigadeWorkspaceClaim?: string | null;
   __ucUid?: string | null;
   __entitlements?: string[] | null;
 };

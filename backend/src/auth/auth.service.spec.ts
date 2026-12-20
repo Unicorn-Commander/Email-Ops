@@ -413,6 +413,9 @@ describe('AuthService.validateKeycloakUser local email linking', () => {
     await expect(
       service.validateJwtPayload({
         iss: 'https://brigade.unicorncommander.ai',
+        // EO-BRIGADE-NOCLAIM-1: a workspace claim is mandatory for a Brigade
+        // token; this test is about the identity conflict, not the claim gate.
+        workspace_id: 'ws-brigade',
         sub: 'brigade-sub-1',
         email: 'person@example.com',
         email_verified: true,

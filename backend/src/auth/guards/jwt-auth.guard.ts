@@ -14,6 +14,7 @@ import { PatService, PAT_PREFIX, ResolvedPatRecord } from '../pat.service';
 import { checkPat, PatRecord } from '../pat-scope';
 import { assertPatNotLegacy, enforcePatRestScope } from '../pat-rest-scopes';
 import { NoWorkspaceAccessException } from '../no-workspace-access.exception';
+import { BrigadeTokenMissingWorkspaceException } from '../brigade-token-workspace.exception';
 import { MembershipService } from '../../common/workspace/membership.service';
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
 import {
@@ -159,7 +160,12 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       const request = context.switchToHttp().getRequest<Request>();
       const response = context.switchToHttp().getResponse?.();
       if (response) {
-        if (err instanceof NoWorkspaceAccessException) {
+        if (
+          err instanceof NoWorkspaceAccessException ||
+          err instanceof BrigadeTokenMissingWorkspaceException
+        ) {
+          // Both are permanent 403 access refusals for a VERIFIED identity, not
+          // an invalid credential: an MCP client must not re-run sign-in.
           setMcpInsufficientScopeHeader(request, response, this.configService);
         } else {
           setMcpUnauthorizedHeader(request, response, this.configService, hasBearerToken(request));

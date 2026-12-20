@@ -357,6 +357,7 @@ describe('AuthService connector first touch', () => {
     __resetAccessListCacheForTests();
     const brigadePayload = {
       iss: 'https://brigade.unicorncommander.ai',
+      workspace_id: 'ws-brigade',
       sub: 'brigade-sub-1',
       email: TEST_EMAIL,
       email_verified: false,
@@ -869,6 +870,7 @@ describe('AuthService connector first touch', () => {
     await expect(
       service.validateJwtPayload({
         iss: 'https://brigade.unicorncommander.ai',
+        workspace_id: 'ws-brigade',
         sub: 'fed@example.com',
         // no email_verified, no act, no client_id
       }),

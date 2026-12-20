@@ -213,6 +213,28 @@ export class MembershipService implements OnModuleInit {
       requestedWorkspaceId = patWorkspace;
     }
 
+    // EO-BRIGADE-NOCLAIM-1: a Brigade token acts ONLY in the workspace its
+    // verified token claims (surfaced as __brigadeWorkspaceClaim by JwtStrategy;
+    // the claim itself is mandatory — AuthService refuses a Brigade token
+    // without one). A different explicit target (REST path/header/query or MCP
+    // tool argument workspace_id) is a 403 even when the user is a member
+    // there; an absent target uses the claim — never the bootstrap default,
+    // never the caller's own default. The membership check below still applies
+    // to the claimed id, and the tenancy flag does not change any of this.
+    const brigadeWorkspace = (user as { __brigadeWorkspaceClaim?: string | null })
+      .__brigadeWorkspaceClaim;
+    if (typeof brigadeWorkspace === 'string' && brigadeWorkspace.trim()) {
+      const bound = brigadeWorkspace.trim();
+      const asked = requestedWorkspaceId?.trim();
+      if (asked && asked !== bound) {
+        this.logger.warn(
+          `403 Brigade workspace for user ${user.id}: token is bound to another workspace`,
+        );
+        throw new ForbiddenException('This token is bound to another workspace.');
+      }
+      requestedWorkspaceId = bound;
+    }
+
     if (!this.enabled) {
       // EO-TOK-4: fail closed. With tenancy off this used to return ANY
       // requested workspace with no membership check. The single-tenant dev

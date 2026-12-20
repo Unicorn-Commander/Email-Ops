@@ -412,6 +412,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       }
       const augmented = user as User & {
         __workspaceClaim?: string | null;
+        __brigadeWorkspaceClaim?: string | null;
         __orgClaim?: string | null;
         __ucUid?: string | null;
         __entitlements?: string[] | null;
@@ -420,6 +421,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       };
 
       augmented.__workspaceClaim = payload?.workspace_id ?? payload?.tenant_id ?? null;
+      // EO-BRIGADE-NOCLAIM-1: the SAME claim, tagged as Brigade-bound, so the
+      // tenancy seam can pin a Brigade token to its claimed workspace. The
+      // claim itself is mandatory for a Brigade token (AuthService refuses
+      // without it); for every other token this stays null and nothing binds.
+      augmented.__brigadeWorkspaceClaim =
+        issuer && this.brigadeTrustedIssuers.has(issuer)
+          ? AuthService.workspaceClaimOf(payload)
+          : null;
       // The verified Ops-Center org of the token (AUD-EO-5: a federation actor
       // may only be declared into a workspace mapped to this same org).
       augmented.__orgClaim =
