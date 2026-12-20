@@ -735,7 +735,7 @@ export class AuthService implements OnModuleInit {
   /**
    * EO-GATEWAY-MEMBER-JIT-1 condition (2): the workspace named by the verified
    * token's workspace claim, ONLY when this app's own control-plane
-   * provisioning record says it belongs to an Ops-Center org — the
+   * provisioning record says it belongs to an Ops-Center org: the
    * `Workspace.opsCenterOrgId` column that
    * `provisioning/workspace-provisioning.service.ts` `createOrGet` writes
    * (workspace id = the Ops-Center org id). A workspace with no such link
