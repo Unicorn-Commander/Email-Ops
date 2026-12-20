@@ -189,6 +189,50 @@ describe('AgentsController (delegation + RBAC gate)', () => {
     });
   });
 
+  it('EO-AVATAR-DOOR-TESTS-1: create + update accept the magicunicorn.dev origin and both 400 on example.com', async () => {
+    const authorizeAndCreateAgent = jest
+      .fn()
+      .mockResolvedValue({ status: 'created', agent: { id: 'a1' } });
+    const updateAgent = jest.fn().mockResolvedValue({ id: 'a1' });
+    const ctl = make({ authorizeAndCreateAgent, updateAgent });
+    // EO-AVATAR-DEV-HOST-1: the dogfood origin passes the CREATE door too
+    // (the update door had the accept case; the create door did not).
+    await ctl.create(WS, user(), WorkspaceRole.OWNER, {
+      key: 'perry',
+      display_name: 'Perry',
+      avatar_url: 'https://email-ops.example.com/agent-avatars/perry.svg',
+    } as never);
+    expect(authorizeAndCreateAgent).toHaveBeenCalledWith(
+      WS,
+      'kc-sub-aaron',
+      WorkspaceRole.OWNER,
+      expect.objectContaining({
+        avatarUrl: 'https://email-ops.example.com/agent-avatars/perry.svg',
+      }),
+    );
+    await ctl.update(WS, user(), WorkspaceRole.OWNER, 'a1', {
+      avatar_url: 'https://email-ops.example.com/agent-avatars/perry.svg',
+    } as never);
+    expect(updateAgent).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'a1', {
+      avatarUrl: 'https://email-ops.example.com/agent-avatars/perry.svg',
+    });
+
+    // The same foreign-host refusal the update door already gives, on create too.
+    const foreign = 'https://example.com/a.png';
+    await expect(
+      ctl.create(WS, user(), WorkspaceRole.OWNER, {
+        key: 'perry',
+        display_name: 'Perry',
+        avatar_url: foreign,
+      } as never),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      ctl.update(WS, user(), WorkspaceRole.OWNER, 'a1', { avatar_url: foreign } as never),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(authorizeAndCreateAgent).toHaveBeenCalledTimes(1);
+    expect(updateAgent).toHaveBeenCalledTimes(1);
+  });
+
   it('POST create is BLOCKED (403) when the provisioning policy denies — service never reached', async () => {
     const authorizeAndCreateAgent = jest.fn().mockRejectedValue(new ForbiddenException('policy denied'));
     await expect(
