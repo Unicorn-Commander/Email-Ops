@@ -240,9 +240,7 @@ export class CalendarDevicesService {
 
   private assertDavisMailbox(provider: string): void {
     if (!['james', 'stalwart'].includes(provider.toLowerCase())) {
-      throw new BadRequestException(
-        'Device keys work only for a mailbox with a calendar.',
-      );
+      throw new BadRequestException('Device keys work only for a mailbox with a calendar.');
     }
   }
 
