@@ -111,6 +111,29 @@ export class MembershipService implements OnModuleInit {
   }
 
   /**
+   * EO-BRIGADE-NOCLAIM-2: whether `user` is a HUMAN principal bound to a
+   * Brigade token's workspace claim: JwtStrategy tags every verified
+   * Brigade-issuer token's claim as `__brigadeWorkspaceClaim`, and the only
+   * synthetic principal that path can yield (AuthService.buildFederationPrincipal
+   * for an allow-listed RFC-8693 actor) carries `__isFederationActor`. So a set
+   * claim WITHOUT that actor flag is a person crossing the Brigade fence, and
+   * their workspace access must rest on existing Membership rows alone: they are
+   * membership-checked whatever EMAIL_OPS_TENANCY_ENABLED says and are never
+   * JIT-seeded into the bootstrap workspace.
+   */
+  static isBrigadeBoundHuman(user: object): boolean {
+    const identity = user as {
+      __brigadeWorkspaceClaim?: string | null;
+      __isFederationActor?: boolean;
+    };
+    return (
+      typeof identity.__brigadeWorkspaceClaim === 'string' &&
+      identity.__brigadeWorkspaceClaim.trim() !== '' &&
+      identity.__isFederationActor !== true
+    );
+  }
+
+  /**
    * Load the workspace mirror rows for a set of ids (display fields for the
    * list_my_workspaces projection). Read-through accessor so callers don't need
    * their own Prisma dependency.
@@ -219,10 +242,17 @@ export class MembershipService implements OnModuleInit {
     // without one). A different explicit target (REST path/header/query or MCP
     // tool argument workspace_id) is a 403 even when the user is a member
     // there; an absent target uses the claim, never the bootstrap default,
-    // never the caller's own default. The membership check below still applies
-    // to the claimed id, and the tenancy flag does not change any of this.
+    // never the caller's own default. The membership check below applies to the
+    // claimed id whatever the tenancy flag: EO-BRIGADE-NOCLAIM-2 removed the
+    // last flag-off escape, where a claim equal to the bootstrap id returned
+    // the bootstrap workspace with NO membership check at all.
     const brigadeWorkspace = (user as { __brigadeWorkspaceClaim?: string | null })
       .__brigadeWorkspaceClaim;
+    // EO-BRIGADE-NOCLAIM-2: a human principal bound to a Brigade token's claim
+    // (not the synthetic federation actor) gets access ONLY from existing
+    // Membership rows: checked whatever the flag, and never JIT-seeded or
+    // declared (the customer-ops declaration is for federation actors).
+    const brigadeHuman = MembershipService.isBrigadeBoundHuman(user);
     if (typeof brigadeWorkspace === 'string' && brigadeWorkspace.trim()) {
       const bound = brigadeWorkspace.trim();
       const asked = requestedWorkspaceId?.trim();
@@ -241,24 +271,34 @@ export class MembershipService implements OnModuleInit {
       // path keeps the bootstrap workspace; any other workspace needs an
       // ACTIVE membership, exactly like tenancy on.
       const asked = requestedWorkspaceId?.trim();
-      if (!asked || asked === fallback) return fallback;
+      // EO-BRIGADE-NOCLAIM-2: the flag-off bootstrap return is closed to a
+      // Brigade-bound HUMAN principal (the flag stays irrelevant for it): a
+      // claim naming the bootstrap workspace is membership-checked here exactly
+      // like any other bound id. Federation actors keep the flag-off behavior.
+      if ((!asked || asked === fallback) && !brigadeHuman) return fallback;
+      const target = asked || fallback;
       // EO-GUARD-P3-2: a pre-loaded non-empty list decides the same question
       // isActiveMember would (same userKey, one row per userKey_workspaceId,
       // ACTIVE filter) without the extra query.
       const member =
         activeMemberships && activeMemberships.length > 0
-          ? activeMemberships.some((m) => m.workspaceId === asked)
-          : await this.isActiveMember(user, asked);
-      if (member) return asked;
+          ? activeMemberships.some((m) => m.workspaceId === target)
+          : await this.isActiveMember(user, target);
+      if (member) return target;
       this.logger.warn(
-        `403 workspace access for user ${user.id} (tenancy off): not a member of ${asked}`,
+        `403 workspace access for user ${user.id} (tenancy off): not a member of ${target}`,
       );
       throw new ForbiddenException('Not a member of the requested workspace.');
     }
 
-    // Tenancy live: membership gates. Seed allow-listed users JIT.
-    await this.ensureSeededMembership(user);
-    await this.ensureCustomerOpsPrincipal(user, requestedWorkspaceId);
+    // Tenancy live: membership gates. Seed allow-listed users JIT - but never a
+    // Brigade-bound human (EO-BRIGADE-NOCLAIM-2), whose access comes only from
+    // rows that already exist, and for whom the customer-ops actor declaration
+    // is not applicable either.
+    if (!brigadeHuman) {
+      await this.ensureSeededMembership(user);
+      await this.ensureCustomerOpsPrincipal(user, requestedWorkspaceId);
+    }
 
     // EO-GUARD-P3-2: reuse the guard's pre-loaded list when it is non-empty;
     // with an empty one the seeding / declaration above may have created the
@@ -407,6 +447,10 @@ export class MembershipService implements OnModuleInit {
    */
   async ensureSeededMembership(user: User): Promise<void> {
     if (!this.enabled) return;
+    // EO-BRIGADE-NOCLAIM-2: a Brigade-bound human principal is never seeded on
+    // ANY caller path (the MCP guard's pre-check included): a Brigade token
+    // grants access only through a membership that already exists.
+    if (MembershipService.isBrigadeBoundHuman(user)) return;
     const userKey = MembershipService.membershipKey(user);
 
     const existing = await this.prisma.membership.findFirst({ where: { userKey } });
