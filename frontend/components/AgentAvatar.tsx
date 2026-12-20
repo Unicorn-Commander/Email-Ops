@@ -20,19 +20,41 @@ import { cn } from '@/components/ui';
 
 const DEFAULT_SRC = '/agent-avatars/default.svg';
 
+/**
+ * EO-AVATAR-FE-HOSTS-1: the hosts an ABSOLUTE avatar URL may use — keep in
+ * sync with backend/src/agents/agent-avatar.ts AVATAR_ALLOWED_HOST_SUFFIXES
+ * (the backend spec asserts these strings appear in this file).
+ */
+export const AVATAR_ALLOWED_HOST_SUFFIXES: readonly string[] = [
+  'magicunicorn.dev',
+  'magicunicorn.tech',
+  'unicorncommander.ai',
+];
+
+/** The ONE stored-avatarUrl rule (mirrors the backend isSafeAvatarUrl). */
+function isSafeAvatarUrl(value: string): boolean {
+  if (/[\s\\\x00-\x1f\x7f]/.test(value)) return false;
+  if (value.startsWith('/') && !value.startsWith('//')) return true;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) return false;
+    const host = url.hostname.toLowerCase();
+    for (const suffix of AVATAR_ALLOWED_HOST_SUFFIXES) {
+      if (host === suffix || host.endsWith(`.${suffix}`)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /** The preferred (pre-fallback) avatar source for an agent identity. */
 export function agentAvatarSrc(
   agentKey: string | null | undefined,
   avatarUrl?: string | null,
 ): string {
   const own = avatarUrl?.trim();
-  if (own && !/\s|\\/.test(own)) {
-    if (own.startsWith('/') && !own.startsWith('//')) return own;
-    try {
-      const url = new URL(own);
-      if (url.protocol === 'https:' && !url.username && !url.password) return own;
-    } catch { /* use the local placeholder */ }
-  }
+  if (own && isSafeAvatarUrl(own)) return own;
   const key = agentKey?.trim().toLowerCase();
   return key ? `/agent-avatars/${encodeURIComponent(key)}.svg` : DEFAULT_SRC;
 }

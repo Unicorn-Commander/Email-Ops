@@ -408,19 +408,23 @@ describe('AuthService.validateKeycloakUser local email linking', () => {
     expect(prisma.user.create).not.toHaveBeenCalled();
   });
 
-  it('refuses a Brigade token whose email belongs to another sub as an identity conflict (401)', async () => {
+  it('refuses a Brigade token whose email belongs to another sub: read-only, 403 no_workspace_access (EO-BRIGADE-NOCLAIM-2)', async () => {
     const { prisma, service } = make('kc-owner');
+    // A Brigade human token never links or rebinds: a row whose email matches
+    // but that is linked to a DIFFERENT sub resolves to nobody. The pre-
+    // NOCLAIM-2 shared validateKeycloakUser path answered this 401 identity
+    // conflict; the read-only resolution answers 403 with zero rows written.
     await expect(
       service.validateJwtPayload({
         iss: 'https://brigade.unicorncommander.ai',
         // EO-BRIGADE-NOCLAIM-1: a workspace claim is mandatory for a Brigade
-        // token; this test is about the identity conflict, not the claim gate.
+        // token; this test is about the identity resolution, not the claim gate.
         workspace_id: 'ws-brigade',
         sub: 'brigade-sub-1',
         email: 'person@example.com',
         email_verified: true,
       }),
-    ).rejects.toBeInstanceOf(UnauthorizedException);
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
     expect(prisma.user.update).not.toHaveBeenCalled();
     expect(prisma.user.create).not.toHaveBeenCalled();
   });

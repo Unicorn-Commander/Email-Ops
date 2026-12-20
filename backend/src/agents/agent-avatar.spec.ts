@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   AGENT_AVATARS_PATH,
   AVATAR_ALLOWED_HOST_SUFFIXES,
@@ -114,6 +116,25 @@ describe('agent-avatar resolution', () => {
     expect(agentAvatarPath({ key: '', avatarUrl: '  ' })).toBe(
       `${AGENT_AVATARS_PATH}/default.svg`,
     );
+  });
+
+  // EO-AVATAR-FE-HOSTS-1: the frontend resolver must use this exact host list
+  // ("one rule, both sides"). CI checks out the whole repo, so the spec can
+  // read the frontend source; if the lists drift, this fails loudly.
+  it('EO-AVATAR-FE-HOSTS-1: frontend/components/AgentAvatar.tsx carries the same host suffixes', () => {
+    const fePath = join(
+      __dirname,
+      '..',
+      '..',
+      '..',
+      'frontend',
+      'components',
+      'AgentAvatar.tsx',
+    );
+    const source = readFileSync(fePath, 'utf8');
+    for (const suffix of AVATAR_ALLOWED_HOST_SUFFIXES) {
+      expect(source).toContain(`'${suffix}'`);
+    }
   });
 
   it('publicBaseUrl defaults to the canonical origin and strips trailing slashes', () => {

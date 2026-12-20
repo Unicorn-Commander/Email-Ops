@@ -7,6 +7,8 @@ import * as jwt from 'jsonwebtoken';
 import { User } from '@prisma/client';
 import { AuthService } from './auth.service';
 import { BRIGADE_TOKEN_MISSING_WORKSPACE_RESPONSE } from './brigade-token-workspace.exception';
+import { NO_WORKSPACE_ACCESS_RESPONSE } from './no-workspace-access.exception';
+import { __resetAccessListCacheForTests } from './access-list';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { PatService } from './pat.service';
@@ -850,5 +852,270 @@ describe('EO-BRIGADE-NOCLAIM-1 over HTTP (local RSA key + stubbed JWKS)', () => 
     const token = signBrigadeToken({ workspace_id: WS_A });
     const response = await httpRequest('/api/v1/rest-probe', token);
     expect(response.status).toBe(403);
+  });
+});
+
+// ── EO-BRIGADE-NOCLAIM-2 (CLFT-1217A-335, mirrors Project-Ops #287 and
+// Customer-Ops #167): a Brigade HUMAN token (trusted issuer, workspace claim,
+// NOT a federation actor) resolves an EXISTING ACTIVE user READ-ONLY (by
+// keycloakId = sub; by exact email only when that row is already linked to the
+// same sub) and writes NOTHING: no create, link, update, lastLoginAt, avatar,
+// username sync or seeding. No user = 403 no_workspace_access with zero rows,
+// whatever EMAIL_OPS_ACCESS_LIST / EMAIL_OPS_BOOTSTRAP_DOMAINS say. In
+// MembershipService a Brigade-bound human is membership-checked whatever
+// EMAIL_OPS_TENANCY_ENABLED says - including a claim equal to the bootstrap id
+// - and is never JIT-seeded. Federation ACTORS and Keycloak sessions are
+// unchanged.
+
+describe('EO-BRIGADE-NOCLAIM-2 Brigade human tokens are read-only and membership-checked whatever the flag', () => {
+  const REALM_ISSUER = 'https://auth.example.test/realms/uchub';
+  const prevTenancy = process.env.EMAIL_OPS_TENANCY_ENABLED;
+  const prevAccess = process.env.EMAIL_OPS_ACCESS_LIST;
+  const prevBootstrapDomains = process.env.EMAIL_OPS_BOOTSTRAP_DOMAINS;
+  const prevFederationActors = process.env.EMAIL_OPS_FEDERATION_ACTORS;
+
+  afterEach(() => {
+    delete process.env.EMAIL_OPS_TENANCY_ENABLED;
+    delete process.env.EMAIL_OPS_ACCESS_LIST;
+    delete process.env.EMAIL_OPS_BOOTSTRAP_DOMAINS;
+    delete process.env.EMAIL_OPS_FEDERATION_ACTORS;
+    __resetAccessListCacheForTests();
+  });
+
+  afterAll(() => {
+    if (prevTenancy === undefined) delete process.env.EMAIL_OPS_TENANCY_ENABLED;
+    else process.env.EMAIL_OPS_TENANCY_ENABLED = prevTenancy;
+    if (prevAccess === undefined) delete process.env.EMAIL_OPS_ACCESS_LIST;
+    else process.env.EMAIL_OPS_ACCESS_LIST = prevAccess;
+    if (prevBootstrapDomains === undefined) delete process.env.EMAIL_OPS_BOOTSTRAP_DOMAINS;
+    else process.env.EMAIL_OPS_BOOTSTRAP_DOMAINS = prevBootstrapDomains;
+    if (prevFederationActors === undefined) delete process.env.EMAIL_OPS_FEDERATION_ACTORS;
+    else process.env.EMAIL_OPS_FEDERATION_ACTORS = prevFederationActors;
+  });
+
+  /** Strategy + AuthService + MembershipService over the one fake db. */
+  function brigadeStack(tenancy: boolean) {
+    const db = makeFakeDb();
+    const strategy = Object.create(JwtStrategy.prototype) as any;
+    strategy.authService = new AuthService({} as any, db.prisma);
+    strategy.brigadeTrustedIssuers = new Set<string>([BRIGADE_ISSUER]);
+    strategy.brigadeExpectedAudience = 'email-ops';
+    strategy.logger = { warn: jest.fn(), log: jest.fn() };
+    const membership = new MembershipService(
+      db.prisma,
+      makeConfig({
+        EMAIL_OPS_TENANCY_ENABLED: tenancy ? 'true' : 'false',
+        DEFAULT_WORKSPACE_ID: WS_BOOT,
+        EMAIL_OPS_BOOTSTRAP_DOMAINS: process.env.EMAIL_OPS_BOOTSTRAP_DOMAINS,
+        EMAIL_OPS_FEDERATION_ACTORS: process.env.EMAIL_OPS_FEDERATION_ACTORS,
+      }),
+    );
+    return { db, strategy: strategy as JwtStrategy, membership };
+  }
+
+  /** Human-shaped Brigade token: no RFC-8693 actor, sub = the linked subject. */
+  function signBrigadeHumanToken(claims: Record<string, unknown> = {}): string {
+    return signBrigadeToken({ act: undefined, ...claims });
+  }
+
+  const linkedUser = {
+    id: 'u-1',
+    email: 'caller@example.com',
+    username: 'caller',
+    firstName: '',
+    lastName: '',
+    keycloakId: 'kc-brigade-1',
+    isActive: true,
+    lastLoginAt: null,
+  };
+
+  // (1) Existing linked ACTIVE member: allowed in the claim, ZERO writes.
+  it.each([
+    ['ON', true],
+    ['OFF', false],
+  ])('existing linked active member is allowed in the claim with ZERO writes (tenancy %s)', async (_label, tenancy) => {
+    const { db, strategy, membership } = brigadeStack(tenancy);
+    db.users.push({ ...linkedUser });
+    db.memberships.push({
+      userKey: 'kc-brigade-1',
+      workspaceId: WS_A,
+      status: 'ACTIVE',
+      role: 'MEMBER',
+      isDefault: true,
+    });
+    const user: any = await (strategy as any).validate(
+      jwt.decode(signBrigadeHumanToken({ sub: 'kc-brigade-1', workspace_id: WS_A })),
+    );
+    expect(user.id).toBe('u-1');
+    await expect(membership.resolveAndAuthorize(user, null)).resolves.toBe(WS_A);
+
+    // Nothing written: no user update (no lastLoginAt / avatar / username
+    // sync), no user create, no membership upsert/create.
+    expect(db.prisma.user.update).not.toHaveBeenCalled();
+    expect(db.prisma.user.create).not.toHaveBeenCalled();
+    expect(db.prisma.membership.upsert).not.toHaveBeenCalled();
+    expect(db.prisma.membership.create).not.toHaveBeenCalled();
+    expect(db.users).toHaveLength(1);
+    expect(db.users[0].lastLoginAt).toBeNull();
+    expect(db.memberships).toHaveLength(1);
+  });
+
+  // (2) Sub matches no user: 403 no_workspace_access, zero rows, even when the
+  // token's email is on the access list AND on an operator domain.
+  it.each([
+    ['ON', true],
+    ['OFF', false],
+  ])('sub matching no user: 403 no_workspace_access with zero rows, listed email and operator domain included (tenancy %s)', async (_label, tenancy) => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'caller@example.com:OWNER';
+    process.env.EMAIL_OPS_BOOTSTRAP_DOMAINS = 'example.com';
+    __resetAccessListCacheForTests();
+    const { db, strategy } = brigadeStack(tenancy);
+
+    await expect(
+      (strategy as any).validate(
+        jwt.decode(
+          signBrigadeHumanToken({
+            sub: 'kc-never-seen',
+            email: 'caller@example.com',
+            email_verified: true,
+            workspace_id: WS_A,
+          }),
+        ),
+      ),
+    ).rejects.toMatchObject({ status: 403, response: NO_WORKSPACE_ACCESS_RESPONSE });
+
+    expect(db.prisma.user.findFirst).not.toHaveBeenCalled();
+    expect(db.prisma.user.create).not.toHaveBeenCalled();
+    expect(db.prisma.user.update).not.toHaveBeenCalled();
+    expect(db.prisma.membership.upsert).not.toHaveBeenCalled();
+    expect(db.prisma.membership.create).not.toHaveBeenCalled();
+    expect(db.users).toEqual([]);
+    expect(db.memberships).toEqual([]);
+  });
+
+  // (3) Existing operator-domain user via a Brigade token (tenancy ON): the
+  // allow-list seed never runs for a Brigade-bound human.
+  it('existing operator-domain user via a Brigade token: no bootstrap seeding (tenancy ON)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'caller@example.com:OWNER';
+    process.env.EMAIL_OPS_BOOTSTRAP_DOMAINS = 'example.com';
+    __resetAccessListCacheForTests();
+    const { db, strategy, membership } = brigadeStack(true);
+    db.users.push({ ...linkedUser });
+
+    const user: any = await (strategy as any).validate(
+      jwt.decode(signBrigadeHumanToken({ sub: 'kc-brigade-1', workspace_id: WS_A })),
+    );
+    // No membership anywhere: refused, and NOT seeded into the bootstrap
+    // workspace even though the email is allow-listed on an operator domain.
+    await expect(membership.resolveAndAuthorize(user, null)).rejects.toThrow(
+      'No workspace access for this user.',
+    );
+    // The seed is inert for this principal even when invoked directly (the
+    // MCP guard path), and no write ever reaches the Membership table.
+    await membership.ensureSeededMembership(user);
+    expect(db.prisma.membership.create).not.toHaveBeenCalled();
+    expect(db.prisma.membership.upsert).not.toHaveBeenCalled();
+    expect(db.memberships).toEqual([]);
+    expect(db.users).toHaveLength(1);
+    expect(db.users[0].lastLoginAt).toBeNull();
+  });
+
+  // (4) Tenancy OFF: a Brigade human claim naming the BOOTSTRAP workspace is
+  // membership-checked - 403 without a row, allowed with an ACTIVE one.
+  it('tenancy OFF: a Brigade human claim equal to the bootstrap id is membership-checked', async () => {
+    const { db, membership } = brigadeStack(false);
+    const noMember = brigadeUser('kc-boot-1', { __brigadeWorkspaceClaim: WS_BOOT });
+    await expect(membership.resolveAndAuthorize(noMember, null)).rejects.toThrow(
+      'Not a member of the requested workspace.',
+    );
+    expect(db.prisma.membership.create).not.toHaveBeenCalled();
+    expect(db.prisma.membership.upsert).not.toHaveBeenCalled();
+
+    db.memberships.push({
+      userKey: 'kc-boot-1',
+      workspaceId: WS_BOOT,
+      status: 'ACTIVE',
+      role: 'MEMBER',
+      isDefault: true,
+    });
+    await expect(membership.resolveAndAuthorize(noMember, null)).resolves.toBe(WS_BOOT);
+  });
+
+  // (5) The SAME user through a Keycloak realm session keeps main's behavior:
+  // login write (lastLoginAt) + the allow-list bootstrap seed both still run.
+  it('a Keycloak realm session for the same user keeps main behavior (lastLoginAt updated, seeding runs)', async () => {
+    process.env.EMAIL_OPS_ACCESS_LIST = 'caller@example.com:OWNER';
+    process.env.EMAIL_OPS_BOOTSTRAP_DOMAINS = 'example.com';
+    __resetAccessListCacheForTests();
+    const { db, membership } = brigadeStack(true);
+    db.users.push({ ...linkedUser });
+    // The seed's raw SQL statements (person-key lock + conditional INSERT) get
+    // minimal fakes; the INSERT records the row it would have written.
+    (db.prisma as any).$queryRaw = jest
+      .fn()
+      .mockResolvedValue([{ id: 'u-1', keycloakId: 'kc-brigade-1' }]);
+    (db.prisma as any).$executeRaw = jest.fn(async () => {
+      db.memberships.push({
+        userKey: 'kc-brigade-1',
+        workspaceId: WS_BOOT,
+        status: 'ACTIVE',
+        role: 'OWNER',
+        isDefault: true,
+      });
+      return 1;
+    });
+
+    const service = new AuthService({} as any, db.prisma);
+    const user = await service.validateJwtPayload({
+      iss: REALM_ISSUER,
+      sub: 'kc-brigade-1',
+      email: 'caller@example.com',
+      email_verified: true,
+    });
+    expect(user.id).toBe('u-1');
+    expect(db.prisma.user.update).toHaveBeenCalled();
+    const updateCalls = (db.prisma.user.update as jest.Mock).mock.calls;
+    const updateData = updateCalls[updateCalls.length - 1]?.[0]?.data ?? {};
+    expect(updateData.lastLoginAt).toBeInstanceOf(Date);
+
+    // A realm principal (no Brigade binding) is seeded into the bootstrap
+    // workspace by resolveAndAuthorize exactly as on main.
+    await expect(membership.resolveAndAuthorize(user, null)).resolves.toBe(WS_BOOT);
+    expect(db.memberships.some((m) => m.workspaceId === WS_BOOT && m.status === 'ACTIVE')).toBe(
+      true,
+    );
+  });
+
+  // (6) The Customer-Ops federation ACTOR with a claim behaves as on main:
+  // synthetic principal, declared into the claimed workspace, no pre-existing row.
+  it('the Customer-Ops federation actor with a claim behaves as on main (declared into the claim, no pre-existing row)', async () => {
+    process.env.EMAIL_OPS_FEDERATION_ACTORS = 'customer-ops';
+    const ORG_1 = 'org-brigade-noclaim-2-0000-000000000001';
+    const { db, strategy, membership } = brigadeStack(true);
+    (db.prisma.workspace.findUnique as jest.Mock).mockImplementation(async ({ where }: any) =>
+      where.id === WS_A ? { id: WS_A, status: 'active', opsCenterOrgId: ORG_1 } : null,
+    );
+
+    const token = signBrigadeToken({
+      sub: 'svc-customer-ops',
+      act: { sub: 'svc-customer-ops', client_id: 'customer-ops' },
+      org_id: ORG_1,
+      workspace_id: WS_A,
+    });
+    const principal: any = await (strategy as any).validate(jwt.decode(token));
+    expect(principal.id).toBe('federation:customer-ops');
+    expect(principal.__isFederationActor).toBe(true);
+    expect(db.memberships).toEqual([]);
+
+    await expect(membership.resolveAndAuthorize(principal, null)).resolves.toBe(WS_A);
+    expect(db.prisma.membership.upsert).toHaveBeenCalledTimes(1);
+    expect(db.memberships).toEqual([
+      expect.objectContaining({
+        userKey: 'federation:customer-ops',
+        workspaceId: WS_A,
+        role: 'MEMBER',
+        status: 'ACTIVE',
+      }),
+    ]);
   });
 });
