@@ -85,6 +85,22 @@ describe('agent-avatar resolution', () => {
     );
   });
 
+  it('EO-AVATAR-DOOR-TESTS-1: resolver accepts a magicunicorn.dev avatarUrl and ignores the look-alike host', () => {
+    // EO-AVATAR-DEV-HOST-1 at the RESOLVER level (unit spec above only covers
+    // isSafeAvatarUrl): a stored subdomain URL of the dogfood origin resolves.
+    expect(agentAvatarPath({ key: 'perry', avatarUrl: 'https://cdn.example.com/x.png' })).toBe(
+      'https://cdn.example.com/x.png',
+    );
+    // A look-alike host is unsafe, so it is ignored: per-key placeholder for a
+    // known key, default.svg for an unknown one.
+    expect(
+      agentAvatarPath({ key: 'perry', avatarUrl: 'https://magicunicorn.dev.evil.com/x.png' }),
+    ).toBe(`${AGENT_AVATARS_PATH}/perry.svg`);
+    expect(
+      agentAvatarPath({ key: 'unknown', avatarUrl: 'https://magicunicorn.dev.evil.com/x.png' }),
+    ).toBe(`${AGENT_AVATARS_PATH}/default.svg`);
+  });
+
   it('a known key resolves its shipped placeholder (case/whitespace tolerant)', () => {
     for (const key of PLACEHOLDER_AVATAR_KEYS) {
       expect(agentAvatarPath({ key })).toBe(`${AGENT_AVATARS_PATH}/${key}.svg`);
