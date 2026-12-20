@@ -25,6 +25,7 @@ import { roleAtLeast } from '../common/workspace/role-rank';
 import { WORKSPACE_ROLE_FLOOR_MESSAGE } from '../common/workspace/workspace-role-floor.decorator';
 import { EmailService } from '../email/email.service';
 import { ConnectedAccountsService } from '../connected-accounts/connected-accounts.service';
+import { MCP_INITIALIZE_INSTRUCTIONS } from './mcp-instructions';
 import {
   AgentViewTools,
   ConnectedAccountsTools,
@@ -167,28 +168,9 @@ export class McpService {
       },
       {
         capabilities: { tools: {} },
-        instructions:
-          'Email-Ops MCP server — the mailbox / thread surface (over the Apache James ' +
-          'mail server) + the agent-inbox approval surface of the Unicorn Commander ' +
-          'suite. Foundation tools check service health and list the caller’s ' +
-          'workspaces. The contract tools let a cockpit (e.g. Customer-Ops) federate ' +
-          'mailboxes by workspace: list the threads with a contact, list a thread’s ' +
-          'messages (previews only), and compose an outbound email — mode=send queues ' +
-          'delivery now (Apache James/Postmark), mode=draft stages it into the AGENT ' +
-          'INBOX for a human to approve before it leaves. compose_email is idempotent ' +
-          'on (workspace_id, external_source, external_ref) and requires the email-ops ' +
-          'entitlement — plus customer-ops ONLY for a cross-app compose (one arriving ' +
-          'with external_source=customer-ops); reading threads is viewer-level. ' +
-          'The agent-inbox tools list the pending queue and approve/reject a draft ' +
-          '(approve sends it). The connected-accounts tools reflect the caller’s ' +
-          'brokered Gmail/Microsoft account links in Keycloak and use the linked ' +
-          'provider token to read inbox stats or run inbox analysis through the ' +
-          'stateless Cleaner Engine. The cleaner tools are agent-first: plan_cleanup ' +
-          'is read-only preview, while clean_trash / clean_delete / organize_messages / ' +
-          'unsubscribe_sender stage a pending agent-inbox request instead of executing ' +
-          'immediately; a human approval runs the batch. Email-Ops owns the mailboxes, ' +
-          'threads, and agent inbox; it federates the Apache James and Cleaner engines and never ' +
-          'reinvents either service.',
+        // EO-MCP-INSTRUCTIONS-1: customer-facing initialize copy (product text,
+        // not internal architecture) — see mcp-instructions.ts + its spec.
+        instructions: MCP_INITIALIZE_INSTRUCTIONS,
       },
     );
 
