@@ -46,9 +46,13 @@ it('explains the missing workspace and signs the visitor out to the login page',
   );
 
   assert.match(screen.getByRole('heading', { level: 1 }).textContent ?? '', /No workspace yet/);
-  const copy = (screen.getByText(/member of an Email-Ops workspace/).textContent ?? '');
-  assert.match(copy, /Ask a workspace administrator for an invite/);
-  assert.match(copy, /sign out and try a different account/);
+  const copy = (screen.getByText(/a member of a workspace yet/).textContent ?? '');
+  assert.equal(
+    copy,
+    'You\u2019re signed in, but your account isn\u2019t a member of a workspace yet. ' +
+      'Ask a workspace administrator to invite you.',
+  );
+  assert.equal(copy.includes('different account'), false);
   assert.equal(copy.includes('\u2014'), false);
   // No network traffic before the visitor acts.
   assert.equal(fetches.length, 0);

@@ -26,9 +26,8 @@ export default function NoWorkspacePage() {
         </div>
         <h1 className="text-3xl font-semibold tracking-[-0.02em] text-primary">No workspace yet</h1>
         <p className="mt-3 text-sm leading-6 text-tertiary">
-          You&rsquo;re signed in, but your account isn&rsquo;t a member of an Email-Ops
-          workspace. Ask a workspace administrator for an invite, or sign out and try a
-          different account.
+          You&rsquo;re signed in, but your account isn&rsquo;t a member of a workspace
+          yet. Ask a workspace administrator to invite you.
         </p>
         <Button block className="mt-6" variant="secondary" onClick={signOut}>
           Sign out
