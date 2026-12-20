@@ -54,6 +54,7 @@ export function publicBaseUrl(getEnv: EnvGetter = defaultGetter): string {
  * third-party origin, never another scheme.
  */
 export const AVATAR_ALLOWED_HOST_SUFFIXES: ReadonlySet<string> = new Set([
+  'magicunicorn.dev',
   'magicunicorn.tech',
   'unicorncommander.ai',
 ]);
@@ -62,7 +63,8 @@ export const AVATAR_ALLOWED_HOST_SUFFIXES: ReadonlySet<string> = new Set([
  * F89c: the ONE stored-avatarUrl rule, shared by the REST doors (create/update,
  * which 400 on a refusal) and the resolver below (which falls back). Accepts an
  * app-relative path (a single leading /) or https without credentials on
- * *.magicunicorn.tech / *.unicorncommander.ai.
+ * *.magicunicorn.dev / *.magicunicorn.tech / *.unicorncommander.ai
+ * (magicunicorn.dev is the dogfood origin, EO-AVATAR-DEV-HOST-1).
  */
 export function isSafeAvatarUrl(value: string): boolean {
   if (/\s|[\\\x00-\x1f\x7f]/.test(value)) return false;

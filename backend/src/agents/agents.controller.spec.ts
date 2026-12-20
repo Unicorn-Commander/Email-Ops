@@ -118,6 +118,8 @@ describe('AgentsController (delegation + RBAC gate)', () => {
     '//evil.example/a.png', // F89c: protocol-relative
     'https://evil.example/a.png', // F89c: https on a FOREIGN host
     'https://not-unicorncommander.ai/a.png', // F89c: look-alike suffix
+    'http://magicunicorn.dev/a.png', // EO-AVATAR-DEV-HOST-1: dev origin is https-only too
+    'https://magicunicorn.dev.evil.example/a.png', // EO-AVATAR-DEV-HOST-1: look-alike suffix
     '/\\example.com/a.png',
     '/\t/example.com/a.png',
     'https://user:pass@example.com/a.png',
@@ -171,6 +173,19 @@ describe('AgentsController (delegation + RBAC gate)', () => {
     } as never);
     expect(updateAgent).toHaveBeenCalledWith(WS, 'kc-sub-aaron', 'a1', {
       avatarUrl: 'https://cdn.unicorncommander.ai/perry.png',
+    });
+    // EO-AVATAR-DEV-HOST-1: the dogfood origin passes the door (exact host and subdomain).
+    await make({ updateAgent }).update(WS, user(), WorkspaceRole.OWNER, 'a1', {
+      avatar_url: 'https://magicunicorn.dev/perry.png',
+    } as never);
+    expect(updateAgent).toHaveBeenLastCalledWith(WS, 'kc-sub-aaron', 'a1', {
+      avatarUrl: 'https://magicunicorn.dev/perry.png',
+    });
+    await make({ updateAgent }).update(WS, user(), WorkspaceRole.OWNER, 'a1', {
+      avatar_url: 'https://cdn.example.com/perry.png',
+    } as never);
+    expect(updateAgent).toHaveBeenLastCalledWith(WS, 'kc-sub-aaron', 'a1', {
+      avatarUrl: 'https://cdn.example.com/perry.png',
     });
   });
 
