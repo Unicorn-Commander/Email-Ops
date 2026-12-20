@@ -528,6 +528,157 @@ describe('EO-BRIGADE-NOCLAIM-1 JwtStrategy claim tagging', () => {
   });
 });
 
+// ── REVIEW round 1 (FINISHER-426): the Customer-Ops federation actor through
+// the real path: JwtStrategy.validate -> AuthService.validateJwtPayload (the
+// synthetic federation principal) -> MembershipService.resolveAndAuthorize
+// (claim binding + the AUD-EO-5 ensureCustomerOpsPrincipal declaration).
+
+describe('EO-BRIGADE-NOCLAIM-1 Customer-Ops federation actor through the real path', () => {
+  const REALM_ISSUER = 'https://auth.example.test/realms/uchub';
+  const ORG_1 = 'org-aaaaaaaa-0000-4000-8000-000000000001';
+  const prevFederationActors = process.env.EMAIL_OPS_FEDERATION_ACTORS;
+
+  beforeEach(() => {
+    process.env.EMAIL_OPS_FEDERATION_ACTORS = 'customer-ops';
+  });
+
+  afterAll(() => {
+    if (prevFederationActors === undefined) delete process.env.EMAIL_OPS_FEDERATION_ACTORS;
+    else process.env.EMAIL_OPS_FEDERATION_ACTORS = prevFederationActors;
+  });
+
+  /** SERVICE-caller Brigade shape: RFC-8693 act.client_id, no human identity. */
+  function signCustomerOpsToken(claims: Record<string, unknown> = {}): string {
+    return signBrigadeToken({
+      sub: 'svc-customer-ops',
+      act: { sub: 'svc-customer-ops', client_id: 'customer-ops' },
+      org_id: ORG_1,
+      ...claims,
+    });
+  }
+
+  function customerOpsStack() {
+    const db = makeFakeDb();
+    // WS_A is the workspace mapped to the token's Ops-Center org (AUD-EO-5).
+    (db.prisma.workspace.findUnique as jest.Mock).mockImplementation(async ({ where }: any) =>
+      where.id === WS_A ? { id: WS_A, status: 'active', opsCenterOrgId: ORG_1 } : null,
+    );
+    const strategy = Object.create(JwtStrategy.prototype) as any;
+    strategy.authService = new AuthService({} as any, db.prisma);
+    strategy.brigadeTrustedIssuers = new Set<string>([BRIGADE_ISSUER]);
+    strategy.brigadeExpectedAudience = 'email-ops';
+    strategy.logger = { warn: jest.fn(), log: jest.fn() };
+    const membership = new MembershipService(
+      db.prisma,
+      makeConfig({
+        EMAIL_OPS_TENANCY_ENABLED: 'true',
+        DEFAULT_WORKSPACE_ID: WS_BOOT,
+        EMAIL_OPS_FEDERATION_ACTORS: 'customer-ops',
+      }),
+    );
+    return { db, strategy: strategy as JwtStrategy, membership };
+  }
+
+  it('WITH a claim: no-target and ws-A targets both resolve ws-A; the declaration writes federation:customer-ops with no pre-existing row (tenancy ON)', async () => {
+    const { db, strategy, membership } = customerOpsStack();
+    const token = signCustomerOpsToken({ workspace_id: WS_A });
+    const principal: any = await (strategy as any).validate(jwt.decode(token));
+
+    expect(principal.id).toBe('federation:customer-ops');
+    expect(principal.__isFederationActor).toBe(true);
+    expect(principal.__isFederationAuth).toBe(true);
+    expect(principal.__brigadeWorkspaceClaim).toBe(WS_A);
+    expect(principal.__orgClaim).toBe(ORG_1);
+    expect(db.memberships).toEqual([]); // no pre-existing Membership row needed
+
+    await expect(membership.resolveAndAuthorize(principal, null)).resolves.toBe(WS_A);
+    await expect(membership.resolveAndAuthorize(principal, WS_A)).resolves.toBe(WS_A);
+
+    // ensureCustomerOpsPrincipal declared the membership, once (idempotent).
+    expect(db.prisma.membership.upsert).toHaveBeenCalledTimes(1);
+    expect(db.memberships).toEqual([
+      expect.objectContaining({
+        userKey: 'federation:customer-ops',
+        workspaceId: WS_A,
+        role: 'MEMBER',
+        status: 'ACTIVE',
+      }),
+    ]);
+  });
+
+  it('WITHOUT a claim: refused 403 brigade_token_missing_workspace before any membership write', async () => {
+    const { db, strategy } = customerOpsStack();
+    const token = signCustomerOpsToken(); // no workspace_id, no tenant_id
+    await expect((strategy as any).validate(jwt.decode(token))).rejects.toMatchObject({
+      status: 403,
+      response: { error: 'brigade_token_missing_workspace' },
+    });
+    expect(db.prisma.membership.upsert).not.toHaveBeenCalled();
+    expect(db.prisma.membership.create).not.toHaveBeenCalled();
+    expect(db.memberships).toEqual([]);
+    expect(db.users).toEqual([]);
+  });
+});
+
+// ── REVIEW round 1 (FINISHER-426): no stale Brigade marker on a reused user
+// object. The SAME object validated from a Brigade token claiming ws-A, then
+// from a Keycloak realm session token, ends with __brigadeWorkspaceClaim null,
+// so the seam no longer binds and main's target resolution stands.
+
+describe('EO-BRIGADE-NOCLAIM-1 no stale __brigadeWorkspaceClaim after a realm session', () => {
+  const REALM_ISSUER = 'https://auth.example.test/realms/uchub';
+
+  it('a realm session validated after a Brigade token clears the marker and ws-B resolves', async () => {
+    const user: any = brigadeUser('kc-shared-1');
+    const strategy = Object.create(JwtStrategy.prototype) as any;
+    strategy.authService = { validateJwtPayload: jest.fn().mockResolvedValue(user) };
+    strategy.brigadeTrustedIssuers = new Set<string>([BRIGADE_ISSUER]);
+    strategy.brigadeExpectedAudience = 'email-ops';
+    strategy.realmIssuer = REALM_ISSUER;
+    strategy.keycloakExpectedAudiences = new Set<string>(['email-ops']);
+    strategy.keycloakEnforceAudience = false;
+    strategy.logger = { warn: jest.fn(), log: jest.fn() };
+
+    const now = Math.floor(Date.now() / 1000);
+    await (strategy as any).validate(
+      jwt.decode(signBrigadeToken({ workspace_id: WS_A, iat: now - 10, exp: now + 300 })),
+    );
+    expect(user.__brigadeWorkspaceClaim).toBe(WS_A);
+
+    await (strategy as any).validate(
+      jwt.decode(
+        jwt.sign(
+          {
+            iss: REALM_ISSUER,
+            sub: 'kc-shared-1',
+            email: 'person@example.test',
+            email_verified: true,
+            iat: now - 10,
+            exp: now + 300,
+          },
+          keyPair.privateKey,
+          { algorithm: 'RS256', keyid: 'synthetic-realm-key' },
+        ),
+      ),
+    );
+    expect(user.__brigadeWorkspaceClaim).toBeNull();
+
+    const db = makeFakeDb();
+    db.memberships.push({
+      userKey: 'kc-shared-1',
+      workspaceId: WS_B,
+      status: 'ACTIVE',
+      role: 'MEMBER',
+      isDefault: true,
+    });
+    const membership = new MembershipService(
+      db.prisma,
+      makeConfig({ EMAIL_OPS_TENANCY_ENABLED: 'true', DEFAULT_WORKSPACE_ID: WS_BOOT }),
+    );
+    await expect(membership.resolveAndAuthorize(user, WS_B)).resolves.toBe(WS_B);
+  });
+});
+
 // ── (1) end-to-end over HTTP: real guard + strategy + AuthService with the
 // local RSA key and stubbed JWKS. Every route, both flag states, zero rows.
 
