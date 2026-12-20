@@ -778,7 +778,10 @@ export class AuthService implements OnModuleInit {
    * only for the non-ACTIVE membership refusal (the same 403 shape the
    * workspace guard answers for that workspace).
    */
-  private async provisionGatewayMember(payload: any, existingUser: User | null): Promise<User | null> {
+  private async provisionGatewayMember(
+    payload: any,
+    existingUser: User | null,
+  ): Promise<User | null> {
     const sub = trimmedClaim(payload?.sub);
     if (!sub) return existingUser;
     const workspaceId = await this.gatewayProvisionedWorkspace(payload);
@@ -813,9 +816,7 @@ export class AuthService implements OnModuleInit {
               email: email!.trim(),
               username: trimmedClaim(payload?.preferred_username) ?? email!.trim(),
               firstName:
-                trimmedClaim(payload?.given_name) ??
-                trimmedClaim(payload?.name) ??
-                emailLocalPart,
+                trimmedClaim(payload?.given_name) ?? trimmedClaim(payload?.name) ?? emailLocalPart,
               lastName: trimmedClaim(payload?.family_name) ?? '',
               keycloakId: sub,
               isActive: true,
@@ -852,7 +853,9 @@ export class AuthService implements OnModuleInit {
         return { user: appUser, created };
       });
       if (outcome.created) {
-        this.logger.log(`gateway member provisioned user=${outcome.user.id} workspace=${workspaceId}`);
+        this.logger.log(
+          `gateway member provisioned user=${outcome.user.id} workspace=${workspaceId}`,
+        );
       }
       return outcome.user;
     } catch (error) {

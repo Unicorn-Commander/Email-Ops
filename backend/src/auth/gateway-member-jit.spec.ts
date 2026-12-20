@@ -76,7 +76,11 @@ function makeDb(options: FakeDbOptions = {}) {
     if (state.users.some((u: any) => u.keycloakId === data.keycloakId)) {
       throw uniqueViolation('keycloakId');
     }
-    if (state.users.some((u: any) => String(u.email).toLowerCase() === String(data.email).toLowerCase())) {
+    if (
+      state.users.some(
+        (u: any) => String(u.email).toLowerCase() === String(data.email).toLowerCase(),
+      )
+    ) {
       throw uniqueViolation('email');
     }
     const row = { id: `user-${state.users.length + 1}`, isActive: true, ...data };
@@ -89,18 +93,19 @@ function makeDb(options: FakeDbOptions = {}) {
         m.workspaceId === where.workspaceId && (where.userKey.in as string[]).includes(m.userKey),
     ),
   );
-  const membershipFindFirst = jest.fn(async ({ where }: any) =>
-    state.memberships.find(
-      (m: any) =>
-        (where.userKey.in as string[]).includes(m.userKey) && m.status === where.status,
-    ) ?? null,
+  const membershipFindFirst = jest.fn(
+    async ({ where }: any) =>
+      state.memberships.find(
+        (m: any) => (where.userKey.in as string[]).includes(m.userKey) && m.status === where.status,
+      ) ?? null,
   );
-  const membershipFindUnique = jest.fn(async ({ where }: any) =>
-    state.memberships.find(
-      (m: any) =>
-        m.userKey === where.userKey_workspaceId.userKey &&
-        m.workspaceId === where.userKey_workspaceId.workspaceId,
-    ) ?? null,
+  const membershipFindUnique = jest.fn(
+    async ({ where }: any) =>
+      state.memberships.find(
+        (m: any) =>
+          m.userKey === where.userKey_workspaceId.userKey &&
+          m.workspaceId === where.userKey_workspaceId.workspaceId,
+      ) ?? null,
   );
   const membershipCreate = jest.fn(async ({ data }: any) => {
     if (
@@ -236,7 +241,9 @@ describe('EO-GATEWAY-MEMBER-JIT-1: gateway person token JIT user + membership', 
     const { prisma, state, transaction } = makeDb();
     const service = makeService(prisma);
     await expect(
-      service.validateJwtPayload(personToken({ act: { client_id: 'brigade', sub: 'agent:support' } })),
+      service.validateJwtPayload(
+        personToken({ act: { client_id: 'brigade', sub: 'agent:support' } }),
+      ),
     ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
     expect(transaction).not.toHaveBeenCalled();
     expect(state.users).toHaveLength(0);
@@ -279,41 +286,44 @@ describe('EO-GATEWAY-MEMBER-JIT-1: gateway person token JIT user + membership', 
   it.each([
     ['REVOKED', 'REVOKED'],
     ['SUSPENDED', 'SUSPENDED'],
-  ])('an existing %s membership stays exactly as it is and the call is refused', async (_label, status) => {
-    const existingUser = {
-      id: 'user-9',
-      email: EMAIL,
-      username: EMAIL,
-      keycloakId: SUB,
-      isActive: true,
-    };
-    const existingMembership = {
-      userKey: SUB,
-      workspaceId: WS,
-      role: 'MEMBER',
-      status,
-      revokedAt: status === 'REVOKED' ? new Date('2026-12-01T00:00:00Z') : null,
-    };
-    const { prisma, state, userCreate, membershipCreate } = makeDb({
-      users: [existingUser],
-      memberships: [existingMembership],
-    });
-    const service = makeService(prisma);
-
-    await expect(service.validateJwtPayload(personToken())).rejects.toBeInstanceOf(
-      NoWorkspaceAccessException,
-    );
-    expect(state.memberships).toEqual([
-      expect.objectContaining({
+  ])(
+    'an existing %s membership stays exactly as it is and the call is refused',
+    async (_label, status) => {
+      const existingUser = {
+        id: 'user-9',
+        email: EMAIL,
+        username: EMAIL,
+        keycloakId: SUB,
+        isActive: true,
+      };
+      const existingMembership = {
         userKey: SUB,
         workspaceId: WS,
+        role: 'MEMBER',
         status,
-        revokedAt: existingMembership.revokedAt,
-      }),
-    ]);
-    expect(userCreate).not.toHaveBeenCalled();
-    expect(membershipCreate).not.toHaveBeenCalled();
-  });
+        revokedAt: status === 'REVOKED' ? new Date('2026-12-01T00:00:00Z') : null,
+      };
+      const { prisma, state, userCreate, membershipCreate } = makeDb({
+        users: [existingUser],
+        memberships: [existingMembership],
+      });
+      const service = makeService(prisma);
+
+      await expect(service.validateJwtPayload(personToken())).rejects.toBeInstanceOf(
+        NoWorkspaceAccessException,
+      );
+      expect(state.memberships).toEqual([
+        expect.objectContaining({
+          userKey: SUB,
+          workspaceId: WS,
+          status,
+          revokedAt: existingMembership.revokedAt,
+        }),
+      ]);
+      expect(userCreate).not.toHaveBeenCalled();
+      expect(membershipCreate).not.toHaveBeenCalled();
+    },
+  );
 
   it('an existing user (keycloakId = sub) with no membership gets one MEMBER membership and the user stays untouched', async () => {
     const existingUser = {
@@ -329,7 +339,9 @@ describe('EO-GATEWAY-MEMBER-JIT-1: gateway person token JIT user + membership', 
     const resolved = await service.validateJwtPayload(personToken());
     expect(resolved).toMatchObject({ id: 'user-7' });
     expect(userCreate).not.toHaveBeenCalled();
-    expect(state.users).toEqual([expect.objectContaining({ id: 'user-7', email: 'other.address@example.com' })]);
+    expect(state.users).toEqual([
+      expect.objectContaining({ id: 'user-7', email: 'other.address@example.com' }),
+    ]);
     expect(membershipCreate).toHaveBeenCalledTimes(1);
     expect(state.memberships).toHaveLength(1);
     expect(state.memberships[0]).toMatchObject({
