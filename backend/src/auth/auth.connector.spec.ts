@@ -862,7 +862,10 @@ describe('AuthService connector first touch', () => {
 
   it('refuses JIT when email_verified is false from a non-human token on the legacy path', async () => {
     // A Brigade federation token with an email-shaped sub on the access list
-    // must not JIT a user without email_verified from a human session
+    // must not JIT a user without email_verified from a human session.
+    // EO-BRIGADE-NOCLAIM-2: a Brigade human token now resolves READ-ONLY, so
+    // an unmatched sub is refused 403 no_workspace_access (was the 401 JIT
+    // refusal); nothing is created either way.
     process.env.BRIGADE_TRUSTED_ISSUERS = 'https://brigade.unicorncommander.ai';
     process.env.EMAIL_OPS_ACCESS_LIST = 'fed@example.com:OWNER';
     __resetAccessListCacheForTests();
@@ -874,7 +877,7 @@ describe('AuthService connector first touch', () => {
         sub: 'fed@example.com',
         // no email_verified, no act, no client_id
       }),
-    ).rejects.toBeInstanceOf(UnauthorizedException);
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
 
     // No user should have been created
     expect(prisma.user.create).not.toHaveBeenCalled();

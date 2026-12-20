@@ -347,13 +347,17 @@ describe('AuthService.validateJwtPayload — issuer normalization + federation r
 
   it('rejects a federation actor that is NOT in EMAIL_OPS_FEDERATION_ACTORS', async () => {
     const { service } = makeService(null);
+    // EO-BRIGADE-NOCLAIM-2: a denied actor is not an accepted federation
+    // actor, so its Brigade token falls into the read-only human resolution;
+    // a sub with no existing user is refused 403 no_workspace_access (was the
+    // 401 legacy refusal) with zero rows written.
     await expect(
       service.validateJwtPayload({
         iss: 'https://brigade.unicorncommander.ai',
         workspace_id: 'ws-brigade',
         act: { client_id: 'rogue-app' },
       }),
-    ).rejects.toBeInstanceOf(UnauthorizedException);
+    ).rejects.toBeInstanceOf(NoWorkspaceAccessException);
   });
 });
 
