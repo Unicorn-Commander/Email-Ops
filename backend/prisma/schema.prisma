@@ -1900,6 +1900,9 @@ model Space {
   workspaceId String
   // Owner's keycloakId for PERSONAL; null for TEAM. The per-user visibility fence.
   ownerKey    String?
+  // EO-WRITEGATE-FIX-1 (EW-1): creator's keycloakId on every create (both
+  // visibilities), never rewritten. The TEAM->PERSONAL claim is creator-or-admin.
+  createdByKey String?
   visibility  SpaceVisibility @default(PERSONAL)
   name        String
   // Optional presentation (a swatch + an icon/emoji the switcher renders).
