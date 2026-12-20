@@ -1464,6 +1464,7 @@ export default function MailPage() {
                   mail.selectedMailbox.provider !== 'external_imap'
                 }
                 customFolders={mail.customFolders}
+                foldersError={mail.customFoldersError}
                 activeCustomFolderId={mail.activeCustomFolderId}
                 onSelectCustomFolder={mail.selectCustomFolder}
                 onCreateFolder={mail.createFolder}
@@ -1748,6 +1749,7 @@ type FolderActionResult = { ok: boolean; error?: string };
  */
 function CustomFoldersSection({
   folders,
+  loadError,
   activeId,
   onSelect,
   onCreate,
@@ -1755,6 +1757,8 @@ function CustomFoldersSection({
   onDelete,
 }: {
   folders: MailFolderView[];
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F2): the last folder-list read FAILED. */
+  loadError?: boolean;
   activeId: string | null;
   onSelect: (id: string) => void;
   onCreate: (name: string) => Promise<FolderActionResult>;
@@ -1949,9 +1953,16 @@ function CustomFoldersSection({
         );
       })}
 
-      {!creating && folders.length === 0 && (
+      {!creating && folders.length === 0 && !loadError && (
         <p className="mx-3.5 my-1 text-[12px] leading-5 text-tertiary">
           No folders yet — create one to file mail.
+        </p>
+      )}
+      {/* EO-SWALLOWED-EMPTY-FIX-1 (F2): a FAILED folder read says so; an empty
+          rail is only "true" when the read completed. */}
+      {loadError && (
+        <p className="mx-3.5 my-1 text-[12px] leading-5 text-warning">
+          Couldn&apos;t load folders - the mail engine is unreachable.
         </p>
       )}
       {error && <p className="mx-3.5 my-1 text-[11px] leading-4 text-danger">{error}</p>}
@@ -1975,6 +1986,7 @@ function FoldersColumn({
   onCollapse,
   foldersEnabled,
   customFolders,
+  foldersError,
   activeCustomFolderId,
   onSelectCustomFolder,
   onCreateFolder,
@@ -2002,6 +2014,8 @@ function FoldersColumn({
   /** True only for a single selected sovereign (James) mailbox — gates the custom-folder UI. */
   foldersEnabled: boolean;
   customFolders: MailFolderView[];
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F2): the last folder-list read FAILED. */
+  foldersError?: boolean;
   activeCustomFolderId: string | null;
   onSelectCustomFolder: (id: string) => void;
   onCreateFolder: (name: string) => Promise<FolderActionResult>;
@@ -2168,6 +2182,7 @@ function FoldersColumn({
           <div className="mx-3.5 my-2 h-px bg-border-subtle" />
           <CustomFoldersSection
             folders={customFolders}
+            loadError={foldersError}
             activeId={activeCustomFolderId}
             onSelect={onSelectCustomFolder}
             onCreate={onCreateFolder}

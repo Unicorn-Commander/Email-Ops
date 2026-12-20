@@ -898,14 +898,14 @@ export class EmailOpsTools {
   async listFolders(
     user: User,
     args: { workspace_id?: string; mailbox_id: string },
-  ): Promise<{ folders: unknown[]; count: number }> {
+  ): Promise<{ folders: unknown[]; count: number; status?: string }> {
     const workspaceId = await this.resolve(user, args.workspace_id);
-    const folders = await this.email.listMailboxFolders(
+    const res = await this.email.listMailboxFolders(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       args.mailbox_id,
     );
-    return { folders, count: folders.length };
+    return { folders: res.folders, count: res.folders.length, status: res.status };
   }
 
   /** Create a custom folder (optionally nested under parent_id). */

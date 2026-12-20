@@ -540,19 +540,21 @@ export class MailController {
   @ApiResponse({
     status: 200,
     description:
-      '{ folders: [{ id, name, role, parentId, unread? }] }. [] when the engine is dormant or external.',
+      '{ folders: [{ id, name, role, parentId, unread? }], status }. [] + ok when the engine is ' +
+      'dormant or external; status engine_unreachable when the folder read FAILED ' +
+      '(EO-SWALLOWED-EMPTY-FIX-1) - an outage is not an empty rail.',
   })
   async listFolders(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
     @Param('mailboxId') mailboxId: string,
   ) {
-    const folders = await this.email.listMailboxFolders(
+    const res = await this.email.listMailboxFolders(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       mailboxId,
     );
-    return { folders, count: folders.length };
+    return { folders: res.folders, count: res.folders.length, status: res.status };
   }
 
   @RequireWorkspaceRole(WorkspaceRole.MEMBER)

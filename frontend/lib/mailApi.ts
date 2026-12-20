@@ -886,6 +886,21 @@ export interface MailFolderView {
 export interface MailFoldersResponse {
   folders: MailFolderView[];
   count: number;
+  /**
+   * EO-SWALLOWED-EMPTY-FIX-1 (F2, additive): an unavailable value (e.g.
+   * engine_unreachable) means the folder read FAILED — the empty list is not
+   * truth. Absent or `ok` means the read completed.
+   */
+  status?: MailReadStatus;
+}
+
+/**
+ * EO-SWALLOWED-EMPTY-FIX-1 (F2): is this folder-list response a FAILED read?
+ * True only on an explicit unavailable status — a completed (even empty) read
+ * stays false so "no folders" remains the truth, not an outage in disguise.
+ */
+export function foldersReadFailed(res: Pick<MailFoldersResponse, 'status'>): boolean {
+  return isMailReadUnavailable(res.status);
 }
 
 /** List every folder (system role + custom) under a mailbox — the rail + move menu. */

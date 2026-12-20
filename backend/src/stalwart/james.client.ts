@@ -1889,8 +1889,14 @@ export class JamesClient extends StalwartPort {
     }
   }
 
-  /** Every folder under the mailbox's account (JMAP `Mailbox/get` all ids). */
-  async listFolders(mailbox: string): Promise<StalwartMailFolder[]> {
+  /**
+   * Every folder under the mailbox's account (JMAP `Mailbox/get` all ids).
+   * EO-SWALLOWED-EMPTY-FIX-1 (F2): returns null when the JMAP call FAILED
+   * (transport error, HTTP error, non-JSON body, or an error methodResponse) —
+   * that is NOT an empty folder; [] stays reserved for a completed read
+   * (including the unconfigured degrade-clean path).
+   */
+  async listFolders(mailbox: string): Promise<StalwartMailFolder[] | null> {
     if (!this.jmapUrl) return [];
     const responses = await this.jmap(
       [
@@ -1902,9 +1908,9 @@ export class JamesClient extends StalwartPort {
       ],
       mailbox,
     );
-    if (!responses) return [];
+    if (!responses) return null;
     const list = this.named(responses, 'Mailbox/get')?.list;
-    if (!Array.isArray(list)) return [];
+    if (!Array.isArray(list)) return null;
     return list
       .filter(
         (m): m is Record<string, unknown> =>

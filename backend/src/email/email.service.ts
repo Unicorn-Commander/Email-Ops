@@ -2028,15 +2028,23 @@ export class EmailService {
   // the caller, refuse an external-provider (Gmail/M365) mailbox, then delegate
   // to the engine. Degrade-clean throughout (unresolved/dormant → []/null/false).
 
-  /** Every folder (system role + custom) under one workspace mailbox. */
+  /**
+   * Every folder (system role + custom) under one workspace mailbox.
+   * EO-SWALLOWED-EMPTY-FIX-1 (F2): a FAILED engine read now surfaces as
+   * `status: engine_unreachable` instead of a bare [] that the rail renders
+   * as "no folders". Dormant/external/unknown stays a documented ok + [].
+   */
   async listMailboxFolders(
     workspaceId: string,
     ucUid: string | null,
     mailboxId: string,
-  ): Promise<StalwartMailFolder[]> {
+  ): Promise<{ folders: StalwartMailFolder[]; status: MailReadStatus }> {
     const mailbox = await this.resolveMailboxForCaller(workspaceId, ucUid, mailboxId);
-    if (!mailbox || this.mailProvider.handles(mailbox)) return [];
-    return this.stalwart.listFolders(mailbox.emailAddress);
+    if (!mailbox || this.mailProvider.handles(mailbox)) return { folders: [], status: 'ok' };
+    const folders = await this.stalwart.listFolders(mailbox.emailAddress);
+    return folders === null
+      ? { folders: [], status: 'engine_unreachable' }
+      : { folders, status: 'ok' };
   }
 
   /** Create a custom folder under one workspace mailbox. */

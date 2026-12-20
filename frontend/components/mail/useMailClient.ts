@@ -33,6 +33,7 @@ import {
   getMailCounts,
   getMailThread,
   isMissingEndpoint,
+  foldersReadFailed,
   listAggregateThreads,
   listCustomFolderThreads,
   listMailFolders,
@@ -245,6 +246,12 @@ export interface UseMailClient {
    * the unified list, external (gmail/microsoft) mailboxes, or a dormant engine.
    */
   customFolders: MailFolderView[];
+  /**
+   * EO-SWALLOWED-EMPTY-FIX-1 (F2): true when the LAST folder-list read FAILED
+   * (engine outage) — the rail says "could not load" instead of rendering an
+   * empty rail as truth.
+   */
+  customFoldersError: boolean;
   /** The custom folder whose threads the list is showing (null = a system folder). */
   activeCustomFolderId: string | null;
   /** The resolved active custom folder (null when a system folder is shown). */
@@ -332,6 +339,7 @@ export function useMailClient(): UseMailClient {
   // Custom folders (Wave 3): the sovereign mailbox's role-null folders, plus the
   // active one (when the list is showing a custom folder rather than a system one).
   const [customFolders, setCustomFolders] = useState<MailFolderView[]>([]);
+  const [customFoldersError, setCustomFoldersError] = useState(false);
   const [activeCustomFolderId, setActiveCustomFolderId] = useState<string | null>(null);
   const [foldersSupported, setFoldersSupported] = useState(true);
 
@@ -632,12 +640,14 @@ export function useMailClient(): UseMailClient {
     const mbxId = selectedMailboxIdRef.current;
     if (!ws || !mbxId || mbxId === ALL_INBOXES || !foldersSupportedRef.current) {
       setCustomFolders([]);
+      setCustomFoldersError(false);
       return;
     }
     const mbx = mailboxesRef.current.find((m) => m.id === mbxId);
     // Only Fabrikam / engine-hosted mailboxes have custom folders; skip connected Gmail/Outlook.
     if (mbx && isExternalProvider(mbx.provider)) {
       setCustomFolders([]);
+      setCustomFoldersError(false);
       return;
     }
     void (async () => {
@@ -645,14 +655,20 @@ export function useMailClient(): UseMailClient {
         const res = await listMailFolders(ws.workspace_id, mbxId);
         if (selectedMailboxIdRef.current !== mbxId) return; // selection moved on
         setCustomFolders(res.folders.filter((f) => f.role === null));
+        // EO-SWALLOWED-EMPTY-FIX-1 (F2): the endpoint now flags a FAILED read
+        // with an unavailable status — surface it instead of an empty rail.
+        setCustomFoldersError(foldersReadFailed(res));
       } catch (err) {
         if (guard401(err)) return;
         if (isMissingEndpoint(err)) {
           setFoldersSupported(false);
           setCustomFolders([]);
+          setCustomFoldersError(false);
           return;
         }
-        // Transient failure: keep whatever folders we had — never toast on this.
+        // Transient failure: keep whatever folders we had (never toast on this),
+        // but mark the read FAILED so the rail can say "could not load".
+        setCustomFoldersError(true);
       }
     })();
   }, [guard401]);
@@ -1350,6 +1366,7 @@ export function useMailClient(): UseMailClient {
     emptyFolder,
     foldersSupported,
     customFolders,
+    customFoldersError,
     activeCustomFolderId,
     activeCustomFolder: customFolders.find((f) => f.id === activeCustomFolderId) ?? null,
     selectCustomFolder,

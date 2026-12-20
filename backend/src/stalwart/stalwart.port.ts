@@ -241,9 +241,10 @@ export abstract class StalwartPort {
   /**
    * List every folder (JMAP Mailbox) under the mailbox's own account — system
    * role folders AND user-created custom folders — for the folder rail /
-   * move-to menu. Returns [] when not configured / the call fails.
+   * move-to menu. [] when not configured or the read COMPLETED; null when the
+   * call FAILED (EO-SWALLOWED-EMPTY-FIX-1 F2: an outage is not an empty rail).
    */
-  abstract listFolders(mailbox: string): Promise<StalwartMailFolder[]>;
+  abstract listFolders(mailbox: string): Promise<StalwartMailFolder[] | null>;
 
   /**
    * Create a user folder (a `role: null` Mailbox) named `name`, optionally
