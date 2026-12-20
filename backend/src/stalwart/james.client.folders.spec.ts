@@ -140,6 +140,36 @@ describe('JamesClient folder CRUD', () => {
       // Asked the engine for ALL mailboxes (ids:null).
       expect(argsOf(fetchSpy, 'Mailbox/get').ids).toBeNull();
     });
+
+    it('EO-SWALLOWED-EMPTY-FIX-1 (F2): a transport failure is null, NOT a silent []', async () => {
+      global.fetch = jest.fn().mockRejectedValue(new Error('connect ECONNREFUSED')) as any;
+      const client = new JamesClient(makeConfig(CONFIGURED));
+      await expect(client.listFolders(MBX)).resolves.toBeNull();
+    });
+
+    it('EO-SWALLOWED-EMPTY-FIX-1 (F2): an HTTP 500 is null, NOT a silent []', async () => {
+      global.fetch = jest
+        .fn()
+        .mockImplementation(async (url: string) =>
+          String(url).endsWith('/session')
+            ? jsonResponse(SESSION)
+            : jsonResponse({}, false, 500),
+        ) as any;
+      const client = new JamesClient(makeConfig(CONFIGURED));
+      await expect(client.listFolders(MBX)).resolves.toBeNull();
+    });
+
+    it('EO-SWALLOWED-EMPTY-FIX-1 (F2): an error methodResponse (no list) is null', async () => {
+      global.fetch = jest
+        .fn()
+        .mockImplementation(async (url: string) =>
+          String(url).endsWith('/session')
+            ? jsonResponse(SESSION)
+            : jsonResponse({ methodResponses: [['error', { type: 'serverError' }, '0']] }),
+        ) as any;
+      const client = new JamesClient(makeConfig(CONFIGURED));
+      await expect(client.listFolders(MBX)).resolves.toBeNull();
+    });
   });
 
   describe('createFolder', () => {
