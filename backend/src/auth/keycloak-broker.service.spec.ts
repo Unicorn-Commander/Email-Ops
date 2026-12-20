@@ -175,11 +175,16 @@ describe('KeycloakBrokerService', () => {
 
   function collectLogs() {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
     const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     return {
-      text: () => JSON.stringify([...warn.mock.calls, ...log.mock.calls]),
+      warn,
+      debug,
+      log,
+      text: () => JSON.stringify([...warn.mock.calls, ...debug.mock.calls, ...log.mock.calls]),
       restore: () => {
         warn.mockRestore();
+        debug.mockRestore();
         log.mockRestore();
       },
     };
@@ -369,4 +374,63 @@ describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c
     await expect(svc.getProviderAccessToken(makeUser(), 'google')).resolves.toBeNull();
   });
 });
+
+  /**
+   * EO-BROKER-WARN-1: Keycloak answers the broker token endpoint with a 4xx
+   * when the user has no link for that alias. That is the ordinary
+   * "not linked" answer, not a fault, so it logs at debug; the outage paths
+   * (5xx, thrown fetch) keep their warn. Outcomes are unchanged.
+   */
+  describe('KeycloakBrokerService broker token log levels (EO-BROKER-WARN-1)', () => {
+    it('a broker HTTP 400 reports not-linked and logs at debug, not warn', async () => {
+      const logs = collectLogs();
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(statusResponse(400));
+
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'not-linked',
+      });
+      expect(logs.debug).toHaveBeenCalledWith(
+        'Keycloak broker token fetch failed with HTTP 400',
+      );
+      expect(logs.warn).not.toHaveBeenCalled();
+      logs.restore();
+    });
+
+    it('a broker HTTP 503 reports unavailable and logs at warn', async () => {
+      const logs = collectLogs();
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(statusResponse(503));
+
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      expect(logs.warn).toHaveBeenCalledWith(
+        'Keycloak broker token fetch failed with HTTP 503',
+      );
+      expect(logs.debug).not.toHaveBeenCalled();
+      logs.restore();
+    });
+
+    it('a thrown broker fetch reports unavailable and logs at warn', async () => {
+      const logs = collectLogs();
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockRejectedValueOnce(
+          Object.assign(new Error('fetch failed'), { cause: new Error('ECONNREFUSED') }),
+        );
+
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      expect(logs.warn).toHaveBeenCalledWith('Keycloak broker token fetch failed: Error');
+      expect(logs.debug).not.toHaveBeenCalled();
+      logs.restore();
+    });
+  });
 });
