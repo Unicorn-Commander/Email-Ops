@@ -683,6 +683,15 @@ export class AuthService implements OnModuleInit {
         if (byEmail && sub && byEmail.keycloakId === sub) user = byEmail;
       }
     }
+    // EO-GATEWAY-MEMBER-JIT-1: a Brigade gateway PERSON token whose claimed
+    // workspace is a provisioned Ops-Center mirror creates its own user row
+    // (keycloakId = sub) and a plain MEMBER membership at the first accepted
+    // call, but ONLY with EMAIL_OPS_GATEWAY_MEMBER_JIT_ENABLED on. The flag
+    // gate and the token gate run FIRST and are cheap; with the flag off this
+    // method is byte-for-byte today's read-only resolution.
+    if (AuthService.gatewayMemberJitEnabled() && AuthService.isBrigadeGatewayPersonToken(payload)) {
+      user = await this.provisionGatewayMember(payload, user);
+    }
     if (!user) {
       this.logger.warn(
         `Rejected Brigade human token: no existing ACTIVE user resolves for sub '${sub ?? '(none)'}' (read-only resolution writes nothing)`,
@@ -740,6 +749,153 @@ export class AuthService implements OnModuleInit {
       select: { id: true, opsCenterOrgId: true },
     });
     return workspace?.opsCenterOrgId ? workspace.id : null;
+  }
+
+  /**
+   * EO-GATEWAY-MEMBER-JIT-1: create the user row + plain MEMBER membership a
+   * Brigade gateway PERSON token needs, at its first accepted call. Called
+   * ONLY when the flag is on and `isBrigadeGatewayPersonToken` holds; the
+   * provisioned-workspace link (condition 2) is re-checked here. Rules:
+   *
+   *  - (a) resolve the user by `keycloakId` == `sub` ONLY - never by email.
+   *    A new row takes keycloakId = sub, the email claim as display, a name
+   *    claim if present else the email's local part, and isActive.
+   *  - (b) an existing row on the same email (empty or different keycloakId)
+   *    refuses the whole creation: never link, never write, WARNING with a
+   *    reason code only (no email, no token).
+   *  - (c) a membership row under either of the person's keys, in ANY state,
+   *    stands exactly as written (never reactivated, never re-roled, never
+   *    duplicated); a non-ACTIVE one keeps today's refusal. A created row is
+   *    always the plain MEMBER role.
+   *  - (d) user + membership in ONE transaction; any failure rolls back both
+   *    and refuses as today. A unique violation means a concurrent first call
+   *    won: read it again, ONCE, and write nothing new.
+   *  - (e) one INFO line per creation: app user id + workspace id only.
+   *
+   * Returns the user to accept, `null` for today's "no user" refusal, or the
+   * unchanged `existingUser` when JIT does not apply (no provisioned-workspace
+   * link, inactive account, failed write). Throws `NoWorkspaceAccessException`
+   * only for the non-ACTIVE membership refusal (the same 403 shape the
+   * workspace guard answers for that workspace).
+   */
+  private async provisionGatewayMember(payload: any, existingUser: User | null): Promise<User | null> {
+    const sub = trimmedClaim(payload?.sub);
+    if (!sub) return existingUser;
+    const workspaceId = await this.gatewayProvisionedWorkspace(payload);
+    if (!workspaceId) return existingUser;
+    if (existingUser && !existingUser.isActive) return existingUser;
+
+    const email = trimmedClaim(payload?.email);
+    if (!existingUser) {
+      if (!email) return null;
+      // Rule (b): never link, merge or create ACROSS an existing row on the
+      // same email; the row is left exactly as it is and nothing is written.
+      const emailConflict = await this.prisma.user.findFirst({
+        where: { email: { equals: email, mode: 'insensitive' } },
+        select: { id: true },
+      });
+      if (emailConflict) {
+        this.logger.warn(
+          'Rejected Brigade gateway member JIT: code=gateway_member_email_conflict (no rows written)',
+        );
+        return null;
+      }
+    }
+
+    const emailLocalPart = email ? email.split('@')[0] : '';
+    try {
+      const outcome = await this.prisma.$transaction(async (tx) => {
+        let appUser = existingUser;
+        let created = false;
+        if (!appUser) {
+          appUser = await tx.user.create({
+            data: {
+              email: email!.trim(),
+              username: trimmedClaim(payload?.preferred_username) ?? email!.trim(),
+              firstName:
+                trimmedClaim(payload?.given_name) ??
+                trimmedClaim(payload?.name) ??
+                emailLocalPart,
+              lastName: trimmedClaim(payload?.family_name) ?? '',
+              keycloakId: sub,
+              isActive: true,
+            },
+          });
+          created = true;
+        }
+        const personKeys = [...new Set([sub, appUser.id])];
+        const rows = await tx.membership.findMany({
+          where: { workspaceId, userKey: { in: personKeys } },
+          select: { userKey: true, status: true },
+        });
+        if (rows.length > 0 && !rows.some((row) => row.status === MembershipStatus.ACTIVE)) {
+          // Rule (c): a removal or a pause on record is not this call's to
+          // lift. Throw INSIDE the transaction so a user row created above is
+          // rolled back with it: nothing at all is written.
+          throw new NoWorkspaceAccessException();
+        }
+        if (rows.length === 0) {
+          const hasActiveMembership = await tx.membership.findFirst({
+            where: { userKey: { in: personKeys }, status: MembershipStatus.ACTIVE },
+            select: { workspaceId: true },
+          });
+          await tx.membership.create({
+            data: {
+              userKey: sub,
+              workspaceId,
+              role: WorkspaceRole.MEMBER,
+              isDefault: !hasActiveMembership,
+            },
+          });
+          created = true;
+        }
+        return { user: appUser, created };
+      });
+      if (outcome.created) {
+        this.logger.log(`gateway member provisioned user=${outcome.user.id} workspace=${workspaceId}`);
+      }
+      return outcome.user;
+    } catch (error) {
+      if (error instanceof NoWorkspaceAccessException) {
+        this.logger.warn(
+          'Rejected Brigade gateway member JIT: code=gateway_member_membership_not_active (nothing written)',
+        );
+        throw error;
+      }
+      if (AuthService.isUniqueViolation(error)) {
+        // Rule (d): someone else created it first. Read it again, once, and
+        // write nothing new.
+        const winner = await this.prisma.user.findUnique({ where: { keycloakId: sub } });
+        if (winner) {
+          const row = await this.prisma.membership.findUnique({
+            where: { userKey_workspaceId: { userKey: sub, workspaceId } },
+            select: { status: true },
+          });
+          if (row && row.status !== MembershipStatus.ACTIVE) {
+            this.logger.warn(
+              'Rejected Brigade gateway member JIT: code=gateway_member_membership_not_active (nothing written)',
+            );
+            throw new NoWorkspaceAccessException();
+          }
+          return winner;
+        }
+        this.logger.warn(
+          'Rejected Brigade gateway member JIT: code=gateway_member_email_conflict (no rows written)',
+        );
+        return null;
+      }
+      // Rule (d): any other failure rolled the whole transaction back; refuse
+      // as today with zero rows written by us.
+      this.logger.warn(
+        'Rejected Brigade gateway member JIT: code=gateway_member_write_failed (rolled back, nothing written)',
+      );
+      return existingUser;
+    }
+  }
+
+  /** Prisma unique-constraint violation (the constraint JIT relies on). */
+  private static isUniqueViolation(error: unknown): boolean {
+    return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
   }
 
   /**
