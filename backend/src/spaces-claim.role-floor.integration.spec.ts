@@ -151,6 +151,15 @@ describe('EO-WRITEGATE-FIX-1 EW-1: the TEAM->PERSONAL claim is creator-or-admin 
     });
   }
 
+  async function listAs(user: any): Promise<any[]> {
+    const token = (await auth.generateTokenForUser(user)).access_token;
+    const res = await fetch(`${origin}/workspaces/${ws}/spaces`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(200);
+    return (await res.json()).items;
+  }
+
   it('a non-creator MEMBER cannot claim a TEAM space (403, row stays TEAM)', async () => {
     const team = await spaces.createSpace(ws, creator.keycloakId, {
       name: 'EW-1 shared',
@@ -217,5 +226,57 @@ describe('EO-WRITEGATE-FIX-1 EW-1: the TEAM->PERSONAL claim is creator-or-admin 
     const promoted = await patch(other, personal.id, { visibility: 'team' });
     expect(promoted.status).toBe(200);
     expect((await promoted.json()).visibility).toBe('team');
+  });
+
+  /**
+   * EO-SPACE-CLAIM-UI-1: SpaceView.can_make_personal is the SAME rule as the
+   * EW-1 claim 403 above (one helper in SpacesService), so the manage-spaces
+   * dialog can hide/disable the personal toggle instead of letting a
+   * non-creator member walk into the raw 403.
+   */
+  describe('EO-SPACE-CLAIM-UI-1: can_make_personal mirrors the claim rule', () => {
+    async function flagOf(user: any, spaceId: string): Promise<boolean> {
+      const view = (await listAs(user)).find((s: any) => s.id === spaceId);
+      expect(view).toBeDefined();
+      return view.can_make_personal;
+    }
+
+    it('creator MEMBER true, another MEMBER false, ADMIN true on a created TEAM space', async () => {
+      const team = await spaces.createSpace(ws, creator.keycloakId, {
+        name: 'claim-ui team',
+        visibility: SpaceVisibility.TEAM,
+      });
+      expect(await flagOf(creator, team.id)).toBe(true);
+      expect(await flagOf(other, team.id)).toBe(false);
+      expect(await flagOf(admin, team.id)).toBe(true);
+      // The creator id itself never reaches the wire.
+      expect(JSON.stringify(await listAs(admin))).not.toContain('createdByKey');
+    });
+
+    it('legacy TEAM space with no recorded creator: member false, admin true', async () => {
+      const legacy = await prisma.space.create({
+        data: { workspaceId: ws, name: 'claim-ui legacy', visibility: SpaceVisibility.TEAM },
+      });
+      expect(await flagOf(other, legacy.id)).toBe(false);
+      expect(await flagOf(admin, legacy.id)).toBe(true);
+    });
+
+    it('own PERSONAL space is true for its owner (the flip is a no-op there)', async () => {
+      const own = await spaces.createSpace(ws, other.keycloakId, { name: 'claim-ui personal' });
+      expect(await flagOf(other, own.id)).toBe(true);
+    });
+
+    it('the flag agrees with the PATCH 403 for every persona', async () => {
+      for (const user of [creator, other, admin]) {
+        const team = await spaces.createSpace(ws, creator.keycloakId, {
+          name: `claim-ui agree ${user.username}`,
+          visibility: SpaceVisibility.TEAM,
+        });
+        const flag = await flagOf(user, team.id);
+        const res = await patch(user, team.id, { visibility: 'personal' });
+        expect(res.status === 200).toBe(flag);
+        if (!flag) expect((await res.json()).message).toBe(CLAIM_MESSAGE);
+      }
+    });
   });
 });

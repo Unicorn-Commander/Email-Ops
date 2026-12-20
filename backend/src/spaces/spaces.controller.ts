@@ -131,8 +131,16 @@ export class SpacesController {
   @Get()
   @ApiOperation({ summary: 'List the caller’s personal spaces + all team spaces.' })
   @ApiResponse({ status: 200, description: 'The spaces + count.' })
-  async list(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
-    const items = await this.spaces.listSpaces(workspaceId, ucUidOf(user as WithWorkspaceClaim));
+  async list(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @WorkspaceRoleParam() role: WorkspaceRole,
+  ) {
+    // EO-SPACE-CLAIM-UI-1: `can_make_personal` per Space, from the resolved
+    // role + the caller's owner ids — the same rule the PATCH claim check uses.
+    const items = await this.spaces.listSpaces(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
+      isAdmin: roleAtLeast(role, WorkspaceRole.ADMIN),
+    });
     return { items, count: items.length };
   }
 
@@ -144,6 +152,7 @@ export class SpacesController {
   async create(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
+    @WorkspaceRoleParam() role: WorkspaceRole,
     @Body() body: CreateSpaceDto,
   ) {
     const input: CreateSpaceInput = {
@@ -152,7 +161,9 @@ export class SpacesController {
       color: body.color ?? null,
       icon: body.icon ?? null,
     };
-    return this.spaces.createSpace(workspaceId, ucUidOf(user as WithWorkspaceClaim), input);
+    return this.spaces.createSpace(workspaceId, ucUidOf(user as WithWorkspaceClaim), input, {
+      isAdmin: roleAtLeast(role, WorkspaceRole.ADMIN),
+    });
   }
 
   @HumanSessionOnly()
@@ -228,6 +239,7 @@ export class SpacesController {
   async setMailboxes(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
+    @WorkspaceRoleParam() role: WorkspaceRole,
     @Param('id') id: string,
     @Body() body: SetMailboxesDto,
   ) {
@@ -236,6 +248,7 @@ export class SpacesController {
       ucUidOf(user as WithWorkspaceClaim),
       id,
       body.mailbox_ids,
+      { isAdmin: roleAtLeast(role, WorkspaceRole.ADMIN) },
     );
     if (!updated) {
       throw new NotFoundException('Space not found in this workspace.');
@@ -253,6 +266,7 @@ export class SpacesController {
   async setAgents(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
+    @WorkspaceRoleParam() role: WorkspaceRole,
     @Param('id') id: string,
     @Body() body: SetAgentsDto,
   ) {
@@ -261,6 +275,7 @@ export class SpacesController {
       ucUidOf(user as WithWorkspaceClaim),
       id,
       body.agent_ids,
+      { isAdmin: roleAtLeast(role, WorkspaceRole.ADMIN) },
     );
     if (!updated) {
       throw new NotFoundException('Space not found in this workspace.');

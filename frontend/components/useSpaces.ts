@@ -43,6 +43,9 @@ export type SpacesLoad = 'loading' | 'ready' | 'error';
 export interface SpaceMutationOutcome {
   ok: boolean;
   error?: string;
+  /** The HTTP status behind a failed mutation (EO-SPACE-CLAIM-UI-1: the
+   * manage dialog maps a 403 claim refusal to the plain-language sentence). */
+  status?: number;
   space?: SpaceView;
 }
 
@@ -144,7 +147,8 @@ export function useSpaces(): UseSpaces {
         return { ok: true, ...(space ? { space } : {}) };
       } catch (err) {
         if (guard401(err)) return { ok: false, error: 'Session expired.' };
-        return { ok: false, error: messageOf(err, fallback) };
+        const status = err instanceof ApiError ? err.status : undefined;
+        return { ok: false, error: messageOf(err, fallback), ...(status !== undefined ? { status } : {}) };
       }
     },
     [workspace, fetchFor, guard401],

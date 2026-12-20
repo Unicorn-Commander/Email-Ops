@@ -37,6 +37,12 @@ export interface SpaceView {
   mailbox_ids: string[];
   /** The agents this Space scopes the fleet list to (REPLACE set). */
   agent_ids: string[];
+  /**
+   * EO-SPACE-CLAIM-UI-1: whether THIS caller may flip the Space to Personal —
+   * true for a personal Space, and for a team Space only when the caller
+   * created it or is a workspace admin (the backend rule behind the PATCH 403).
+   */
+  can_make_personal: boolean;
 }
 
 export interface SpacesListResponse {

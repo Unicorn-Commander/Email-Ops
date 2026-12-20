@@ -129,6 +129,7 @@ function resolveCanonicalSpace(id: string, roster: CanonicalRoster | null): Spac
       sort_order: -2,
       mailbox_ids: roster.mailboxes.filter((m) => m.owner_kind !== 'AGENT').map((m) => m.id),
       agent_ids: [],
+      can_make_personal: true,
     };
   }
   if (id === AGENTS_SPACE_ID) {
@@ -141,6 +142,7 @@ function resolveCanonicalSpace(id: string, roster: CanonicalRoster | null): Spac
       sort_order: -1,
       mailbox_ids: roster.mailboxes.filter((m) => m.owner_kind === 'AGENT').map((m) => m.id),
       agent_ids: roster.agents.map((a) => a.id),
+      can_make_personal: true,
     };
   }
   return null;
