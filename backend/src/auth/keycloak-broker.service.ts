@@ -686,8 +686,14 @@ export class KeycloakBrokerService {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (!res.ok) {
-        this.logger.warn(`Keycloak broker token fetch failed with HTTP ${res.status}`);
-        return res.status >= 500 ? { status: 'unavailable' } : { status: 'not-linked' };
+        // EO-BROKER-WARN-1: a 4xx is Keycloak's ordinary "not linked" answer
+        // for this alias, not a fault; only a 5xx is an outage worth a WARN.
+        if (res.status >= 500) {
+          this.logger.warn(`Keycloak broker token fetch failed with HTTP ${res.status}`);
+          return { status: 'unavailable' };
+        }
+        this.logger.debug(`Keycloak broker token fetch failed with HTTP ${res.status}`);
+        return { status: 'not-linked' };
       }
 
       const text = (await res.text()).trim();
