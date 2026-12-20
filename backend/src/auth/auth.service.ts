@@ -658,13 +658,13 @@ export class AuthService implements OnModuleInit {
    *
    *   1. by `keycloakId` == the token `sub` (the canonical key), else
    *   2. by the token's exact `email` claim, and ONLY when that row is already
-   *      linked to the SAME `sub` — a double-check of the canonical lookup,
+   *      linked to the SAME `sub` - a double-check of the canonical lookup,
    *      never an email link.
    *
    * Nothing is written: no user create, no link, no rebind, no JIT, no
    * `lastLoginAt`, no avatar, no username sync. Brigade forces
    * `email_verified` false, so the old shared validateKeycloakUser path could
-   * only ever reach an existing linked row here anyway — while still WRITING it
+   * only ever reach an existing linked row here anyway - while still WRITING it
    * on every request and, with tenancy on, letting the allow-list seed pull the
    * person into the bootstrap workspace. No matching ACTIVE user is a 403
    * `no_workspace_access` with zero rows written, whatever EMAIL_OPS_ACCESS_LIST

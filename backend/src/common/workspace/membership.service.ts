@@ -291,7 +291,7 @@ export class MembershipService implements OnModuleInit {
       throw new ForbiddenException('Not a member of the requested workspace.');
     }
 
-    // Tenancy live: membership gates. Seed allow-listed users JIT — but never a
+    // Tenancy live: membership gates. Seed allow-listed users JIT - but never a
     // Brigade-bound human (EO-BRIGADE-NOCLAIM-2), whose access comes only from
     // rows that already exist, and for whom the customer-ops actor declaration
     // is not applicable either.
