@@ -27,7 +27,7 @@ import { EmailOpsTools } from '../mcp/mcp.tools';
  * sessions (non-Brigade issuers) are untouched.
  *
  * All tokens are signed with a locally generated RSA key and validated
- * against a locally stubbed JWKS (the jwks-rsa mock) — no real key, no
+ * against a locally stubbed JWKS (the jwks-rsa mock): no real key, no
  * network. The Prisma layer is a fake with call spies: "zero user rows and
  * zero membership rows created" is proven by the fake's create/upsert never
  * running and its stores staying empty.

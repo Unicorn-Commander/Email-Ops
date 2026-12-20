@@ -925,7 +925,7 @@ export class AuthService implements OnModuleInit {
       !!issuer && AuthService.brigadeTrustedIssuers().includes(issuer);
 
     // EO-BRIGADE-NOCLAIM-1: a Brigade token that names NO workspace is refused
-    // outright — before any user lookup, user creation or workspace resolution,
+    // outright: before any user lookup, user creation or workspace resolution,
     // on every route, whatever EMAIL_OPS_TENANCY_ENABLED says. With the flag
     // off a no-claim token used to land in DEFAULT_WORKSPACE_ID with no
     // membership check; safety must not rest on a flag.
@@ -1126,7 +1126,7 @@ export class AuthService implements OnModuleInit {
   }
 
   /**
-   * EO-BRIGADE-NOCLAIM-1: the workspace a verified token claims — `workspace_id`
+   * EO-BRIGADE-NOCLAIM-1: the workspace a verified token claims: `workspace_id`
    * else `tenant_id`, trimmed; null when the token names no workspace. Read from
    * the cryptographically-verified payload only, never an HTTP header.
    */

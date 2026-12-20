@@ -215,10 +215,10 @@ export class MembershipService implements OnModuleInit {
 
     // EO-BRIGADE-NOCLAIM-1: a Brigade token acts ONLY in the workspace its
     // verified token claims (surfaced as __brigadeWorkspaceClaim by JwtStrategy;
-    // the claim itself is mandatory — AuthService refuses a Brigade token
+    // the claim itself is mandatory: AuthService refuses a Brigade token
     // without one). A different explicit target (REST path/header/query or MCP
     // tool argument workspace_id) is a 403 even when the user is a member
-    // there; an absent target uses the claim — never the bootstrap default,
+    // there; an absent target uses the claim, never the bootstrap default,
     // never the caller's own default. The membership check below still applies
     // to the claimed id, and the tenancy flag does not change any of this.
     const brigadeWorkspace = (user as { __brigadeWorkspaceClaim?: string | null })
