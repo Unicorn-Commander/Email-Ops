@@ -1,5 +1,4 @@
 import { ConfigService } from '@nestjs/config';
-import { Logger } from '@nestjs/common';
 import { User, WorkspaceRole } from '@prisma/client';
 import { WorkspaceMembershipGuard } from './workspace-membership.guard';
 import { MembershipService } from './membership.service';
@@ -120,22 +119,21 @@ describe('WorkspaceMembershipGuard — own-default fallback (EO-VIEWER-WRITE-FIX
   });
 });
 
-describe('MembershipService.ownDefaultWorkspaceId (EO-VIEWER-WRITE-FIX-1 F-0)', () => {
+describe('MembershipService.ownDefaultWorkspace (EO-VIEWER-WRITE-FIX-1 F-0)', () => {
   function setup(rows: any[]) {
     const prisma = { membership: { findMany: jest.fn().mockResolvedValue(rows) } };
-    const svc = new MembershipService(prisma as never, new ConfigService(), new Logger('test'));
+    const svc = new MembershipService(prisma as never, new ConfigService());
     return { svc, findMany: prisma.membership.findMany };
   }
 
   it('a PAT resolves to its bound workspace without querying memberships (EO-TOK-2)', async () => {
     const { svc, findMany } = setup([]);
-    await expect(
-      svc.ownDefaultWorkspaceId({
-        id: 'u-1',
-        keycloakId: 'kc-1',
-        __patAuth: { workspaceId: 'ws-pat' },
-      } as any),
-    ).resolves.toBe('ws-pat');
+    const { workspaceId } = await svc.ownDefaultWorkspace({
+      id: 'u-1',
+      keycloakId: 'kc-1',
+      __patAuth: { workspaceId: 'ws-pat' },
+    } as any);
+    expect(workspaceId).toBe('ws-pat');
     expect(findMany).not.toHaveBeenCalled();
   });
 
@@ -144,9 +142,8 @@ describe('MembershipService.ownDefaultWorkspaceId (EO-VIEWER-WRITE-FIX-1 F-0)', 
       { workspaceId: 'ws-old', isDefault: false, createdAt: new Date(1) },
       { workspaceId: 'ws-def', isDefault: true, createdAt: new Date(2) },
     ]);
-    await expect(svc.ownDefaultWorkspaceId({ id: 'u-1', keycloakId: 'kc-1' } as any)).resolves.toBe(
-      'ws-def',
-    );
+    const { workspaceId } = await svc.ownDefaultWorkspace({ id: 'u-1', keycloakId: 'kc-1' } as any);
+    expect(workspaceId).toBe('ws-def');
   });
 
   it('without isDefault takes the oldest active membership (the list order)', async () => {
@@ -154,16 +151,14 @@ describe('MembershipService.ownDefaultWorkspaceId (EO-VIEWER-WRITE-FIX-1 F-0)', 
       { workspaceId: 'ws-first', isDefault: false, createdAt: new Date(1) },
       { workspaceId: 'ws-second', isDefault: false, createdAt: new Date(2) },
     ]);
-    await expect(svc.ownDefaultWorkspaceId({ id: 'u-1', keycloakId: 'kc-1' } as any)).resolves.toBe(
-      'ws-first',
-    );
+    const { workspaceId } = await svc.ownDefaultWorkspace({ id: 'u-1', keycloakId: 'kc-1' } as any);
+    expect(workspaceId).toBe('ws-first');
   });
 
   it('returns null when there is no active membership (the guard fails closed)', async () => {
     const { svc } = setup([]);
-    await expect(
-      svc.ownDefaultWorkspaceId({ id: 'u-1', keycloakId: 'kc-1' } as any),
-    ).resolves.toBeNull();
+    const { workspaceId } = await svc.ownDefaultWorkspace({ id: 'u-1', keycloakId: 'kc-1' } as any);
+    expect(workspaceId).toBeNull();
   });
 });
 

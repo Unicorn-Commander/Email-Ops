@@ -150,18 +150,14 @@ export class MembershipService implements OnModuleInit {
    * same choice the cockpit makes (components/ActiveWorkspaceProvider.tsx:
    * stored id ?? is_default ?? first, over the list_my_workspaces order) and
    * the one resolveAndAuthorize already makes for a no-target request
-   * (:229-231). Returns null when the caller has no active membership at all
-   * — the guard then keeps the bootstrap fallback and fails closed.
-   */
-  async ownDefaultWorkspaceId(user: Pick<User, 'id' | 'keycloakId'>): Promise<string | null> {
-    return (await this.ownDefaultWorkspace(user)).workspaceId;
-  }
-
-  /**
-   * EO-GUARD-P3-2: ownDefaultWorkspaceId plus the ACTIVE list it loaded, so
-   * the guard can hand the SAME list to resolveWithRole and the header-less
-   * guarded request stops querying memberships three times (the list here,
-   * the membership re-check in resolveAndAuthorize, the role lookup in
+   * (:229-231). `workspaceId` is null when the caller has no active
+   * membership at all — the guard then keeps the bootstrap fallback and
+   * fails closed.
+   *
+   * EO-GUARD-P3-2: also returns the ACTIVE list it loaded, so the guard can
+   * hand the SAME list to resolveWithRole and the header-less guarded
+   * request stops querying memberships three times (the list here, the
+   * membership re-check in resolveAndAuthorize, the role lookup in
    * resolveWithRole). `memberships` is null when the PAT-bound short-circuit
    * (EO-TOK-2) applied and no list was loaded.
    */
