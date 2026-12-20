@@ -41,7 +41,9 @@ import {
 import { SpaceVisibility, User, WorkspaceRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { WorkspaceRoleParam } from '../common/workspace/workspace-role.decorator';
 import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
+import { roleAtLeast } from '../common/workspace/role-rank';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
@@ -158,11 +160,16 @@ export class SpacesController {
   @Patch(':id')
   @ApiOperation({ summary: 'Rename / recolor / reorder / re-scope a space.' })
   @ApiResponse({ status: 200, description: 'The updated space.' })
-  @ApiResponse({ status: 403, description: 'Not the owner of this personal space.' })
+  @ApiResponse({
+    status: 403,
+    description:
+      'Not the owner of this personal space, or a team→personal claim by a non-creator non-admin.',
+  })
   @ApiResponse({ status: 404, description: 'No such space in this workspace.' })
   async update(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
+    @WorkspaceRoleParam() role: WorkspaceRole,
     @Param('id') id: string,
     @Body() body: UpdateSpaceDto,
   ) {
@@ -178,6 +185,9 @@ export class SpacesController {
       ucUidOf(user as WithWorkspaceClaim),
       id,
       patch,
+      // EO-WRITEGATE-FIX-1 (EW-1): the TEAM->PERSONAL claim needs the role —
+      // only the space's creator or a workspace admin may claim a TEAM space.
+      { isAdmin: roleAtLeast(role, WorkspaceRole.ADMIN) },
     );
     if (!updated) {
       throw new NotFoundException('Space not found in this workspace.');

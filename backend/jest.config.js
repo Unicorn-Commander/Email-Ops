@@ -146,6 +146,13 @@ const INTEGRATION_SPECS = [
   // EO-VIEWER-WRITE-FIX-1 (F-2): the calendar-devices / calendar / spaces
   // write routes are floored to workspace MEMBERs.
   'calendar-spaces.role-floor.integration.spec.ts',
+  // EO-WRITEGATE-FIX-1 (EW-5): mailboxes/connected + external-imap/connect
+  // are floored to workspace MEMBERs (the mailbox-accounts comment claimed
+  // member-level, nothing enforced it).
+  'mailbox-connect.role-floor.integration.spec.ts',
+  // EO-WRITEGATE-FIX-1 (EW-1): the TEAM->PERSONAL claim on PATCH spaces/:id
+  // is creator-or-admin only (real SpacesService, real HTTP).
+  'spaces-claim.role-floor.integration.spec.ts',
   // EO-VIEWER-WRITE-FIX-1 send-back r2: guarded cleanup writes land in the
   // guarded workspace (not the caller default) + the undo / archive-download
   // requester fence (real cleaner service, real batch rows).

@@ -96,6 +96,10 @@ export class SpacesService {
         name: input.name,
         visibility,
         ownerKey: visibility === SpaceVisibility.PERSONAL ? canonicalKey : null,
+        // EO-WRITEGATE-FIX-1 (EW-1): the creator is recorded for BOTH
+        // visibilities and never rewritten — the TEAM->PERSONAL claim fence
+        // needs it even though a TEAM space has no owner.
+        createdByKey: canonicalKey,
         color: input.color ?? null,
         icon: input.icon ?? null,
       };
@@ -107,12 +111,16 @@ export class SpacesService {
 
   /** Patch a Space (name/color/icon/sortOrder/visibility). Null → 404 at the
    * controller. A PERSONAL space is editable only by its owner; TEAM by any
-   * member. Flipping visibility re-stamps the owner. */
+   * member. Flipping visibility re-stamps the owner — but the TEAM→PERSONAL
+   * flip CLAIMS the shared space for the caller, so it is creator-or-admin
+   * only (EO-WRITEGATE-FIX-1 EW-1); `caller.isAdmin` comes from the resolved
+   * workspace role the controller hands in, fail-closed when absent. */
   async updateSpace(
     workspaceId: string,
     ucUid: string | null,
     id: string,
     patch: UpdateSpaceInput,
+    callerOpts: { isAdmin?: boolean } = {},
   ): Promise<SpaceView | null> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const existing = await tx.space.findFirst({ where: { id, workspaceId } });
@@ -126,6 +134,20 @@ export class SpacesService {
       if (patch.icon !== undefined) data.icon = patch.icon;
       if (patch.sortOrder !== undefined) data.sortOrder = patch.sortOrder;
       if (patch.visibility !== undefined && patch.visibility !== existing.visibility) {
+        // EO-WRITEGATE-FIX-1 (EW-1): TEAM→PERSONAL claims the shared space
+        // (ownerKey re-stamped to the caller, it disappears from everyone
+        // else's switcher). Any MEMBER could do that to any TEAM space; now
+        // only the space's creator or a workspace admin may.
+        if (
+          patch.visibility === SpaceVisibility.PERSONAL &&
+          existing.visibility === SpaceVisibility.TEAM &&
+          !(!!existing.createdByKey && caller.ownerIds.includes(existing.createdByKey)) &&
+          callerOpts.isAdmin !== true
+        ) {
+          throw new ForbiddenException(
+            'Only the space creator or a workspace admin can move a team space to personal.',
+          );
+        }
         // Keep the invariant: TEAM has no owner; PERSONAL is claimed by the caller.
         data.visibility = patch.visibility;
         data.ownerKey = patch.visibility === SpaceVisibility.TEAM ? null : caller.canonicalKey;

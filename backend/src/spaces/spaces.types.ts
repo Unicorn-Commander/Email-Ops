@@ -39,7 +39,9 @@ export interface CreateSpaceInput {
 /**
  * Patch input (service-level). A field left `undefined` is unchanged; an explicit
  * `null` clears the (nullable) color/icon. Flipping `visibility` re-stamps the
- * owner: → TEAM clears ownerKey (shared); → PERSONAL claims it to the caller.
+ * owner: → TEAM clears ownerKey (shared); → PERSONAL claims it to the caller —
+ * EO-WRITEGATE-FIX-1 (EW-1) fences that claim to the space's creator or a
+ * workspace admin (see SpacesService.updateSpace `callerOpts.isAdmin`).
  */
 export interface UpdateSpaceInput {
   name?: string;

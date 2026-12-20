@@ -166,6 +166,12 @@ export interface PatTaggedIdentity {
  * analyze_inbox and plan_cleanup are read-only previews held to the MEMBER
  * floor to match the REST cleaner routes, which require MEMBER even for
  * analyze / plan.
+ * EO-WRITEGATE-FIX-1 (EW-3): the three calendar event tools (create_event,
+ * update_event, cancel_event) join the set. REST floored calendar/event writes
+ * to MEMBER (EO-VIEWER-WRITE-FIX-1 F-2) but over MCP an ACTIVE VIEWER human/PAT
+ * still reached them — with approved=true they wrote the calendar backend
+ * directly. Same MEMBER floor now, same fixed 403; agent-originated principals
+ * keep the draft-staging path.
  */
 export const MCP_MAIL_MUTATING_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
   'compose_email',
@@ -207,6 +213,14 @@ export const MCP_MAIL_MUTATING_TOOLS: ReadonlySet<McpToolName> = new Set<McpTool
   'organize_messages',
   'unsubscribe_sender',
   'undo_batch',
+  // EO-WRITEGATE-FIX-1 EW-3: the calendar event writes. REST has required an
+  // ACTIVE MEMBER on POST/PATCH/DELETE calendar events since
+  // EO-VIEWER-WRITE-FIX-1 (F-2); over MCP a VIEWER human/PAT still wrote the
+  // calendar backend directly with approved=true (calendar.tools.ts). Same
+  // fixed 403; agent-originated principals keep the NOTICE-draft staging path.
+  'create_event',
+  'update_event',
+  'cancel_event',
 ]);
 
 /**
