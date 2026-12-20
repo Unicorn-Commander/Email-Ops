@@ -27,6 +27,7 @@ describe('agent-avatar resolution', () => {
 
   it('F89c: isSafeAvatarUrl accepts same-origin paths and https on our domains', () => {
     expect([...AVATAR_ALLOWED_HOST_SUFFIXES].sort()).toEqual([
+      'magicunicorn.dev',
       'magicunicorn.tech',
       'unicorncommander.ai',
     ]);
@@ -36,6 +37,9 @@ describe('agent-avatar resolution', () => {
       'https://cdn.magicunicorn.tech/a.png',
       'https://email-ops.unicorncommander.ai/a.png',
       'https://magicunicorn.tech/a.png',
+      // EO-AVATAR-DEV-HOST-1: the dogfood origin, same exact-host/subdomain rule.
+      'https://magicunicorn.dev/a.png',
+      'https://cdn.example.com/a.png',
     ]) {
       expect(isSafeAvatarUrl(ok)).toBe(true);
     }
@@ -52,6 +56,12 @@ describe('agent-avatar resolution', () => {
       'https://not-magicunicorn.tech/a.png',
       'https://evil.unicorncommander.ai.evil.example/a.png',
       'https://user:pass@cdn.magicunicorn.tech/a.png',
+      // EO-AVATAR-DEV-HOST-1: https-only and no look-alike suffix, dev origin too.
+      'http://magicunicorn.dev/a.png',
+      'http://cdn.example.com/a.png',
+      'https://magicunicorn.dev.evil.example/a.png',
+      'https://not-magicunicorn.dev/a.png',
+      'https://user:pass@magicunicorn.dev/a.png',
       'relative.png',
       ' /avatars/x.png',
       '/\\evil.example/a.png',
