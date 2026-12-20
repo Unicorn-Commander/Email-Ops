@@ -1,10 +1,11 @@
-import { Body, Controller, Get, Post, UseGuards, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, Post, UseFilters, UseGuards, Req, Res } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiProperty } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
 import { IsEmail, IsString, MinLength } from 'class-validator';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { KeycloakAuthGuard } from './guards/keycloak-auth.guard';
+import { NoWorkspaceRedirectFilter } from './no-workspace-redirect.filter';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Public } from '../common/decorators/public.decorator';
 import { User } from '@prisma/client';
@@ -45,6 +46,11 @@ export class AuthController {
 
   @Get('keycloak/callback')
   @UseGuards(KeycloakAuthGuard)
+  // EO-NOACCESS-PAGE-1: a verified user with no workspace is a browser
+  // navigating here, not an API client: 302 to the frontend no-workspace page
+  // instead of the raw JSON 403. Callback route only; every other route keeps
+  // the JSON 403.
+  @UseFilters(NoWorkspaceRedirectFilter)
   @ApiOperation({ summary: 'Keycloak OAuth callback (uchub realm)' })
   @ApiResponse({ status: 302, description: 'Sets the session cookie + redirects to the frontend' })
   async keycloakCallback(@Req() req: any, @Res() res: any) {
