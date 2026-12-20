@@ -1,0 +1,2 @@
+# Concurrent PRs each add a line under Unreleased; union-merge the changelog instead of conflicting (seat CLFT-1217A-344 B3).
+CHANGELOG.md merge=union
