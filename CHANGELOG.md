@@ -89,6 +89,7 @@ durability**, and the **connected-account cleaning** path diagnosed and fixed.
   button routing to Accounts when no provider is linked (was dead text).
 
 ### Fixed
+- **Brigade tokens must name a workspace (EO-BRIGADE-NOCLAIM-1, CLFT-1217A-326 item 2, proof GW-NOWS-PROOF-F419).** A token from a Brigade issuer (`BRIGADE_TRUSTED_ISSUERS`) that carries no workspace claim (`workspace_id`, else `tenant_id`) is now refused 403 with body error `brigade_token_missing_workspace` before any user lookup, user creation or workspace resolution, on every route (REST and `/mcp`), whatever `EMAIL_OPS_TENANCY_ENABLED` says: with the flag OFF such a token used to land in `DEFAULT_WORKSPACE_ID` with no membership check. A Brigade token WITH a claim acts only in the claimed workspace: a different requested workspace (REST path/header/query or the MCP tool argument `workspace_id`) is refused 403 even when the user is a member there, and a request that names none uses the claim, never `DEFAULT_WORKSPACE_ID` and never the caller's own default; membership in the claimed workspace is still checked. Keycloak user sessions (non-Brigade issuers) behave exactly as before, tenancy-off fallback included.
 - **Archive verify fails cleanly.** `verify_archive` left the S3 download outside its
   try/except, so a missing/unreadable object raised a 500 instead of returning
   `{success:false}`. Backend already fails closed (purge needs `verified===true`), so

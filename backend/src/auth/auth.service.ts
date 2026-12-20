@@ -14,6 +14,7 @@ import { encrypt, isEncryptionConfigured } from '../connected-accounts/crypto';
 import { DEFAULT_WORKSPACE_FALLBACK } from '../common/workspace/workspace.util';
 import { isDatabaseUnavailableError } from '../common/database-availability';
 import { NoWorkspaceAccessException } from './no-workspace-access.exception';
+import { BrigadeTokenMissingWorkspaceException } from './brigade-token-workspace.exception';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { PAT_PREFIX } from './pat.service';
 import { avatarUrlFromClaims } from './avatar-url';
@@ -923,6 +924,16 @@ export class AuthService implements OnModuleInit {
     const isBrigadeFederationToken =
       !!issuer && AuthService.brigadeTrustedIssuers().includes(issuer);
 
+    // EO-BRIGADE-NOCLAIM-1: a Brigade token that names NO workspace is refused
+    // outright: before any user lookup, user creation or workspace resolution,
+    // on every route, whatever EMAIL_OPS_TENANCY_ENABLED says. With the flag
+    // off a no-claim token used to land in DEFAULT_WORKSPACE_ID with no
+    // membership check; safety must not rest on a flag.
+    if (isBrigadeFederationToken && !AuthService.workspaceClaimOf(payload)) {
+      this.logger.warn('Rejected Brigade token: no workspace claim (workspace_id/tenant_id)');
+      throw new BrigadeTokenMissingWorkspaceException();
+    }
+
     if (isKeycloakRealmToken || isBrigadeFederationToken) {
       // Brigade's transitional sub may be an email; surface it as the profile
       // email so the access-list + email-link path still resolves. Harmless for
@@ -1112,6 +1123,15 @@ export class AuthService implements OnModuleInit {
     if (typeof raw !== 'string') return null;
     const trimmed = raw.trim().replace(/\/+$/, '');
     return trimmed || null;
+  }
+
+  /**
+   * EO-BRIGADE-NOCLAIM-1: the workspace a verified token claims: `workspace_id`
+   * else `tenant_id`, trimmed; null when the token names no workspace. Read from
+   * the cryptographically-verified payload only, never an HTTP header.
+   */
+  static workspaceClaimOf(payload: any): string | null {
+    return trimmedClaim(payload?.workspace_id) ?? trimmedClaim(payload?.tenant_id);
   }
 
   /** Realm users have a verified email; service/machine tokens do not. */
