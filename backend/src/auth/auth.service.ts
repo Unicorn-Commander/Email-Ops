@@ -649,6 +649,53 @@ export class AuthService implements OnModuleInit {
   }
 
   /**
+   * EO-BRIGADE-NOCLAIM-2: resolve a HUMAN token from a Brigade-trusted issuer
+   * READ-ONLY, the Email-Ops shape of Project-Ops `resolveBrigadeFederationUser`
+   * and Customer-Ops' equivalent. The token has already passed the mandatory
+   * workspace-claim gate (EO-BRIGADE-NOCLAIM-1) and was NOT accepted as a
+   * federation actor, so it is a person, and a person enters Email-Ops only
+   * through a row that already exists AND is already linked to this subject:
+   *
+   *   1. by `keycloakId` == the token `sub` (the canonical key), else
+   *   2. by the token's exact `email` claim, and ONLY when that row is already
+   *      linked to the SAME `sub` — a double-check of the canonical lookup,
+   *      never an email link.
+   *
+   * Nothing is written: no user create, no link, no rebind, no JIT, no
+   * `lastLoginAt`, no avatar, no username sync. Brigade forces
+   * `email_verified` false, so the old shared validateKeycloakUser path could
+   * only ever reach an existing linked row here anyway — while still WRITING it
+   * on every request and, with tenancy on, letting the allow-list seed pull the
+   * person into the bootstrap workspace. No matching ACTIVE user is a 403
+   * `no_workspace_access` with zero rows written, whatever EMAIL_OPS_ACCESS_LIST
+   * or EMAIL_OPS_BOOTSTRAP_DOMAINS say; workspace access then comes only from
+   * existing Membership rows (MembershipService never JIT-seeds this principal).
+   */
+  async resolveBrigadeFederationUser(payload: any): Promise<User> {
+    const sub = trimmedClaim(payload?.sub);
+    let user: User | null = sub
+      ? await this.prisma.user.findUnique({ where: { keycloakId: sub } })
+      : null;
+    if (!user) {
+      const email = trimmedClaim(payload?.email);
+      if (email) {
+        const byEmail = await this.prisma.user.findUnique({ where: { email } });
+        if (byEmail && sub && byEmail.keycloakId === sub) user = byEmail;
+      }
+    }
+    if (!user) {
+      this.logger.warn(
+        `Rejected Brigade human token: no existing ACTIVE user resolves for sub '${sub ?? '(none)'}' (read-only resolution writes nothing)`,
+      );
+      throw new NoWorkspaceAccessException();
+    }
+    if (!user.isActive) {
+      throw new UnauthorizedException('User account is inactive');
+    }
+    return user;
+  }
+
+  /**
    * EOREM-3: does a PENDING invitation admit this identity? An invitation
    * into a workspace the subject was removed from counts only when it was
    * created AFTER the removal (the rule the accept enforces in SQL); one
@@ -909,9 +956,13 @@ export class AuthService implements OnModuleInit {
   /**
    * Disambiguate a verified JWT payload by its `iss` claim and resolve the
    * Email-Ops User (SUITE-IDENTITY §D6):
-   *   - Keycloak realm token (`iss` has `/realms/`) OR Brigade federation token
-   *     (`iss` in BRIGADE_TRUSTED_ISSUERS) → reuse the access-list-gated
+   *   - Keycloak realm token (`iss` has `/realms/`) → reuse the access-list-gated
    *     validateKeycloakUser path. No path auto-provisions outside the gate.
+   *   - Brigade federation token (`iss` in BRIGADE_TRUSTED_ISSUERS) → a claimed
+   *     federation ACTOR resolves to the synthetic principal; any other Brigade
+   *     token is a HUMAN token and resolves an existing user READ-ONLY
+   *     (resolveBrigadeFederationUser, EO-BRIGADE-NOCLAIM-2). It never runs the
+   *     shared validateKeycloakUser path: no link, no JIT, no login write.
    *   - Locally-signed session token (no/foreign `iss`) → resolve by local id.
    */
   async validateJwtPayload(payload: any, forwardedAccessToken?: string): Promise<User> {
@@ -935,10 +986,9 @@ export class AuthService implements OnModuleInit {
     }
 
     if (isKeycloakRealmToken || isBrigadeFederationToken) {
-      // Brigade's transitional sub may be an email; surface it as the profile
-      // email so the access-list + email-link path still resolves. Harmless for
-      // Keycloak realm tokens (which DO emit email) and for the long-term
-      // opaque-sub Brigade model (Brigade emits email separately then).
+      // Brigade's transitional sub may be an email; that keeps such a token out
+      // of the SERVICE-actor branch below (it carries a human identity) and into
+      // the read-only human resolution (EO-BRIGADE-NOCLAIM-2).
       const subLooksLikeEmail = typeof payload.sub === 'string' && payload.sub.includes('@');
 
       // Federation-actor branch: a cross-app SERVICE caller carries an RFC-8693
@@ -958,6 +1008,15 @@ export class AuthService implements OnModuleInit {
         this.logger.warn(
           `Rejected federation actor '${actorClientId}' — not in EMAIL_OPS_FEDERATION_ACTORS`,
         );
+      }
+
+      // EO-BRIGADE-NOCLAIM-2: a Brigade-issuer token that reaches this point is
+      // NOT an accepted federation actor, so it is a HUMAN token: resolve it
+      // READ-ONLY against an existing linked user (mirrors Project-Ops
+      // resolveBrigadeFederationUser and Customer-Ops). It never runs the shared
+      // validateKeycloakUser path again; the code below is Keycloak-realm-only.
+      if (isBrigadeFederationToken) {
+        return this.resolveBrigadeFederationUser(payload);
       }
 
       const isHumanSession =
