@@ -39,8 +39,9 @@ const COLOR_SWATCHES = [
  * EO-SPACE-CLAIM-UI-1: since PR #255 the backend refuses a TEAM->PERSONAL flip
  * (which CLAIMS the shared space) by anyone but the space's creator or a
  * workspace admin. The dialog shows this one sentence wherever the toggle is
- * closed to the caller, and maps a late PATCH 403 to the same sentence instead
- * of the raw error.
+ * closed to the caller, and EO-SPACE-CLAIM-UI-2 maps a late PATCH 403 to it
+ * ONLY when the save attempts that TEAM->PERSONAL flip; other 403s keep the
+ * server's message.
  */
 export const SPACE_CLAIM_DENIED_MESSAGE =
   'Only the space creator or a workspace admin can make a team space personal.';
@@ -51,12 +52,29 @@ export function isPersonalClaimBlocked(space: SpaceView | null): boolean {
   return !!space && space.visibility === 'team' && space.can_make_personal === false;
 }
 
-/** Save-step failure text: a 403 claim refusal renders the plain sentence. */
+/** EO-SPACE-CLAIM-UI-2: plain line for a 403 that is NOT the claim refusal. */
+export const SPACE_SAVE_FORBIDDEN_MESSAGE = 'You do not have permission to change this space.';
+
+/**
+ * EO-SPACE-CLAIM-UI-2: save-step failure text. The claim sentence renders ONLY
+ * for the claim case: a 403 on a save that flips a TEAM space's visibility to
+ * personal. Any other 403 (for example an `assertCanModify` refusal or a
+ * human-session-only refusal) shows the server's own message when the body
+ * carries one, and {@link SPACE_SAVE_FORBIDDEN_MESSAGE} when it does not.
+ * Non-403 errors are unchanged.
+ */
 export function spaceSaveErrorMessage(
   outcome: { error?: string; status?: number },
   fallback: string,
+  currentVisibility: SpaceVisibility,
+  requestedVisibility: SpaceVisibility,
 ): string {
-  if (outcome.status === 403) return SPACE_CLAIM_DENIED_MESSAGE;
+  if (outcome.status === 403) {
+    const isClaimAttempt = currentVisibility === 'team' && requestedVisibility === 'personal';
+    if (isClaimAttempt) return SPACE_CLAIM_DENIED_MESSAGE;
+    const serverMessage = outcome.error?.trim();
+    return serverMessage || SPACE_SAVE_FORBIDDEN_MESSAGE;
+  }
   return outcome.error ?? fallback;
 }
 
@@ -233,9 +251,12 @@ export function ManageSpacesDialog({
     if (Object.keys(body).length > 0) {
       const r = await update(editing.id, body);
       if (!r.ok) {
-        // EO-SPACE-CLAIM-UI-1: a 403 here is the claim refusal - show the same
-        // plain sentence the disabled toggle shows, not the raw error.
-        setFormError(spaceSaveErrorMessage(r, 'Could not save the space.'));
+        // EO-SPACE-CLAIM-UI-1/2: only a 403 on the TEAM->PERSONAL flip shows the
+        // claim sentence the disabled toggle shows; other 403s show the server's
+        // message (or a generic permission line when the body has none).
+        setFormError(
+          spaceSaveErrorMessage(r, 'Could not save the space.', editing.visibility, visibility),
+        );
         setBusy(null);
         return;
       }

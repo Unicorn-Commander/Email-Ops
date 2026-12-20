@@ -20,6 +20,7 @@ let VisibilityField: typeof import('./ManageSpacesDialog').VisibilityField;
 let isPersonalClaimBlocked: typeof import('./ManageSpacesDialog').isPersonalClaimBlocked;
 let spaceSaveErrorMessage: typeof import('./ManageSpacesDialog').spaceSaveErrorMessage;
 let SPACE_CLAIM_DENIED_MESSAGE: typeof import('./ManageSpacesDialog').SPACE_CLAIM_DENIED_MESSAGE;
+let SPACE_SAVE_FORBIDDEN_MESSAGE: typeof import('./ManageSpacesDialog').SPACE_SAVE_FORBIDDEN_MESSAGE;
 
 before(async () => {
   testing = await import('@testing-library/react');
@@ -28,6 +29,7 @@ before(async () => {
   isPersonalClaimBlocked = mod.isPersonalClaimBlocked;
   spaceSaveErrorMessage = mod.spaceSaveErrorMessage;
   SPACE_CLAIM_DENIED_MESSAGE = mod.SPACE_CLAIM_DENIED_MESSAGE;
+  SPACE_SAVE_FORBIDDEN_MESSAGE = mod.SPACE_SAVE_FORBIDDEN_MESSAGE;
 });
 
 afterEach(() => testing.cleanup());
@@ -76,9 +78,59 @@ describe('EO-SPACE-CLAIM-UI-1: the manage-spaces personal toggle', () => {
     assert.equal(isPersonalClaimBlocked(space({ visibility: 'team', can_make_personal: false })), true);
   });
 
-  it('a late PATCH 403 maps to the same sentence, other errors stay verbatim', () => {
-    assert.equal(spaceSaveErrorMessage({ status: 403, error: 'raw backend text' }, 'fallback'), SPACE_CLAIM_DENIED_MESSAGE);
-    assert.equal(spaceSaveErrorMessage({ status: 400, error: 'One or more ids are invalid.' }, 'fallback'), 'One or more ids are invalid.');
-    assert.equal(spaceSaveErrorMessage({}, 'Could not save the space.'), 'Could not save the space.');
+  it('a late PATCH 403 on the TEAM->PERSONAL flip maps to the claim sentence', () => {
+    assert.equal(
+      spaceSaveErrorMessage({ status: 403, error: 'raw backend text' }, 'fallback', 'team', 'personal'),
+      SPACE_CLAIM_DENIED_MESSAGE,
+    );
+  });
+
+  it('EO-SPACE-CLAIM-UI-2: a 403 on any other save shows the server message, not the claim sentence', () => {
+    // Rename of a personal space (no visibility flip): the 403 is some other
+    // refusal (assertCanModify, human-session-only), so show the server's line.
+    assert.equal(
+      spaceSaveErrorMessage(
+        { status: 403, error: '  Only the space owner can update this space.  ' },
+        'fallback',
+        'personal',
+        'personal',
+      ),
+      'Only the space owner can update this space.',
+    );
+    // A team space saved without the claim flip (rename only).
+    assert.equal(
+      spaceSaveErrorMessage(
+        { status: 403, error: 'This endpoint requires a human session.' },
+        'fallback',
+        'team',
+        'team',
+      ),
+      'This endpoint requires a human session.',
+    );
+    // A personal->team share refused by the server is not the claim case either.
+    assert.equal(
+      spaceSaveErrorMessage({ status: 403, error: 'Sharing is closed.' }, 'fallback', 'personal', 'team'),
+      'Sharing is closed.',
+    );
+  });
+
+  it('EO-SPACE-CLAIM-UI-2: a 403 with no usable body shows the generic permission line', () => {
+    assert.equal(
+      spaceSaveErrorMessage({ status: 403 }, 'fallback', 'personal', 'personal'),
+      SPACE_SAVE_FORBIDDEN_MESSAGE,
+    );
+    assert.equal(
+      spaceSaveErrorMessage({ status: 403, error: '   ' }, 'fallback', 'team', 'team'),
+      SPACE_SAVE_FORBIDDEN_MESSAGE,
+    );
+    assert.equal(SPACE_SAVE_FORBIDDEN_MESSAGE, 'You do not have permission to change this space.');
+  });
+
+  it('non-403 errors are unchanged: server message, else the fallback', () => {
+    assert.equal(
+      spaceSaveErrorMessage({ status: 400, error: 'One or more ids are invalid.' }, 'fallback', 'team', 'personal'),
+      'One or more ids are invalid.',
+    );
+    assert.equal(spaceSaveErrorMessage({}, 'Could not save the space.', 'team', 'personal'), 'Could not save the space.');
   });
 });
