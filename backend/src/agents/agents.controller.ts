@@ -66,7 +66,7 @@ function safeAvatarUrl(value: string | null): string | null {
   if (value == null || !value.trim()) return null;
   if (!isSafeAvatarUrl(value)) {
     throw new BadRequestException(
-      'avatar_url must be HTTPS on a magicunicorn.tech or unicorncommander.ai host, or an app-relative path.',
+      'avatar_url must be HTTPS on a magicunicorn.dev, magicunicorn.tech or unicorncommander.ai host, or an app-relative path.',
     );
   }
   return value;
