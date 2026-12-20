@@ -2,7 +2,7 @@ import { isHumanMailSession } from './smtp-connection';
 import { Body, Controller, ForbiddenException, Get, Param, Post, UseGuards } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import { Throttle } from '@nestjs/throttler';
-import { User } from '@prisma/client';
+import { User, WorkspaceRole } from '@prisma/client';
 import {
   IsEmail,
   IsIn,
@@ -16,6 +16,7 @@ import {
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
+import { RequireWorkspaceRole } from '../common/workspace/workspace-role-floor.decorator';
 import { ResolvedWorkspace } from '../common/workspace/resolved-workspace.decorator';
 import { ExternalImapAccounts } from './external-imap.accounts';
 import { externalImapEnabled, ImapConnection, requireExternalImap } from './imap-connection';
@@ -69,6 +70,7 @@ export class ExternalImapController {
   }
 
   @HumanSessionOnly()
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('connect')
   @Throttle({ short: { ttl: 60000, limit: 5 }, long: { ttl: 3600000, limit: 30 } })
   connect(

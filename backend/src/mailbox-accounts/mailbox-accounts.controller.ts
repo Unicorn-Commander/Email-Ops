@@ -458,6 +458,7 @@ export class MailboxAccountsController {
       : outcome.mailbox;
   }
 
+  @RequireWorkspaceRole(WorkspaceRole.MEMBER)
   @Post('connected')
   @ApiOperation({
     summary: 'Register a linked external account (gmail/microsoft) as a mailbox (self-service).',
@@ -469,9 +470,12 @@ export class MailboxAccountsController {
     @Body() body: ConnectMailboxDto,
   ) {
     // Self-service: the caller registers THEIR OWN linked account (ownerKind HUMAN,
-    // ownerKey = their uchub sub). Member-level — no provisioning gate, since this
-    // isn't minting a shared/agent send identity, just surfacing the user's own
-    // connected mailbox. The OAuth token stays in the Keycloak broker.
+    // ownerKey = their uchub sub). Member-level — EO-WRITEGATE-FIX-1 (EW-5) ENFORCES
+    // that with the @RequireWorkspaceRole(MEMBER) floor above, the same floor
+    // provisioning-policy.ts gives mailbox creation; the comment alone used to be
+    // the only "gate". Still no provisioning APPROVAL gate, since this isn't
+    // minting a shared/agent send identity, just surfacing the user's own connected
+    // mailbox. The OAuth token stays in the Keycloak broker.
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     if (!ucUid) throw new BadRequestException('No identity on the request.');
     // EO-CONN-2c: control characters / lone surrogates are a 400 before any audit
