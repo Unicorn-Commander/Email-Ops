@@ -2085,6 +2085,11 @@ export class EmailService {
    * The live threads INSIDE a custom folder (by JMAP mailbox id). Custom folders
    * carry no disposition overlay + no local SoR rows, so this is a pure live-JMAP
    * read (no merge, no overlay-filter) — [] when dormant/external/unknown.
+   *
+   * EO-SWALLOWED-EMPTY-FIX-1 (F3): the client's EO-SILENT-F1 `error` flag is
+   * propagated as `status` (provider_error) instead of being discarded, exactly
+   * like the role-folder sibling route — a failed JMAP read is no longer
+   * indistinguishable from an empty folder. Dormant/external stays `ok` + [].
    */
   async listCustomFolderThreads(
     workspaceId: string,
@@ -2094,9 +2099,9 @@ export class EmailService {
     limit: number,
     query: string | null,
     offset: number,
-  ): Promise<ThreadView[]> {
+  ): Promise<{ threads: ThreadView[]; status: MailReadStatus }> {
     const mailbox = await this.resolveMailboxForCaller(workspaceId, ucUid, mailboxId);
-    if (!mailbox || this.mailProvider.handles(mailbox)) return [];
+    if (!mailbox || this.mailProvider.handles(mailbox)) return { threads: [], status: 'ok' };
     const live = await this.liveFolderThreads(
       mailbox.emailAddress,
       'inbox',
@@ -2105,7 +2110,7 @@ export class EmailService {
       query,
       folderId,
     );
-    return live.threads;
+    return { threads: live.threads, status: live.error ? 'provider_error' : 'ok' };
   }
 
   /**

@@ -592,7 +592,9 @@ export class MailController {
   })
   @ApiResponse({
     status: 200,
-    description: 'The threads + count. [] when the engine is dormant or the mailbox is external.',
+    description:
+      'The threads + count + honest status. [] + ok when the engine is dormant or the mailbox ' +
+      'is external; provider_error when the live JMAP read FAILED (EO-SWALLOWED-EMPTY-FIX-1).',
   })
   async customFolderThreads(
     @ResolvedWorkspace() workspaceId: string,
@@ -603,7 +605,7 @@ export class MailController {
     @Query('q') q?: string,
     @Query('offset') offsetRaw?: string,
   ) {
-    const threads = await this.email.listCustomFolderThreads(
+    const page = await this.email.listCustomFolderThreads(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       mailboxId,
@@ -612,7 +614,7 @@ export class MailController {
       q ?? null,
       parseOffset(offsetRaw),
     );
-    return { threads, count: threads.length };
+    return { threads: page.threads, count: page.threads.length, status: page.status };
   }
 
   @RequireWorkspaceRole(WorkspaceRole.MEMBER)
