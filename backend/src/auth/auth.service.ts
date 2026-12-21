@@ -562,6 +562,9 @@ export class AuthService implements OnModuleInit {
       if (verifiedEmail) {
         let createdForEntitlement = false;
         if (!user) {
+          // EO-NEW-IDENTITIES-SWITCH-1: closed ring - a brand-new entitled
+          // identity is refused here, before anything is written.
+          this.refuseNewIdentity('entitlement-first-login');
           const created = await this.createEntitledUser(keycloakId, profile, email!);
           user = created.user;
           createdForEntitlement = created.created;
@@ -622,6 +625,13 @@ export class AuthService implements OnModuleInit {
         throw new UnauthorizedException(
           'You are not authorized for Email-Ops. Contact your administrator.',
         );
+      }
+      // EO-NEW-IDENTITIES-SWITCH-1: closed ring - the access-list JIT create of
+      // a brand-new identity is refused here, before anything is written. An
+      // identity admitted by a LIVE invitation is untouched (invitation
+      // admit/accept keeps working with the flag on).
+      if (!invited) {
+        this.refuseNewIdentity('sso-access-list-first-login');
       }
       // Username uniqueness: prefer preferred_username, else email; the unique
       // constraint guarantees we never silently collide.
@@ -824,6 +834,11 @@ export class AuthService implements OnModuleInit {
 
     const email = trimmedClaim(payload?.email);
     if (!existingUser) {
+      // EO-NEW-IDENTITIES-SWITCH-1: closed ring - the gateway JIT create of a
+      // brand-new identity is refused here, before the transaction opens, so
+      // no user row and no membership row are written. The refusal is the
+      // same 403 no_workspace_access the read-only resolution already gives.
+      this.refuseNewIdentity('brigade-gateway-member-jit');
       if (!email) return null;
       // Rule (b): never link, merge or create ACROSS an existing row on the
       // same email; the row is left exactly as it is and nothing is written.
@@ -1457,6 +1472,34 @@ export class AuthService implements OnModuleInit {
   private static allowKeycloakRebind(): boolean {
     const raw = process.env.EMAIL_OPS_ALLOW_KEYCLOAK_REBIND;
     return raw === 'true' || raw === '1';
+  }
+
+  /**
+   * EO-NEW-IDENTITIES-SWITCH-1 flag. DEFAULT OFF (unset means off; only the
+   * exact string "true" turns it on). For a CLOSED RING (dogfood) only: never
+   * set on production. Read per call, like `allowKeycloakRebind`.
+   */
+  private static newIdentitiesDisabled(): boolean {
+    return process.env.EMAIL_OPS_NEW_IDENTITIES_DISABLED === 'true';
+  }
+
+  /**
+   * EO-NEW-IDENTITIES-SWITCH-1: the ONE refusal every first-login create site
+   * calls before it would write a brand-new identity row (both lookups missed:
+   * no row for the token's subject AND no row for its email). With
+   * `EMAIL_OPS_NEW_IDENTITIES_DISABLED` on, the call is refused with the same
+   * 403 the app already returns for a signed-in person with no access
+   * (`no_workspace_access`) and ZERO rows are written. With the flag off this
+   * is a no-op and every site behaves exactly as before. Identities that
+   * already exist - subject match, verified-email link, invitation admit,
+   * service-credential provisioning, admin/operator create - never reach it.
+   */
+  private refuseNewIdentity(site: string): void {
+    if (!AuthService.newIdentitiesDisabled()) return;
+    this.logger.warn(
+      `Rejected new-identity create (site=${site}): EMAIL_OPS_NEW_IDENTITIES_DISABLED is on (no rows written)`,
+    );
+    throw new NoWorkspaceAccessException();
   }
 
   /**
