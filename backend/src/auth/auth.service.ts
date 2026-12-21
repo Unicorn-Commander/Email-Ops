@@ -537,7 +537,17 @@ export class AuthService implements OnModuleInit {
           cache: options?.cacheEntitlement === true,
           requireFeature: false,
         });
-        if (snapshot && this.provisioning) {
+        // EO-NEW-IDENTITIES-SWITCH-1 (FINISHER-458 FINDINGS 2 F-1): the
+        // AUD-EO-4 entitlementCache refresh is gated on an existing user row
+        // or the closed-ring flag being OFF. With the flag ON and both
+        // lookups missed this login ends either in the new-identity refusal
+        // below or in the invitation branch, and `recordOrgEntitlements`
+        // would run `workspace.updateMany` on any workspace mapped to this
+        // org BEFORE the refusal - a refusal must write ZERO rows, so the
+        // refresh does not run. An existing user's path is byte-for-byte
+        // today's; the refusal itself stays at its site and throws the same
+        // 403 before anything else is written.
+        if (snapshot && this.provisioning && (user || !AuthService.newIdentitiesDisabled())) {
           try {
             await this.provisioning.recordOrgEntitlements(snapshot);
           } catch {

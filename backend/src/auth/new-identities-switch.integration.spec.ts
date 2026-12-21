@@ -209,6 +209,23 @@ describe('EO-NEW-IDENTITIES-SWITCH-1: closed-ring switch refuses new identities 
       const e = email('entitled');
       const sub = `kc-nids-entitled-${seq}`;
       trackedUserKeys.add(sub);
+      // PRE-MAPPED ORG (FINISHER-458 FINDINGS 2 F-1): a workspace already
+      // mapped to this Ops-Center org, carrying a sentinel entitlementCache.
+      // `recordOrgEntitlements` runs `workspace.updateMany` on every workspace
+      // whose opsCenterOrgId matches, so a refusal that let it run would leave
+      // this row rewritten. A refused login must write ZERO rows, this one
+      // included.
+      const sentinel = { orgId, entitlements: ['pre-existing'], cachedAt: 'PRE-MAP-SENTINEL' };
+      const mapped = await prisma.workspace.create({
+        data: {
+          id: randomUUID(),
+          slug: `nids-premap-${orgId}`,
+          displayName: 'nids pre-mapped',
+          opsCenterOrgId: orgId,
+          entitlementCache: sentinel,
+        },
+      });
+      trackedWorkspaceIds.add(mapped.id);
       process.env.EMAIL_OPS_ENTITLEMENTS_ENABLED = 'true';
       process.env.UC_ENTITLEMENTS_URL = 'https://ops.example.test/api/v1/entitlements';
       process.env.EMAIL_OPS_ENTITLEMENT_FEATURE_KEY = 'email_ops_access';
@@ -226,6 +243,10 @@ describe('EO-NEW-IDENTITIES-SWITCH-1: closed-ring switch refuses new identities 
       expect(await countMemberships([sub])).toBe(membershipsBefore);
       expect(await countWorkspaces([orgId])).toBe(workspacesBefore);
       expect(await prisma.user.findUnique({ where: { keycloakId: sub } })).toBeNull();
+      // ZERO writes on a refusal: the pre-mapped org's entitlementCache is
+      // exactly the sentinel it was before the login attempt.
+      const after = await prisma.workspace.findUnique({ where: { id: mapped.id } });
+      expect(after?.entitlementCache).toEqual(sentinel);
     });
 
     it('refuses the Brigade gateway member JIT create (auth.service.ts :826) with zero user and membership rows', async () => {
