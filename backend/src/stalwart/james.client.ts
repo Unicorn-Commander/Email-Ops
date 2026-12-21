@@ -523,7 +523,8 @@ export class JamesClient extends StalwartPort {
     // CONTACT's address — the port contract is "threads that involve `address`",
     // so the from/to filter is real filtering, not an account workaround — then
     // fetch those emails, and fetch the threads for accurate message counts.
-    // Tolerant of missing pieces (degrade to []).
+    // Tolerant of the secondary Thread/get piece; a missing/errored Email/get
+    // is a failed read (null), not an empty one.
     const responses = await this.jmap(
       [
         [
@@ -567,7 +568,10 @@ export class JamesClient extends StalwartPort {
     // completed-read / unconfigured answer.
     if (!responses) return null;
     const emails = this.named(responses, 'Email/get')?.list;
-    if (!Array.isArray(emails)) return [];
+    // EO-SWALLOWED-EMPTY-FIX-1 (E1): an HTTP 200 whose methodResponses carry
+    // no Email/get list (absent, or an error methodResponse instead) is a
+    // FAILED read, exactly like listFolders - not a completed empty one.
+    if (!Array.isArray(emails)) return null;
     const threadList = this.named(responses, 'Thread/get')?.list;
     const countByThread = new Map<string, number>();
     if (Array.isArray(threadList)) {

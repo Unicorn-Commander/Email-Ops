@@ -202,7 +202,10 @@ export class StalwartClient extends StalwartPort {
     const first = responses[0];
     const payload = Array.isArray(first) ? first[1] : undefined;
     const threads = payload?.threads;
-    if (!Array.isArray(threads)) return [];
+    // EO-SWALLOWED-EMPTY-FIX-1 (E1): an HTTP 200 whose methodResponses carry
+    // no Email/query threads projection (absent, or an error methodResponse
+    // instead) is a FAILED read, like listFolders - not a completed empty one.
+    if (!Array.isArray(threads)) return null;
     const out: StalwartThread[] = [];
     for (const t of threads) {
       if (!t || typeof t !== 'object') continue;
