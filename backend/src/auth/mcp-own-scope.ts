@@ -60,3 +60,21 @@ export class McpMissingOwnScopeException extends UnauthorizedException {
     super(`Token is missing the ${MCP_OWN_SCOPE} scope`);
   }
 }
+
+/**
+ * EO-OA1-OWN-SCOPE-1 (CLFT-1217A-407 item 5): a client-credentials
+ * (service-account) realm token NEVER carries the own scope, so the MCP door
+ * must skip the check for it — no refusal, no log line, in every mode. The
+ * marker is a non-empty string `client_id` claim (or its `clientId` /
+ * `act.client_id` app-to-app variants) or a `service-account-*`
+ * preferred_username, which Keycloak gives every service account. A person's
+ * sign-in token carries neither, so this never matches one.
+ */
+export function isServiceAccountRealmToken(payload: any): boolean {
+  const pick = (raw: unknown): string | null =>
+    typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  if (pick(payload?.client_id) ?? pick(payload?.clientId)) return true;
+  if (pick(payload?.act?.client_id)) return true;
+  const username = pick(payload?.preferred_username);
+  return username?.startsWith('service-account-') ?? false;
+}

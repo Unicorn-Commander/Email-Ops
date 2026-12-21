@@ -16,6 +16,7 @@ import { isMcpRequest } from '../oauth-discovery/mcp-auth-header';
 import {
   MCP_OWN_SCOPE,
   McpMissingOwnScopeException,
+  isServiceAccountRealmToken,
   readMcpOwnScopeMode,
   scopeClaimHas,
 } from '../mcp-own-scope';
@@ -507,12 +508,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
    * (azp) only — never the token — and accepted exactly as today. enforce:
    * refused with a 401; JwtAuthGuard.handleRequest adds the WWW-Authenticate
    * challenge with error="insufficient_scope" and scope="mcp-email-ops".
-   * Service / app-to-app tokens (client_id / act markers) are not touched.
+   * CLFT-1217A-407 item 5: a client-credentials (service-account) realm token
+   * never carries the own scope, so it is SKIPPED — no refusal, no log line,
+   * in every mode (non-empty client_id claim or service-account-* username).
    */
   private assertMcpOwnScope(payload: any): void {
     const mode = readMcpOwnScopeMode((key) => this.ownScopeConfig?.get<string>(key));
     if (mode === 'off') return;
-    if (JwtStrategy.readClientId(payload)) return;
+    if (isServiceAccountRealmToken(payload)) return;
     if (scopeClaimHas(payload?.scope, MCP_OWN_SCOPE)) return;
     if (mode === 'enforce') {
       this.logger.warn(
