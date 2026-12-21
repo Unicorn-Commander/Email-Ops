@@ -48,15 +48,20 @@ If you see 'no Email-Ops access', your sign-in worked; ask your administrator fo
 suite app in `aud`, so a sign-in token for one app works at all of them. The realm
 now also carries an optional per-app scope; Email-Ops' own is `mcp-email-ops`. The
 MCP door checks a realm sign-in token for it under `EO_MCP_OWN_SCOPE_MODE`
-(`off` | `log` | `enforce`, default `log`): `log` accepts a token without the scope
-and logs one INFO line (client id only); `enforce` refuses it with `401` and a
-`WWW-Authenticate` challenge carrying `error="insufficient_scope"` and
-`scope="mcp-email-ops"`, and the metadata then advertises only the own scope.
-Client-credentials (service-account) realm tokens never carry the own scope,
-so the door skips them entirely — in every mode they are neither refused nor
-logged (a non-empty `client_id` claim or a `service-account-*`
-`preferred_username` marks one). Personal access tokens and non-MCP routes
-are never affected.
+(`off` | `log` | `enforce`, default `log`): in `log` every realm token without the
+scope is accepted and writes ONE INFO line carrying its class only — `person`
+(would be refused under `enforce`), `service` or `exchanged` (exempt) — never an
+id (no azp, client id, user id, token or email); `enforce` refuses a `person`
+token with `401` and a `WWW-Authenticate` challenge carrying
+`error="insufficient_scope"` and `scope="mcp-email-ops"`, and the metadata then
+advertises only the own scope. One rule (CLFT-1217A-410 item 3, shared by all
+OA-1 halves): a client-credentials (service-account) realm token is EXACTLY a
+non-empty `client_id` claim whose `preferred_username` equals `service-account-`
++ that client id lower-cased (Keycloak lower-cases usernames), and a
+token-exchange token carries a non-empty `act.client_id`; both never carry the
+own scope, so they are exempt — never refused, and the exemption is never
+narrowed by an app setting or client list. Personal access tokens and non-MCP
+routes are never affected.
 
 ### Mint / revoke a PAT
 
