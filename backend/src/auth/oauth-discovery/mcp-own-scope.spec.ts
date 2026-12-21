@@ -195,6 +195,14 @@ describe('EO-OA1-OWN-SCOPE-1: Email-Ops own MCP scope on sign-in tokens', () => 
     delete configValues.EO_MCP_OWN_SCOPE_MODE;
   });
 
+  async function postMcp(token: string) {
+    return httpRequest('/api/v1/mcp', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: mcpBody(),
+    });
+  }
+
   describe('RFC 9728 metadata per mode', () => {
     it('serves the unchanged list in off mode', () => {
       expect(metadataScopes('off')).toEqual([
@@ -256,14 +264,6 @@ describe('EO-OA1-OWN-SCOPE-1: Email-Ops own MCP scope on sign-in tokens', () => 
   });
 
   describe('MCP door with a realm sign-in token', () => {
-    async function postMcp(token: string) {
-      return httpRequest('/api/v1/mcp', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: mcpBody(),
-      });
-    }
-
     it('accepts a token WITH the own scope in every mode', async () => {
       for (const mode of ['off', 'log', 'enforce', undefined]) {
         if (mode === undefined) delete configValues.EO_MCP_OWN_SCOPE_MODE;
@@ -390,6 +390,74 @@ describe('EO-OA1-OWN-SCOPE-1: Email-Ops own MCP scope on sign-in tokens', () => 
       });
       expect(response.status).toBe(200);
       expect(response.body).toEqual({ ok: true });
+    });
+  });
+
+  // CLFT-1217A-407 item 5 (launch seat hard line): a client-credentials
+  // (service-account) realm token never carries the own scope, so enforce
+  // mode must NEVER refuse one — the check is skipped (no refusal, no log
+  // line) on a non-empty client_id claim or a service-account-* username.
+  // Each test here fails if the skip is removed.
+  describe('service-account (client-credentials) realm tokens skip the own-scope check', () => {
+    it('enforce: accepts a service token with a client_id claim, WITHOUT the own scope', async () => {
+      configValues.EO_MCP_OWN_SCOPE_MODE = 'enforce';
+      const response = await postMcp(
+        realmToken('openid email mcp', { client_id: 'svc-fictional' }),
+      );
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ ok: true });
+    });
+
+    it('enforce: accepts a service token marked by service-account-* username ALONE (no client_id, no azp)', async () => {
+      configValues.EO_MCP_OWN_SCOPE_MODE = 'enforce';
+      const response = await postMcp(
+        realmToken('openid email mcp', {
+          preferred_username: 'service-account-svc-fictional',
+        }),
+      );
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ ok: true });
+    });
+
+    it('enforce: still refuses a person token WITHOUT the own scope with the own-scope challenge', async () => {
+      configValues.EO_MCP_OWN_SCOPE_MODE = 'enforce';
+      const response = await postMcp(realmToken('openid email mcp'));
+      expect(response.status).toBe(401);
+      expect(response.headers['www-authenticate']).toContain('error="insufficient_scope"');
+      expect(response.headers['www-authenticate']).toContain(`scope="${MCP_OWN_SCOPE}"`);
+      expect(authService.validateJwtPayload).not.toHaveBeenCalled();
+    });
+
+    it('log: a service token WITHOUT the own scope produces no own-scope log line', async () => {
+      configValues.EO_MCP_OWN_SCOPE_MODE = 'log';
+      const logSpy = jest.spyOn(Logger.prototype, 'log');
+      const response = await postMcp(
+        realmToken('openid email mcp', { client_id: 'svc-fictional' }),
+      );
+      expect(response.status).toBe(200);
+      expect(
+        logSpy.mock.calls
+          .map((call) => String(call[0]))
+          .filter((message) => message.includes(MCP_OWN_SCOPE)),
+      ).toHaveLength(0);
+      logSpy.mockRestore();
+    });
+
+    it('log: a service-account-username token WITHOUT the own scope produces no own-scope log line', async () => {
+      configValues.EO_MCP_OWN_SCOPE_MODE = 'log';
+      const logSpy = jest.spyOn(Logger.prototype, 'log');
+      const response = await postMcp(
+        realmToken('openid email mcp', {
+          preferred_username: 'service-account-svc-fictional',
+        }),
+      );
+      expect(response.status).toBe(200);
+      expect(
+        logSpy.mock.calls
+          .map((call) => String(call[0]))
+          .filter((message) => message.includes(MCP_OWN_SCOPE)),
+      ).toHaveLength(0);
+      logSpy.mockRestore();
     });
   });
 });
