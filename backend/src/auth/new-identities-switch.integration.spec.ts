@@ -25,9 +25,10 @@ import { TEST_DATABASE_URL } from '../../test/test-db';
  * first-login path that would CREATE a brand-new user row because both lookups
  * missed (no row for the token's subject AND no row for its email) is refused
  * with the app's usual 403 no_workspace_access and ZERO rows written:
- *   - the SSO entitlement first sign-in create (auth.service.ts :564-565),
- *   - the SSO access-list JIT create (auth.service.ts :605 gate, :629 create),
- *   - the Brigade gateway member JIT create (auth.service.ts :826).
+ *   - the SSO entitlement first sign-in create (createEntitledUser),
+ *   - the SSO access-list JIT create (the access-list gate before the JIT
+ *     prisma.user.create in validateKeycloakUser),
+ *   - the Brigade gateway member JIT create (provisionGatewayMember).
  * Everything else keeps working with the flag ON: a subject match, a legacy
  * row linked by verified email, invitation admit and accept, Ops-Center
  * service-credential provisioning, admin/operator create. Flag OFF: unchanged.
@@ -181,7 +182,7 @@ describe('EO-NEW-IDENTITIES-SWITCH-1: closed-ring switch refuses new identities 
   });
 
   describe('(a) flag ON: every create site refuses a new identity with 403 and zero rows', () => {
-    it('refuses the SSO access-list JIT create (auth.service.ts :605/:629) with the 403 body and zero rows', async () => {
+    it('refuses the SSO access-list JIT create with the 403 body and zero rows', async () => {
       setFlag('on');
       const e = email('listed');
       const sub = `kc-nids-listed-${seq}`;
@@ -202,7 +203,7 @@ describe('EO-NEW-IDENTITIES-SWITCH-1: closed-ring switch refuses new identities 
       expect(await prisma.user.findUnique({ where: { email: e } })).toBeNull();
     });
 
-    it('refuses the SSO entitlement first sign-in create (auth.service.ts :564-565) with zero user, membership, workspace or org rows', async () => {
+    it('refuses the SSO entitlement first sign-in create with zero user, membership, workspace or org rows and an untouched pre-mapped org', async () => {
       setFlag('on');
       const orgId = randomUUID();
       trackedWorkspaceIds.add(orgId);
@@ -249,7 +250,7 @@ describe('EO-NEW-IDENTITIES-SWITCH-1: closed-ring switch refuses new identities 
       expect(after?.entitlementCache).toEqual(sentinel);
     });
 
-    it('refuses the Brigade gateway member JIT create (auth.service.ts :826) with zero user and membership rows', async () => {
+    it('refuses the Brigade gateway member JIT create with zero user and membership rows', async () => {
       setFlag('on');
       process.env[JIT_FLAG] = 'true';
       process.env.BRIGADE_TRUSTED_ISSUERS = BRIGADE_ISSUER;
