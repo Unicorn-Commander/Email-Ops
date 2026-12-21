@@ -52,7 +52,11 @@ MCP door checks a realm sign-in token for it under `EO_MCP_OWN_SCOPE_MODE`
 and logs one INFO line (client id only); `enforce` refuses it with `401` and a
 `WWW-Authenticate` challenge carrying `error="insufficient_scope"` and
 `scope="mcp-email-ops"`, and the metadata then advertises only the own scope.
-Personal access tokens, service tokens and non-MCP routes are never affected.
+Client-credentials (service-account) realm tokens never carry the own scope,
+so the door skips them entirely — in every mode they are neither refused nor
+logged (a non-empty `client_id` claim or a `service-account-*`
+`preferred_username` marks one). Personal access tokens and non-MCP routes
+are never affected.
 
 ### Mint / revoke a PAT
 
