@@ -90,3 +90,18 @@ export function isOa1ExchangedToken(payload: any): boolean {
   const actClientId = payload?.act?.client_id;
   return typeof actClientId === 'string' && actClientId.trim() !== '';
 }
+
+export type McpOwnScopeTokenClass = 'person' | 'service' | 'exchanged';
+
+/**
+ * EO-OA1-OWN-SCOPE-1 (CLFT-1217A-410 item 3): the token class for the MCP
+ * door's own-scope line. A non-empty `act.client_id` is an exchanged token;
+ * the strict service-account predicate is a service token; anything else is
+ * a person. The exemption (service or exchanged) is never narrowed by an app
+ * setting or client list.
+ */
+export function mcpOwnScopeTokenClass(payload: any): McpOwnScopeTokenClass {
+  if (isOa1ExchangedToken(payload)) return 'exchanged';
+  if (isOa1ServiceAccountToken(payload)) return 'service';
+  return 'person';
+}

@@ -16,8 +16,7 @@ import { isMcpRequest } from '../oauth-discovery/mcp-auth-header';
 import {
   MCP_OWN_SCOPE,
   McpMissingOwnScopeException,
-  isOa1ExchangedToken,
-  isOa1ServiceAccountToken,
+  mcpOwnScopeTokenClass,
   readMcpOwnScopeMode,
   scopeClaimHas,
 } from '../mcp-own-scope';
@@ -502,37 +501,35 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   /**
-   * EO-OA1-OWN-SCOPE-1: the MCP door's own-scope check, realm (Keycloak) tokens
-   * only, mode read at call time from EO_MCP_OWN_SCOPE_MODE. off: no check.
-   * log (default): a token whose space-separated `scope` claim lacks
-   * `mcp-email-ops` is logged once per request at INFO with the client id
-   * (azp) only — never the token — and accepted exactly as today. enforce:
-   * refused with a 401; JwtAuthGuard.handleRequest adds the WWW-Authenticate
-   * challenge with error="insufficient_scope" and scope="mcp-email-ops".
-   * CLFT-1217A-410 item 3: a client-credentials (service-account) realm token
-   * never carries the own scope, so it is SKIPPED in every mode — and ONLY the
-   * strict predicate (non-empty string client_id claim AND
+   * EO-OA1-OWN-SCOPE-1: the MCP door's own-scope check, realm (Keycloak)
+   * tokens only, mode read at call time from EO_MCP_OWN_SCOPE_MODE.
+   * off: no check, no line. log (default): EVERY realm token without the own
+   * scope writes ONE INFO line carrying its class only — person (would be
+   * refused under enforce), service or exchanged (exempt) — and is accepted
+   * exactly as today. enforce: a person token is refused with a 401 and the
+   * refusal line says class person; service and exchanged tokens are accepted
+   * without a line. The lines carry the token CLASS only, never an id: no
+   * azp, no client id, no user id, no token, no email. CLFT-1217A-410 item 3:
+   * ONLY the strict predicate (non-empty string client_id claim AND
    * preferred_username === "service-account-" + lower-cased client_id) is a
-   * service-account token; nothing else qualifies. A token-exchange token
-   * (non-empty act.client_id) is exempt too: this half already skipped it, and
-   * token exchange is granted per client by a realm admin, so it is not a
-   * self-serve shape.
+   * service-account token, and a token-exchange token (non-empty
+   * act.client_id) is exempt too; the exemption is never narrowed by an app
+   * setting or client list.
    */
   private assertMcpOwnScope(payload: any): void {
     const mode = readMcpOwnScopeMode((key) => this.ownScopeConfig?.get<string>(key));
     if (mode === 'off') return;
-    if (isOa1ServiceAccountToken(payload)) return;
-    if (isOa1ExchangedToken(payload)) return;
     if (scopeClaimHas(payload?.scope, MCP_OWN_SCOPE)) return;
-    if (mode === 'enforce') {
-      this.logger.warn(
-        `Rejected MCP sign-in token: scope claim lacks ${MCP_OWN_SCOPE} (azp=${JwtStrategy.claimForLog(payload?.azp)})`,
+    const tokenClass = mcpOwnScopeTokenClass(payload);
+    if (mode === 'log') {
+      this.logger.log(
+        `MCP door: sign-in token without the own MCP scope (mode log): class ${tokenClass}`,
       );
-      throw new McpMissingOwnScopeException();
+      return;
     }
-    this.logger.log(
-      `MCP sign-in token without ${MCP_OWN_SCOPE} scope (mode log): azp=${JwtStrategy.claimForLog(payload?.azp)}`,
-    );
+    if (tokenClass !== 'person') return;
+    this.logger.warn('MCP door: refused sign-in token without the own MCP scope: class person');
+    throw new McpMissingOwnScopeException();
   }
 
   private static extractBearerToken(request: Request): string | undefined {
