@@ -1,9 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { ExecutionContext, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import {
   InjectThrottlerOptions,
   InjectThrottlerStorage,
   ThrottlerGuard,
+  ThrottlerLimitDetail,
   ThrottlerModuleOptions,
   ThrottlerRequest,
   ThrottlerStorage,
@@ -227,5 +228,24 @@ export class ProfiledThrottlerGuard extends ThrottlerGuard {
         ? limit
         : Math.min(profileLimit ?? throttleIpLimit(), limit);
     return super.handleRequest({ ...requestProps, limit: effectiveLimit });
+  }
+
+  /**
+   * EO-MCP-RATE-1: every 429 from these throttlers carries a plain Retry-After
+   * (RFC 6585 seconds, integer >= 1). @nestjs/throttler 6.7 only sets the
+   * suffixed Retry-After-short / Retry-After-long / Retry-After-ip, which
+   * stock clients do not read.
+   */
+  protected async throwThrottlingException(
+    context: ExecutionContext,
+    throttlerLimitDetail: ThrottlerLimitDetail,
+  ): Promise<void> {
+    const { res } = this.getRequestResponse(context);
+    const secondsUntilWindowFrees = Math.max(
+      1,
+      Math.ceil(throttlerLimitDetail?.timeToBlockExpire || throttlerLimitDetail?.timeToExpire || 1),
+    );
+    this.setResponseHeader(res, 'Retry-After', secondsUntilWindowFrees);
+    return super.throwThrottlingException(context, throttlerLimitDetail);
   }
 }
