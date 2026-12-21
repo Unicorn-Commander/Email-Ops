@@ -62,19 +62,19 @@ export class McpMissingOwnScopeException extends UnauthorizedException {
 }
 
 /**
- * EO-OA1-OWN-SCOPE-1 (CLFT-1217A-407 item 5): a client-credentials
- * (service-account) realm token NEVER carries the own scope, so the MCP door
- * must skip the check for it — no refusal, no log line, in every mode. The
- * marker is a non-empty string `client_id` claim (or its `clientId` /
- * `act.client_id` app-to-app variants) or a `service-account-*`
- * preferred_username, which Keycloak gives every service account. A person's
- * sign-in token carries neither, so this never matches one.
+ * EO-OA1-OWN-SCOPE-1: a client-credentials (service-account) realm token
+ * NEVER carries the own scope, so the MCP door skips the check for it. This
+ * predicate is shared by all seven OA-1 halves, so it must be ONE rule:
+ * EXACTLY a non-empty string `client_id` claim whose `preferred_username`
+ * equals `service-account-` + that client id lower-cased (Keycloak
+ * lower-cases usernames). Nothing else qualifies — no username-only match, no
+ * `clientId` or `azp` fallback — and the exemption is never narrowed by an
+ * app setting or client list.
  */
-export function isServiceAccountRealmToken(payload: any): boolean {
-  const pick = (raw: unknown): string | null =>
-    typeof raw === 'string' && raw.trim() ? raw.trim() : null;
-  if (pick(payload?.client_id) ?? pick(payload?.clientId)) return true;
-  if (pick(payload?.act?.client_id)) return true;
-  const username = pick(payload?.preferred_username);
-  return username?.startsWith('service-account-') ?? false;
+// CLFT-1217A-410 item 3: client_id claim AND preferred_username === "service-account-" + lower-cased client_id; nothing else qualifies.
+export function isOa1ServiceAccountToken(payload: any): boolean {
+  const clientId = payload?.client_id;
+  if (typeof clientId !== 'string' || clientId.trim() === '') return false;
+  const username = payload?.preferred_username;
+  return typeof username === 'string' && username === `service-account-${clientId.toLowerCase()}`;
 }
