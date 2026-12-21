@@ -13,6 +13,12 @@ import jwksClient, { JwksClient } from 'jwks-rsa';
 import { AuthService, JwtPayload } from '../auth.service';
 import { User } from '@prisma/client';
 import { isMcpRequest } from '../oauth-discovery/mcp-auth-header';
+import {
+  MCP_OWN_SCOPE,
+  McpMissingOwnScopeException,
+  readMcpOwnScopeMode,
+  scopeClaimHas,
+} from '../mcp-own-scope';
 import { isDatabaseUnavailableError } from '../../common/database-availability';
 import type { Request } from 'express';
 import { PAT_PREFIX } from '../pat.service';
@@ -79,6 +85,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   private readonly brigadeExpectedAudience: string;
   private readonly keycloakEnforceAudience: boolean;
   private readonly keycloakExpectedAudiences: Set<string>;
+  private readonly ownScopeConfig: ConfigService;
 
   constructor(
     configService: ConfigService,
@@ -183,6 +190,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     this.brigadeExpectedAudience = brigadeExpectedAudience;
     this.keycloakEnforceAudience = keycloakEnforceAudience;
     this.keycloakExpectedAudiences = keycloakExpectedAudiences;
+    // EO-OA1-OWN-SCOPE-1: the mode is read per request from this reference, never cached.
+    this.ownScopeConfig = configService;
 
     if (realmJwksUri) {
       this.logger.log(`Keycloak realm JWT validation enabled via ${realmJwksUri}`);
@@ -382,6 +391,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         this.logger.log(
           `Accepted Keycloak token: azp=${JwtStrategy.claimForLog(payload?.azp)} aud=${JwtStrategy.claimForLog(payload?.aud)}`,
         );
+        // EO-OA1-OWN-SCOPE-1: the shared realm `mcp` scope names every app in
+        // `aud`, so the MCP door additionally wants Email-Ops' OWN scope on a
+        // sign-in token. This is SEPARATE from the audience check above, which
+        // stays exactly as it is.
+        if (request && isMcpRequest(request)) {
+          this.assertMcpOwnScope(payload);
+        }
       }
 
       const rawBearer = request ? JwtStrategy.extractBearerToken(request) : undefined;
@@ -481,6 +497,32 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       }
       throw new UnauthorizedException('Invalid token');
     }
+  }
+
+  /**
+   * EO-OA1-OWN-SCOPE-1: the MCP door's own-scope check, realm (Keycloak) tokens
+   * only, mode read at call time from EO_MCP_OWN_SCOPE_MODE. off: no check.
+   * log (default): a token whose space-separated `scope` claim lacks
+   * `mcp-email-ops` is logged once per request at INFO with the client id
+   * (azp) only — never the token — and accepted exactly as today. enforce:
+   * refused with a 401; JwtAuthGuard.handleRequest adds the WWW-Authenticate
+   * challenge with error="insufficient_scope" and scope="mcp-email-ops".
+   * Service / app-to-app tokens (client_id / act markers) are not touched.
+   */
+  private assertMcpOwnScope(payload: any): void {
+    const mode = readMcpOwnScopeMode((key) => this.ownScopeConfig?.get<string>(key));
+    if (mode === 'off') return;
+    if (JwtStrategy.readClientId(payload)) return;
+    if (scopeClaimHas(payload?.scope, MCP_OWN_SCOPE)) return;
+    if (mode === 'enforce') {
+      this.logger.warn(
+        `Rejected MCP sign-in token: scope claim lacks ${MCP_OWN_SCOPE} (azp=${JwtStrategy.claimForLog(payload?.azp)})`,
+      );
+      throw new McpMissingOwnScopeException();
+    }
+    this.logger.log(
+      `MCP sign-in token without ${MCP_OWN_SCOPE} scope (mode log): azp=${JwtStrategy.claimForLog(payload?.azp)}`,
+    );
   }
 
   private static extractBearerToken(request: Request): string | undefined {
