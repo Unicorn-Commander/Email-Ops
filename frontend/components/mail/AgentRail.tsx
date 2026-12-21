@@ -158,6 +158,10 @@ export function AgentRail({
   const [loaded, setLoaded] = useState(false);
   // Real server-computed metrics (null until the first fetch settles / on error).
   const [metrics, setMetrics] = useState<AgentMetrics | null>(null);
+  // EO-SWALLOWED-EMPTY-FIX-1 (E2): the metrics fetch itself REJECTED (network,
+  // 401, 5xx) - unknown, same as a server-side available:false. Never render
+  // the zeroed defaults as truth on a failed fetch.
+  const [metricsFetchFailed, setMetricsFetchFailed] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!workspaceId) {
@@ -177,8 +181,10 @@ export function AgentRail({
       // Endpoint absent / errored → degrade clean (empty feed, rail stays).
       setActivityOk(false);
     }
-    // Metrics are best-effort chrome: on failure fall back to nothing (the tiles
-    // then show the honest server default of 0 rather than an activity-count guess).
+    // Metrics are best-effort chrome: on failure fall back to nothing. A
+    // REJECTED fetch (EO-SWALLOWED-EMPTY-FIX-1 E2) is an UNKNOWN, rendered
+    // as n/a below - only a completed read (available:true) shows its counts.
+    setMetricsFetchFailed(metricsRes.status === 'rejected');
     setMetrics(metricsRes.status === 'fulfilled' ? metricsRes.value : null);
     setLoaded(true);
   }, [workspaceId]);
@@ -204,7 +210,7 @@ export function AgentRail({
   // EO-SWALLOWED-EMPTY-FIX-1 (F4): available:false = the server-side read
   // FAILED; render "could not load" instead of passing the zeroed counters off
   // as truth. Awaiting is the local live queue, unaffected.
-  const metricsUnavailable = metrics?.available === false;
+  const metricsUnavailable = metricsFetchFailed || metrics?.available === false;
   const triaged = metricsUnavailable ? 'n/a' : (metrics?.triaged ?? 0);
   const sent = metricsUnavailable ? 'n/a' : (metrics?.sent ?? 0);
 
