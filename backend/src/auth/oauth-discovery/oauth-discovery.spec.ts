@@ -180,12 +180,15 @@ describe('Email-Ops MCP OAuth discovery and resource-server boundary', () => {
       );
       expect(response.body.resource).toBe('https://email-ops.example.test/api/v1/mcp');
       expect(response.body.authorization_servers).toEqual([realmIssuer]);
-      // Clients request exactly these; Keycloak's DCR policy refuses any other scope, and `mcp` carries the audience.
+      // EO-OA1-OWN-SCOPE-1: EO_MCP_OWN_SCOPE_MODE is unset here, so the default
+      // `log` list: Email-Ops' own scope first, and `mcp` kept so connected
+      // clients keep working. `off` drops the own scope; `enforce` drops `mcp`.
       expect(response.body.scopes_supported).toEqual([
         'openid',
         'profile',
         'email',
         'offline_access',
+        'mcp-email-ops',
         'mcp',
       ]);
     }
