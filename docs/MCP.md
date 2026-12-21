@@ -44,6 +44,16 @@ The MCP endpoint is guarded by `JwtAuthGuard`. For the token form, send a
 
 If you see 'no Email-Ops access', your sign-in worked; ask your administrator for access.
 
+**Own MCP scope (EO-OA1-OWN-SCOPE-1).** The realm's shared `mcp` scope names every
+suite app in `aud`, so a sign-in token for one app works at all of them. The realm
+now also carries an optional per-app scope; Email-Ops' own is `mcp-email-ops`. The
+MCP door checks a realm sign-in token for it under `EO_MCP_OWN_SCOPE_MODE`
+(`off` | `log` | `enforce`, default `log`): `log` accepts a token without the scope
+and logs one INFO line (client id only); `enforce` refuses it with `401` and a
+`WWW-Authenticate` challenge carrying `error="insufficient_scope"` and
+`scope="mcp-email-ops"`, and the metadata then advertises only the own scope.
+Personal access tokens, service tokens and non-MCP routes are never affected.
+
 ### Mint / revoke a PAT
 
 PATs are managed under `/api/v1/auth/pats`, guarded so that **a PAT can never
