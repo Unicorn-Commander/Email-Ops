@@ -21,11 +21,14 @@ import { User } from '@prisma/client';
 @ApiTags('mcp')
 @ApiBearerAuth()
 // MCP stays under the global throttler (SkipThrottle here was a DoS gap).
-// Caps are PER CREDENTIAL (app.module credentialTracker), not shared NAT IP.
-// A sweep of search_mail/get_thread is several POSTs in one second — 20/60s
-// is the send-lane budget and is too tight for agent reads, so MCP gets a
-// higher short/long pair. The per-IP ceiling (`ip`) still applies.
-@Throttle({ short: { ttl: 60000, limit: 60 }, long: { ttl: 3600000, limit: 600 } })
+// EO-MCP-RATE-1: caps are PER TOKEN for MCP (identity-throttle credentialTracker
+// keys the bearer digest first on this path), not a shared NAT IP or a shared
+// user bucket. A sweep of search_mail/get_thread is several POSTs in one
+// second, so MCP gets 120/min and 3000/hour - the same numbers as the MCP
+// profile in throttleProfile, so the guard's min-clamp is a no-op here.
+// Env THROTTLE_MCP_SHORT / THROTTLE_MCP_LONG tune the profile (the min with
+// this decorator still applies). The per-IP ceiling (`ip`) still applies.
+@Throttle({ short: { ttl: 60000, limit: 120 }, long: { ttl: 3600000, limit: 3000 } })
 // MCP-401-TOKEN-HINT-1: one hint line in every 401 body this endpoint returns.
 @UseFilters(McpUnauthorizedHintFilter)
 @Controller('mcp')
