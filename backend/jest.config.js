@@ -124,6 +124,10 @@ const INTEGRATION_SPECS = [
   // EO-ROLE-FLOOR-TESTS-1 (T1): PUT agent-controls is MANAGER-only (handler
   // inline check; VIEWER/MEMBER 403 with the fleet state provably unchanged).
   'agent-controls/agent-controls.role-floor.integration.spec.ts',
+  // EO-ROLE-FLOOR-TESTS-1 (T2): the other 22 MEMBER-floored mail routes
+  // (scheduling / mail-rules / mail-triage / trusted-correspondents / the
+  // untested mail.controller writes) each pinned VIEWER 403 + MEMBER passes.
+  'mail/mail-writes.role-floor.integration.spec.ts',
   // EO-ROLE-FLOOR-1 send-back B1/B2: the mailbox vacation + signature doors.
   'mailbox-accounts/mailbox-accounts.role-floor.integration.spec.ts',
   // EO-ROLE-FLOOR-1 send-back B3: the send-kit proposal door.
