@@ -78,3 +78,15 @@ export function isOa1ServiceAccountToken(payload: any): boolean {
   const username = payload?.preferred_username;
   return typeof username === 'string' && username === `service-account-${clientId.toLowerCase()}`;
 }
+
+/**
+ * EO-OA1-OWN-SCOPE-1: a token-exchange (RFC 8693) realm token — a non-empty
+ * string `act.client_id` claim naming the actor client. This half already
+ * exempted such tokens from the own-scope check, so the exemption stays; a
+ * person's sign-in token carries no `act` claim, so this never matches one.
+ */
+// token exchange is granted per client by a realm admin, so it is not a self-serve shape
+export function isOa1ExchangedToken(payload: any): boolean {
+  const actClientId = payload?.act?.client_id;
+  return typeof actClientId === 'string' && actClientId.trim() !== '';
+}

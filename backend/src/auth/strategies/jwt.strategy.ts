@@ -16,6 +16,7 @@ import { isMcpRequest } from '../oauth-discovery/mcp-auth-header';
 import {
   MCP_OWN_SCOPE,
   McpMissingOwnScopeException,
+  isOa1ExchangedToken,
   isOa1ServiceAccountToken,
   readMcpOwnScopeMode,
   scopeClaimHas,
@@ -512,12 +513,16 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
    * never carries the own scope, so it is SKIPPED in every mode — and ONLY the
    * strict predicate (non-empty string client_id claim AND
    * preferred_username === "service-account-" + lower-cased client_id) is a
-   * service-account token; nothing else qualifies.
+   * service-account token; nothing else qualifies. A token-exchange token
+   * (non-empty act.client_id) is exempt too: this half already skipped it, and
+   * token exchange is granted per client by a realm admin, so it is not a
+   * self-serve shape.
    */
   private assertMcpOwnScope(payload: any): void {
     const mode = readMcpOwnScopeMode((key) => this.ownScopeConfig?.get<string>(key));
     if (mode === 'off') return;
     if (isOa1ServiceAccountToken(payload)) return;
+    if (isOa1ExchangedToken(payload)) return;
     if (scopeClaimHas(payload?.scope, MCP_OWN_SCOPE)) return;
     if (mode === 'enforce') {
       this.logger.warn(
