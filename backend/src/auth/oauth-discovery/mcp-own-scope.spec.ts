@@ -116,8 +116,11 @@ function metadataService(mode?: string): OAuthDiscoveryService {
 }
 
 function metadataScopes(mode?: string): string[] {
-  return metadataService(mode).getMetadata({ headers: {}, protocol: 'http', get: () => 'localhost' } as any)
-    .scopes_supported;
+  return metadataService(mode).getMetadata({
+    headers: {},
+    protocol: 'http',
+    get: () => 'localhost',
+  } as any).scopes_supported;
 }
 
 describe('EO-OA1-OWN-SCOPE-1: Email-Ops own MCP scope on sign-in tokens', () => {
@@ -194,7 +197,13 @@ describe('EO-OA1-OWN-SCOPE-1: Email-Ops own MCP scope on sign-in tokens', () => 
 
   describe('RFC 9728 metadata per mode', () => {
     it('serves the unchanged list in off mode', () => {
-      expect(metadataScopes('off')).toEqual(['openid', 'profile', 'email', 'offline_access', 'mcp']);
+      expect(metadataScopes('off')).toEqual([
+        'openid',
+        'profile',
+        'email',
+        'offline_access',
+        'mcp',
+      ]);
     });
 
     it('adds the own scope and keeps mcp in log mode', () => {
