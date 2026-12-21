@@ -1,5 +1,6 @@
 import {
   credentialTracker,
+  DEFAULT_MCP_THROTTLE_PROFILE,
   ipTracker,
   requestIp,
   throttlePrincipalKind,
@@ -78,6 +79,35 @@ describe('identity-throttle trackers', () => {
     expect(tracker).toMatch(/^session:/);
   });
 
+  it('EO-MCP-RATE-1: MCP keys the bearer digest before the user id, so two tokens of one person split', async () => {
+    const base = { path: '/api/v1/mcp', ip: '10.2.2.2', user: { id: 'user-shared' } };
+    const tokenA = await credentialTracker({
+      ...base,
+      headers: { authorization: 'Bearer eo_pat_tokenAAAAAAAAAA1' },
+    });
+    const tokenB = await credentialTracker({
+      ...base,
+      headers: { authorization: 'Bearer eo_pat_tokenBBBBBBBBBB2' },
+    });
+    expect(tokenA.startsWith('cred:')).toBe(true);
+    expect(tokenB.startsWith('cred:')).toBe(true);
+    expect(tokenA).not.toBe(tokenB);
+  });
+
+  it('EO-MCP-RATE-1: non-MCP keeps the user-id-first tracker order', async () => {
+    const base = { ip: '10.2.2.2', user: { id: 'user-shared' } };
+    const tokenA = await credentialTracker({
+      ...base,
+      headers: { authorization: 'Bearer eo_pat_tokenAAAAAAAAAA1' },
+    });
+    const tokenB = await credentialTracker({
+      ...base,
+      headers: { authorization: 'Bearer eo_pat_tokenBBBBBBBBBB2' },
+    });
+    expect(tokenA).toBe('user:user-shared');
+    expect(tokenB).toBe(tokenA);
+  });
+
   it('ipTracker is IP-only so rotating Bearers still share a ceiling', async () => {
     const ip = '10.9.9.9';
     const a = await ipTracker({
@@ -99,6 +129,8 @@ describe('principal-specific throttle profiles', () => {
     'THROTTLE_SESSION_LONG',
     'THROTTLE_CREDENTIAL_SHORT',
     'THROTTLE_CREDENTIAL_LONG',
+    'THROTTLE_MCP_SHORT',
+    'THROTTLE_MCP_LONG',
   ] as const;
   const saved = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
 
@@ -130,7 +162,16 @@ describe('principal-specific throttle profiles', () => {
         headers: { authorization: 'Bearer fixture-mcp-token-12345' },
       },
       'mcp',
-      { short: 20, long: 200 },
+      { short: 120, long: 3000 },
+    ],
+    [
+      'MCP bearer is an eo_pat_ token',
+      {
+        path: '/api/v1/mcp',
+        headers: { authorization: 'Bearer eo_pat_fixture_token_12345' },
+      },
+      'pat',
+      { short: 120, long: 3000 },
     ],
     [
       'anonymous malformed bearer',
@@ -162,6 +203,28 @@ describe('principal-specific throttle profiles', () => {
     expect(
       throttleProfile({ headers: { authorization: 'Bearer eo_pat_fixture_token_12345' } }),
     ).toEqual({ short: 21, long: 201 });
+  });
+
+  it('EO-MCP-RATE-1: MCP profile defaults to 120/3000 and reads THROTTLE_MCP_SHORT / THROTTLE_MCP_LONG', () => {
+    expect(DEFAULT_MCP_THROTTLE_PROFILE).toEqual({ short: 120, long: 3000 });
+    process.env.THROTTLE_MCP_SHORT = '50';
+    process.env.THROTTLE_MCP_LONG = '1500';
+
+    const mcpPat = throttleProfile({
+      path: '/api/v1/mcp',
+      headers: { authorization: 'Bearer eo_pat_fixture_token_12345' },
+    });
+    const mcpBearer = throttleProfile({
+      path: '/api/v1/mcp',
+      headers: { authorization: 'Bearer fixture-mcp-token-12345' },
+    });
+    expect(mcpPat).toEqual({ short: 50, long: 1500 });
+    expect(mcpBearer).toEqual({ short: 50, long: 1500 });
+
+    // A THROTTLE_MCP_SHORT override must not leak into non-MCP PAT traffic.
+    expect(
+      throttleProfile({ headers: { authorization: 'Bearer eo_pat_fixture_token_12345' } }),
+    ).toEqual({ short: 20, long: 200 });
   });
 
   it('a verified PAT marker wins over a browser cookie', () => {

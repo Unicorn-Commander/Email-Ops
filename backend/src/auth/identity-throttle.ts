@@ -1,9 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { ExecutionContext, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import {
   InjectThrottlerOptions,
   InjectThrottlerStorage,
   ThrottlerGuard,
+  ThrottlerLimitDetail,
   ThrottlerModuleOptions,
   ThrottlerRequest,
   ThrottlerStorage,
@@ -23,6 +24,12 @@ export const DEFAULT_THROTTLE_PROFILE: Readonly<ThrottleProfile> = {
   long: 200,
 };
 
+/** EO-MCP-RATE-1: an agent's MCP session does several short calls per tool call; 20/min starves it. */
+export const DEFAULT_MCP_THROTTLE_PROFILE: Readonly<ThrottleProfile> = {
+  short: 120,
+  long: 3000,
+};
+
 export const DEFAULT_SESSION_THROTTLE_PROFILE: Readonly<ThrottleProfile> = {
   short: 300,
   long: 5000,
@@ -40,6 +47,8 @@ export const DEFAULT_THROTTLE_IP_PER_MIN = 200;
  * short/long: per credential (verified req.user when present, else SHA-256 of
  * the Bearer token or session cookie, else IP). Agents on the same NAT no
  * longer share a cap, and browser sessions do not share one cookie bucket.
+ * MCP requests key on the Bearer digest before req.user (EO-MCP-RATE-1), so
+ * two tokens of one person get two buckets.
  *
  * ip: a high per-IP ceiling so rotating junk Bearers cannot unbounded-DoS.
  *
@@ -138,7 +147,18 @@ export function throttlePrincipalKind(req: Record<string, any>): ThrottlePrincip
 
 /** Resolve the short/long profile for the request's principal kind. */
 export function throttleProfile(req: Record<string, any>): ThrottleProfile {
-  if (throttlePrincipalKind(req) === 'session') {
+  const kind = throttlePrincipalKind(req);
+
+  // EO-MCP-RATE-1: every MCP request gets the agent-sized profile, whether the
+  // credential is an eo_pat_ token (kind 'pat') or a sign-in bearer (kind 'mcp').
+  if (kind === 'mcp' || (kind === 'pat' && isMcpRequest(req as any))) {
+    return {
+      short: positiveEnvInt('THROTTLE_MCP_SHORT', DEFAULT_MCP_THROTTLE_PROFILE.short),
+      long: positiveEnvInt('THROTTLE_MCP_LONG', DEFAULT_MCP_THROTTLE_PROFILE.long),
+    };
+  }
+
+  if (kind === 'session') {
     return {
       short: positiveEnvInt('THROTTLE_SESSION_SHORT', DEFAULT_SESSION_THROTTLE_PROFILE.short),
       long: positiveEnvInt('THROTTLE_SESSION_LONG', DEFAULT_SESSION_THROTTLE_PROFILE.long),
@@ -157,6 +177,13 @@ export function throttleIpLimit(): number {
 
 /** Tracker for the short/long named throttlers. */
 export async function credentialTracker(req: Record<string, any>): Promise<string> {
+  // EO-MCP-RATE-1: MCP is counted per TOKEN — the bearer digest is keyed before
+  // the user id, so two tokens of one person do not share a bucket. Non-MCP
+  // keeps the user-id-first order.
+  if (isMcpRequest(req as any)) {
+    const mcpDigest = bearerDigest(req);
+    if (mcpDigest) return `cred:${mcpDigest}`;
+  }
   const uid = userId(req);
   if (uid) return `user:${uid}`;
   const digest = bearerDigest(req);
@@ -201,5 +228,24 @@ export class ProfiledThrottlerGuard extends ThrottlerGuard {
         ? limit
         : Math.min(profileLimit ?? throttleIpLimit(), limit);
     return super.handleRequest({ ...requestProps, limit: effectiveLimit });
+  }
+
+  /**
+   * EO-MCP-RATE-1: every 429 from these throttlers carries a plain Retry-After
+   * (RFC 6585 seconds, integer >= 1). @nestjs/throttler 6.7 only sets the
+   * suffixed Retry-After-short / Retry-After-long / Retry-After-ip, which
+   * stock clients do not read.
+   */
+  protected async throwThrottlingException(
+    context: ExecutionContext,
+    throttlerLimitDetail: ThrottlerLimitDetail,
+  ): Promise<void> {
+    const { res } = this.getRequestResponse(context);
+    const secondsUntilWindowFrees = Math.max(
+      1,
+      Math.ceil(throttlerLimitDetail?.timeToBlockExpire || throttlerLimitDetail?.timeToExpire || 1),
+    );
+    this.setResponseHeader(res, 'Retry-After', secondsUntilWindowFrees);
+    return super.throwThrottlingException(context, throttlerLimitDetail);
   }
 }
