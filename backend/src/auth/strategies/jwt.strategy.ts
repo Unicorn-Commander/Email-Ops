@@ -520,14 +520,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     const mode = readMcpOwnScopeMode((key) => this.ownScopeConfig?.get<string>(key));
     if (mode === 'off') return;
     if (scopeClaimHas(payload?.scope, MCP_OWN_SCOPE)) return;
-    const tokenClass = mcpOwnScopeTokenClass(payload);
+    const identityClass = mcpOwnScopeTokenClass(payload);
     if (mode === 'log') {
       this.logger.log(
-        `MCP door: sign-in token without the own MCP scope (mode log): class ${tokenClass}`,
+        `MCP door: sign-in token without the own MCP scope (mode log): class ${identityClass}`,
       );
       return;
     }
-    if (tokenClass !== 'person') return;
+    if (identityClass !== 'person') return;
     this.logger.warn('MCP door: refused sign-in token without the own MCP scope: class person');
     throw new McpMissingOwnScopeException();
   }
