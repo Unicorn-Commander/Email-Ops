@@ -10,6 +10,13 @@ RUN npm ci
 
 FROM node:20-bookworm-slim AS build
 WORKDIR /app
+# EO-WELLKNOWN-HOST-1: public origin of this frontend (e.g.
+# https://email-ops.unicorncommander.ai). The prebuild step renders
+# public/.well-known/mcps.json mcp_endpoint = <origin>/api/v1/mcp and fails
+# the build if a production origin would still ship a magicunicorn.dev host.
+# Unset (local dev) leaves the committed manifest as is.
+ARG NEXT_PUBLIC_SITE_URL
+ENV NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL}
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN npm run build
