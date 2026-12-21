@@ -537,7 +537,17 @@ export class AuthService implements OnModuleInit {
           cache: options?.cacheEntitlement === true,
           requireFeature: false,
         });
-        if (snapshot && this.provisioning) {
+        // EO-NEW-IDENTITIES-SWITCH-1 (FINISHER-458 FINDINGS 2 F-1): the
+        // AUD-EO-4 entitlementCache refresh is gated on an existing user row
+        // or the closed-ring flag being OFF. With the flag ON and both
+        // lookups missed this login ends either in the new-identity refusal
+        // below or in the invitation branch, and `recordOrgEntitlements`
+        // would run `workspace.updateMany` on any workspace mapped to this
+        // org BEFORE the refusal - a refusal must write ZERO rows, so the
+        // refresh does not run. An existing user's path is byte-for-byte
+        // today's; the refusal itself stays at its site and throws the same
+        // 403 before anything else is written.
+        if (snapshot && this.provisioning && (user || !AuthService.newIdentitiesDisabled())) {
           try {
             await this.provisioning.recordOrgEntitlements(snapshot);
           } catch {
@@ -562,6 +572,9 @@ export class AuthService implements OnModuleInit {
       if (verifiedEmail) {
         let createdForEntitlement = false;
         if (!user) {
+          // EO-NEW-IDENTITIES-SWITCH-1: closed ring - a brand-new entitled
+          // identity is refused here, before anything is written.
+          this.refuseNewIdentity('entitlement-first-login');
           const created = await this.createEntitledUser(keycloakId, profile, email!);
           user = created.user;
           createdForEntitlement = created.created;
@@ -622,6 +635,13 @@ export class AuthService implements OnModuleInit {
         throw new UnauthorizedException(
           'You are not authorized for Email-Ops. Contact your administrator.',
         );
+      }
+      // EO-NEW-IDENTITIES-SWITCH-1: closed ring - the access-list JIT create of
+      // a brand-new identity is refused here, before anything is written. An
+      // identity admitted by a LIVE invitation is untouched (invitation
+      // admit/accept keeps working with the flag on).
+      if (!invited) {
+        this.refuseNewIdentity('sso-access-list-first-login');
       }
       // Username uniqueness: prefer preferred_username, else email; the unique
       // constraint guarantees we never silently collide.
@@ -824,6 +844,11 @@ export class AuthService implements OnModuleInit {
 
     const email = trimmedClaim(payload?.email);
     if (!existingUser) {
+      // EO-NEW-IDENTITIES-SWITCH-1: closed ring - the gateway JIT create of a
+      // brand-new identity is refused here, before the transaction opens, so
+      // no user row and no membership row are written. The refusal is the
+      // same 403 no_workspace_access the read-only resolution already gives.
+      this.refuseNewIdentity('brigade-gateway-member-jit');
       if (!email) return null;
       // Rule (b): never link, merge or create ACROSS an existing row on the
       // same email; the row is left exactly as it is and nothing is written.
@@ -1457,6 +1482,34 @@ export class AuthService implements OnModuleInit {
   private static allowKeycloakRebind(): boolean {
     const raw = process.env.EMAIL_OPS_ALLOW_KEYCLOAK_REBIND;
     return raw === 'true' || raw === '1';
+  }
+
+  /**
+   * EO-NEW-IDENTITIES-SWITCH-1 flag. DEFAULT OFF (unset means off; only the
+   * exact string "true" turns it on). For a CLOSED RING (dogfood) only: never
+   * set on production. Read per call, like `allowKeycloakRebind`.
+   */
+  private static newIdentitiesDisabled(): boolean {
+    return process.env.EMAIL_OPS_NEW_IDENTITIES_DISABLED === 'true';
+  }
+
+  /**
+   * EO-NEW-IDENTITIES-SWITCH-1: the ONE refusal every first-login create site
+   * calls before it would write a brand-new identity row (both lookups missed:
+   * no row for the token's subject AND no row for its email). With
+   * `EMAIL_OPS_NEW_IDENTITIES_DISABLED` on, the call is refused with the same
+   * 403 the app already returns for a signed-in person with no access
+   * (`no_workspace_access`) and ZERO rows are written. With the flag off this
+   * is a no-op and every site behaves exactly as before. Identities that
+   * already exist - subject match, verified-email link, invitation admit,
+   * service-credential provisioning, admin/operator create - never reach it.
+   */
+  private refuseNewIdentity(site: string): void {
+    if (!AuthService.newIdentitiesDisabled()) return;
+    this.logger.warn(
+      `Rejected new-identity create (site=${site}): EMAIL_OPS_NEW_IDENTITIES_DISABLED is on (no rows written)`,
+    );
+    throw new NoWorkspaceAccessException();
   }
 
   /**
