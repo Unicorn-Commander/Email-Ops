@@ -4,7 +4,7 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { Button, cn } from '../ui';
 import { MailIcon } from './icons';
-import { getProviderLinkUrl, type ConnectedProvider } from '../../lib/api';
+import { startProviderLink, type ConnectedProvider } from '../../lib/api';
 import { ExternalImapConnect } from './ExternalImapConnect';
 
 export type ListBanner = 'no-workspace' | 'error' | 'loading' | 'no-mailboxes' | 'no-space';
@@ -23,12 +23,14 @@ export function ListBannerView({
   const [linking, setLinking] = useState<ConnectedProvider | null>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
 
+  // EO-CONNECT-SAYS-1: the same ONE function the Accounts page buttons run.
+  // Both buttons stay disabled while the call runs and a refusal (403, 5xx,
+  // network) is shown here instead of being lost.
   async function connect(provider: ConnectedProvider) {
     setLinkError(null);
     setLinking(provider);
     try {
-      const { url } = await getProviderLinkUrl(provider);
-      window.location.href = url;
+      await startProviderLink(provider);
     } catch (err) {
       setLinkError(err instanceof Error ? err.message : 'Could not start account linking. Try again.');
       setLinking(null);

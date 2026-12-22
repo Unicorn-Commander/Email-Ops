@@ -7,7 +7,20 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { ListBannerView } from './ListBannerView';
 import { getProviderLinkUrl } from '../../lib/api';
 
-vi.mock('../../lib/api', () => ({ getProviderLinkUrl: vi.fn(), apiGet: vi.fn(), apiPost: vi.fn() }));
+// EO-CONNECT-SAYS-1: the component now runs startProviderLink (the ONE connect
+// function shared with the Accounts page). The mock keeps that chain observable
+// through getProviderLinkUrl and performs the navigation, exactly as the real
+// function does; the real function is covered by
+// frontend/app/accounts/LinkReturnNotice.test.tsx.
+const mocks = vi.hoisted(() => {
+  const getProviderLinkUrl = vi.fn();
+  const startProviderLink = vi.fn(async (provider) => {
+    const { url } = await getProviderLinkUrl(provider);
+    window.location.href = url;
+  });
+  return { getProviderLinkUrl, startProviderLink, apiGet: vi.fn(), apiPost: vi.fn() };
+});
+vi.mock('../../lib/api', () => mocks);
 vi.mock('../ActiveWorkspaceProvider', () => ({ useActiveWorkspace: () => ({ activeWorkspaceId: null }) }));
 
 // The app's tsconfig preserves JSX for Next. Supply React for Vitest's classic

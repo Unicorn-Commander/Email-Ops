@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import DOMPurify from 'dompurify';
 import { Button, Badge, Card, Skeleton, cn } from '@/components/ui';
@@ -11,7 +11,7 @@ import { RichTextEditor } from '@/components/mail/RichTextEditor';
 import { formatBytes, providerMeta, providerName, storagePercent } from '@/lib/cleaner-model';
 import {
   fetchProfile,
-  getProviderLinkUrl,
+  startProviderLink,
   type ConnectedProvider,
   type LinkedAccountView,
 } from '@/lib/api';
@@ -30,7 +30,14 @@ import {
 } from '@/lib/mailApi';
 import { useActiveWorkspace } from '@/components/ActiveWorkspaceProvider';
 import { DisconnectControl } from './DisconnectControl';
-import { NeedsReconnectNotice, needsReconnectModeOf } from './NeedsReconnectNotice';
+import { NeedsReconnectNotice, needsReconnectModeOf, signInAgainWithExistingFlow } from './NeedsReconnectNotice';
+import {
+  LinkReturnNotice,
+  clearConnectIntentKeys,
+  readLinkReturn,
+  saveConnectIntent,
+  type LinkNotice,
+} from './LinkReturnNotice';
 
 export default function AccountsPage() {
   const { accounts, loading, error, refreshAccounts } = useConnectedAccounts();
@@ -61,15 +68,61 @@ export default function AccountsPage() {
     };
   }, []);
 
-  // Returning from a Keycloak account-link round-trip (/accounts?linked=google):
-  // refresh link status and clean the URL.
+  // EO-CONNECT-SAYS-1: the ONE connect path for every button on this page. A
+  // refusal from link-url (403, 5xx, network) is shown to the person, never
+  // lost in a void call; the button is disabled while the call runs.
+  const [linkingProvider, setLinkingProvider] = useState<ConnectedProvider | null>(null);
+  const [connectFault, setConnectFault] = useState<string | null>(null);
+  const [linkNotice, setLinkNotice] = useState<LinkNotice | null>(null);
+
+  const connect = useCallback(async (provider: ConnectedProvider) => {
+    setLinkNotice(null);
+    setConnectFault(null);
+    setLinkingProvider(provider);
+    try {
+      await startProviderLink(provider);
+    } catch (e) {
+      setConnectFault(e instanceof Error ? e.message : 'Could not start connecting. Try again.');
+      setLinkingProvider(null);
+    }
+  }, []);
+
+  // A deliberate click is an act: pending intent and markers go with it.
+  const manualConnect = useCallback(
+    (provider: ConnectedProvider) => {
+      if (typeof window !== 'undefined') clearConnectIntentKeys(window.sessionStorage);
+      void connect(provider);
+    },
+    [connect],
+  );
+
+  // Returning from a Keycloak account-link round-trip. EO-CONNECT-SAYS-1: read
+  // link_error as well as linked; an error is never treated as a success. The
+  // query is cleaned afterwards; the words stay in state until the person
+  // acts. A plain arrival may carry a connect intent left by the sign-in
+  // retry: it is consumed once (and before use), so no loop is possible.
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if (new URLSearchParams(window.location.search).get('linked')) {
+    const { outcome, hadReturnParams } = readLinkReturn(window.location.search, window.sessionStorage);
+    if (hadReturnParams) window.history.replaceState({}, '', '/accounts');
+    if (outcome.kind === 'success') {
       void refreshAccounts();
-      window.history.replaceState({}, '', '/accounts');
+      return;
     }
-  }, [refreshAccounts]);
+    if (outcome.kind === 'notice') {
+      void refreshAccounts();
+      setLinkNotice(outcome.notice);
+      return;
+    }
+    if (outcome.kind === 'resume') {
+      void connect(outcome.provider);
+    }
+  }, [refreshAccounts, connect]);
+
+  const retrySignInForProvider = useCallback((provider: ConnectedProvider) => {
+    saveConnectIntent(provider, window.sessionStorage);
+    signInAgainWithExistingFlow();
+  }, []);
 
   const firstUnlinked = accounts.find((a) => !a.linked)?.provider;
 
@@ -93,14 +146,40 @@ export default function AccountsPage() {
             Refresh accounts
           </Button>
           <Button
-            onClick={() => firstUnlinked && void linkProvider(firstUnlinked)}
-            disabled={!firstUnlinked}
+            onClick={() => firstUnlinked && manualConnect(firstUnlinked)}
+            disabled={!firstUnlinked || linkingProvider !== null}
             title={firstUnlinked ? undefined : 'All providers are connected'}
           >
-            {firstUnlinked ? `Connect ${providerMeta(firstUnlinked).shortLabel}` : 'All connected'}
+            {firstUnlinked
+              ? linkingProvider === firstUnlinked
+                ? 'Opening...'
+                : `Connect ${providerMeta(firstUnlinked).shortLabel}`
+              : 'All connected'}
           </Button>
         </div>
       </header>
+
+      {/* EO-CONNECT-SAYS-1: one announced place for every connect fault: the
+          link_error words from a failed round-trip and a refused link-url call
+          all show here. role="status" is a live region for screen readers. */}
+      {linkNotice && (
+        <LinkReturnNotice
+          notice={linkNotice}
+          onSignInAgain={
+            linkNotice.kind === 'not_logged_in' && linkNotice.provider
+              ? () => {
+                  const provider = linkNotice.provider;
+                  if (provider) retrySignInForProvider(provider);
+                }
+              : undefined
+          }
+        />
+      )}
+      {connectFault && (
+        <p role="status" className="rounded-token border border-warning/30 bg-warning-subtle px-3 py-2.5 text-sm leading-6 text-secondary">
+          {connectFault}
+        </p>
+      )}
 
       <Card padded>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -143,6 +222,8 @@ export default function AccountsPage() {
               workspaceId={workspaceId}
               selfEmail={selfEmail}
               onDisconnected={() => void refreshAccounts()}
+              isLinking={linkingProvider === account.provider}
+              onConnect={manualConnect}
             />
           ))}
         </div>
@@ -637,11 +718,17 @@ function AccountCard({
   workspaceId,
   selfEmail,
   onDisconnected,
+  isLinking,
+  onConnect,
 }: {
   account: LinkedAccountView;
   workspaceId: string | null;
   selfEmail: string | null;
   onDisconnected: () => void;
+  /** EO-CONNECT-SAYS-1: the shared connect runs at page level; this card's
+   *  buttons show its in-flight state. */
+  isLinking: boolean;
+  onConnect: (provider: ConnectedProvider) => void;
 }) {
   const meta = providerMeta(account.provider);
   const { load, stats, unavailableReason, error } = useInboxStats(account.provider, account.linked);
@@ -649,20 +736,7 @@ function AccountCard({
   // EO-REFRESH-RECONNECT-2 (send-back P1-1): the closed word decides the notice
   // mode; false, null (read failed) and a missing field keep the card as today.
   const reconnectMode = needsReconnectModeOf(account);
-  const [linking, setLinking] = useState(false);
-  const [linkErr, setLinkErr] = useState<string | null>(null);
   const [add, setAdd] = useState<AddState>({ kind: 'idle' });
-
-  const connect = async () => {
-    setLinkErr(null);
-    setLinking(true);
-    try {
-      await linkProvider(account.provider);
-    } catch (e) {
-      setLinkErr(e instanceof Error ? e.message : 'Could not start linking.');
-      setLinking(false);
-    }
-  };
 
   // Register this connected account as a workspace mailbox so it shows in /mail.
   // Idempotent server-side, so a re-click just re-confirms the same address.
@@ -725,8 +799,8 @@ function AccountCard({
         {reconnectMode && (
           <NeedsReconnectNotice
             mode={reconnectMode}
-            reconnect={() => void connect()}
-            reconnectDisabled={linking}
+            reconnect={() => onConnect(account.provider)}
+            reconnectDisabled={isLinking}
           />
         )}
 
@@ -773,10 +847,10 @@ function AccountCard({
           >
             <Button
               variant={account.linked ? 'secondary' : 'primary'}
-              onClick={() => void connect()}
-              disabled={linking}
+              onClick={() => onConnect(account.provider)}
+              disabled={isLinking}
             >
-              {linking
+              {isLinking
                 ? 'Opening…'
                 : account.linked
                   ? `Reconnect ${meta.shortLabel}`
@@ -840,8 +914,6 @@ function AccountCard({
           </div>
         )}
 
-        {linkErr && <p className="text-xs leading-5 text-danger">{linkErr}</p>}
-
         <p className="text-xs leading-5 text-tertiary">
           Connecting links {meta.label} to your account via Magic Unicorn SSO. Disconnecting only
           removes access. It deletes no mail. The cleanup engine is read-only from this screen.
@@ -880,10 +952,3 @@ function ScopeChip({ label, state }: { label: string; state: 'on' | 'off' | 'loc
   );
 }
 
-/** Fetch a Keycloak account-link URL for the provider and send the browser there.
- *  The browser carries its KC SSO session cookie, links the IdP (granting the
- *  gmail.modify / Mail.ReadWrite consent), and returns to /accounts?linked=<provider>. */
-async function linkProvider(provider: ConnectedProvider): Promise<void> {
-  const { url } = await getProviderLinkUrl(provider);
-  window.location.href = url;
-}

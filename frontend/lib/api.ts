@@ -1620,6 +1620,28 @@ export async function getProviderLinkUrl(
   );
 }
 
+/**
+ * EO-CONNECT-SAYS-1: the ONE function every Connect button runs (the Accounts
+ * header button, the per-card Connect / Reconnect / Connect again buttons and
+ * the two /mail empty-state buttons). It mints the link URL and sends the
+ * browser there. A refusal (403, 5xx, network) THROWS with the server's plain
+ * message so every caller shows it instead of losing it in a void call.
+ * `navigate` is a test seam; production uses window.location.href.
+ */
+export async function startProviderLink(
+  provider: ConnectedProvider,
+  navigate: (url: string) => void = (url) => {
+    window.location.href = url;
+  },
+  token?: string,
+): Promise<void> {
+  const { url } = await getProviderLinkUrl(provider, token);
+  if (!url) {
+    throw new Error('Could not start connecting. Try again.');
+  }
+  navigate(url);
+}
+
 export interface DisconnectProviderResponse {
   provider: ConnectedProvider;
   status: 'disconnected';
