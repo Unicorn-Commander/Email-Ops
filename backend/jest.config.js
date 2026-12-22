@@ -26,6 +26,9 @@ const INTEGRATION_SPECS = [
   'sms/sms.service.spec.ts',
   'auth/auth.service.identity.spec.ts',
   'auth/auth.invitation.integration.spec.ts',
+  // EO-NEW-IDENTITIES-SWITCH-1: closed-ring switch, real rows counted around
+  // each first-login create site.
+  'auth/new-identities-switch.integration.spec.ts',
   'spaces/spaces.cross-tenant.spec.ts',
   'agents/agents.bindings.spec.ts',
   'workspaces/workspaces.cross-tenant.spec.ts',
@@ -109,6 +112,8 @@ const INTEGRATION_SPECS = [
   // EOREM-1..7: a removed member stays removed. Real PostgreSQL, runtime role,
   // three session time zones (every fence is SQL: a predicate, a lock, a clock).
   'provisioning/removed-member.removal.integration.spec.ts',
+  // EO-REMOVAL-DEACTIVATE-1: the flag-gated mailbox deactivate on real rows.
+  'provisioning/removed-member.mailbox-deactivate.integration.spec.ts',
   'auth/removed-member.sign-in.integration.spec.ts',
   'workspaces/removed-member.ways-back.integration.spec.ts',
   'scheduling/removed-member.scheduled-send.integration.spec.ts',
@@ -121,6 +126,13 @@ const INTEGRATION_SPECS = [
   'agent-controls/agent-controls.http-door.integration.spec.ts',
   // EO-ROLE-FLOOR-1: the VIEWER read-only mail door (real guards + memberships).
   'mail/mail.role-floor.integration.spec.ts',
+  // EO-ROLE-FLOOR-TESTS-1 (T1): PUT agent-controls is MANAGER-only (handler
+  // inline check; VIEWER/MEMBER 403 with the fleet state provably unchanged).
+  'agent-controls/agent-controls.role-floor.integration.spec.ts',
+  // EO-ROLE-FLOOR-TESTS-1 (T2): the other 22 MEMBER-floored mail routes
+  // (scheduling / mail-rules / mail-triage / trusted-correspondents / the
+  // untested mail.controller writes) each pinned VIEWER 403 + MEMBER passes.
+  'mail/mail-writes.role-floor.integration.spec.ts',
   // EO-ROLE-FLOOR-1 send-back B1/B2: the mailbox vacation + signature doors.
   'mailbox-accounts/mailbox-accounts.role-floor.integration.spec.ts',
   // EO-ROLE-FLOOR-1 send-back B3: the send-kit proposal door.

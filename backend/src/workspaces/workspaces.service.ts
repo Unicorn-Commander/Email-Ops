@@ -62,6 +62,7 @@ import {
 } from '../common/workspace/membership-revocation';
 import { MemberRemovalService, RevocationPlan } from '../provisioning/member-removal.service';
 import { MyWorkspace } from '../common/workspace/list-my-workspaces';
+import { ucUidOf } from '../common/workspace/workspace.util';
 import { roleAtLeast, roleRank } from '../common/workspace/role-rank';
 import {
   CreateOrgInput,
@@ -380,7 +381,10 @@ export class WorkspacesService {
       if (patch.role !== undefined || patch.mailboxScope !== undefined) {
         throw new BadRequestException('A removal takes no other change.');
       }
-      await this.removal.remove(workspaceId, targetUserKey, { protectLastOwner: true });
+      await this.removal.remove(workspaceId, targetUserKey, {
+        protectLastOwner: true,
+        actorUcUid: ucUidOf(user),
+      });
       const removed = await this.prisma.membership.findUnique({
         where: { userKey_workspaceId: { userKey: targetUserKey, workspaceId } },
       });
@@ -498,6 +502,7 @@ export class WorkspacesService {
     // bound to this workspace, in one transaction, last-owner protected.
     const result = await this.removal.remove(workspaceId, targetUserKey, {
       protectLastOwner: true,
+      actorUcUid: ucUidOf(user),
     });
     return result.removed;
   }
