@@ -86,6 +86,21 @@ export function provisioningEnabled(getEnv: EnvGetter = defaultGetter): boolean 
 }
 
 /**
+ * EO-ADOPT-ENGINE-ACCOUNT-1: whether the adopt-an-existing-engine-login door
+ * (proof of control + OWNER-only approval) may be used at all.
+ *
+ * Default OFF == today's behavior: a fresh create still refuses an engine-held
+ * login with the AUD-EO-2 409, and nothing reaches the adoption path until the
+ * door is built and the seat turns the flag on.
+ *
+ * Parsed with the file's shared trimmed, case-insensitive `truthy` idiom
+ * (fallback = false), the same as its sibling `provisioningEnabled` above.
+ */
+export function adoptEngineAccountEnabled(getEnv: EnvGetter = defaultGetter): boolean {
+  return truthy(getEnv('ADOPT_ENGINE_ACCOUNT_ENABLED'), false);
+}
+
+/**
  * Inbound watcher master switch (Wave 2 — the agent-email fabric's inbound half).
  *
  * Default OFF == today's behavior: no polling of the sovereign James mailboxes,
