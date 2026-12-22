@@ -53,8 +53,12 @@ export type ReauthCause = 'no_session' | 'grant_denied';
 
 /**
  * The re-auth verdict of a calendar/broker token refresh. reauthCause keeps
- * the session-gone cause (EO-REFRESH-RECONNECT-1) through the 401: the status
- * and code the calendar routes answer are UNCHANGED, the cause is internal.
+ * the session-gone cause (EO-REFRESH-RECONNECT-1) through the 401: the cause
+ * is internal, but the status the calendar routes answer DID change for
+ * faults on OUR side (G4): a rejected client (invalid_client) or an
+ * undecryptable stored token (G1) now answers 503
+ * calendar_identity_unavailable, where it answered 401 before; a definitive
+ * session verdict (invalid_grant, no stored token) still answers 401.
  */
 export class CalendarIdentityError extends HttpException {
   constructor(
@@ -400,11 +404,13 @@ export class KeycloakBrokerService {
           }
           return refreshed.accessToken;
         }
-        // EO-REFRESH-RECONNECT-1 (F1): only a DENIED refresh grant
-        // (invalid_grant) is a definitive "session gone" (401 re-auth path);
-        // a missing token is decided above (no_session); a fault on OUR side
-        // (rejected client, 5xx, network) throws the retryable 503. The 401
-        // routes answer UNCHANGED.
+        // EO-REFRESH-RECONNECT-1 (F1) + G4: only a DENIED refresh grant
+        // (invalid_grant) is a definitive "session gone" and keeps the 401
+        // re-auth answer; a missing token is decided above (no_session, also
+        // 401); a fault on OUR side (rejected client, 5xx, network) throws
+        // the retryable 503. That is the route-level change: an
+        // invalid_client refusal answers 503 calendar_identity_unavailable
+        // now, not the old 401 sign-in-again.
         if (refreshed.reason === 'grant_denied') {
           lastDenial = 'grant_denied';
         } else {
