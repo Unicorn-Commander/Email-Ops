@@ -8,7 +8,15 @@ import { decrypt } from '../connected-accounts/crypto';
 
 type IdpAlias = 'google' | 'microsoft';
 
-export type BrokerUnlinkReason = 'no_session' | 'broker_down' | 'rejected';
+/**
+ * 'no_session' — no stored refresh token at all (never signed in / revoked
+ * locally). 'grant_denied' (EO-REFRESH-RECONNECT-1) — a stored refresh token
+ * exists but Keycloak DEFINITIVELY denied the refresh grant
+ * (error=invalid_grant: session gone / token expired or revoked). Both are
+ * definitive negatives the owner can only fix by signing in again.
+ * 'broker_down' / 'rejected' are retryable faults, never a session verdict.
+ */
+export type BrokerUnlinkReason = 'no_session' | 'grant_denied' | 'broker_down' | 'rejected';
 
 /**
  * EO-ERRMASK-FIX-1c: the three-way verdict of a provider-token read. A
@@ -68,7 +76,10 @@ export class KeycloakBrokerService {
   async getProviderAccessTokenOutcome(user: User, alias: IdpAlias): Promise<BrokerTokenOutcome> {
     const refreshed = await this.refreshForBroker(user);
     if (!refreshed.ok) {
-      return refreshed.reason === 'no_session'
+      // EO-REFRESH-RECONNECT-1: a denied refresh grant (invalid_grant) is as
+      // definitive a negative as a missing session — both mean "sign in
+      // again". Only outages/rejections stay 'unavailable'.
+      return refreshed.reason === 'no_session' || refreshed.reason === 'grant_denied'
         ? { status: 'not-linked' }
         : { status: 'unavailable' };
     }
@@ -325,7 +336,9 @@ export class KeycloakBrokerService {
           }
           return refreshed.accessToken;
         }
-        if (refreshed.reason !== 'no_session')
+        // EO-REFRESH-RECONNECT-1: a denied refresh grant (invalid_grant) is a
+        // definitive "session gone" (401 re-auth path), not a retryable outage.
+        if (refreshed.reason !== 'no_session' && refreshed.reason !== 'grant_denied')
           throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
         await new Promise((resolve) =>
           setTimeout(resolve, Math.min(50, Math.max(0, deadline - Date.now()))),
@@ -490,11 +503,19 @@ export class KeycloakBrokerService {
     });
     const work = async () => {
       const response = await fetch(url, { ...init, signal: controller.signal });
-      return {
-        ok: response.ok,
-        status: response.status,
-        text: response.ok ? await this.readBounded(response) : '',
-      };
+      // EO-REFRESH-RECONNECT-1: 4xx token-endpoint answers carry the OAuth
+      // error code in the body (e.g. error=invalid_grant) — read it, bounded
+      // and failure-safe (an unreadable/oversized body just yields '').
+      const readBody = response.ok || (response.status >= 400 && response.status < 500);
+      let text = '';
+      if (readBody) {
+        try {
+          text = await this.readBounded(response);
+        } catch {
+          text = '';
+        }
+      }
+      return { ok: response.ok, status: response.status, text };
     };
     try {
       return await Promise.race([work(), timedOut]);
@@ -607,7 +628,17 @@ export class KeycloakBrokerService {
       );
       if (!res.ok) {
         this.logger.warn(`Keycloak refresh token exchange failed with HTTP ${res.status}`);
-        if (res.status === 400 || res.status === 401) return { ok: false, reason: 'no_session' };
+        if (res.status === 400 || res.status === 401) {
+          // EO-REFRESH-RECONNECT-1: the DEFINITIVE denial is the OAuth
+          // invalid_grant error (session gone / refresh token expired or
+          // revoked) — distinct from a transient 5xx outage. Other 400/401
+          // answers (malformed request, etc.) keep the historical no_session
+          // verdict. Never log the body: it may echo the token.
+          if (this.oauthErrorCode(res.text) === 'invalid_grant') {
+            return { ok: false, reason: 'grant_denied' };
+          }
+          return { ok: false, reason: 'no_session' };
+        }
         if (res.status === 403) return { ok: false, reason: 'rejected' };
         return { ok: false, reason: 'broker_down' };
       }
@@ -724,5 +755,20 @@ export class KeycloakBrokerService {
       }
     }
     return null;
+  }
+
+  /**
+   * Parse the OAuth `error` code out of a token-endpoint error body
+   * (e.g. `{"error":"invalid_grant"}`). Null on anything unreadable — the
+   * caller falls back to the status-code verdict.
+   */
+  private oauthErrorCode(body: string): string | null {
+    try {
+      const payload = JSON.parse(body) as Record<string, unknown>;
+      const code = payload.error ?? payload['error_code'];
+      return typeof code === 'string' && code.trim() ? code.trim().toLowerCase() : null;
+    } catch {
+      return null;
+    }
   }
 }
