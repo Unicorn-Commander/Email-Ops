@@ -1,4 +1,8 @@
-import { removalDeactivatesMailboxes, tenancyEnabled } from './feature-flags';
+import {
+  adoptEngineAccountEnabled,
+  removalDeactivatesMailboxes,
+  tenancyEnabled,
+} from './feature-flags';
 
 /**
  * EO-CONFIG-3: the shared flag parser must trim. Before this fix truthy('true ')
@@ -66,6 +70,37 @@ describe('EO_REMOVAL_DEACTIVATES_MAILBOXES (default OFF)', () => {
   it('any truthy word, trimmed and any case, turns the deactivate ON', () => {
     for (const word of ['true', 'TRUE', 'true ', '1', 'yes', 'on', ' ON']) {
       expect(removalDeactivatesMailboxes(get(word))).toBe(true);
+    }
+  });
+});
+
+/**
+ * EO-ADOPT-ENGINE-ACCOUNT-1 (L2): the adoption flag is default-OFF (the door
+ * is dormant; a fresh create still refuses an engine-held login with the
+ * AUD-EO-2 409) and parses with the same shared truthy idiom.
+ */
+describe('ADOPT_ENGINE_ACCOUNT_ENABLED (default OFF)', () => {
+  const get =
+    (value: string | undefined) =>
+    (key: string): string | undefined =>
+      key === 'ADOPT_ENGINE_ACCOUNT_ENABLED' ? value : undefined;
+
+  it('unset, empty or junk keeps the OFF default: the adoption door is dormant', () => {
+    expect(adoptEngineAccountEnabled(get(undefined))).toBe(false);
+    expect(adoptEngineAccountEnabled(get(''))).toBe(false);
+    expect(adoptEngineAccountEnabled(get('  '))).toBe(false);
+    expect(adoptEngineAccountEnabled(get('maybe'))).toBe(false);
+  });
+
+  it('any falsy word, trimmed and any case, stays OFF', () => {
+    for (const word of ['false', 'FALSE ', '0', 'no', 'off', 'Off']) {
+      expect(adoptEngineAccountEnabled(get(word))).toBe(false);
+    }
+  });
+
+  it('any truthy word, trimmed and any case, turns the adoption door ON', () => {
+    for (const word of ['true', 'TRUE', 'true ', '1', 'yes', 'on', ' ON']) {
+      expect(adoptEngineAccountEnabled(get(word))).toBe(true);
     }
   });
 });

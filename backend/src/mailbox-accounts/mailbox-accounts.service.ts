@@ -910,6 +910,63 @@ export class MailboxAccountsService {
     }
   }
 
+  /**
+   * EO-ADOPT-ENGINE-ACCOUNT-1 (L2): the OWNER-only door for adopting an
+   * EXISTING mail-engine login. Its sibling `assertMayChangeOwnership` above
+   * admits an ACTIVE ADMIN or OWNER of this workspace (and no one else);
+   * adoption is a change of custody, so it admits ONLY an ACTIVE member whose
+   * role in THIS workspace is OWNER, read from the database (the canonical
+   * keycloakId membership row first, then the other known keys — the
+   * sibling's dual-row tiebreak), never from a token claim.
+   *
+   * Refused with the app's usual 403: an API-key or service caller (no user
+   * key — no database read at all), an ADMIN or MEMBER, a suspended or
+   * removed owner, an owner of ANOTHER workspace (the lookup is fenced to
+   * this workspaceId), and a platform admin who holds no membership here.
+   * A database error refuses too (fails closed) and carries no detail in the
+   * answer. No route or caller yet; the adoption door will run it.
+   */
+  async assertWorkspaceOwner(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+  ): Promise<void> {
+    const refused = () =>
+      new ForbiddenException('Only an active workspace owner may adopt a mail engine account.');
+    if (!ucUid) throw refused();
+    let membership: { role: WorkspaceRole; status: MembershipStatus } | null = null;
+    try {
+      const actor = await tx.user.findFirst({
+        where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
+        select: { id: true, keycloakId: true },
+      });
+      const keys = new Set<string>([ucUid]);
+      if (actor?.id) keys.add(actor.id);
+      if (actor?.keycloakId) keys.add(actor.keycloakId);
+      // Dual-row tiebreak (legacy User.id row + keycloakId row): the keycloakId
+      // row is canonical and is tried first, so the owner check never rides on
+      // an arbitrary row (the sibling's rule, kept in lockstep).
+      const ordered = [...new Set([actor?.keycloakId ?? ucUid, ...keys])];
+      membership = null;
+      for (const userKey of ordered) {
+        membership = await tx.membership.findUnique({
+          where: { userKey_workspaceId: { userKey, workspaceId } },
+          select: { role: true, status: true },
+        });
+        if (membership) break;
+      }
+    } catch {
+      throw refused();
+    }
+    if (
+      !membership ||
+      membership.status !== MembershipStatus.ACTIVE ||
+      membership.role !== WorkspaceRole.OWNER
+    ) {
+      throw refused();
+    }
+  }
+
   /** Every key a user is known by: the given key, User.id and keycloakId. */
   private async userKeysOf(tx: WorkspaceTxClient, key: string): Promise<Set<string>> {
     const keys = new Set<string>([key]);
