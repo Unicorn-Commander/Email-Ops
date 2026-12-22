@@ -39,7 +39,10 @@ import {
   EngineProvisionResult,
   MailEngineAdminPort,
 } from './mail-engine-admin.port';
-import { DEFAULT_MAILBOX_QUOTA_BYTES } from './mail-engine-admin.constants';
+import {
+  DEFAULT_MAILBOX_QUOTA_BYTES,
+  JMAP_DELEGATION_REVOKE_FAILED,
+} from './mail-engine-admin.constants';
 
 /** The standard mailboxes minted on a fresh account (parity with the suite UI). */
 const STANDARD_MAILBOXES = ['INBOX', 'Sent', 'Drafts', 'Trash', 'Archive', 'Spam'];
@@ -289,22 +292,12 @@ export class JamesAdminClient extends MailEngineAdminPort {
     // inbox instead of this one. A mailbox without the grant is broken, so a
     // failed grant fails the provisioning: the SoR row honestly stays REGISTERED
     // and a re-provision retries everything (all steps are idempotent).
+    // EO-ADOPT-ENGINE-ACCOUNT-1: the grant itself is the standalone
+    // grantJmapDelegation primitive (same request, same failure strings).
     const delegate = this.jmapPrimaryPrincipal;
     if (delegate && delegate.toLowerCase() !== address.toLowerCase()) {
-      const grantRes = await this.req(
-        'PUT',
-        `/users/${this.seg(address)}/authorizedUsers/${this.seg(delegate)}`,
-      );
-      if (!this.ok(grantRes, true)) {
-        const reason = grantRes
-          ? `grantJmapDelegation(${address} -> ${delegate}) → HTTP ${grantRes.status}`
-          : `grantJmapDelegation(${address} -> ${delegate}) → transport error`;
-        this.logger.error(
-          `James admin: ${reason} — the engine account exists but is UNREADABLE by the ` +
-            'JMAP principal (half-bound); reporting provisioned:false so the mailbox stays REGISTERED',
-        );
-        return { provisioned: false, reason };
-      }
+      const grant = await this.grantJmapDelegation(address, delegate);
+      if (!grant.provisioned) return grant;
     } else if (!delegate) {
       this.logger.warn(
         `James admin: no JMAP primary principal derivable (JAMES_JMAP_BASIC unset) — ` +
@@ -326,6 +319,54 @@ export class JamesAdminClient extends MailEngineAdminPort {
       await this.setQuota(address, quotaBytes);
     }
     return { provisioned: true, reason: null };
+  }
+
+  /**
+   * EO-ADOPT-ENGINE-ACCOUNT-1: the delegation grant factored out of
+   * ensureAccount byte-for-byte (same PUT, same failure strings, same
+   * 409-as-idempotent-success). ensureAccount calls this and returns its
+   * failure verbatim.
+   */
+  async grantJmapDelegation(address: string, delegate: string): Promise<EngineProvisionResult> {
+    if (!this.isConfigured()) return { provisioned: false, reason: 'james admin not configured' };
+    const grantRes = await this.req(
+      'PUT',
+      `/users/${this.seg(address)}/authorizedUsers/${this.seg(delegate)}`,
+    );
+    if (this.ok(grantRes, true)) return { provisioned: true, reason: null };
+    const reason = grantRes
+      ? `grantJmapDelegation(${address} -> ${delegate}) → HTTP ${grantRes.status}`
+      : `grantJmapDelegation(${address} -> ${delegate}) → transport error`;
+    this.logger.error(
+      `James admin: ${reason} — the engine account exists but is UNREADABLE by the ` +
+        'JMAP principal (half-bound); reporting provisioned:false so the mailbox stays REGISTERED',
+    );
+    return { provisioned: false, reason };
+  }
+
+  /**
+   * EO-ADOPT-ENGINE-ACCOUNT-1: DELETE /users/{addr}/authorizedUsers/{principal}
+   * — the inverse of the grant, for the adoption release path (no caller wired
+   * yet; revoke only when the principal differs from the serving install's).
+   * A 404 means the delegation was not there: already revoked, success. Every
+   * other non-2xx (and a transport error) fails CLOSED with the fixed code
+   * JMAP_DELEGATION_REVOKE_FAILED; the engine's response body is never read,
+   * so it can never leak into the reason.
+   */
+  async revokeJmapDelegation(address: string, principal: string): Promise<EngineProvisionResult> {
+    if (!this.isConfigured()) return { provisioned: false, reason: 'james admin not configured' };
+    const res = await this.req(
+      'DELETE',
+      `/users/${this.seg(address)}/authorizedUsers/${this.seg(principal)}`,
+    );
+    if (res?.status === 404) return { provisioned: true, reason: null };
+    if (this.ok(res)) return { provisioned: true, reason: null };
+    const detail = res ? `HTTP ${res.status}` : 'transport error';
+    this.logger.warn(
+      `James admin: revokeJmapDelegation(${address} -> ${principal}) → ${detail} — ` +
+        `failing closed with ${JMAP_DELEGATION_REVOKE_FAILED}`,
+    );
+    return { provisioned: false, reason: JMAP_DELEGATION_REVOKE_FAILED };
   }
 
   async setPassword(address: string, password: string): Promise<EngineProvisionResult> {
