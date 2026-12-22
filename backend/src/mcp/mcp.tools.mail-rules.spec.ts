@@ -89,8 +89,8 @@ describe('MailRulesTools', () => {
         enabled: true,
         priority: 10,
       }),
-    // The rule's fields ride at the top level (plus processing + note), not in
-    // a { rule: ... } wrapper.
+      // The rule's fields ride at the top level (plus processing + note), not in
+      // a { rule: ... } wrapper.
     ).resolves.toEqual({ ...ruleView, processing: 'on', processing_note: ON_NOTE });
 
     expect(mailRules.create).toHaveBeenCalledWith('ws-1', 'uc-user-1', 'mb-1', {
@@ -202,8 +202,7 @@ describe('MailRulesTools', () => {
   });
 
   it('attaches the off note when the mailbox does not process automatically', async () => {
-    const OFF_NOTE =
-      'Rules are saved. They do not run on new mail in this mailbox at the moment.';
+    const OFF_NOTE = 'Rules are saved. They do not run on new mail in this mailbox at the moment.';
     (mailRules.processingFor as jest.Mock).mockResolvedValue('off');
     (mailRules.create as jest.Mock).mockResolvedValue(ruleView);
 

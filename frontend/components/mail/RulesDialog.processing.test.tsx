@@ -46,7 +46,10 @@ Object.defineProperty(globalThis, 'self', {
   configurable: true,
   writable: true,
 });
-if (typeof (dom.window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback !== 'function') {
+if (
+  typeof (dom.window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback !==
+  'function'
+) {
   const idle = dom.window as unknown as {
     requestIdleCallback: (cb: () => void) => number;
     cancelIdleCallback: (id: number) => void;
@@ -66,7 +69,10 @@ let RulesDialog: typeof import('./RulesDialog').RulesDialog;
 let PROCESSING_OFF_TEXT: string;
 
 // The dialog fetches via apiGet -> fetch; steer the one rules call per test.
-let listPayload: { rules: unknown[]; processing: 'on' | 'off' | undefined } = { rules: [], processing: 'off' };
+let listPayload: { rules: unknown[]; processing: 'on' | 'off' | undefined } = {
+  rules: [],
+  processing: 'off',
+};
 
 // useRouter (next/navigation) throws unless an AppRouterContext is mounted.
 const mockRouter: AppRouterInstance = {
@@ -128,7 +134,10 @@ describe('RulesDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     );
     const text = document.body.textContent ?? '';
     assert.doesNotMatch(text, /so your inbox sorts itself/);
-    assert.doesNotMatch(text, /Automatically file, archive, or mark mail as it arrives in owner@example\.test\./);
+    assert.doesNotMatch(
+      text,
+      /Automatically file, archive, or mark mail as it arrives in owner@example\.test\./,
+    );
   });
 
   it('keeps the automatic-filing promise when the mailbox does process automatically', async () => {
@@ -177,6 +186,9 @@ describe('RulesDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     const text = document.body.textContent ?? '';
     assert.doesNotMatch(text, /so your inbox sorts itself/);
     assert.doesNotMatch(text, /They do not run on new mail in this mailbox at the moment./);
-    assert.doesNotMatch(text, /Automatically file, archive, or mark mail as it arrives in owner@example\.test\./);
+    assert.doesNotMatch(
+      text,
+      /Automatically file, archive, or mark mail as it arrives in owner@example\.test\./,
+    );
   });
 });
