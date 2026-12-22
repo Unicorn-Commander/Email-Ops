@@ -36,6 +36,7 @@ const REFUSED_TO_PATS: string[] = [
   'PATCH provisioning/workspaces',
   'PATCH provisioning/workspaces/:workspaceId',
   'DELETE provisioning/workspaces/:workspaceId/members/:subject',
+  'POST provisioning/workspaces/:workspaceId/members',
   'POST webhooks/twilio',
   'POST webhooks/postmark',
   'GET invites/mine',

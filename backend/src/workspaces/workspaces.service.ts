@@ -393,7 +393,8 @@ export class WorkspacesService {
 
     const data: Prisma.MembershipUpdateManyMutationInput = {
       ...(patch.role !== undefined ? { role: patch.role } : {}),
-      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      // EO-MEMBER-ADD-1: a status write that is not REVOKED clears the mark with it.
+      ...(patch.status !== undefined ? { status: patch.status, revokedSource: null } : {}),
       ...(patch.mailboxScope !== undefined ? { mailboxScope: patch.mailboxScope } : {}),
     };
     // Last-owner protection — the count check + the write run in ONE transaction

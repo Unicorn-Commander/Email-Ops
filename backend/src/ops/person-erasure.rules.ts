@@ -71,11 +71,12 @@ export function erasureRules(person: ErasureIdentity): ErasureRule[] {
   });
   rules.push({
     table: 'memberships',
-    column: 'userKey,status,revokedAt,isDefault',
+    column: 'userKey,status,revokedAt,revokedSource,isDefault',
     action: 'KEEP key; REVOKED tombstone',
     where: matches('userKey', keys),
-    set: Prisma.sql`status = 'REVOKED', "revokedAt" = COALESCE("revokedAt", CURRENT_TIMESTAMP), "isDefault" = false`,
-    remaining: Prisma.sql`${matches('userKey', keys)} AND (status <> 'REVOKED' OR "revokedAt" IS NULL OR "isDefault")`,
+    // EO-MEMBER-ADD-1: an erased person is never opened again by a control-plane ADD.
+    set: Prisma.sql`status = 'REVOKED', "revokedAt" = COALESCE("revokedAt", CURRENT_TIMESTAMP), "revokedSource" = 'WORKSPACE', "isDefault" = false`,
+    remaining: Prisma.sql`${matches('userKey', keys)} AND (status <> 'REVOKED' OR "revokedAt" IS NULL OR "revokedSource" IS DISTINCT FROM 'WORKSPACE' OR "isDefault")`,
   });
   remove('personal_access_tokens', 'userId');
   remove('approval_sessions', 'userId');
