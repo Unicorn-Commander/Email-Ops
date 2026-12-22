@@ -57,12 +57,16 @@ export function NeedsReconnectNotice({
   mode = 'sign_in',
   signInAgain = signInAgainWithExistingFlow,
   reconnect,
+  reconnectDisabled = false,
 }: {
   mode?: NeedsReconnectWord;
   /** Test seam. Production uses the app's existing sign-out-and-sign-in path. */
   signInAgain?: (navigate?: (url: string) => void) => void;
   /** Test seam. Production runs the page's existing connect flow for the provider. */
   reconnect?: () => void;
+  /** EO-REFRESH-RECONNECT-3: while a connect is already in flight the button
+   *  stays disabled, exactly like the card's own Connect button. */
+  reconnectDisabled?: boolean;
 }) {
   if (mode === 'relink') {
     return (
@@ -71,7 +75,12 @@ export function NeedsReconnectNotice({
         className="flex flex-wrap items-center gap-3 rounded-token border border-warning/30 bg-warning-subtle px-3 py-2.5"
       >
         <p className="min-w-0 flex-1 text-sm leading-6 text-secondary">{RELINK_NOTICE_TEXT}</p>
-        <Button size="sm" className="shrink-0" onClick={() => reconnect?.()}>
+        <Button
+          size="sm"
+          className="shrink-0"
+          disabled={reconnectDisabled}
+          onClick={() => reconnect?.()}
+        >
           Connect again
         </Button>
       </div>

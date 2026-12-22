@@ -187,12 +187,19 @@ describe('ConnectedAccountsService', () => {
               (where.workspaceId?.in ?? []).includes(row.workspaceId),
           ),
       );
+      // EO-REFRESH-RECONNECT-3: the clear is fenced on the EXACT stamp value
+      // the read returned (like the inbound watcher's clearNeedsReconnect),
+      // so the fake only clears a row whose current stamp still equals it.
       (tx.mailboxAccount.updateMany as jest.Mock).mockImplementation(
         async ({ where, data }: any) => {
           const row = rows.find(
             (item) =>
               item.id === where.id &&
-              (where.needsReconnectAt?.not === null ? item.needsReconnectAt != null : true),
+              (where.needsReconnectAt instanceof Date
+                ? item.needsReconnectAt?.getTime() === where.needsReconnectAt.getTime()
+                : where.needsReconnectAt?.not === null
+                  ? item.needsReconnectAt != null
+                  : true),
           );
           if (!row) return { count: 0 };
           Object.assign(row, data);
@@ -259,10 +266,30 @@ describe('ConnectedAccountsService', () => {
       }
     });
 
-    it('answers relink when any own stamped mailbox lost the provider link', async () => {
+    // EO-REFRESH-RECONNECT-3: a mixed set answers the broader repair (linking
+    // needs a stored sign-in), so sign_in wins whenever ANY row is not a
+    // plain not_linked, in either order; relink needs EVERY row not_linked.
+    it('answers sign_in for mixed reasons whichever order the rows come in', async () => {
+      for (const order of [
+        ['no_session', 'not_linked'],
+        ['not_linked', 'no_session'],
+      ]) {
+        rows = order.map((reason, i) => ownRow(`mb-mixed-${i}`, 'gmail', reason));
+        const res = await listWithDeadLink();
+        expect(res.accounts[0]?.needsReconnect).toBe('sign_in');
+      }
+      rows = [
+        ownRow('mb-unknown', 'gmail', 'not_linked'),
+        ownRow('mb-x', 'gmail', 'a-reason-tomorrow'),
+      ];
+      const res = await listWithDeadLink();
+      expect(res.accounts[0]?.needsReconnect).toBe('sign_in');
+    });
+
+    it('answers relink only when EVERY own stamped mailbox lost the provider link', async () => {
       rows.push(
-        ownRow('mb-session', 'gmail', 'no_session'),
-        ownRow('mb-unlinked', 'gmail', 'not_linked'),
+        ownRow('mb-unlinked-1', 'gmail', 'not_linked'),
+        ownRow('mb-unlinked-2', 'gmail', 'not_linked'),
       );
       const res = await listWithDeadLink();
       expect(res.accounts[0]?.needsReconnect).toBe('relink');
@@ -318,6 +345,90 @@ describe('ConnectedAccountsService', () => {
       const own = rows.find((row) => row.id === 'mb-own-gmail')!;
       expect(own.needsReconnectAt).toBeNull();
       expect(own.needsReconnectReason).toBeNull();
+      // EO-REFRESH-RECONNECT-3: the clear carries the EXACT stamp value the
+      // read returned, not merely needsReconnectAt: { not: null }.
+      expect(
+        (tx.mailboxAccount.updateMany as jest.Mock).mock.calls[0]![0].where.needsReconnectAt,
+      ).toEqual(stamped);
+    });
+
+    it('leaves a row stamped again between read and write stamped (exact-stamp fence)', async () => {
+      const restamped = new Date('2026-12-21T11:00:00.000Z');
+      const base = (
+        prisma.systemClient.mailboxAccount.findMany as jest.Mock
+      ).getMockImplementation()!;
+      (prisma.systemClient.mailboxAccount.findMany as jest.Mock).mockImplementation(
+        async (args: any) => {
+          // Copies, like a Prisma select: what the service holds is the
+          // value READ, not a live view of the row.
+          const answer = ((await base(args)) as Row[]).map((row) => ({ ...row }));
+          // The sweep stamps the row again right after this read: the clear
+          // fenced on the value READ must not wipe the newer mark.
+          for (const row of answer) {
+            rows.find((item) => item.id === row.id)!.needsReconnectAt = restamped;
+          }
+          return answer;
+        },
+      );
+      rows.push(ownRow('mb-restamp', 'gmail', 'no_session'));
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts[0]?.needsReconnect).toBe(false);
+      const row = rows.find((item) => item.id === 'mb-restamp')!;
+      expect(row.needsReconnectAt).toEqual(restamped);
+      expect(row.needsReconnectReason).toBe('no_session');
+    });
+
+    it('never clears a stamped row in a workspace where the caller is not ACTIVE (link live)', async () => {
+      // ws-5 is not in the caller's ACTIVE memberships: the live link clears
+      // only rows inside the caller's ACTIVE workspaces; this row stays.
+      rows.push(ownRow('mb-left-ws-live', 'gmail', 'no_session', { workspaceId: 'ws-5' }));
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts[0]?.needsReconnect).toBe(false);
+      expect(rows.find((row) => row.id === 'mb-left-ws-live')!.needsReconnectAt).toEqual(stamped);
+      expect(tx.mailboxAccount.updateMany as jest.Mock).not.toHaveBeenCalled();
+    });
+
+    it('answers needsReconnect:null when the update fails and the list still answers', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      rows.push(ownRow('mb-own-gmail', 'gmail', 'no_session'));
+      (tx.mailboxAccount.updateMany as jest.Mock).mockRejectedValue(
+        new Error('db down at secret-host.example.com'),
+      );
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts).toEqual([
+        { provider: 'gmail', linked: true, needsReconnect: null },
+        { provider: 'microsoft', linked: true, needsReconnect: false },
+      ]);
+      expect(rows.find((row) => row.id === 'mb-own-gmail')!.needsReconnectAt).toEqual(stamped);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toContain('needs-reconnect read');
+      expect(String(warn.mock.calls[0]![0])).not.toContain('secret-host');
+      warn.mockRestore();
+    });
+
+    it('reads the ACTIVE memberships once per list read, not once per provider', async () => {
+      await service().listConnectedAccounts(user);
+      expect(membership.listActiveMemberships).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers needsReconnect:null for every provider when the membership read fails, list still comes', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      (membership.listActiveMemberships as jest.Mock).mockRejectedValue(
+        new Error('db down at secret-host.example.com'),
+      );
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts).toEqual([
+        { provider: 'gmail', linked: true, needsReconnect: null },
+        { provider: 'microsoft', linked: true, needsReconnect: null },
+      ]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      for (const [line] of warn.mock.calls) {
+        expect(String(line)).toContain('needs-reconnect membership read');
+        expect(String(line)).not.toContain('@');
+        expect(String(line)).not.toContain('secret-host');
+        expect(String(line)).not.toContain('db down');
+      }
+      warn.mockRestore();
     });
 
     it('leaves another person stamped row untouched when clearing at link completion', async () => {

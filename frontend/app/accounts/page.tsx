@@ -717,11 +717,17 @@ function AccountCard({
       <div className="space-y-5 border-t border-subtle p-5">
         {/* EO-REFRESH-RECONNECT-2 (send-back P1-1): sign_in shows the sign-in
             notice; relink says the mailbox must be connected again and its
-            button runs the SAME connect flow the card's Connect button uses.
+            button runs the SAME connect flow the card's Connect button uses,
+            disabled while a connect is in flight exactly like that button
+            (EO-REFRESH-RECONNECT-3), so two clicks cannot start two links.
             false, null (the server read failed) and a missing field render
             as today. */}
         {reconnectMode && (
-          <NeedsReconnectNotice mode={reconnectMode} reconnect={() => void connect()} />
+          <NeedsReconnectNotice
+            mode={reconnectMode}
+            reconnect={() => void connect()}
+            reconnectDisabled={linking}
+          />
         )}
 
         <section>
