@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
+import { mcpScopesSupportedForMode, readMcpOwnScopeMode } from '../mcp-own-scope';
 
 export const MCP_PATH = '/api/v1/mcp';
 export const PROTECTED_RESOURCE_PATH = '/.well-known/oauth-protected-resource';
@@ -8,7 +9,9 @@ export const RESOURCE_DOCUMENTATION_URL = 'https://unicorncommander.ai/platform/
 
 // Exactly what Keycloak's anonymous-DCR policy allows; the realm scope `mcp` carries this app's audience + uc_uid.
 // PAT scopes (mail:read, …) are NOT OAuth scopes: advertising them makes DCR registration fail (403).
-export const EMAIL_OPS_MCP_SCOPES = ['openid', 'profile', 'email', 'offline_access', 'mcp'];
+// EO-OA1-OWN-SCOPE-1: this is the mode-`off` list; modes log/enforce add Email-Ops'
+// own scope `mcp-email-ops` (log keeps `mcp` so connected clients keep working).
+export const EMAIL_OPS_MCP_SCOPES = mcpScopesSupportedForMode('off');
 
 export interface ConfigReader {
   get<T = any>(propertyPath: string, defaultValue?: T): T;
@@ -41,7 +44,9 @@ export class OAuthDiscoveryService {
       resource: `${publicOrigin}${MCP_PATH}`,
       authorization_servers: [this.getAuthorizationServer()],
       bearer_methods_supported: ['header'],
-      scopes_supported: [...EMAIL_OPS_MCP_SCOPES],
+      scopes_supported: mcpScopesSupportedForMode(
+        readMcpOwnScopeMode((key) => this.config.get<string>(key)),
+      ),
       resource_name: 'Email-Ops MCP',
       resource_documentation: RESOURCE_DOCUMENTATION_URL,
     };

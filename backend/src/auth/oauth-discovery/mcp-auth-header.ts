@@ -5,6 +5,7 @@ import {
   PROTECTED_RESOURCE_PATH,
   resolvePublicOrigin,
 } from './oauth-discovery.service';
+import { MCP_OWN_SCOPE } from '../mcp-own-scope';
 
 export const MCP_REALM = 'email-ops-mcp';
 
@@ -51,6 +52,24 @@ export function setMcpUnauthorizedHeader(
   response.setHeader(
     'WWW-Authenticate',
     `Bearer realm="${MCP_REALM}", resource_metadata="${metadataUrl}"${error}`,
+  );
+}
+
+/**
+ * EO-OA1-OWN-SCOPE-1: the RFC 6750 challenge for a sign-in token that lacks
+ * Email-Ops' own MCP scope in enforce mode: same 401 shape as the existing
+ * challenge, with error="insufficient_scope" and the wanted scope named.
+ */
+export function setMcpMissingOwnScopeHeader(
+  request: Request,
+  response: Response,
+  config?: ConfigReader,
+): void {
+  if (!isMcpRequest(request)) return;
+  const metadataUrl = `${resolvePublicOrigin(request, config)}${PROTECTED_RESOURCE_PATH}${MCP_PATH}`;
+  response.setHeader(
+    'WWW-Authenticate',
+    `Bearer realm="${MCP_REALM}", resource_metadata="${metadataUrl}", error="insufficient_scope", scope="${MCP_OWN_SCOPE}"`,
   );
 }
 
