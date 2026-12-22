@@ -519,11 +519,12 @@ export class EngineMailProvider extends MailProviderPort {
       );
       throw this.credentialsCheckUnavailable();
     }
-    // 'not-linked' is definitive (no session / grant denied / alias not
-    // linked): a needs-reconnect verdict, never a bare null.
+    // 'not-linked' is definitive (no stored session / grant denied / alias
+    // not linked): a needs-reconnect verdict carrying the broker's cause
+    // (F3), never a bare null.
     return outcome.status === 'token'
       ? this.credentialsFor(provider, outcome.token)
-      : { needsReconnect: true, reason: 'not_linked' };
+      : { needsReconnect: true, reason: outcome.cause };
   }
 
   /**

@@ -28,15 +28,18 @@ export type { MailReadStatus } from './mail-read-status';
 
 /**
  * EO-REFRESH-RECONNECT-1: the DEFINITIVE "the owner's sign-in session is gone"
- * verdict of an external delta-poll, with a machine-readable reason code. The
- * owner can only fix it by signing in again (storeKcRefreshToken clears the
- * stamped state) or re-linking the account. A transient fault (broker 5xx,
- * network, database) is NOT a verdict: it still throws, so the watcher keeps
- * today's warn + retry. Never carries an email address or a token.
+ * verdict of an external delta-poll, with a machine-readable reason code that
+ * says what the owner has to do (F3): no owner key on the mailbox (no_owner),
+ * no User row for it (no_user), no stored Keycloak session (no_session), a
+ * definitive refresh-grant denial (grant_denied), or a live session with the
+ * account not linked (not_linked). A transient fault (broker 5xx, a rejected
+ * client, network, database) is NOT a verdict: it still throws, so the
+ * watcher keeps today's warn + retry. Never carries an email address or a
+ * token.
  */
 export type MailProviderNeedsReconnect = {
   needsReconnect: true;
-  reason: 'no_owner' | 'no_user' | 'not_linked';
+  reason: 'no_owner' | 'no_user' | 'no_session' | 'grant_denied' | 'not_linked';
 };
 
 export interface MailProviderSendRequest {
