@@ -1279,8 +1279,13 @@ export interface AgentMailboxAgentSummary {
 }
 
 export interface AgentMailboxStats {
-  unread?: number;
-  total?: number;
+  /**
+   * EO-AGENT-VIEW-UNREAD-UNKNOWN-1: null = the mailbox's counts read FAILED or
+   * has no row (unknown — render "Unread unknown", never "0 unread").
+   * undefined = the agent has no mailbox. A real 0 stays 0.
+   */
+  unread?: number | null;
+  total?: number | null;
   lastActivityAt?: string | null;
 }
 
@@ -1297,7 +1302,12 @@ export interface AgentMailboxViewResponse {
 
 export interface AgentMailboxRosterItem {
   agent: AgentMailboxAgentSummary;
-  mailbox: { address: string | null; unread: number; pending: number };
+  mailbox: {
+    address: string | null;
+    /** null = the counts read FAILED or has no row for this mailbox (unknown, not 0). */
+    unread: number | null;
+    pending: number;
+  };
 }
 
 export interface AgentMailboxRosterResponse {
