@@ -8,10 +8,16 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
+import {
+  AgentActionKind,
+  MailboxOwnerKind,
+  MembershipStatus,
+  Prisma,
+  WorkspaceRole,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CalendarBridgeClient, CalendarBridgeError } from '../calendar/calendar-bridge.client';
-import { tenancyEnabled } from '../common/workspace/feature-flags';
+import { removalDeactivatesMailboxes, tenancyEnabled } from '../common/workspace/feature-flags';
 import {
   eventAtIsTooFarAhead,
   lockMemberRows,
@@ -68,6 +74,14 @@ export interface MemberRemovalOptions {
    * or replayed DELETE cannot move the fence back.
    */
   eventAt?: Date | null;
+  /**
+   * EO-REMOVAL-DEACTIVATE-1: the acting principal's uc uid, named in the
+   * mailbox-deactivation audit row the removal writes when
+   * EO_REMOVAL_DEACTIVATES_MAILBOXES is on. Callers with a logged-in user
+   * pass it; the control-plane DELETE route has none and the audit then
+   * names the removal lane itself (`member-removal`).
+   */
+  actorUcUid?: string | null;
 }
 
 const NOTHING: RevocationPlan = {
@@ -105,6 +119,10 @@ class LastOwnerRefusal extends Error {}
  *   not enforce membership at request time);
  * - the per-user Keycloak refresh token is cleared on every removal, ending
  *   calendar/broker access from every workspace until the next sign-in;
+ * - with `EO_REMOVAL_DEACTIVATES_MAILBOXES` ON (default OFF, today's behavior
+ *   is leaving mailboxes active and polled): the mailboxes this person OWNS
+ *   in this workspace are deactivated with the disconnect write and an audit
+ *   row names the actor and the count;
  * - revocation is a `revokedAt` stamp, so a credential never comes back when
  *   the person is added again.
  *
@@ -316,6 +334,19 @@ export class MemberRemovalService {
         });
         await tx.agentGrant.deleteMany({ where: { workspaceId, memberKey: { in: personKeys } } });
 
+        // EO-REMOVAL-DEACTIVATE-1 (default-OFF flag): with the flag on the
+        // removed person's OWNED mailboxes in THIS workspace stop being
+        // polled. Same write `deactivateOwnedMailboxes` makes, same ownership
+        // rule; history kept; never `disconnectProvider` (it would unlink the
+        // broker identity, which is per-person, not per-workspace).
+        const mailboxesDeactivated = await this.deactivateOwnedMailboxes(
+          tx,
+          workspaceId,
+          subject,
+          personKeys,
+          options.actorUcUid ?? null,
+        );
+
         return {
           removed: wasMember,
           revoked: {
@@ -352,6 +383,76 @@ export class MemberRemovalService {
       }
     }
     return result;
+  }
+
+  /** Feature-flag reads go through ConfigService when present, else the env. */
+  private envValue(key: string): string | undefined {
+    return this.config?.get<string>(key) ?? process.env[key];
+  }
+
+  /**
+   * EO-REMOVAL-DEACTIVATE-1 (flag `EO_REMOVAL_DEACTIVATES_MAILBOXES`, default
+   * OFF): inside the removal transaction, deactivate the mailboxes the removed
+   * person OWNS in this workspace so they stop being polled.
+   *
+   * Ownership is decided exactly as `deactivateOwnedMailboxes` in
+   * connected-accounts.service.ts decides it: "Rows are matched by owner key,
+   * so another user's link in the same workspace is not updated and nothing
+   * is deleted" — the row must carry `ownerKind: HUMAN` and an `ownerKey` in
+   * the person's keys (User.id or User.keycloakId, every key the person is
+   * known by). A SHARED or AGENT-owned mailbox never matches, and no mailbox
+   * outside THIS workspace is touched (the write is scoped by `workspaceId`).
+   *
+   * The write is the same one disconnect makes: `active: false`,
+   * `inboundCursor: null` (`isDefault: false` when the row was the default;
+   * no replacement default is promoted — that would write another member's
+   * row). No row is deleted: history stays. An audit row names the actor and
+   * the deactivated count, written in the same transaction.
+   */
+  private async deactivateOwnedMailboxes(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    subject: string,
+    ownerKeys: string[],
+    actor: string | null,
+  ): Promise<number> {
+    if (!removalDeactivatesMailboxes((key) => this.envValue(key))) return 0;
+    const owned = await tx.mailboxAccount.findMany({
+      where: {
+        workspaceId,
+        ownerKind: MailboxOwnerKind.HUMAN,
+        ownerKey: { in: ownerKeys },
+      },
+      select: { id: true, active: true, isDefault: true },
+    });
+    let count = 0;
+    for (const row of owned) {
+      if (!row.active) continue;
+      await tx.mailboxAccount.update({
+        where: { id: row.id },
+        data: row.isDefault
+          ? { active: false, isDefault: false, inboundCursor: null }
+          : { active: false, inboundCursor: null },
+      });
+      count += 1;
+    }
+    if (count > 0) {
+      const actorName = actor || 'member-removal';
+      await tx.agentActionEvent.create({
+        data: {
+          workspaceId,
+          kind: AgentActionKind.MAILBOX_UPDATED,
+          actorUcUid: actorName,
+          detail: JSON.stringify({
+            action: 'member_removal_deactivate',
+            actor: actorName,
+            subject,
+            mailboxes_deactivated: count,
+          }),
+        },
+      });
+    }
+    return count;
   }
 
   /** Keep credential-bearing objects out of the logging scope entirely. */
