@@ -206,9 +206,7 @@ export function aggregateInboundProcessing(
  * workspace's processing state, so the UI and the MCP tools cannot drift
  * apart. When on there is nothing to warn about, so the note is empty.
  */
-export function inboundWorkspaceProcessingNote(
-  state: WorkspaceProcessingState,
-): string {
+export function inboundWorkspaceProcessingNote(state: WorkspaceProcessingState): string {
   if (state === 'partial') {
     return 'Blocking is saved. It does not run yet for some mailboxes of this workspace.';
   }

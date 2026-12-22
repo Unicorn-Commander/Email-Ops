@@ -139,7 +139,11 @@ afterEach(() => {
 });
 
 function renderDialog(payload: { items: Policy[]; processing?: Processing }) {
-  listPayload = { items: payload.items, count: payload.items.length, processing: payload.processing };
+  listPayload = {
+    items: payload.items,
+    count: payload.items.length,
+    processing: payload.processing,
+  };
   return testing.render(
     React.createElement(
       AppRouterContext.Provider,
@@ -179,10 +183,7 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
       },
       { timeout: 5000 },
     );
-    assert.doesNotMatch(
-      document.body.textContent ?? '',
-      /automatic processing is switched off/,
-    );
+    assert.doesNotMatch(document.body.textContent ?? '', /automatic processing is switched off/);
   });
 
   it('shows no notice for blocked senders while every mailbox processes', async () => {

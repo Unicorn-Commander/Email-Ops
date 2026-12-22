@@ -713,9 +713,7 @@ describe('EmailOpsTools', () => {
     it('the happy path writes once; the answer carries processing + processing_note', async () => {
       const rule = { scope: 'ADDRESS', pattern: 'spam@example.com', kind: 'BLOCK' };
       const senderPolicy: Partial<SenderPolicyService> = {
-        blockingProcessing: jest
-          .fn()
-          .mockResolvedValue('partial' as WorkspaceProcessingState),
+        blockingProcessing: jest.fn().mockResolvedValue('partial' as WorkspaceProcessingState),
         set: jest.fn().mockResolvedValue(rule),
       };
       const t = toolsWith(senderPolicy);

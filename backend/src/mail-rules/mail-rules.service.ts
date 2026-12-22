@@ -149,11 +149,7 @@ export class MailRulesService {
   ): Promise<InboundProcessingState> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const mailbox = await this.assertMailbox(tx, workspaceId, ucUid, mailboxId);
-      return inboundProcessingForProvider(
-        mailbox.provider,
-        this.mailEngineName,
-        mailbox.active,
-      );
+      return inboundProcessingForProvider(mailbox.provider, this.mailEngineName, mailbox.active);
     });
   }
 

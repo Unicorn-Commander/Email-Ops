@@ -175,8 +175,7 @@ export function SendersDialog({
   const trusted = policies.filter((p) => p.kind === 'ALLOW');
   // The saved-but-not-running notice: shown for ANY saved rule (blocked or
   // trusted), and only while the state is the exact 'off' or 'partial' word.
-  const notice =
-    policies.length > 0 ? senderListNoticeText(processing, blocked.length > 0) : null;
+  const notice = policies.length > 0 ? senderListNoticeText(processing, blocked.length > 0) : null;
 
   return (
     <Dialog

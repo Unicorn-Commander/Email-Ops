@@ -46,11 +46,10 @@ describe('SenderPolicyService.blockingProcessing (the workspace-wide state)', ()
     const mailboxRows = rows.map((r) => ({ ...r, active: r.active ?? true }));
     // One double answers BOTH the scope resolver's id query and the service's
     // provider query: an `id: { in }` where narrows, otherwise every row.
-    const findMany = jest.fn(
-      async ({ where }: { where: Record<string, any> }) =>
-        where.id?.in
-          ? mailboxRows.filter((r) => (where.id.in as string[]).includes(r.id))
-          : mailboxRows,
+    const findMany = jest.fn(async ({ where }: { where: Record<string, any> }) =>
+      where.id?.in
+        ? mailboxRows.filter((r) => (where.id.in as string[]).includes(r.id))
+        : mailboxRows,
     );
     const tx = { mailboxAccount: { findMany } };
     // No membership/user on the double: the caller is ungoverned, so the
