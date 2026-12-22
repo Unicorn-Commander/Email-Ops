@@ -39,8 +39,11 @@ import {
   IsOptional,
   IsString,
   MaxLength,
+  MinLength,
 } from 'class-validator';
 import { MailboxOwnerKind, User, WorkspaceRole } from '@prisma/client';
+import { AdoptRoute, AdoptSwitchGuard } from './adopt-switch.guard';
+import { ADOPT_THROTTLE } from '../auth/identity-throttle';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/workspace/workspace-membership.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -71,6 +74,14 @@ class CreateMailboxDto {
   @IsOptional() @IsString() @MaxLength(255) owner_key?: string;
   @IsOptional() @IsBoolean() postmark_lane?: boolean;
   @IsOptional() @IsBoolean() is_default?: boolean;
+}
+
+class AdoptMailboxDto {
+  @IsString() @MaxLength(320) email_address!: string;
+  /** The one-time credential the source install showed. Never logged or echoed. */
+  @IsString() @MinLength(1) @MaxLength(512) credential!: string;
+  /** Optional: the source's inbound cursor (ISO receivedAt). Null baselines. */
+  @IsOptional() @IsISO8601() @MaxLength(64) inbound_cursor?: string;
 }
 
 class ConnectMailboxDto {
@@ -130,7 +141,7 @@ function htmlToText(html: string): string {
 @ApiTags('mailboxes')
 @ApiBearerAuth()
 @Controller('workspaces/:workspaceId/mailboxes')
-@UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
+@UseGuards(AdoptSwitchGuard, JwtAuthGuard, WorkspaceMembershipGuard)
 export class MailboxAccountsController {
   constructor(
     private readonly mailboxes: MailboxAccountsService,
@@ -403,6 +414,27 @@ export class MailboxAccountsController {
     );
     if (!result) throw new NotFoundException('Mailbox not found in this workspace.');
     return result;
+  }
+
+  @AdoptRoute()
+  @HumanSessionOnly()
+  @Throttle(ADOPT_THROTTLE)
+  @Post('adopt')
+  @ApiOperation({
+    summary: 'Adopt an existing mail-engine login after proving control (owner only; switch off).',
+  })
+  @ApiResponse({ status: 403, description: 'Not an owner, or the credential was not accepted.' })
+  @ApiResponse({ status: 409, description: 'That address cannot be adopted here.' })
+  async adopt(
+    @ResolvedWorkspace() workspaceId: string,
+    @CurrentUser() user: User,
+    @Body() body: AdoptMailboxDto,
+  ) {
+    return this.mailboxes.adoptEngineAccount(workspaceId, ucUidOf(user as WithWorkspaceClaim), {
+      emailAddress: body.email_address,
+      credential: body.credential,
+      inboundCursor: body.inbound_cursor ?? null,
+    });
   }
 
   @Post()

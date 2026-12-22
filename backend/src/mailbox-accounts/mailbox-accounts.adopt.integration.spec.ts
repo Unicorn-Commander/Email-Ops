@@ -1,0 +1,255 @@
+import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { TEST_DATABASE_URL } from '../../test/test-db';
+import { PrismaService } from '../prisma/prisma.service';
+import { MailboxAccountsService } from './mailbox-accounts.service';
+
+/**
+ * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): the adopt flow on a real Postgres as the
+ * NOBYPASSRLS role email_ops_app (the system client is the BYPASSRLS one, as in
+ * production). The engine is a fake that remembers one password per login, so
+ * "proof", "rotation" and "a proof for something else buys nothing" are real.
+ */
+describe('adoptEngineAccount (integration, email_ops_app)', () => {
+  const WS_A = '0190a000-7e57-7000-8000-00000000ad01';
+  const WS_B = '0190a000-7e57-7000-8000-00000000ad02';
+  const OWNER_A = 'adopt-owner-a';
+  const OWNER_B = 'adopt-owner-b';
+  const ADMIN_A = 'adopt-admin-a';
+  const ADDR = 'dana-adopt@example.com';
+  const CRED = 'Integration-One-Time-Credential-77';
+  const PW = 'adopt-it-app-pw';
+  const WS_IDS = [WS_A, WS_B];
+
+  let admin: PrismaService;
+  let app: PrismaService;
+  const prevAdminUrl = process.env.ADMIN_DATABASE_URL;
+  const prevFlag = process.env.ADOPT_ENGINE_ACCOUNT_ENABLED;
+
+  /** login -> its current password (undefined = no such login). */
+  let logins: Map<string, string>;
+  let engineCalls: string[];
+  let grantOk: boolean;
+
+  const engine = () => ({
+    isConfigured: () => true,
+    jmapPrincipal: () => 'hq@example.com',
+    verifyLogin: async (a: string, pw: string) => {
+      engineCalls.push('verifyLogin');
+      await new Promise((r) => setTimeout(r, 150));
+      return logins.get(a) === pw ? 'valid' : 'invalid';
+    },
+    setPassword: async (a: string, pw: string) => {
+      engineCalls.push('setPassword');
+      logins.set(a, pw);
+      return { provisioned: true, reason: null };
+    },
+    grantJmapDelegation: async () => {
+      engineCalls.push('grant');
+      return grantOk
+        ? { provisioned: true, reason: null }
+        : { provisioned: false, reason: 'HTTP 500' };
+    },
+    ensureAccount: async () => {
+      engineCalls.push('ensureAccount');
+      return { provisioned: true, reason: null };
+    },
+  });
+  const service = () => new MailboxAccountsService(app, engine() as never, {} as never);
+
+  async function cleanup() {
+    const c = admin.systemClient;
+    await c.agentActionEvent.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
+    await c.mailboxAccount.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
+    await c.mailDomain.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
+    await c.membership.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
+    await c.workspace.deleteMany({ where: { id: { in: WS_IDS } } });
+  }
+
+  beforeAll(async () => {
+    process.env.ADOPT_ENGINE_ACCOUNT_ENABLED = 'true';
+    process.env.DATABASE_URL = TEST_DATABASE_URL;
+    process.env.ADMIN_DATABASE_URL = TEST_DATABASE_URL;
+    admin = new PrismaService();
+    await admin.$connect();
+    await admin.$executeRawUnsafe(`ALTER ROLE email_ops_app LOGIN NOBYPASSRLS PASSWORD '${PW}'`);
+    const appUrl = new URL(TEST_DATABASE_URL);
+    appUrl.username = 'email_ops_app';
+    appUrl.password = PW;
+    process.env.DATABASE_URL = appUrl.toString();
+    app = new PrismaService();
+    await app.$connect();
+    await cleanup();
+    const c = admin.systemClient;
+    for (const [id, slug, domain] of [
+      [WS_A, 'ws-it-adopt-a', 'example.com'],
+      [WS_B, 'ws-it-adopt-b', 'adopt-b.example.net'],
+    ]) {
+      await c.workspace.create({ data: { id, slug, displayName: slug } });
+      await c.mailDomain.create({
+        data: { workspaceId: id, domain, verified: true },
+      });
+    }
+    const m = (userKey: string, workspaceId: string, role: 'OWNER' | 'ADMIN') => ({
+      userKey,
+      workspaceId,
+      role,
+      status: 'ACTIVE' as const,
+      mailboxScope: 'ALL' as const,
+    });
+    await c.membership.createMany({
+      data: [m(OWNER_A, WS_A, 'OWNER'), m(ADMIN_A, WS_A, 'ADMIN'), m(OWNER_B, WS_B, 'OWNER')],
+    });
+  });
+
+  afterAll(async () => {
+    if (admin) await cleanup();
+    await app?.$disconnect();
+    await admin?.$disconnect();
+    if (prevAdminUrl === undefined) delete process.env.ADMIN_DATABASE_URL;
+    else process.env.ADMIN_DATABASE_URL = prevAdminUrl;
+    if (prevFlag === undefined) delete process.env.ADOPT_ENGINE_ACCOUNT_ENABLED;
+    else process.env.ADOPT_ENGINE_ACCOUNT_ENABLED = prevFlag;
+  });
+
+  beforeEach(async () => {
+    logins = new Map([[ADDR, CRED]]);
+    engineCalls = [];
+    grantOk = true;
+    const c = admin.systemClient;
+    await c.agentActionEvent.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
+    await c.mailboxAccount.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
+  });
+
+  const rows = () =>
+    admin.systemClient.mailboxAccount.findMany({
+      where: { emailAddress: { equals: ADDR, mode: 'insensitive' } },
+    });
+  const audits = (ws: string) =>
+    admin.systemClient.agentActionEvent.findMany({
+      where: { workspaceId: ws },
+      orderBy: { createdAt: 'asc' },
+    });
+
+  it('happy path on real rows: proof, rotation, REGISTERED, grant, PROVISIONED', async () => {
+    const view = await service().adoptEngineAccount(WS_A, OWNER_A, {
+      emailAddress: ADDR,
+      credential: CRED,
+      inboundCursor: '2026-12-20T10:00:00.000Z',
+    });
+    expect(view.provision_state).toBe('PROVISIONED');
+    expect(engineCalls).toEqual(['verifyLogin', 'setPassword', 'grant']);
+    // The credential is dead; the login holds a password only this install set.
+    expect(logins.get(ADDR)).not.toBe(CRED);
+    const [row] = await rows();
+    expect(row).toMatchObject({
+      workspaceId: WS_A,
+      provisionState: 'PROVISIONED',
+      active: true,
+      adoptHoldReason: null,
+      inboundCursor: '2026-12-20T10:00:00.000Z',
+    });
+    const a = await audits(WS_A);
+    expect(a.map((x) => x.kind)).toEqual(['PROVISION_REQUESTED', 'PROVISION_APPLIED']);
+    expect(a.every((x) => x.actorUcUid === OWNER_A && x.detail?.includes(ADDR))).toBe(true);
+    expect(JSON.stringify(a)).not.toContain(CRED);
+  });
+
+  it('wrong credential: 403, no row, the login is untouched, audit started+refused', async () => {
+    await expect(
+      service().adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: 'wrong' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(await rows()).toHaveLength(0);
+    expect(logins.get(ADDR)).toBe(CRED);
+    expect(engineCalls).toEqual(['verifyLogin']);
+    expect((await audits(WS_A)).map((x) => x.kind)).toEqual([
+      'PROVISION_REQUESTED',
+      'PROVISION_FAILED',
+    ]);
+  });
+
+  it('an ADMIN (not an owner) is refused with no engine call and no audit row', async () => {
+    await expect(
+      service().adoptEngineAccount(WS_A, ADMIN_A, { emailAddress: ADDR, credential: CRED }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(engineCalls).toEqual([]);
+    expect(await rows()).toHaveLength(0);
+  });
+
+  it('an owner of ANOTHER workspace is refused here', async () => {
+    await expect(
+      service().adoptEngineAccount(WS_A, OWNER_B, { emailAddress: ADDR, credential: CRED }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(engineCalls).toEqual([]);
+  });
+
+  it('two requests for the same address at the same time give ONE row and one rotation', async () => {
+    const svc = service();
+    const results = await Promise.allSettled([
+      svc.adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED }),
+      svc.adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR.toUpperCase(), credential: CRED }),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const lost = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+    expect(lost.reason).toBeInstanceOf(ConflictException);
+    expect(await rows()).toHaveLength(1);
+    expect(engineCalls.filter((c) => c === 'setPassword')).toHaveLength(1);
+  });
+
+  it('the same address raced from two WORKSPACES gives one row (the other is refused)', async () => {
+    const svc = service();
+    const results = await Promise.allSettled([
+      svc.adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED }),
+      svc.adoptEngineAccount(WS_B, OWNER_B, { emailAddress: ADDR, credential: CRED }),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(await rows()).toHaveLength(1);
+    expect(engineCalls.filter((c) => c === 'setPassword')).toHaveLength(1);
+  });
+
+  it.each([
+    ['active', true],
+    ['inactive', false],
+  ])(
+    'an address held by ANOTHER workspace (%s) is refused neutrally before the proof',
+    async (_n, active) => {
+      await admin.systemClient.mailboxAccount.create({
+        data: { workspaceId: WS_B, emailAddress: ADDR, active, kind: 'human', ownerKind: 'HUMAN' },
+      });
+      const err: any = await service()
+        .adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.message).toBe('That address cannot be adopted here.');
+      expect(engineCalls).toEqual([]);
+      expect(logins.get(ADDR)).toBe(CRED);
+      expect(await rows()).toHaveLength(1);
+    },
+  );
+
+  it('a failed grant leaves the row REGISTERED, inactive, held with a reason, and unpolled', async () => {
+    grantOk = false;
+    const err: any = await service()
+      .adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED })
+      .catch((e) => e);
+    expect(err.getStatus()).toBe(502);
+    const [row] = await rows();
+    expect(row).toMatchObject({
+      provisionState: 'REGISTERED',
+      active: false,
+      adoptHoldReason: 'delegation_grant_failed',
+    });
+    // The watcher's own filter (active: true) does not select it.
+    const polled = await admin.systemClient.mailboxAccount.findMany({
+      where: { active: true, provider: 'stalwart', emailAddress: ADDR },
+    });
+    expect(polled).toHaveLength(0);
+    expect((await audits(WS_A)).map((x) => x.kind)).toEqual([
+      'PROVISION_REQUESTED',
+      'PROVISION_FAILED',
+    ]);
+    // The row now blocks a retry with the neutral 409 until the owner deletes it.
+    await expect(
+      service().adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED }),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+});
