@@ -66,7 +66,7 @@ let RulesDialog: typeof import('./RulesDialog').RulesDialog;
 let PROCESSING_OFF_TEXT: string;
 
 // The dialog fetches via apiGet -> fetch; steer the one rules call per test.
-let listPayload: { rules: unknown[]; processing: 'on' | 'off' } = { rules: [], processing: 'off' };
+let listPayload: { rules: unknown[]; processing: 'on' | 'off' | undefined } = { rules: [], processing: 'off' };
 
 // useRouter (next/navigation) throws unless an AppRouterContext is mounted.
 const mockRouter: AppRouterInstance = {
@@ -145,5 +145,38 @@ describe('RulesDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     const text = document.body.textContent ?? '';
     assert.match(text, /so your inbox sorts itself/);
     assert.doesNotMatch(text, /automatic processing is switched off for this mailbox/);
+  });
+
+  it('names the mailbox without promising either outcome when the state is unknown', async () => {
+    // A response with no processing field must not let the dialog claim the
+    // mail is filed — or that it is not.
+    listPayload = { rules: [], processing: undefined };
+    testing.render(
+      React.createElement(
+        AppRouterContext.Provider,
+        { value: mockRouter },
+        React.createElement(RulesDialog, {
+          open: true,
+          onClose: () => undefined,
+          workspaceId: 'ws-1',
+          mailboxId: 'mb-1',
+          mailboxLabel: 'owner@example.test',
+          folders: [],
+        }),
+      ),
+    );
+    await testing.waitFor(
+      () => {
+        assert.match(
+          document.body.textContent ?? '',
+          /Rules file, archive, or mark the mail that arrives in this mailbox\./,
+        );
+      },
+      { timeout: 5000 },
+    );
+    const text = document.body.textContent ?? '';
+    assert.doesNotMatch(text, /so your inbox sorts itself/);
+    assert.doesNotMatch(text, /automatic processing is switched off for this mailbox/);
+    assert.doesNotMatch(text, /Automatically file, archive, or mark mail as it arrives in owner@example\.test\./);
   });
 });
