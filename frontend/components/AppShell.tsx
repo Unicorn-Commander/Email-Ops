@@ -167,14 +167,14 @@ export function Topbar({
   // before; no control is removed, only hidden when there is no room.
   return (
     <header className="shrink-0 border-b border-subtle bg-surface-raised">
-      <div className="@container flex h-12 items-center gap-3 pl-3 pr-3.5">
+      <div className="[container-type:inline-size] flex h-12 items-center gap-3 pl-3 pr-3.5">
         {/* Brand mark — the icon rail is brand-less, so identity lives here (matches /mail). */}
         <div className="flex shrink-0 items-center gap-2.5 pr-1">
           <div className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-[7px] bg-gradient-to-br from-accent to-[rgb(var(--accent-2))] text-sm font-bold text-white shadow-[0_2px_8px_-1px_rgb(var(--accent)/0.55)]">
             ◐
           </div>
-          <div className="hidden whitespace-nowrap text-[14px] font-semibold tracking-[-0.01em] text-primary @[58rem]:block">
-            Email-Ops <span className="hidden font-medium text-tertiary @[66rem]:inline">/ Command</span>
+          <div className="hidden whitespace-nowrap text-[14px] font-semibold tracking-[-0.01em] text-primary [@container(min-width:58rem)]:block">
+            Email-Ops <span className="hidden font-medium text-tertiary [@container(min-width:72rem)]:inline">/ Command</span>
           </div>
         </div>
 
@@ -222,7 +222,7 @@ export function Topbar({
 
         <div className="ml-auto flex items-center gap-2">
           <Tooltip content="Command menu: jump anywhere, run any action (⌘K on the Mail page)">
-            <div className="hidden rounded-token border border-subtle bg-surface-raised px-2.5 py-1.5 text-xs text-tertiary @[58rem]:block">
+            <div className="hidden rounded-token border border-subtle bg-surface-raised px-2.5 py-1.5 text-xs text-tertiary [@container(min-width:58rem)]:block">
               Cmd+K
             </div>
           </Tooltip>
@@ -248,7 +248,7 @@ export function Topbar({
               size="sm"
               onClick={onTogglePause}
               className={cn(
-                'hidden @[34rem]:inline-flex',
+                'hidden [@container(min-width:34rem)]:inline-flex',
                 agentsPaused && 'border-warning/30 bg-warning-subtle text-warning',
               )}
             >

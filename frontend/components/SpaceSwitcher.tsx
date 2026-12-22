@@ -109,7 +109,7 @@ export function SpaceSwitcher() {
         )}
       >
         {canonical ? <CanonicalGlyph kind={canonical.glyph} /> : <SpaceGlyph space={activeSpace} />}
-        <span className="hidden min-w-0 truncate @[60rem]:inline">{label}</span>
+        <span className="hidden min-w-0 truncate [@container(min-width:70rem)]:inline">{label}</span>
         <Caret open={open} />
       </button>
 
