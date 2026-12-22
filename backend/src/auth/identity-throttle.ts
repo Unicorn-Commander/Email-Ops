@@ -231,13 +231,14 @@ export class ProfiledThrottlerGuard extends ThrottlerGuard {
     const { context, throttler } = requestProps;
     const { req } = this.getRequestResponse(context);
     // EO-ADOPT-ENGINE-ACCOUNT-1 (L3): with the switch OFF the adopt route must
-    // answer exactly as an unknown route, 429 included. Its tight route cap is
-    // ignored then, so the min() below leaves only the credential profile an
-    // unknown path gets.
+    // answer exactly as an unknown route. An unknown path never reaches a
+    // throttler (no count, no x-ratelimit headers, no 429), so neither does
+    // this handler: return before the storage is touched or a header is set.
     const adoptOff =
       !!this.reflector.get<boolean>(ADOPT_ROUTE_KEY, context.getHandler()) &&
       !adoptEngineAccountEnabled();
-    const limit = adoptOff ? Number.MAX_SAFE_INTEGER : requestProps.limit;
+    if (adoptOff) return true;
+    const limit = requestProps.limit;
     const profile = throttleProfile(req);
     const profileLimit =
       throttler.name === 'short'

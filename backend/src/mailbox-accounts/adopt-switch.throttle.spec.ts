@@ -87,24 +87,37 @@ describe('adopt route, switch off, through the real global guard chain', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ email_address: 'a@example.com', credential: 'x' }),
     });
-    return { status: res.status, body: await res.json() };
+    const headers: Record<string, string> = {};
+    res.headers.forEach((v, k) => {
+      // The date and the connection details differ by nature, not by route.
+      if (!['date', 'content-length', 'etag', 'connection', 'keep-alive'].includes(k)) {
+        headers[k] = v.split(String(path)).join('<path>');
+      }
+    });
+    return { status: res.status, body: await res.json(), headers };
   };
 
-  it('five calls: never a 429, and the body is the unknown-route 404 shape', async () => {
+  it('25 calls: same status AND headers as an unknown path, no count, no 429, no x-ratelimit', async () => {
     const adoptOut = [];
     const unknownOut = [];
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 25; i++) {
       adoptOut.push(await call(adopt));
       unknownOut.push(await call(unknown));
     }
-    expect(unknownOut.map((r) => r.status)).toEqual([404, 404, 404, 404, 404]);
-    expect(adoptOut.map((r) => r.status)).toEqual([404, 404, 404, 404, 404]);
-    expect(adoptOut[4].body).toEqual({
+    expect(new Set(unknownOut.map((r) => r.status))).toEqual(new Set([404]));
+    expect(new Set(adoptOut.map((r) => r.status))).toEqual(new Set([404]));
+    for (let i = 0; i < 25; i++) {
+      expect(adoptOut[i].headers).toEqual(unknownOut[i].headers);
+      expect(
+        Object.keys(adoptOut[i].headers).filter((h) => /ratelimit|retry-after/i.test(h)),
+      ).toEqual([]);
+    }
+    expect(adoptOut[24].body).toEqual({
       message: `Cannot POST ${adopt}`,
       error: 'Not Found',
       statusCode: 404,
     });
-    expect(unknownOut[4].body).toEqual({
+    expect(unknownOut[24].body).toEqual({
       message: `Cannot POST ${unknown}`,
       error: 'Not Found',
       statusCode: 404,
