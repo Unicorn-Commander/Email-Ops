@@ -87,7 +87,7 @@ export class AgentViewService {
         pending,
         counts: resolved.counts,
       },
-      stats: this.stats(count, resolved.lastActivityAt),
+      stats: this.stats(count, resolved.mailbox !== null, resolved.lastActivityAt),
     };
   }
 
@@ -142,12 +142,14 @@ export class AgentViewService {
 
     const countsByMailboxId = new Map(mailboxCounts.map((count) => [count.mailbox_id, count]));
     const items = roster.map((row) => {
-      const count = row.mailbox ? countsByMailboxId.get(row.mailbox.id) : undefined;
+      // undefined = the agent has no mailbox; null = a mailbox with NO counts
+      // row; a MailboxCountsView may itself carry the failed-read marker.
+      const count = row.mailbox ? (countsByMailboxId.get(row.mailbox.id) ?? null) : undefined;
       return {
         agent: this.agentSummary(row.agent, row.mailbox),
         mailbox: {
           address: row.mailbox?.emailAddress ?? null,
-          unread: count?.inbox_unread ?? 0,
+          unread: unreadOf(count),
           pending: row.pending,
         },
       };
@@ -278,13 +280,44 @@ export class AgentViewService {
     return counts.find((count) => count.mailbox_id === mailboxId) ?? null;
   }
 
-  private stats(count: MailboxCountsView | null, lastActivityAt: string | null): AgentMailboxStats {
+  private stats(
+    count: MailboxCountsView | null,
+    hasMailbox: boolean,
+    lastActivityAt: string | null,
+  ): AgentMailboxStats {
+    // EO-AGENT-VIEW-UNREAD-UNKNOWN-1: the roster's rule, for the drill-in too —
+    // a FAILED or missing counts read for an existing mailbox is null (unknown),
+    // never the placeholder 0 the engine read returns on a failure. An agent
+    // with no mailbox keeps today's answer (undefined); a real 0 stays 0.
+    const unknown = hasMailbox && (count === null || mailboxCountsFailed(count));
     return {
-      unread: count?.inbox_unread,
-      total: count?.inbox_total,
+      unread: unknown ? null : count?.inbox_unread,
+      total: unknown ? null : count?.inbox_total,
       lastActivityAt,
     };
   }
+}
+
+/**
+ * EO-SWALLOWED-EMPTY-FIX-1 (F1, PR #259) marked a failed per-mailbox counts
+ * read with `error` on MailboxCountsView (its zeros are a placeholder, not
+ * real). This is the same marker the frontend honors in
+ * `frontend/lib/mailApi.ts` `mailboxCountsFailed` — one convention, not two.
+ */
+function mailboxCountsFailed(count: MailboxCountsView): boolean {
+  return Boolean(count.error);
+}
+
+/**
+ * EO-AGENT-VIEW-UNREAD-UNKNOWN-1: the roster unread under ONE rule — a mailbox
+ * whose counts read FAILED or that has no counts row at all is UNKNOWN (null),
+ * never a fake 0. An agent with no mailbox keeps today's answer (0); a real 0
+ * stays 0.
+ */
+function unreadOf(count: MailboxCountsView | null | undefined): number | null {
+  if (count === undefined) return 0;
+  if (count === null || mailboxCountsFailed(count)) return null;
+  return count.inbox_unread;
 }
 
 function clampThreadLimit(raw?: number): number {
