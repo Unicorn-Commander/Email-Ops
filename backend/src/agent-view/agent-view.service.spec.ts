@@ -185,6 +185,10 @@ describe('AgentViewService', () => {
       },
       stats: { lastActivityAt: null },
     });
+    // EO-AGENT-VIEW-UNREAD-UNKNOWN-1: no mailbox keeps today's answer (no
+    // unknown-null stamped onto an agent that simply has no mailbox).
+    expect(view?.stats.unread).toBeUndefined();
+    expect(view?.stats.total).toBeUndefined();
   });
 
   it('falls back to a READ-only binding when the agent has no send identity', async () => {
@@ -219,6 +223,81 @@ describe('AgentViewService', () => {
     expect(tx.agent.findFirst).toHaveBeenCalledWith({ where: { id: 'foreign-agent', workspaceId: WS } });
     expect(email.listMailboxInbox).not.toHaveBeenCalled();
     expect(email.listAgentInbox).not.toHaveBeenCalled();
+  });
+
+  // EO-AGENT-VIEW-UNREAD-UNKNOWN-1: a mailbox whose counts read FAILED (the
+  // `error` marker PR #259 put on MailboxCountsView) or that has no counts row
+  // at all is UNKNOWN (null) — never a fake 0. No mailbox keeps 0; a real 0
+  // stays 0.
+  it('roster: a failed or missing counts read is null, a real 0 and no mailbox stay 0', async () => {
+    const tx = makeTx();
+    tx.agent.findMany.mockResolvedValue([
+      agent({ id: 'agent-f', key: 'ops-fail', displayName: 'Ops-Fail', mailboxAccountId: 'mb-fail' }),
+      agent({ id: 'agent-m', key: 'ops-missing', displayName: 'Ops-Missing', mailboxAccountId: 'mb-missing' }),
+      agent({ id: 'agent-z', key: 'ops-zero', displayName: 'Ops-Zero', mailboxAccountId: 'mb-zero' }),
+      agent({ id: 'agent-n', key: 'ops-none', displayName: 'Ops-None', mailboxAccountId: null }),
+    ]);
+    tx.mailboxAccount.findMany.mockResolvedValue([
+      mailbox({ id: 'mb-fail', emailAddress: 'ops-fail@example.com' }),
+      mailbox({ id: 'mb-missing', emailAddress: 'ops-missing@example.com' }),
+      mailbox({ id: 'mb-zero', emailAddress: 'ops-zero@example.com' }),
+    ]);
+    tx.agentInboxItem.groupBy.mockResolvedValue([]);
+    const { service } = make(tx, {
+      getWorkspaceMailCounts: jest.fn().mockResolvedValue([
+        { mailbox_id: 'mb-fail', address: 'ops-fail@example.com', inbox_unread: 0, inbox_total: 0, error: true },
+        { mailbox_id: 'mb-zero', address: 'ops-zero@example.com', inbox_unread: 0, inbox_total: 0 },
+      ]),
+    } as Partial<EmailService>);
+
+    const roster = await service.listAgentMailboxes(user(), WS);
+
+    expect(roster.items.map((item) => item.mailbox.unread)).toEqual([null, null, 0, 0]);
+  });
+
+  it('detail: a FAILED counts read gives null unread/total, never the placeholder 0', async () => {
+    const tx = makeTx();
+    tx.agent.findFirst.mockResolvedValue(agent());
+    tx.mailboxAccount.findFirst.mockResolvedValue(mailbox());
+    tx.agentInboxItem.groupBy.mockResolvedValue([]);
+    const { service } = make(tx, {
+      getWorkspaceMailCounts: jest.fn().mockResolvedValue([
+        { mailbox_id: 'mb-1', address: 'customer-ops@example.com', inbox_unread: 0, inbox_total: 0, error: true },
+      ]),
+    } as Partial<EmailService>);
+
+    const view = await service.getAgentMailbox(user(), { workspaceId: WS, agentId: 'agent-1' });
+
+    expect(view?.stats.unread).toBeNull();
+    expect(view?.stats.total).toBeNull();
+  });
+
+  it('detail: a mailbox with NO counts row gives null unread/total; a real 0 stays 0', async () => {
+    const tx = makeTx();
+    tx.agent.findFirst.mockResolvedValue(agent());
+    tx.mailboxAccount.findFirst.mockResolvedValue(mailbox());
+    tx.agentInboxItem.groupBy.mockResolvedValue([]);
+    const { service } = make(tx, {
+      getWorkspaceMailCounts: jest.fn().mockResolvedValue([]),
+    } as Partial<EmailService>);
+
+    const missing = await service.getAgentMailbox(user(), { workspaceId: WS, agentId: 'agent-1' });
+    expect(missing?.stats.unread).toBeNull();
+    expect(missing?.stats.total).toBeNull();
+
+    const tx2 = makeTx();
+    tx2.agent.findFirst.mockResolvedValue(agent());
+    tx2.mailboxAccount.findFirst.mockResolvedValue(mailbox());
+    tx2.agentInboxItem.groupBy.mockResolvedValue([]);
+    const second = make(tx2, {
+      getWorkspaceMailCounts: jest.fn().mockResolvedValue([
+        { mailbox_id: 'mb-1', address: 'customer-ops@example.com', inbox_unread: 0, inbox_total: 0 },
+      ]),
+    } as Partial<EmailService>);
+
+    const settled = await second.service.getAgentMailbox(user(), { workspaceId: WS, agentId: 'agent-1' });
+    expect(settled?.stats.unread).toBe(0);
+    expect(settled?.stats.total).toBe(0);
   });
 
   it('returns roster counts for every agent without fetching threads', async () => {
