@@ -67,13 +67,12 @@ let testing: typeof import('@testing-library/react');
 let React: typeof import('react');
 let SendersDialog: typeof import('./SendersDialog').SendersDialog;
 
-// The exact copy the dialog must show, keyed by (state, list kind).
-const OFF_BLOCKING =
-  'Blocking is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.';
-const PARTIAL_BLOCKING =
-  'Blocking is saved. It does not run yet for some mailboxes of this workspace.';
+// The exact copy the dialog must show, keyed by the workspace's processing
+// state: one pair of sentences for every list (blocked, trusted, or both).
 const OFF_LIST =
-  'This list is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.';
+  'This list is saved but does not run yet: automatic processing is switched off for the mailboxes you can see.';
+const PARTIAL_LIST =
+  'This list is saved. It does not run yet for some of the mailboxes you can see.';
 
 type Processing = 'on' | 'off' | 'partial' | undefined;
 
@@ -163,13 +162,16 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     await testing.waitFor(
       () => {
         assert.ok(
-          (document.body.textContent ?? '').includes(OFF_BLOCKING),
-          'expected the blocked-senders off notice in the dialog',
+          (document.body.textContent ?? '').includes(OFF_LIST),
+          'expected the off notice in the dialog',
         );
       },
       { timeout: 5000 },
     );
-    assert.doesNotMatch(document.body.textContent ?? '', /does not run yet for some mailboxes/);
+    assert.doesNotMatch(
+      document.body.textContent ?? '',
+      /does not run yet for some of the mailboxes/,
+    );
   });
 
   it('shows the partial notice for blocked senders when some mailboxes do not process', async () => {
@@ -177,7 +179,7 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     await testing.waitFor(
       () => {
         assert.ok(
-          (document.body.textContent ?? '').includes(PARTIAL_BLOCKING),
+          (document.body.textContent ?? '').includes(PARTIAL_LIST),
           'expected the partial notice in the dialog',
         );
       },
@@ -201,13 +203,30 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     assert.doesNotMatch(document.body.textContent ?? '', /does not run yet/);
   });
 
-  it('speaks for the list, not the blocking, when only trusted senders are saved', async () => {
+  it('shows the same notice when only trusted senders are saved', async () => {
     renderDialog({ items: [policy('ALLOW', 'boss@example.com')], processing: 'off' });
     await testing.waitFor(
       () => {
         assert.ok(
           (document.body.textContent ?? '').includes(OFF_LIST),
           'expected the trusted-only off notice in the dialog',
+        );
+      },
+      { timeout: 5000 },
+    );
+    assert.doesNotMatch(document.body.textContent ?? '', /Blocking is saved/);
+  });
+
+  it('shows the same notice when the list holds blocked AND trusted senders', async () => {
+    renderDialog({
+      items: [policy('BLOCK', 'spam@example.com'), policy('ALLOW', 'boss@example.com')],
+      processing: 'partial',
+    });
+    await testing.waitFor(
+      () => {
+        assert.ok(
+          (document.body.textContent ?? '').includes(PARTIAL_LIST),
+          'expected the partial notice for a mixed list in the dialog',
         );
       },
       { timeout: 5000 },

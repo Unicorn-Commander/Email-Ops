@@ -30,22 +30,18 @@ type Load = 'loading' | 'ready' | 'error';
 
 /**
  * The exact copy shown when the sender list is saved but not running yet,
- * keyed by the workspace's processing state and whether the list holds a
- * blocked rule: with trusted senders only, the list itself is the subject.
- * Returns null when the list runs on every mailbox, or when the state is
- * unknown (null, e.g. a response without the field). Kept in sync with the
+ * keyed by the workspace's processing state only: one pair of sentences for
+ * every list (blocked, trusted, or both) over the mailboxes the caller can
+ * see. Returns null when the list runs on every mailbox, or when the state
+ * is unknown (null, e.g. a response without the field). Kept in sync with the
  * backend's inboundWorkspaceProcessingNote, so the UI and the agent tools
  * cannot drift.
  */
-export function senderListNoticeText(
-  state: SenderProcessingState | null,
-  hasBlockedRule: boolean,
-): string | null {
+export function senderListNoticeText(state: SenderProcessingState | null): string | null {
   if (state !== 'off' && state !== 'partial') return null;
-  const subject = hasBlockedRule ? 'Blocking' : 'This list';
   return state === 'off'
-    ? `${subject} is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.`
-    : `${subject} is saved. It does not run yet for some mailboxes of this workspace.`;
+    ? 'This list is saved but does not run yet: automatic processing is switched off for the mailboxes you can see.'
+    : 'This list is saved. It does not run yet for some of the mailboxes you can see.';
 }
 
 function messageOf(err: unknown, fallback: string): string {
@@ -173,9 +169,9 @@ export function SendersDialog({
 
   const blocked = policies.filter((p) => p.kind === 'BLOCK');
   const trusted = policies.filter((p) => p.kind === 'ALLOW');
-  // The saved-but-not-running notice: shown for ANY saved rule (blocked or
-  // trusted), and only while the state is the exact 'off' or 'partial' word.
-  const notice = policies.length > 0 ? senderListNoticeText(processing, blocked.length > 0) : null;
+  // The saved-but-not-running notice: shown while the list holds ANY rule
+  // (blocked or trusted) and the state is the exact 'off' or 'partial' word.
+  const notice = policies.length > 0 ? senderListNoticeText(processing) : null;
 
   return (
     <Dialog

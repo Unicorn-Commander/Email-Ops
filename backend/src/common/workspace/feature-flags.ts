@@ -204,14 +204,18 @@ export function aggregateInboundProcessing(
 /**
  * The human-readable sentence a workspace-wide surface shows for the
  * workspace's processing state, so the UI and the MCP tools cannot drift
- * apart. When on there is nothing to warn about, so the note is empty.
+ * apart. ONE pair of sentences for every kind of saved rule (blocked,
+ * trusted, or both) and every visible set of mailboxes: the state is
+ * computed over the mailboxes the caller CAN SEE, so the sentence says "the
+ * mailboxes you can see" and names no kind of rule. When on there is nothing
+ * to warn about, so the note is empty.
  */
 export function inboundWorkspaceProcessingNote(state: WorkspaceProcessingState): string {
   if (state === 'partial') {
-    return 'Blocking is saved. It does not run yet for some mailboxes of this workspace.';
+    return 'This list is saved. It does not run yet for some of the mailboxes you can see.';
   }
   if (state === 'off') {
-    return 'Blocking is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.';
+    return 'This list is saved but does not run yet: automatic processing is switched off for the mailboxes you can see.';
   }
   return '';
 }
