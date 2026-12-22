@@ -278,13 +278,19 @@ describe('ConnectedAccountsService', () => {
         const res = await listWithDeadLink();
         expect(res.accounts[0]?.needsReconnect).toBe('sign_in');
       }
-      rows = [ownRow('mb-unknown', 'gmail', 'not_linked'), ownRow('mb-x', 'gmail', 'a-reason-tomorrow')];
+      rows = [
+        ownRow('mb-unknown', 'gmail', 'not_linked'),
+        ownRow('mb-x', 'gmail', 'a-reason-tomorrow'),
+      ];
       const res = await listWithDeadLink();
       expect(res.accounts[0]?.needsReconnect).toBe('sign_in');
     });
 
     it('answers relink only when EVERY own stamped mailbox lost the provider link', async () => {
-      rows.push(ownRow('mb-unlinked-1', 'gmail', 'not_linked'), ownRow('mb-unlinked-2', 'gmail', 'not_linked'));
+      rows.push(
+        ownRow('mb-unlinked-1', 'gmail', 'not_linked'),
+        ownRow('mb-unlinked-2', 'gmail', 'not_linked'),
+      );
       const res = await listWithDeadLink();
       expect(res.accounts[0]?.needsReconnect).toBe('relink');
     });
@@ -348,12 +354,14 @@ describe('ConnectedAccountsService', () => {
 
     it('leaves a row stamped again between read and write stamped (exact-stamp fence)', async () => {
       const restamped = new Date('2026-12-21T11:00:00.000Z');
-      const base = (prisma.systemClient.mailboxAccount.findMany as jest.Mock).getMockImplementation()!;
+      const base = (
+        prisma.systemClient.mailboxAccount.findMany as jest.Mock
+      ).getMockImplementation()!;
       (prisma.systemClient.mailboxAccount.findMany as jest.Mock).mockImplementation(
         async (args: any) => {
           // Copies, like a Prisma select: what the service holds is the
           // value READ, not a live view of the row.
-          const answer = (await base(args) as Row[]).map((row) => ({ ...row }));
+          const answer = ((await base(args)) as Row[]).map((row) => ({ ...row }));
           // The sweep stamps the row again right after this read: the clear
           // fenced on the value READ must not wipe the newer mark.
           for (const row of answer) {
@@ -377,7 +385,7 @@ describe('ConnectedAccountsService', () => {
       const res = await service().listConnectedAccounts(user);
       expect(res.accounts[0]?.needsReconnect).toBe(false);
       expect(rows.find((row) => row.id === 'mb-left-ws-live')!.needsReconnectAt).toEqual(stamped);
-      expect((tx.mailboxAccount.updateMany as jest.Mock)).not.toHaveBeenCalled();
+      expect(tx.mailboxAccount.updateMany as jest.Mock).not.toHaveBeenCalled();
     });
 
     it('answers needsReconnect:null when the update fails and the list still answers', async () => {
