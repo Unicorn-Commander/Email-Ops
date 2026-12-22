@@ -278,7 +278,11 @@ export async function writeRevokedUnderKeys(
  * where the person has a REVOKED row under any of `keys`, every row they have
  * there becomes REVOKED at that removal's moment (the latest one; unknown
  * stays unknown, which is closed). The moment is carried, not moved to now:
- * an invitation issued after the removal still brings the person back.
+ * an invitation issued after the removal still brings the person back. The
+ * mark travels too, chosen over ALL the person's rows there, never from the
+ * row whose moment wins: WORKSPACE if any REVOKED row is WORKSPACE or any row
+ * is SUSPENDED (a pause is the workspace's decision), else NULL if any REVOKED
+ * row is NULL, else CONTROL_PLANE; a merge never opens a closed mark.
  *
  * It only UPDATES rows. No row is written under a key that has none: every
  * create reads every key (`removedUnderAnyKey`), and an INSERT here would need
