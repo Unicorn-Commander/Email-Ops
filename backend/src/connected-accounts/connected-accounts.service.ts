@@ -44,6 +44,7 @@ import {
   EngineArchiveRestoreResult,
   EngineMessageSummary,
   LinkedAccountView,
+  NeedsReconnectWord,
 } from './connected-accounts.types';
 
 type IdpAlias = 'google' | 'microsoft';
@@ -145,12 +146,88 @@ export class ConnectedAccountsService {
     const providers: ConnectedProvider[] = ['gmail', 'microsoft'];
     const accounts: LinkedAccountView[] = [];
     for (const provider of providers) {
+      const accessToken = await this.safeBrokerToken(user, provider);
       accounts.push({
         provider,
-        linked: (await this.safeBrokerToken(user, provider)) !== null,
+        linked: accessToken !== null,
+        needsReconnect: await this.safeNeedsReconnect(user, provider, accessToken !== null),
       });
     }
     return { accounts };
+  }
+
+  /**
+   * EO-REFRESH-RECONNECT-2 (send-back P1-1, P3-3): the closed repair word for
+   * this provider when the CALLER owns at least one ACTIVE mailbox of it whose
+   * stored sign-in is gone (needsReconnectAt stamped by the inbound sweep,
+   * EO-REFRESH-RECONNECT-1), counted ONLY in workspaces where the CALLER is an
+   * ACTIVE membership row: a stamped mailbox sitting in a workspace the caller
+   * left or was suspended out of never counts. The owner match is exactly
+   * AuthService.clearNeedsReconnectForUser: rows whose ownerKey is one of the
+   * caller's own two keys (Keycloak sub or local User.id), so a mailbox owned
+   * by anyone else, even in the caller's workspace, never counts and is never
+   * touched. Cross-workspace enumeration uses the sanctioned systemClient
+   * (BYPASSRLS, the list route has no workspace GUC); only the closed word
+   * leaves the server, never a raw reason code, mailbox id, address or
+   * workspace name. Word map: reason not_linked gives 'relink' (a sign-in
+   * cannot heal a gone provider link; the page runs its existing connect
+   * flow), reasons no_session and grant_denied give 'sign_in', and any reason
+   * the sweep could not name gives 'sign_in' (the broader repair). When the
+   * broker NOW answers this provider with a live token, the account link that
+   * finished IS this list read (the connect round-trip returns to
+   * /accounts?linked=<provider>, the page refreshes, and this is the first
+   * request where the broker sees the link again): the stamp of the caller's
+   * own rows of THIS provider is stale by definition and is cleared here at
+   * once, fenced per row exactly like clearNeedsReconnectForUser, and only
+   * those rows, so another person's stamp stays, and the row answers healthy.
+   * A failed read answers null for THIS provider with one log line (no
+   * address), and the rest of the list stays exactly as today.
+   */
+  private async safeNeedsReconnect(
+    user: User,
+    provider: ConnectedProvider,
+    linkLive: boolean,
+  ): Promise<NeedsReconnectWord | false | null> {
+    const ownerKeys = this.ownerKeysOf(user);
+    if (ownerKeys.length === 0) return false;
+    try {
+      const activeWorkspaceIds = [
+        ...new Set(
+          (await this.membership.listActiveMemberships(user)).map((row) => row.workspaceId),
+        ),
+      ];
+      if (activeWorkspaceIds.length === 0) return false;
+      const stampedRows = await this.prisma.systemClient.mailboxAccount.findMany({
+        where: {
+          provider,
+          active: true,
+          needsReconnectAt: { not: null },
+          ownerKey: { in: ownerKeys },
+          workspaceId: { in: activeWorkspaceIds },
+        },
+        select: { id: true, workspaceId: true, needsReconnectReason: true },
+      });
+      if (stampedRows.length === 0) return false;
+      if (linkLive) {
+        for (const row of stampedRows) {
+          await this.prisma.withWorkspace(row.workspaceId, user.keycloakId ?? user.id, (tx) =>
+            tx.mailboxAccount.updateMany({
+              where: { id: row.id, needsReconnectAt: { not: null } },
+              data: { needsReconnectAt: null, needsReconnectReason: null },
+            }),
+          );
+        }
+        return false;
+      }
+      return stampedRows.some((row) => row.needsReconnectReason === 'not_linked')
+        ? 'relink'
+        : 'sign_in';
+    } catch (err) {
+      this.logger.warn(
+        `needs-reconnect read for ${provider} failed for user ${user.id}: ${(err as Error).name}`,
+      );
+      return null;
+    }
   }
 
   /**
