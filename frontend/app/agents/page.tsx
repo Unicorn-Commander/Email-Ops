@@ -105,7 +105,7 @@ export default function AgentsPage() {
   // Live per-agent unread from the mailbox roster (best-effort — if it fails the
   // cards simply omit the unread badge). Re-fetched when the fleet refreshes.
   const workspaceId = workspace?.workspace_id ?? null;
-  const [unreadByAgent, setUnreadByAgent] = useState<Map<string, number>>(new Map());
+  const [unreadByAgent, setUnreadByAgent] = useState<Map<string, number | null>>(new Map());
   useEffect(() => {
     if (!workspaceId) return;
     let alive = true;
@@ -184,7 +184,7 @@ export default function AgentsPage() {
                 agent={agent}
                 managedByLabel={managerLabels.get(agent.id) ?? null}
                 workspaceId={workspaceId}
-                unread={unreadByAgent.get(agent.id) ?? 0}
+                unread={unreadByAgent.get(agent.id)}
                 onUpdate={(body) => update(agent.id, body)}
                 onRefresh={() => void refresh()}
               />
@@ -284,8 +284,13 @@ function AgentCard({
   managedByLabel: string | null;
   /** The active workspace id mailbox bindings are scoped to (null = none). */
   workspaceId: string | null;
-  /** Live unread count in this agent's mailbox (0 = none / unknown). */
-  unread: number;
+  /**
+   * Live unread count in this agent's mailbox. EO-AGENT-VIEW-UNREAD-UNKNOWN-1:
+   * null = the counts read FAILED or has no row for this mailbox — never render
+   * it as "0 unread". undefined = the roster has not answered for this agent.
+   * A real 0 stays 0 (no badge).
+   */
+  unread: number | null | undefined;
   onUpdate: (body: { autonomy_level?: AutonomyLevel; active?: boolean }) => Promise<{
     ok: boolean;
     error?: string;
@@ -363,10 +368,19 @@ function AgentCard({
                 </Badge>
               </Link>
             )}
-            {unread > 0 && (
-              <Badge variant="info" title="Unread in this agent's mailbox">
-                {unread} unread
-              </Badge>
+            {unread === null ? (
+              <span
+                className="text-[11px] text-muted"
+                title="The unread count could not load for this agent's mailbox"
+              >
+                Unread unknown
+              </span>
+            ) : (
+              (unread ?? 0) > 0 && (
+                <Badge variant="info" title="Unread in this agent's mailbox">
+                  {unread} unread
+                </Badge>
+              )
             )}
           </div>
 
@@ -546,14 +560,19 @@ function AgentMailboxDialog({
       ) : view ? (
         <div className="space-y-4">
           <div className="grid grid-cols-3 gap-2">
-            <Stat label="Unread" value={view.stats.unread ?? 0} />
-            <Stat label="Total" value={view.stats.total ?? 0} />
+            <Stat label="Unread" value={view.stats.unread === null ? null : (view.stats.unread ?? 0)} />
+            <Stat label="Total" value={view.stats.total === null ? null : (view.stats.total ?? 0)} />
             <Stat
               label="Pending"
               value={view.agentInbox.counts.pending}
               tone={view.agentInbox.counts.pending > 0 ? 'review' : 'neutral'}
             />
           </div>
+          {view.stats.unread === null && (
+            <p className="text-[11px] text-muted">
+              Unread unknown — the mailbox count could not be read.
+            </p>
+          )}
           {lastActivityLabel(view.stats.lastActivityAt) && (
             <p className="text-[11px] text-muted">
               Last activity {lastActivityLabel(view.stats.lastActivityAt)}
@@ -646,17 +665,18 @@ function Stat({
   tone = 'neutral',
 }: {
   label: string;
-  value: number;
+  /** null = the counts read FAILED (unknown) — never show it as a real 0. */
+  value: number | null;
   tone?: 'neutral' | 'review';
 }) {
   return (
     <div className="rounded-token border border-subtle bg-surface-raised px-2.5 py-2 text-center">
       <div
-        className={`text-lg font-semibold tabular-nums ${
+        className={`font-semibold tabular-nums ${
           tone === 'review' ? 'text-accent' : 'text-primary'
-        }`}
+        } ${value === null ? 'text-sm text-muted' : 'text-lg'}`}
       >
-        {value}
+        {value === null ? 'unknown' : value}
       </div>
       <div className="text-[10px] uppercase tracking-wide text-tertiary">{label}</div>
     </div>
