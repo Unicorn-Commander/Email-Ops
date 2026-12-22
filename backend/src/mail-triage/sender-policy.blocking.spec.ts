@@ -39,16 +39,18 @@ describe('inboundWorkspaceProcessingNote (the exact copy)', () => {
 });
 
 describe('SenderPolicyService.blockingProcessing (the workspace-wide state)', () => {
-  type Row = { id: string; provider: string };
+  type Row = { id: string; provider: string; active?: boolean };
 
   function make(rows: Row[], engine: 'james' | 'stalwart' = 'james') {
+    // Rows are active by default (an omitted flag reads true, like the schema).
+    const mailboxRows = rows.map((r) => ({ ...r, active: r.active ?? true }));
     // One double answers BOTH the scope resolver's id query and the service's
     // provider query: an `id: { in }` where narrows, otherwise every row.
     const findMany = jest.fn(
       async ({ where }: { where: Record<string, any> }) =>
         where.id?.in
-          ? rows.filter((r) => (where.id.in as string[]).includes(r.id))
-          : rows,
+          ? mailboxRows.filter((r) => (where.id.in as string[]).includes(r.id))
+          : mailboxRows,
     );
     const tx = { mailboxAccount: { findMany } };
     // No membership/user on the double: the caller is ungoverned, so the
@@ -120,5 +122,29 @@ describe('SenderPolicyService.blockingProcessing (the workspace-wide state)', ()
   it('a workspace with no visible mailboxes is off', async () => {
     const empty = make([]);
     expect(await empty.svc.blockingProcessing('ws-1', 'uc-1')).toBe('off');
+  });
+
+  it('inactive mailboxes are out of the count: the watcher never polls them', async () => {
+    process.env.INBOUND_WATCHER_ENABLED = 'true';
+    try {
+      // One running mailbox plus one inactive one: the inactive mailbox
+      // receives nothing, so it must not turn the workspace 'on' into
+      // 'partial'.
+      const mixed = make([
+        { id: 'm1', provider: 'stalwart', active: true },
+        { id: 'm2', provider: 'stalwart', active: false },
+      ]);
+      expect(await mixed.svc.blockingProcessing('ws-1', 'uc-1')).toBe('on');
+
+      // A workspace whose mailboxes are all inactive reports 'off' (there is
+      // nothing the watcher could poll in it).
+      const onlyInactive = make([
+        { id: 'm1', provider: 'stalwart', active: false },
+        { id: 'm2', provider: 'gmail', active: false },
+      ]);
+      expect(await onlyInactive.svc.blockingProcessing('ws-1', 'uc-1')).toBe('off');
+    } finally {
+      delete process.env.INBOUND_WATCHER_ENABLED;
+    }
   });
 });

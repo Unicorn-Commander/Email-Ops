@@ -110,8 +110,9 @@ export class MailRulesService {
    * state of THAT mailbox. `processing` tells the UI and the agent tools the
    * truth up front: 'on' means new mail is filed/marked as it arrives, 'off'
    * means the rules are saved but not running (the watcher is switched off for
-   * this mailbox's provider). Never a per-rule field — it is a property of the
-   * mailbox + the two watcher switches, so it rides on the list, not each rule.
+   * this mailbox's provider, or the mailbox is inactive). Never a per-rule
+   * field — it is a property of the mailbox + the two watcher switches, so it
+   * rides on the list, not each rule.
    */
   async list(
     workspaceId: string,
@@ -128,16 +129,18 @@ export class MailRulesService {
       const processing = inboundProcessingForProvider(
         mailbox.provider,
         this.mailEngineName,
+        mailbox.active,
       );
       return { rules, processing };
     });
   }
 
   /**
-   * The automatic-processing state for one mailbox (its provider + the two
-   * watcher switches). Exposed so the agent tools can attach the same truth to
-   * a create/update/delete answer without re-listing the rules. 404s like the
-   * rest of this service when the mailbox is not in the caller's workspace.
+   * The automatic-processing state for one mailbox (its provider, its active
+   * flag, the engine and the two watcher switches). Exposed so the agent tools
+   * can attach the same truth to a create/update/delete answer without
+   * re-listing the rules. 404s like the rest of this service when the mailbox
+   * is not in the caller's workspace.
    */
   async processingFor(
     workspaceId: string,
@@ -146,7 +149,11 @@ export class MailRulesService {
   ): Promise<InboundProcessingState> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const mailbox = await this.assertMailbox(tx, workspaceId, ucUid, mailboxId);
-      return inboundProcessingForProvider(mailbox.provider, this.mailEngineName);
+      return inboundProcessingForProvider(
+        mailbox.provider,
+        this.mailEngineName,
+        mailbox.active,
+      );
     });
   }
 

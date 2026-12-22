@@ -100,10 +100,14 @@ export class SenderPolicyService {
   /**
    * The workspace's automatic-processing state as seen by the caller: each
    * mailbox the caller can see (the same visibility as the mailbox list) is
-   * resolved with the single-source-of-truth provider+engine rule, then
+   * resolved with the single-source-of-truth provider+engine+active rule, then
    * aggregated — 'on' when all run, 'off' when none do, 'partial' when mixed.
-   * The block/allow list is workspace-wide but only RUNS where the watcher
-   * polls, so this is the state the sender-policy surface reports.
+   * Inactive mailboxes are left OUT of the count: the watcher never polls them
+   * (it picks up active: true only), they receive nothing, so they must not
+   * turn an 'on' workspace into 'partial'. A workspace whose mailboxes are all
+   * inactive therefore reports 'off'. The block/allow list is workspace-wide
+   * but only RUNS where the watcher polls, so this is the state the
+   * sender-policy surface reports.
    */
   async blockingProcessing(
     workspaceId: string,
@@ -113,11 +117,11 @@ export class SenderPolicyService {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
       const mailboxes = await tx.mailboxAccount.findMany({
         where: { workspaceId, ...(scope.governed ? { id: { in: scope.ids } } : {}) },
-        select: { provider: true },
+        select: { provider: true, active: true },
       });
-      const states = mailboxes.map((m) =>
-        inboundProcessingForProvider(m.provider, this.mailEngineName),
-      );
+      const states = mailboxes
+        .filter((m) => m.active)
+        .map((m) => inboundProcessingForProvider(m.provider, this.mailEngineName, m.active));
       return aggregateInboundProcessing(states);
     });
   }

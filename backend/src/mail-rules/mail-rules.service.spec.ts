@@ -221,12 +221,16 @@ describe('MailRulesService', () => {
       else process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = saved.external;
     };
 
-    const makeFor = (provider: string, engine: 'james' | 'stalwart' = 'james') => {
+    const makeFor = (
+      provider: string,
+      engine: 'james' | 'stalwart' = 'james',
+      active: boolean = true,
+    ) => {
       const { service } = make({
         engine,
         tx: {
           mailboxAccount: {
-            findFirst: jest.fn().mockResolvedValue({ ...mailbox, provider }),
+            findFirst: jest.fn().mockResolvedValue({ ...mailbox, provider, active }),
             findMany: jest.fn().mockResolvedValue([]),
           },
           mailDomain: { findMany: jest.fn().mockResolvedValue([]) },
@@ -286,6 +290,14 @@ describe('MailRulesService', () => {
       expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
       restoreEnv(saved);
     });
+
+    it('an inactive mailbox is off: the watcher never polls it, on the polling engine with the master on', async () => {
+      const service = makeFor('stalwart', 'james', false);
+      let saved = saveEnv();
+      setEnv('true', 'true');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      restoreEnv(saved);
+    });
   });
 
   describe('inboundProcessingForProvider (engine x provider, the pure resolution)', () => {
@@ -307,21 +319,21 @@ describe('MailRulesService', () => {
     it('a sovereign (stalwart) mailbox is on only when the engine is the one that polls (james)', () => {
       const saved = saveEnv();
       setEnv('true', 'false');
-      expect(inboundProcessingForProvider('stalwart', 'james')).toBe('on');
-      expect(inboundProcessingForProvider('stalwart', 'stalwart')).toBe('off');
-      expect(inboundProcessingForProvider('stalwart', 'none')).toBe('off');
+      expect(inboundProcessingForProvider('stalwart', 'james', true)).toBe('on');
+      expect(inboundProcessingForProvider('stalwart', 'stalwart', true)).toBe('off');
+      expect(inboundProcessingForProvider('stalwart', 'none', true)).toBe('off');
       restoreEnv(saved);
     });
 
     it('an external OAuth mailbox is polled by the connected-account engine, so the sovereign engine is irrelevant', () => {
       const saved = saveEnv();
       setEnv('true', 'true');
-      expect(inboundProcessingForProvider('gmail', 'james')).toBe('on');
-      expect(inboundProcessingForProvider('gmail', 'stalwart')).toBe('on');
-      expect(inboundProcessingForProvider('gmail', 'none')).toBe('on');
+      expect(inboundProcessingForProvider('gmail', 'james', true)).toBe('on');
+      expect(inboundProcessingForProvider('gmail', 'stalwart', true)).toBe('on');
+      expect(inboundProcessingForProvider('gmail', 'none', true)).toBe('on');
       setEnv('true', 'false');
-      expect(inboundProcessingForProvider('gmail', 'james')).toBe('off');
-      expect(inboundProcessingForProvider('microsoft', 'stalwart')).toBe('off');
+      expect(inboundProcessingForProvider('gmail', 'james', true)).toBe('off');
+      expect(inboundProcessingForProvider('microsoft', 'stalwart', true)).toBe('off');
       restoreEnv(saved);
     });
 
@@ -329,10 +341,28 @@ describe('MailRulesService', () => {
       const saved = saveEnv();
       setEnv('false', 'true');
       for (const engine of ['james', 'stalwart', 'none'] as const) {
-        expect(inboundProcessingForProvider('stalwart', engine)).toBe('off');
-        expect(inboundProcessingForProvider('gmail', engine)).toBe('off');
-        expect(inboundProcessingForProvider('microsoft', engine)).toBe('off');
-        expect(inboundProcessingForProvider('external_imap', engine)).toBe('off');
+        expect(inboundProcessingForProvider('stalwart', engine, true)).toBe('off');
+        expect(inboundProcessingForProvider('gmail', engine, true)).toBe('off');
+        expect(inboundProcessingForProvider('microsoft', engine, true)).toBe('off');
+        expect(inboundProcessingForProvider('external_imap', engine, true)).toBe('off');
+      }
+      restoreEnv(saved);
+    });
+
+    it('an inactive mailbox is off for every provider and engine, switches on or off', () => {
+      // The watcher only picks up active: true mailboxes, so an inactive one
+      // never processes, whatever the switches and the engine say.
+      const saved = saveEnv();
+      setEnv('true', 'true');
+      for (const engine of ['james', 'stalwart', 'none'] as const) {
+        expect(inboundProcessingForProvider('stalwart', engine, false)).toBe('off');
+        expect(inboundProcessingForProvider('gmail', engine, false)).toBe('off');
+        expect(inboundProcessingForProvider('microsoft', engine, false)).toBe('off');
+      }
+      setEnv('false', 'false');
+      for (const engine of ['james', 'stalwart', 'none'] as const) {
+        expect(inboundProcessingForProvider('stalwart', engine, false)).toBe('off');
+        expect(inboundProcessingForProvider('gmail', engine, false)).toBe('off');
       }
       restoreEnv(saved);
     });
