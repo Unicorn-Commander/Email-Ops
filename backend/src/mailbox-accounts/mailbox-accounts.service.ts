@@ -879,6 +879,25 @@ export class MailboxAccountsService {
       // delegation grant on the engine. Take the grant back FIRST; when that
       // cannot be done the row stays, so a grant always has a row that names it.
       if (mailbox.adoptHoldReason) {
+        // Same advisory lock as adoption transaction A, then the claim is read
+        // again under it: a run that is working (claim younger than two minutes,
+        // database clock, UTC both sides) means 409, never a delete under it.
+        try {
+          await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${ADOPT_LOCK_TIMEOUT_MS}ms'`);
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-adopt:${mailbox.emailAddress.toLowerCase()}`}, 0))`;
+        } catch (err) {
+          if (!/lock timeout|55P03/i.test(String((err as Error)?.message ?? err))) throw err;
+          throw new ServiceUnavailableException(
+            'Another adoption of this address is in progress. Try again.',
+          );
+        }
+        const [claim] = await tx.$queryRaw<{ claim_s: number | null }[]>`
+          SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - "adoptClaimedAt"))::float8 AS claim_s
+            FROM "mailbox_accounts" WHERE "id" = ${mailbox.id}`;
+        if (!claim) return null;
+        if (claim.claim_s !== null && claim.claim_s * 1000 < ADOPT_INFLIGHT_MS) {
+          throw new ConflictException('This adoption is still running. Try again in two minutes.');
+        }
         const principal = this.admin.jmapPrincipal();
         if (principal) {
           let revoked = false;
@@ -1237,7 +1256,7 @@ export class MailboxAccountsService {
     } catch (err) {
       // This run lost the row: it stops, writes nothing more and revokes nothing.
       if (err instanceof AdoptLostError) {
-        throw await this.adoptSuperseded(workspaceId, ucUid, address);
+        throw await this.adoptLost(workspaceId, ucUid, address, granted);
       }
       // The row stays REGISTERED (the transaction rolled back to the committed
       // claim). First prove, by a guarded write, that this run still owns it;
@@ -1246,7 +1265,7 @@ export class MailboxAccountsService {
       const owned = await this.adoptGuardedWrite(workspaceId, ucUid, own, {
         adoptHoldReason: 'provision_update_failed',
       });
-      if (owned === 'lost') throw await this.adoptSuperseded(workspaceId, ucUid, address);
+      if (owned === 'lost') throw await this.adoptLost(workspaceId, ucUid, address, granted);
       let finalReason = 'provision_update_failed';
       if (owned === 'owned' && granted && principal) {
         let revoked = false;
@@ -1256,6 +1275,7 @@ export class MailboxAccountsService {
           revoked = false;
         }
         if (!revoked) finalReason = 'delegation_granted';
+        else granted = false;
       } else if (owned === 'unknown' && granted) {
         finalReason = 'delegation_granted';
       }
@@ -1263,7 +1283,7 @@ export class MailboxAccountsService {
         adoptHoldReason: finalReason,
         release: true,
       });
-      if (end === 'lost') throw await this.adoptSuperseded(workspaceId, ucUid, address);
+      if (end === 'lost') throw await this.adoptLost(workspaceId, ucUid, address, granted);
       await this.recordAdoptRefusal(
         workspaceId,
         ucUid,
@@ -1292,6 +1312,41 @@ export class MailboxAccountsService {
           'workspace within 24 hours to finish; the credential you entered is not needed again.',
       }),
     );
+  }
+
+  /**
+   * A run that lost the row. Under the address lock it looks whether ANY row for
+   * the address still exists. None (the row was deleted under it): nobody else
+   * can own the grant, so it takes its own grant back. Some row: that row's run
+   * owns the grant now, so it revokes nothing. The lock is held across ONE
+   * engine call (the client's own timeout) so a new adoption cannot grant in
+   * between. Then the usual 409.
+   */
+  private async adoptLost(
+    workspaceId: string,
+    ucUid: string | null,
+    address: string,
+    granted: boolean,
+  ): Promise<ConflictException> {
+    const principal = this.admin.jmapPrincipal();
+    if (granted && principal) {
+      try {
+        await this.prisma.systemClient.$transaction(
+          async (tx) => {
+            await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${ADOPT_LOCK_TIMEOUT_MS}ms'`);
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-adopt:${address}`}, 0))`;
+            const left = await tx.mailboxAccount.count({
+              where: { emailAddress: { equals: address, mode: 'insensitive' } },
+            });
+            if (left === 0) await this.admin.revokeJmapDelegation(address, principal);
+          },
+          { timeout: 30_000, maxWait: 5_000 },
+        );
+      } catch (err) {
+        this.adoptDbUnavailable(err, workspaceId);
+      }
+    }
+    return this.adoptSuperseded(workspaceId, ucUid, address);
   }
 
   /** The 409 of a run that lost the row to a newer run. Audited; nothing else is written. */
@@ -1449,12 +1504,15 @@ export class MailboxAccountsService {
     let needsProof = true;
     if (resumable && held) {
       // The DATABASE clock judges both the age of the row and of the claim. The
-      // difference is taken in SQL, against the same clock and session zone that
-      // wrote the columns, so no application clock or time zone enters.
+      // columns are TIMESTAMP(3) WITHOUT a zone. "createdAt" is filled by Prisma's
+      // @default(now()), which the Prisma engine writes in UTC; "adoptClaimedAt" is
+      // written below as now() AT TIME ZONE 'UTC'. So the difference is taken in
+      // UTC on both sides: bare now() would be turned into the SESSION zone and be
+      // off by its offset.
       const [age] = await this.prisma.systemClient.$queryRaw<
         { row_s: number; claim_s: number | null }[]
-      >`SELECT EXTRACT(EPOCH FROM (now() - "createdAt"))::float8 AS row_s,
-               EXTRACT(EPOCH FROM (now() - "adoptClaimedAt"))::float8 AS claim_s
+      >`SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - "createdAt"))::float8 AS row_s,
+               EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - "adoptClaimedAt"))::float8 AS claim_s
           FROM "mailbox_accounts" WHERE "id" = ${held.id}`;
       if (!age) throw this.adoptNeutralConflict();
       if (age.claim_s !== null && age.claim_s * 1000 < ADOPT_INFLIGHT_MS) {
@@ -1552,7 +1610,8 @@ export class MailboxAccountsService {
     // CLAIM (first run and resume alike), the database clock, still under the lock.
     const claimed = await tx.$executeRaw`
       UPDATE "mailbox_accounts"
-         SET "adoptHoldReason" = 'rotating', "adoptRunId" = ${runId}, "adoptClaimedAt" = now()
+         SET "adoptHoldReason" = 'rotating', "adoptRunId" = ${runId},
+             "adoptClaimedAt" = (now() AT TIME ZONE 'UTC')
        WHERE "id" = ${rowId} AND "provisionState" = 'REGISTERED' AND "active" = false`;
     if (claimed !== 1) {
       throw this.adoptRefuse(

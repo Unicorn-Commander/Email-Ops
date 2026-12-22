@@ -32,6 +32,7 @@ describe('MailboxAccountsService.deleteMailbox', () => {
       kits?: number;
       standingApprovals?: number;
       row?: Partial<MailboxAccount> & { adoptHoldReason?: string | null };
+      claimSeconds?: number | null;
       engine?: Record<string, unknown>;
     } = {},
   ) {
@@ -48,6 +49,10 @@ describe('MailboxAccountsService.deleteMailbox', () => {
       standingApproval: {
         count: jest.fn().mockResolvedValue(overrides.standingApprovals ?? 0),
       },
+      $executeRawUnsafe: jest.fn().mockResolvedValue(0),
+      $executeRaw: jest.fn().mockResolvedValue(0),
+      // the claim age in seconds on the database clock (null = no claim)
+      $queryRaw: jest.fn().mockResolvedValue([{ claim_s: overrides.claimSeconds ?? null }]),
     };
     const prisma = {
       withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) =>
@@ -119,6 +124,31 @@ describe('MailboxAccountsService.deleteMailbox', () => {
       expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(
         tx.mailboxAccount.delete.mock.invocationCallOrder[0],
       );
+    });
+
+    it('a claim younger than two minutes: 409, nothing revoked, row stays', async () => {
+      const revoke = jest.fn();
+      const { service, tx } = make({
+        row: held,
+        claimSeconds: 60,
+        engine: engineWith(revoke),
+      });
+      const err: any = await service.deleteMailbox(WS, 'owner-1', mailbox.id).catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.message).toBe('This adoption is still running. Try again in two minutes.');
+      expect(revoke).not.toHaveBeenCalled();
+      expect(tx.mailboxAccount.delete).not.toHaveBeenCalled();
+      // the same address lock as adoption transaction A
+      expect(tx.$executeRaw).toHaveBeenCalled();
+    });
+
+    it('a claim older than two minutes does not stop the delete', async () => {
+      const revoke = jest.fn().mockResolvedValue({ provisioned: true, reason: null });
+      const { service } = make({ row: held, claimSeconds: 180, engine: engineWith(revoke) });
+      await expect(service.deleteMailbox(WS, 'owner-1', mailbox.id)).resolves.toEqual({
+        id: mailbox.id,
+        deleted: true,
+      });
     });
 
     it.each([

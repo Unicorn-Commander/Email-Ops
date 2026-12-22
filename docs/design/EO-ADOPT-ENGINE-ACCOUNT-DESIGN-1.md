@@ -97,6 +97,7 @@ that fails); `updateMailbox` cannot make a held row active or default (409).
 | `delegation_grant_failed` | REGISTERED, inactive | our password, grant not confirmed | same |
 | `provision_update_failed` | REGISTERED, inactive | our password, grant taken back | same |
 | `delegation_granted` | REGISTERED, inactive | our password, grant present (revoke failed) | same; the row names the grant, so a delete revokes it first |
+| a run is working and the owner deletes the row, or the row is removed under it | delete: refused 409 while the claim is younger than 120 s (same address lock as transaction A, database clock). Row removed anyway (raw SQL): no row | run holds our password and its own fresh grant | the run's last write changes zero rows, so it takes its OWN grant back under the lock when NO row of the address exists (nobody else can own it), else it revokes nothing; it answers 409 |
 | none (PROVISIONED) | PROVISIONED, active, no hold, no run id | our password, grant | refused: neutral 409 |
 | any held row older than 24 h | as above | as above | refused with the start-over sentence (own workspace) |
 
@@ -106,3 +107,10 @@ through our delegated access (an app password serves a phone or mail program), a
 same call from an owner of this workspace finishes it within 24 hours. Audit reason
 `rotated_then_failed`. On this path the engine client logs a digest of the address
 (`addr#` plus ten hex characters), never the address or the path that holds it.
+
+Clocks: `createdAt` and `adoptClaimedAt` are TIMESTAMP(3) without a zone. Prisma's
+`@default(now())` writes `createdAt` in UTC; the claim is written as `now() AT TIME ZONE
+'UTC'`. Every age is `(now() AT TIME ZONE 'UTC') - column`, so the session zone of the
+connection never shifts the 24 hours or the 120 seconds. A workspace deleted as a whole
+cascades its mailbox rows in the database (no code path deletes mailbox rows for it); a
+run working at that moment finds no row and takes its own grant back as above.

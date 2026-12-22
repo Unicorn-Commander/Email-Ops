@@ -51,6 +51,10 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
         ? { provisioned: true, reason: null }
         : { provisioned: false, reason: 'HTTP 500' };
     },
+    revokeJmapDelegation: async () => {
+      engineCalls.push('revoke');
+      return { provisioned: true, reason: null };
+    },
     ensureAccount: async () => {
       engineCalls.push('ensureAccount');
       return { provisioned: true, reason: null };
@@ -308,7 +312,7 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     });
   const age = (hours: number) =>
     admin.$executeRawUnsafe(
-      `UPDATE mailbox_accounts SET "createdAt" = now() - interval '${hours} hours' WHERE "emailAddress" = '${ADDR}'`,
+      `UPDATE mailbox_accounts SET "createdAt" = (now() AT TIME ZONE 'UTC') - interval '${hours} hours' WHERE "emailAddress" = '${ADDR}'`,
     );
   const call = (ws = WS_A, uid = OWNER_A, credential = CRED) =>
     service()
@@ -318,14 +322,14 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
   it('a crashed run (rotating): refused while its claim is fresh, resumed with a fresh proof once stale', async () => {
     const r = await heldRow();
     await admin.$executeRawUnsafe(
-      `UPDATE mailbox_accounts SET "adoptRunId"='dead-run', "adoptClaimedAt"=now() WHERE id='${r.id}'`,
+      `UPDATE mailbox_accounts SET "adoptRunId"='dead-run', "adoptClaimedAt"=(now() AT TIME ZONE 'UTC') WHERE id='${r.id}'`,
     );
     const busy: any = await call();
     expect(busy).toBeInstanceOf(ConflictException);
     expect(busy.message).toBe('This adoption is still running. Try again in two minutes.');
     expect(engineCalls).toEqual([]);
     await admin.$executeRawUnsafe(
-      `UPDATE mailbox_accounts SET "adoptClaimedAt" = now() - interval '3 minutes' WHERE id='${r.id}'`,
+      `UPDATE mailbox_accounts SET "adoptClaimedAt" = (now() AT TIME ZONE 'UTC') - interval '3 minutes' WHERE id='${r.id}'`,
     );
     const view: any = await call();
     expect(view.provision_state).toBe('PROVISIONED');
@@ -380,6 +384,7 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     expect(lost).toHaveLength(1);
     expect(engineCalls.filter((c) => c === 'setPassword')).toHaveLength(1);
     expect(engineCalls.filter((c) => c === 'grant')).toHaveLength(1);
+    expect(engineCalls).not.toContain('revoke'); // the loser never revokes
     const all = await rows();
     expect(all).toHaveLength(1);
     expect(all[0]).toMatchObject({
@@ -407,4 +412,118 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
       adoptRunId: 'newer-run',
     });
   });
+
+  // ── D: a delete while a run is working; Z: time zones ──────────────────
+
+  it('D: a delete while a run is working is a 409 and the run ends PROVISIONED', async () => {
+    await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+    slowRotate = true;
+    const run = call();
+    await new Promise((x) => setTimeout(x, 200));
+    const held = (await rows())[0];
+    const del: any = await service()
+      .deleteMailbox(WS_A, OWNER_A, held.id)
+      .catch((e) => e);
+    expect(del).toBeInstanceOf(ConflictException);
+    expect(del.message).toBe('This adoption is still running. Try again in two minutes.');
+    const view: any = await run;
+    expect(view.provision_state).toBe('PROVISIONED');
+    expect(engineCalls).not.toContain('revoke');
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it('D: a row removed by raw SQL during a run: the run answers 409 and takes its own grant back once', async () => {
+    await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+    slowRotate = true;
+    const run = call();
+    await new Promise((x) => setTimeout(x, 200));
+    await admin.$executeRawUnsafe(`DELETE FROM mailbox_accounts WHERE "emailAddress" = '${ADDR}'`);
+    const err: any = await run;
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(engineCalls.filter((c) => c === 'grant')).toHaveLength(1);
+    expect(engineCalls.filter((c) => c === 'revoke')).toHaveLength(1);
+    expect(await rows()).toHaveLength(0);
+  });
+
+  it('D: a stale claim does not stop a delete; the grant is taken back first', async () => {
+    const r = await heldRow({ adoptHoldReason: 'delegation_granted' });
+    await admin.$executeRawUnsafe(
+      `UPDATE mailbox_accounts SET "adoptRunId"='dead', "adoptClaimedAt" = (now() AT TIME ZONE 'UTC') - interval '3 minutes' WHERE id='${r.id}'`,
+    );
+    const res: any = await service().deleteMailbox(WS_A, OWNER_A, r.id);
+    expect(res).toEqual({ id: r.id, deleted: true });
+    expect(engineCalls).toEqual(['revoke']);
+    expect(await rows()).toHaveLength(0);
+  });
+
+  describe.each(['UTC', 'America/Los_Angeles', 'Pacific/Auckland'])(
+    'Z: ages and claims are right under session zone %s',
+    (zone) => {
+      const prevApp = () => app;
+      let saved: PrismaService;
+      beforeAll(async () => {
+        await admin.$executeRawUnsafe(`ALTER ROLE postgres SET timezone = '${zone}'`);
+        await admin.$executeRawUnsafe(`ALTER ROLE email_ops_app SET timezone = '${zone}'`);
+        saved = prevApp();
+        // New connections pick up the role setting (the old pools keep theirs).
+        app = new PrismaService();
+        await app.$connect();
+      });
+      afterAll(async () => {
+        await app.$disconnect();
+        app = saved;
+        await admin.$executeRawUnsafe(`ALTER ROLE postgres RESET timezone`);
+        await admin.$executeRawUnsafe(`ALTER ROLE email_ops_app RESET timezone`);
+      });
+
+      it('the new connections really run in that zone', async () => {
+        const [z] = await app.systemClient.$queryRaw<
+          { tz: string }[]
+        >`SELECT current_setting('TimeZone') AS tz`;
+        expect(z.tz).toBe(zone);
+      });
+
+      it.each([
+        [23, 'resumes'],
+        [25, 'is refused'],
+      ])('a known code at %i hours %s', async (hours, outcome) => {
+        await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+        await age(hours);
+        const res: any = await call();
+        if (outcome === 'resumes') {
+          expect(res.provision_state).toBe('PROVISIONED');
+        } else {
+          expect(res).toBeInstanceOf(ConflictException);
+          expect(engineCalls).toEqual([]);
+        }
+      });
+
+      it.each([
+        [60, true],
+        [180, false],
+      ])('a claim of %i s old is refused: %s', async (secs, refused) => {
+        const r = await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+        await admin.$executeRawUnsafe(
+          `UPDATE mailbox_accounts SET "adoptRunId"='x', "adoptClaimedAt" = (now() AT TIME ZONE 'UTC') - interval '${secs} seconds' WHERE id='${r.id}'`,
+        );
+        const res: any = await call();
+        if (refused) {
+          expect(res).toBeInstanceOf(ConflictException);
+          expect(res.message).toContain('still running');
+        } else {
+          expect(res.provision_state).toBe('PROVISIONED');
+        }
+      });
+
+      it('a claim written by a run reads back as now (UTC) under this zone', async () => {
+        await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+        slowRotate = true;
+        const run = call();
+        await new Promise((x) => setTimeout(x, 250));
+        const [row] = await rows();
+        expect(Math.abs(Date.now() - row.adoptClaimedAt!.getTime())).toBeLessThan(3000);
+        await run;
+      });
+    },
+  );
 });
