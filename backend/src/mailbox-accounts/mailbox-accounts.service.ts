@@ -11,9 +11,12 @@
 import {
   BadRequestException,
   ConflictException,
+  BadGatewayException,
   ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
+  NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomBytes } from 'crypto';
@@ -51,6 +54,7 @@ import {
 } from './mailbox-accounts.types';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
+import { adoptEngineAccountEnabled } from '../common/workspace/feature-flags';
 
 /**
  * The one outcome of a policy-gated mailbox create, shared by EVERY door (the REST
@@ -60,6 +64,11 @@ import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
 export type CreateMailboxOutcome =
   | { status: 'created'; mailbox: MailboxView }
   | { status: 'pending_approval'; request: unknown };
+
+/** How long a second adopter of the SAME address waits for the first before a 503. */
+const ADOPT_LOCK_TIMEOUT_MS = 5000;
+/** Up to three sequential engine calls (10s client timeout each) plus the writes. */
+const ADOPT_TX_TIMEOUT_MS = 45_000;
 
 @Injectable()
 export class MailboxAccountsService {
@@ -923,8 +932,10 @@ export class MailboxAccountsService {
    * key — no database read at all), an ADMIN or MEMBER, a suspended or
    * removed owner, an owner of ANOTHER workspace (the lookup is fenced to
    * this workspaceId), and a platform admin who holds no membership here.
-   * A database error refuses too (fails closed) and carries no detail in the
-   * answer. No route or caller yet; the adoption door will run it.
+   * A REAL refusal is the 403 above. A database FAILURE is not a refusal: it
+   * answers 503 (fails closed, nothing proceeds), logs ONE line carrying the
+   * error class and the workspace id only, and carries no detail in the answer.
+   * The adoption door (adoptEngineAccount) runs it.
    */
   async assertWorkspaceOwner(
     tx: WorkspaceTxClient,
@@ -955,8 +966,8 @@ export class MailboxAccountsService {
         });
         if (membership) break;
       }
-    } catch {
-      throw refused();
+    } catch (err) {
+      throw this.adoptDbUnavailable(err, workspaceId);
     }
     if (
       !membership ||
@@ -965,6 +976,296 @@ export class MailboxAccountsService {
     ) {
       throw refused();
     }
+  }
+
+  /** One line, error class + workspace id only; the answer is a bare 503. */
+  private adoptDbUnavailable(err: unknown, workspaceId: string): ServiceUnavailableException {
+    const cls = err instanceof Error ? err.constructor.name : typeof err;
+    this.logger.warn(`adopt: database unavailable (${cls}) workspace=${workspaceId}`);
+    return new ServiceUnavailableException('The service is unavailable. Nothing was changed.');
+  }
+
+  /**
+   * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): adopt an EXISTING engine login after the
+   * owner proves control of it. Order: switch, owner check, then ONE
+   * transaction: lock the address, refuse if this install already holds a row
+   * for it (any workspace, active or not), PROVE possession (JMAP session as
+   * that login), rotate to OUR OWN fresh password, write the row REGISTERED,
+   * grant our principal delegated read, flip PROVISIONED. The proof is made
+   * inside the transaction that writes the row, so a proof made earlier,
+   * elsewhere, or for another workspace or address buys nothing.
+   *
+   * Never calls ensureAccount (it would PUT a password, and its 409 stays).
+   *
+   * Lock note: the advisory lock is held across up to three sequential engine
+   * calls (JMAP check, setPassword, grant), each bounded by its client's own
+   * timeout. The brief's order (proof + row write in one transaction) forces
+   * this; a waiter gives up after ADOPT_LOCK_TIMEOUT_MS with a 503.
+   *
+   * After a failure: see ADOPT STATES in the PR. The credential, our password
+   * and the address's engine answers never reach a log, an error or an audit row.
+   */
+  async adoptEngineAccount(
+    workspaceId: string,
+    ucUid: string | null,
+    input: { emailAddress: string; credential: string; inboundCursor?: string | null },
+  ): Promise<MailboxView> {
+    // The switch again, before ANY work (the route guard already answers 404).
+    if (!adoptEngineAccountEnabled()) throw new NotFoundException();
+    const address = input.emailAddress.trim().toLowerCase();
+    this.assertValidAddress(address);
+    const domain = this.canonicalDomainOf(address);
+    const cursor = input.inboundCursor?.trim() || null;
+
+    // 1. OWNER check (own transaction; a database failure is a 503, not a 403).
+    try {
+      await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        this.assertWorkspaceOwner(tx, workspaceId, ucUid),
+      );
+    } catch (err) {
+      if (err instanceof HttpException) throw err;
+      throw this.adoptDbUnavailable(err, workspaceId);
+    }
+    if (!this.admin.isConfigured()) {
+      throw new ServiceUnavailableException(
+        'The mail engine is not available. Nothing was changed.',
+      );
+    }
+
+    // 2. Audit: started (committed on its own, so a later rollback keeps it).
+    try {
+      await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        this.recordAction(
+          tx,
+          workspaceId,
+          AgentActionKind.PROVISION_REQUESTED,
+          ucUid,
+          `adopt-engine-account started address=${address}`,
+        ),
+      );
+    } catch (err) {
+      throw this.adoptDbUnavailable(err, workspaceId);
+    }
+
+    // 3. The one transaction.
+    let outcome: { held: false; view: MailboxView } | { held: true; reason: string };
+    try {
+      const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
+      outcome = await this.prisma.withWorkspace(
+        workspaceId,
+        ucUid,
+        (tx) =>
+          this.adoptInTx(tx, workspaceId, ucUid, address, domain, input.credential, cursor, {
+            cap: policy.maxMailboxesPerWorkspace,
+          }),
+        { maxWait: 10_000, timeout: ADOPT_TX_TIMEOUT_MS },
+      );
+    } catch (err) {
+      let thrown: unknown = err;
+      let code = (err as { adoptCode?: string } | null)?.adoptCode ?? 'refused';
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        thrown = this.adoptNeutralConflict();
+        code = 'address_held';
+      } else if (!(err instanceof HttpException)) {
+        thrown = this.adoptDbUnavailable(err, workspaceId);
+        code = 'database_unavailable';
+      }
+      await this.recordAdoptRefusal(workspaceId, ucUid, address, code);
+      throw thrown;
+    }
+    if (outcome.held) {
+      throw new BadGatewayException({
+        statusCode: 502,
+        error: 'Bad Gateway',
+        state: 'REGISTERED',
+        reason: outcome.reason,
+        message:
+          'The login was proven and its password was changed to one only this install knows, ' +
+          'but a later step failed, so the mailbox is registered and NOT active. To retry: ' +
+          'delete this mailbox, release the mailbox again on the source install to get a ' +
+          'fresh one-time credential, then adopt again.',
+      });
+    }
+    return outcome.view;
+  }
+
+  private adoptNeutralConflict(): ConflictException {
+    return Object.assign(new ConflictException('That address cannot be adopted here.'), {
+      adoptCode: 'address_held',
+    });
+  }
+
+  private adoptRefuse<E extends HttpException>(code: string, e: E): E {
+    return Object.assign(e, { adoptCode: code });
+  }
+
+  private async recordAdoptRefusal(
+    workspaceId: string,
+    ucUid: string | null,
+    address: string,
+    code: string,
+  ): Promise<void> {
+    try {
+      await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        this.recordAction(
+          tx,
+          workspaceId,
+          AgentActionKind.PROVISION_FAILED,
+          ucUid,
+          `adopt-engine-account refused reason=${code} address=${address}`,
+        ),
+      );
+    } catch (err) {
+      this.adoptDbUnavailable(err, workspaceId);
+    }
+  }
+
+  private async adoptInTx(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+    address: string,
+    domain: string,
+    credential: string,
+    cursor: string | null,
+    opts: { cap: number | null | undefined },
+  ): Promise<{ held: false; view: MailboxView } | { held: true; reason: string }> {
+    // Lock: one adoption per address at a time, across every workspace.
+    try {
+      await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${ADOPT_LOCK_TIMEOUT_MS}ms'`);
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-adopt:${address}`}, 0))`;
+    } catch (err) {
+      if (!/lock timeout|55P03/i.test(String((err as Error)?.message ?? err))) throw err;
+      throw this.adoptRefuse(
+        'lock_timeout',
+        new ServiceUnavailableException(
+          'Another adoption of this address is in progress. Try again.',
+        ),
+      );
+    }
+
+    // Refuse when this install already holds a row for the address: any
+    // workspace, active or not, one neutral answer (system client: RLS would
+    // hide another workspace's row from the tenant client).
+    const held = await this.prisma.systemClient.mailboxAccount.findFirst({
+      where: { emailAddress: { equals: address, mode: 'insensitive' } },
+      select: { id: true },
+    });
+    if (held) throw this.adoptNeutralConflict();
+
+    const binding = await tx.mailDomain.findFirst({
+      where: { workspaceId, domain, verified: true },
+      select: { id: true },
+    });
+    if (!binding) {
+      throw this.adoptRefuse(
+        'domain_not_bound',
+        new ForbiddenException(
+          `Mail domain "${domain}" is not bound and verified for this workspace.`,
+        ),
+      );
+    }
+    try {
+      await assertUnderWorkspaceCap(tx, 'mailbox', workspaceId, opts.cap, () =>
+        tx.mailboxAccount.count({ where: { workspaceId } }),
+      );
+    } catch (err) {
+      throw this.adoptRefuse('workspace_cap', err as HttpException);
+    }
+
+    // PROVE possession as that login. Nothing is written or changed before this.
+    const proof = await this.admin.verifyLogin(address, credential);
+    if (proof === 'invalid') {
+      throw this.adoptRefuse(
+        'bad_credential',
+        new ForbiddenException('That credential was not accepted for this address.'),
+      );
+    }
+    if (proof === 'unavailable') {
+      throw this.adoptRefuse(
+        'engine_unavailable',
+        new ServiceUnavailableException(
+          'The mail engine could not be reached. Nothing was changed.',
+        ),
+      );
+    }
+
+    // ROTATE: our own fresh password, at once; the value the person typed is dead.
+    const rotated = await this.admin.setPassword(address, randomBytes(32).toString('base64url'));
+    if (!rotated.provisioned) {
+      throw this.adoptRefuse(
+        'rotate_failed',
+        new ServiceUnavailableException(
+          'The mail engine did not accept the change. Nothing was registered. If the ' +
+            'credential no longer works, release the mailbox again on the source install and retry.',
+        ),
+      );
+    }
+
+    // REGISTER: the row, inactive (so never polled) until the grant lands.
+    const owner = ucUid
+      ? await tx.user.findFirst({
+          where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
+          select: { id: true, keycloakId: true },
+        })
+      : null;
+    const existingDefault = await tx.mailboxAccount.findFirst({
+      where: { workspaceId, isDefault: true },
+      select: { id: true },
+    });
+    const row = await tx.mailboxAccount.create({
+      data: {
+        workspaceId,
+        emailAddress: address,
+        ownerKind: MailboxOwnerKind.HUMAN,
+        ownerKey: owner?.keycloakId ?? owner?.id ?? ucUid,
+        kind: 'human',
+        postmarkLane: false,
+        isDefault: false,
+        active: false,
+        inboundCursor: cursor,
+        provisionState: MailboxProvisionState.REGISTERED,
+      },
+    });
+
+    // GRANT delegated read to OUR principal, then (and only then) PROVISIONED.
+    const principal = this.admin.jmapPrincipal();
+    let holdReason: string | null = null;
+    if (!principal) holdReason = 'no_suite_principal';
+    else if (!(await this.admin.grantJmapDelegation(address, principal)).provisioned) {
+      holdReason = 'delegation_grant_failed';
+    }
+    if (holdReason) {
+      await tx.mailboxAccount.update({
+        where: { id: row.id },
+        data: { adoptHoldReason: holdReason },
+      });
+      await this.recordAction(
+        tx,
+        workspaceId,
+        AgentActionKind.PROVISION_FAILED,
+        ucUid,
+        `adopt-engine-account held reason=${holdReason} address=${address}`,
+      );
+      return { held: true, reason: holdReason };
+    }
+    const done = await tx.mailboxAccount.update({
+      where: { id: row.id },
+      data: {
+        provisionState: MailboxProvisionState.PROVISIONED,
+        active: true,
+        adoptHoldReason: null,
+        isDefault: !existingDefault,
+      },
+    });
+    await this.recordAction(
+      tx,
+      workspaceId,
+      AgentActionKind.PROVISION_APPLIED,
+      ucUid,
+      `adopt-engine-account done address=${address}`,
+    );
+    return { held: false, view: await this.toViewOne(tx, done) };
   }
 
   /** Every key a user is known by: the given key, User.id and keycloakId. */

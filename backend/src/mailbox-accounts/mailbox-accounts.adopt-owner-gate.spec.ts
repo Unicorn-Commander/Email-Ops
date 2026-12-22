@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { MembershipStatus, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailEngineAdminPort } from '../mail-engine-admin/mail-engine-admin.port';
@@ -8,11 +8,11 @@ import { MailboxAccountsService } from './mailbox-accounts.service';
 /**
  * EO-ADOPT-ENGINE-ACCOUNT-1 (L2): assertWorkspaceOwner admits ONLY an ACTIVE
  * member whose role in THAT workspace is OWNER, read from the database, never
- * from a token claim. No route or caller yet (the adoption door runs it
- * later); this pins the refusal matrix the door will lean on. Hermetic: a
+ * from a token claim. The adoption door runs it; this pins the
+ * refusal matrix (403) and the database-failure answer (503). Hermetic: a
  * fake tx client, no database, no network.
  */
-describe('MailboxAccountsService.assertWorkspaceOwner (OWNER-only, no caller yet)', () => {
+describe('MailboxAccountsService.assertWorkspaceOwner (OWNER-only)', () => {
   const WS = '0190a000-7e57-7000-8000-00000000d101';
   const OTHER_WS = '0190a000-7e57-7000-8000-00000000d102';
   const REFUSED_MESSAGE = 'Only an active workspace owner may adopt a mail engine account.';
@@ -164,35 +164,46 @@ describe('MailboxAccountsService.assertWorkspaceOwner (OWNER-only, no caller yet
     expect(tx.membership.findUnique).not.toHaveBeenCalled();
   });
 
-  it('refuses a database error (fails closed) with no detail in the answer', async () => {
+  it('answers 503 (not 403) on a database failure, one log line, no detail in the answer', async () => {
     const dbError = new Error('connection refused: postgresql://ops:REMOVED@db-internal:5432');
     const { service, tx } = makeService({ dbError });
-    await expect(service.assertWorkspaceOwner(tx, WS, 'kc-sub')).rejects.toThrow(
-      new ForbiddenException(REFUSED_MESSAGE),
-    );
-    await expect(service.assertWorkspaceOwner(tx, WS, 'kc-sub')).rejects.toMatchObject({
-      status: 403,
-      message: REFUSED_MESSAGE,
-    });
+    const lines: string[] = [];
+    const spy = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation((m: unknown) => void lines.push(String(m)));
     const err = await service
       .assertWorkspaceOwner(tx, WS, 'kc-sub')
       .then(() => null)
       .catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(ForbiddenException);
+    spy.mockRestore();
+    expect(err).toBeInstanceOf(ServiceUnavailableException);
+    expect((err as ServiceUnavailableException).getStatus()).toBe(503);
+    expect(err).not.toBeInstanceOf(ForbiddenException);
     expect((err as Error).message).not.toContain('db-internal');
     expect((err as Error).message).not.toContain('shh');
+    expect(lines).toEqual([`adopt: database unavailable (Error) workspace=${WS}`]);
   });
 
-  it('refuses when only the membership lookup errors (the user row read fine)', async () => {
+  it('answers 503 when only the membership lookup errors (the user row read fine)', async () => {
     const dbError = new Error('relation "membership" does not exist');
     const { service, tx } = makeService({
       user: { id: 'legacy-id', keycloakId: 'kc-sub' },
       memberships: { [`${WS}:kc-sub`]: owner },
     });
     (tx.membership.findUnique as jest.Mock).mockRejectedValue(dbError);
-    await expect(service.assertWorkspaceOwner(tx, WS, 'kc-sub')).rejects.toThrow(
-      new ForbiddenException(REFUSED_MESSAGE),
+    await expect(service.assertWorkspaceOwner(tx, WS, 'kc-sub')).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
     );
     expect(tx.user.findFirst).toHaveBeenCalled();
+  });
+
+  it('a real refusal stays 403 (never 503)', async () => {
+    const { service, tx } = makeService({
+      user: { id: 'legacy-id', keycloakId: 'kc-sub' },
+      memberships: { [`${WS}:kc-sub`]: admin },
+    });
+    await expect(service.assertWorkspaceOwner(tx, WS, 'kc-sub')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
   });
 });
