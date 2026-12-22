@@ -666,12 +666,17 @@ export class EmailService {
    * The mailbox threads with a contact: the live Stalwart threads (when the
    * engine is configured) UNION the workspace's own outbound thread rows (the
    * SoR), deduped by thread id, newest-first. Viewer-level (no dual SKU).
+   *
+   * EO-SWALLOWED-EMPTY-FIX-1 (F5): when the live engine read FAILS the merged
+   * list silently holds only the workspace SoR rows. The MCP tool answer must
+   * not hide that, so the read reports `engineUnavailable: true` alongside the
+   * partial list; a completed read (incl. unconfigured) never sets it.
    */
   async listThreadsWithContact(
     workspaceId: string,
     ucUid: string | null,
     contactId: string,
-  ): Promise<ThreadView[]> {
+  ): Promise<{ threads: ThreadView[]; engineUnavailable: boolean }> {
     // Resolve the scope + mailbox + address FIRST (outside the transaction) so
     // the engine call (listThreads) does not hold a DB connection across its
     // latency (Kit F92, no-timeout sweep). The transaction only does the SoR
@@ -692,10 +697,15 @@ export class EmailService {
     );
 
     // Live Stalwart threads (degrade-clean: [] when unconfigured), OUTSIDE the
-    // transaction so the engine latency does not hold a DB connection.
+    // transaction so the engine latency does not hold a DB connection. A null
+    // result = the engine call FAILED (EO-SWALLOWED-EMPTY-FIX-1 F5) — the
+    // merged list below is then SoR-only and the caller flags it.
     let live: StalwartThread[] = [];
+    let engineUnavailable = false;
     if (mailbox && address) {
-      live = await this.stalwart.listThreads(mailbox.emailAddress, address);
+      const liveRes = await this.stalwart.listThreads(mailbox.emailAddress, address);
+      if (liveRes === null) engineUnavailable = true;
+      else live = liveRes;
     }
 
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
@@ -746,7 +756,7 @@ export class EmailService {
           ],
         });
       }
-      return [...byThread.values()];
+      return { threads: [...byThread.values()], engineUnavailable };
     });
   }
 
@@ -2028,15 +2038,23 @@ export class EmailService {
   // the caller, refuse an external-provider (Gmail/M365) mailbox, then delegate
   // to the engine. Degrade-clean throughout (unresolved/dormant → []/null/false).
 
-  /** Every folder (system role + custom) under one workspace mailbox. */
+  /**
+   * Every folder (system role + custom) under one workspace mailbox.
+   * EO-SWALLOWED-EMPTY-FIX-1 (F2): a FAILED engine read now surfaces as
+   * `status: engine_unreachable` instead of a bare [] that the rail renders
+   * as "no folders". Dormant/external/unknown stays a documented ok + [].
+   */
   async listMailboxFolders(
     workspaceId: string,
     ucUid: string | null,
     mailboxId: string,
-  ): Promise<StalwartMailFolder[]> {
+  ): Promise<{ folders: StalwartMailFolder[]; status: MailReadStatus }> {
     const mailbox = await this.resolveMailboxForCaller(workspaceId, ucUid, mailboxId);
-    if (!mailbox || this.mailProvider.handles(mailbox)) return [];
-    return this.stalwart.listFolders(mailbox.emailAddress);
+    if (!mailbox || this.mailProvider.handles(mailbox)) return { folders: [], status: 'ok' };
+    const folders = await this.stalwart.listFolders(mailbox.emailAddress);
+    return folders === null
+      ? { folders: [], status: 'engine_unreachable' }
+      : { folders, status: 'ok' };
   }
 
   /** Create a custom folder under one workspace mailbox. */
@@ -2085,6 +2103,11 @@ export class EmailService {
    * The live threads INSIDE a custom folder (by JMAP mailbox id). Custom folders
    * carry no disposition overlay + no local SoR rows, so this is a pure live-JMAP
    * read (no merge, no overlay-filter) — [] when dormant/external/unknown.
+   *
+   * EO-SWALLOWED-EMPTY-FIX-1 (F3): the client's EO-SILENT-F1 `error` flag is
+   * propagated as `status` (provider_error) instead of being discarded, exactly
+   * like the role-folder sibling route — a failed JMAP read is no longer
+   * indistinguishable from an empty folder. Dormant/external stays `ok` + [].
    */
   async listCustomFolderThreads(
     workspaceId: string,
@@ -2094,9 +2117,9 @@ export class EmailService {
     limit: number,
     query: string | null,
     offset: number,
-  ): Promise<ThreadView[]> {
+  ): Promise<{ threads: ThreadView[]; status: MailReadStatus }> {
     const mailbox = await this.resolveMailboxForCaller(workspaceId, ucUid, mailboxId);
-    if (!mailbox || this.mailProvider.handles(mailbox)) return [];
+    if (!mailbox || this.mailProvider.handles(mailbox)) return { threads: [], status: 'ok' };
     const live = await this.liveFolderThreads(
       mailbox.emailAddress,
       'inbox',
@@ -2105,7 +2128,7 @@ export class EmailService {
       query,
       folderId,
     );
-    return live.threads;
+    return { threads: live.threads, status: live.error ? 'provider_error' : 'ok' };
   }
 
   /**

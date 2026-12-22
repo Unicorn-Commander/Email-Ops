@@ -1423,7 +1423,7 @@ describe('EmailService (verify DB; Stalwart MOCKED)', () => {
       });
       // Engine returns no live threads.
       stalwart.threads = [];
-      const threads = await service.listThreadsWithContact(WS, UC_UID, 'contact-read');
+      const { threads } = await service.listThreadsWithContact(WS, UC_UID, 'contact-read');
       expect(threads.length).toBeGreaterThanOrEqual(1);
       const t = threads[0];
       expect(t).toHaveProperty('id');

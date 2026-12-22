@@ -95,6 +95,9 @@ describe('Email-Ops MCP OAuth discovery and resource-server boundary', () => {
     FRONTEND_URL: 'https://portal.example.test',
     MCP_CORS_ORIGINS: 'https://allowed.example.test',
     EMAIL_OPS_PUBLIC_BASE_URL: 'https://email-ops.example.test',
+    // EO-OA1-OWN-SCOPE-1: the mode default is off; this spec asserts the
+    // log-mode metadata and log-mode door, so it sets log explicitly.
+    EO_MCP_OWN_SCOPE_MODE: 'log',
   };
   const config = {
     get: <T>(key: string, fallback?: T) => (configValues[key] ?? fallback) as T,
@@ -180,12 +183,16 @@ describe('Email-Ops MCP OAuth discovery and resource-server boundary', () => {
       );
       expect(response.body.resource).toBe('https://email-ops.example.test/api/v1/mcp');
       expect(response.body.authorization_servers).toEqual([realmIssuer]);
-      // Clients request exactly these; Keycloak's DCR policy refuses any other scope, and `mcp` carries the audience.
+      // EO-OA1-OWN-SCOPE-1: EO_MCP_OWN_SCOPE_MODE is set to `log` explicitly
+      // here (the default is `off`, which serves today's list), so the list
+      // carries Email-Ops' own scope first and keeps `mcp` so connected
+      // clients keep working. `off` drops the own scope; `enforce` drops `mcp`.
       expect(response.body.scopes_supported).toEqual([
         'openid',
         'profile',
         'email',
         'offline_access',
+        'mcp-email-ops',
         'mcp',
       ]);
     }

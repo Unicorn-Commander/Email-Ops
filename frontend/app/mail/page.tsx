@@ -38,7 +38,13 @@ import { Tooltip } from '@/components/Tooltip';
 import { HelpHintBar } from '@/components/mail/HelpHintBar';
 import { LiveUnavailableNotice } from '@/components/mail/LiveUnavailableNotice';
 import { MailUnavailableView } from '@/components/mail/MailUnavailableView';
-import { isMailReadUnavailable, type MailReadStatus } from '@/lib/mailApi';
+import { AccountButton, CustomFoldersSection } from './folders-pane';
+import {
+  isMailReadUnavailable,
+  mailboxCountsFailed,
+  unreadBadgeOf,
+  type MailReadStatus,
+} from '@/lib/mailApi';
 import { useActiveSpace } from '@/components/ActiveSpaceProvider';
 import { useUiCommands } from '@/components/UiCommandProvider';
 import { useMailboxCollapsed, useRailCollapsed } from '@/state/uiCollapse';
@@ -100,8 +106,6 @@ import {
   SlidersIcon,
   RobotIcon,
   FolderIcon,
-  PencilIcon,
-  CloseIcon,
   ClockIcon,
 } from '@/components/mail/icons';
 import type {
@@ -778,15 +782,26 @@ export default function MailPage() {
   );
 
   // Per-mailbox unread badges (Wave-2 counts endpoint; null = hidden).
+  // EO-SWALLOWED-EMPTY-FIX-1 (F1): a row whose read FAILED (error:true) maps to
+  // null = UNKNOWN, and the rows render "!" instead of passing zeros off as
+  // "0 unread". The total skips failed rows (undercount, never a fake zero).
   const unreadByMailbox = useMemo(() => {
     if (!mail.counts) return null;
-    return new Map(mail.counts.map((c) => [c.mailbox_id, c.inbox_unread]));
+    return new Map(mail.counts.map((c) => [c.mailbox_id, unreadBadgeOf(c)]));
+  }, [mail.counts]);
+  /** Mailboxes whose counts read FAILED — their badge shows "!", not a zero. */
+  const countsFailedIds = useMemo(() => {
+    if (!mail.counts) return null;
+    return new Set(mail.counts.filter((c) => mailboxCountsFailed(c)).map((c) => c.mailbox_id));
   }, [mail.counts]);
   const totalUnread = useMemo(() => {
     if (!mail.counts) return null;
     const visible = activeSpace ? new Set(visibleMailboxes.map((m) => m.id)) : null;
     return mail.counts.reduce(
-      (sum, c) => (visible && !visible.has(c.mailbox_id) ? sum : sum + c.inbox_unread),
+      (sum, c) =>
+        visible && !visible.has(c.mailbox_id)
+          ? sum
+          : sum + (mailboxCountsFailed(c) ? 0 : c.inbox_unread),
       0,
     );
   }, [mail.counts, activeSpace, visibleMailboxes]);
@@ -1420,6 +1435,7 @@ export default function MailPage() {
                 onSelect={mail.selectMailbox}
                 showAllInboxes={showAllInboxes}
                 unreadByMailbox={unreadByMailbox}
+                countsFailedIds={countsFailedIds}
                 totalUnread={totalUnread}
                 folder={mail.folder}
                 onSelectFolder={mail.selectFolder}
@@ -1449,6 +1465,7 @@ export default function MailPage() {
                 onMailboxDisconnected={() => void mail.refresh()}
                 showAllInboxes={showAllInboxes}
                 unreadByMailbox={unreadByMailbox}
+                countsFailedIds={countsFailedIds}
                 totalUnread={totalUnread}
                 folder={mail.folder}
                 onSelectFolder={mail.selectFolder}
@@ -1464,6 +1481,7 @@ export default function MailPage() {
                   mail.selectedMailbox.provider !== 'external_imap'
                 }
                 customFolders={mail.customFolders}
+                foldersError={mail.customFoldersError}
                 activeCustomFolderId={mail.activeCustomFolderId}
                 onSelectCustomFolder={mail.selectCustomFolder}
                 onCreateFolder={mail.createFolder}
@@ -1746,219 +1764,6 @@ type FolderActionResult = { ok: boolean; error?: string };
  * backend status (a create/rename/delete that could not apply surfaces inline,
  * never a fake success).
  */
-function CustomFoldersSection({
-  folders,
-  activeId,
-  onSelect,
-  onCreate,
-  onRename,
-  onDelete,
-}: {
-  folders: MailFolderView[];
-  activeId: string | null;
-  onSelect: (id: string) => void;
-  onCreate: (name: string) => Promise<FolderActionResult>;
-  onRename: (id: string, name: string) => Promise<FolderActionResult>;
-  onDelete: (id: string) => Promise<FolderActionResult>;
-}) {
-  const [creating, setCreating] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const inputCls =
-    'w-full rounded-md border border-subtle bg-surface-base px-2 py-1 text-[13px] text-primary outline-none transition-colors focus:border-accent disabled:opacity-60';
-
-  const closeCreate = () => {
-    setCreating(false);
-    setDraft('');
-    setError(null);
-  };
-  const submitCreate = async () => {
-    const name = draft.trim();
-    if (!name || busy) return;
-    setBusy(true);
-    setError(null);
-    const res = await onCreate(name);
-    setBusy(false);
-    if (res.ok) closeCreate();
-    else setError(res.error ?? 'Could not create the folder.');
-  };
-  const closeRename = () => {
-    setRenamingId(null);
-    setRenameDraft('');
-  };
-  const submitRename = async (id: string) => {
-    const name = renameDraft.trim();
-    if (!name || busy) return;
-    setBusy(true);
-    setError(null);
-    const res = await onRename(id, name);
-    setBusy(false);
-    if (res.ok) closeRename();
-    else setError(res.error ?? 'Could not rename the folder.');
-  };
-  const submitDelete = async (id: string) => {
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    const res = await onDelete(id);
-    setBusy(false);
-    setConfirmDeleteId(null);
-    if (!res.ok) setError(res.error ?? 'Could not delete the folder.');
-  };
-
-  return (
-    <>
-      <div className="mt-1 flex items-center justify-between px-3.5 pb-1 pt-2">
-        <h3 className="text-[11px] font-semibold uppercase tracking-[0.09em] text-tertiary">
-          Custom folders
-        </h3>
-        <Tooltip content={creating ? 'Cancel' : 'New folder — create a custom folder to file mail into'}>
-          <button
-            type="button"
-            onClick={() => (creating ? closeCreate() : setCreating(true))}
-            aria-label={creating ? 'Cancel new folder' : 'New folder'}
-            className="grid h-[20px] w-[20px] place-items-center rounded-md text-tertiary transition-colors hover:bg-surface-overlay hover:text-secondary"
-          >
-            {creating ? <CloseIcon className="h-3.5 w-3.5" /> : <PlusIcon className="h-3.5 w-3.5" />}
-          </button>
-        </Tooltip>
-      </div>
-
-      {creating && (
-        <div className="mx-2 mb-1">
-          <input
-            autoFocus
-            value={draft}
-            disabled={busy}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void submitCreate();
-              if (e.key === 'Escape') closeCreate();
-            }}
-            placeholder="Folder name"
-            aria-label="New folder name"
-            className={inputCls}
-          />
-        </div>
-      )}
-
-      {folders.map((f) => {
-        const active = f.id === activeId;
-        if (renamingId === f.id) {
-          return (
-            <div key={f.id} className="mx-2 my-px">
-              <input
-                autoFocus
-                value={renameDraft}
-                disabled={busy}
-                onChange={(e) => setRenameDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void submitRename(f.id);
-                  if (e.key === 'Escape') closeRename();
-                }}
-                onBlur={closeRename}
-                aria-label={`Rename ${f.name}`}
-                className={inputCls}
-              />
-            </div>
-          );
-        }
-        const confirming = confirmDeleteId === f.id;
-        const unread = f.unread != null && f.unread > 0 ? f.unread : null;
-        return (
-          <div
-            key={f.id}
-            className={cn(
-              'group mx-2 my-px flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors',
-              active
-                ? 'bg-surface-elevated text-primary'
-                : 'text-secondary hover:bg-surface-overlay',
-            )}
-          >
-            <button
-              type="button"
-              onClick={() => onSelect(f.id)}
-              aria-current={active}
-              className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-            >
-              <FolderIcon
-                className={cn('h-4 w-4 shrink-0', active ? 'text-accent' : 'text-tertiary')}
-              />
-              <span className="flex-1 truncate text-[13px]">{f.name}</span>
-            </button>
-            {confirming ? (
-              <span className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => void submitDelete(f.id)}
-                  disabled={busy}
-                  className="rounded px-1 text-[11px] font-semibold text-danger hover:underline"
-                >
-                  Delete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteId(null)}
-                  className="rounded px-1 text-[11px] text-tertiary hover:text-secondary"
-                >
-                  Cancel
-                </button>
-              </span>
-            ) : (
-              <>
-                {unread != null && (
-                  <span className="shrink-0 rounded-full bg-accent/[0.14] px-1.5 py-px text-[11px] font-semibold text-accent mono group-hover:hidden group-focus-within:hidden">
-                    {unread > 999 ? '999+' : unread}
-                  </span>
-                )}
-                {/* focus-within parity so the actions are keyboard/SR reachable, not hover-only */}
-                <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
-                  <Tooltip content="Rename folder">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRenamingId(f.id);
-                        setRenameDraft(f.name);
-                        setConfirmDeleteId(null);
-                      }}
-                      aria-label={`Rename ${f.name}`}
-                      className="grid h-[22px] w-[22px] place-items-center rounded-md text-tertiary transition-colors hover:bg-surface-overlay hover:text-secondary"
-                    >
-                      <PencilIcon className="h-3.5 w-3.5" />
-                    </button>
-                  </Tooltip>
-                  <Tooltip content="Delete folder — mail it already filed stays where it is">
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(f.id)}
-                      aria-label={`Delete ${f.name}`}
-                      className="grid h-[22px] w-[22px] place-items-center rounded-md text-tertiary transition-colors hover:bg-surface-overlay hover:text-danger"
-                    >
-                      <TrashIcon className="h-3.5 w-3.5" />
-                    </button>
-                  </Tooltip>
-                </span>
-              </>
-            )}
-          </div>
-        );
-      })}
-
-      {!creating && folders.length === 0 && (
-        <p className="mx-3.5 my-1 text-[12px] leading-5 text-tertiary">
-          No folders yet — create one to file mail.
-        </p>
-      )}
-      {error && <p className="mx-3.5 my-1 text-[11px] leading-4 text-danger">{error}</p>}
-    </>
-  );
-}
-
 function FoldersColumn({
   mailboxes,
   workspaceId,
@@ -1967,6 +1772,7 @@ function FoldersColumn({
   onMailboxDisconnected,
   showAllInboxes,
   unreadByMailbox,
+  countsFailedIds,
   totalUnread,
   folder,
   onSelectFolder,
@@ -1975,6 +1781,7 @@ function FoldersColumn({
   onCollapse,
   foldersEnabled,
   customFolders,
+  foldersError,
   activeCustomFolderId,
   onSelectCustomFolder,
   onCreateFolder,
@@ -1992,7 +1799,9 @@ function FoldersColumn({
   onSelect: (id: string) => void;
   onMailboxDisconnected: () => void;
   showAllInboxes: boolean;
-  unreadByMailbox: Map<string, number> | null;
+  unreadByMailbox: Map<string, number | null> | null;
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F1): mailboxes whose counts read FAILED. */
+  countsFailedIds?: Set<string> | null;
   totalUnread: number | null;
   folder: MailFolder;
   onSelectFolder: (folder: MailFolder) => void;
@@ -2002,6 +1811,8 @@ function FoldersColumn({
   /** True only for a single selected sovereign (James) mailbox — gates the custom-folder UI. */
   foldersEnabled: boolean;
   customFolders: MailFolderView[];
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F2): the last folder-list read FAILED. */
+  foldersError?: boolean;
   activeCustomFolderId: string | null;
   onSelectCustomFolder: (id: string) => void;
   onCreateFolder: (name: string) => Promise<FolderActionResult>;
@@ -2055,6 +1866,7 @@ function FoldersColumn({
             name={mb.display_name?.trim() || mb.email_address}
             sub={mb.email_address}
             count={unread}
+            countError={countsFailedIds?.has(mb.id) ?? false}
             action={
               mb.provider === 'external_imap' && workspaceId ? (
                 <ExternalImapDisconnect
@@ -2168,6 +1980,7 @@ function FoldersColumn({
           <div className="mx-3.5 my-2 h-px bg-border-subtle" />
           <CustomFoldersSection
             folders={customFolders}
+            loadError={foldersError}
             activeId={activeCustomFolderId}
             onSelect={onSelectCustomFolder}
             onCreate={onCreateFolder}
@@ -2199,63 +2012,6 @@ function FoldersColumn({
   );
 }
 
-function AccountButton({
-  active,
-  onClick,
-  tag,
-  name,
-  sub,
-  count,
-  action,
-}: {
-  active: boolean;
-  onClick: () => void;
-  /** 'gradient' for All inboxes, else an hsl/color string. */
-  tag: string;
-  name: string;
-  sub: string;
-  count: number | null;
-  action?: ReactNode;
-}) {
-  const unread = count != null && count > 0;
-  return (
-    <div className="mx-2 my-px flex items-start gap-1">
-      <button
-        type="button"
-        onClick={onClick}
-        aria-current={active}
-        className={cn(
-          'flex min-w-0 flex-1 items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors',
-          active ? 'bg-accent/[0.13] text-primary' : 'text-secondary hover:bg-surface-overlay',
-        )}
-      >
-        <span
-          className={cn('h-2 w-2 shrink-0 rounded-[3px]', active && 'ring-2 ring-accent/40')}
-          style={{
-            background:
-              tag === 'gradient'
-                ? 'linear-gradient(135deg,rgb(var(--accent)),rgb(var(--accent-2)))'
-                : tag,
-          }}
-        />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[13px] font-medium">{name}</span>
-          <span className="block truncate text-[11px] text-tertiary mono">{sub}</span>
-        </span>
-        <span
-          className={cn(
-            'shrink-0 text-[11px] font-semibold mono',
-            unread ? 'text-accent' : 'text-tertiary',
-          )}
-        >
-          {count == null ? '-' : count > 999 ? '999+' : count}
-        </span>
-      </button>
-      {action && <div className="shrink-0 pt-1">{action}</div>}
-    </div>
-  );
-}
-
 /**
  * Collapsed form of the accounts+folders column: a slim 56px avatar rail so the
  * webmail never fully vanishes when the folder pane is shut. Mailbox avatars
@@ -2269,6 +2025,7 @@ function FoldersRail({
   onSelect,
   showAllInboxes,
   unreadByMailbox,
+  countsFailedIds,
   totalUnread,
   folder,
   onSelectFolder,
@@ -2287,7 +2044,9 @@ function FoldersRail({
   selectedId: string | null;
   onSelect: (id: string) => void;
   showAllInboxes: boolean;
-  unreadByMailbox: Map<string, number> | null;
+  unreadByMailbox: Map<string, number | null> | null;
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F1): mailboxes whose counts read FAILED. */
+  countsFailedIds?: Set<string> | null;
   totalUnread: number | null;
   folder: MailFolder;
   onSelectFolder: (folder: MailFolder) => void;
@@ -2337,6 +2096,7 @@ function FoldersRail({
             initial={(name.trim()[0] || '?').toUpperCase()}
             title={`${name} · ${mb.email_address}`}
             unread={unreadByMailbox?.get(mb.id) ?? null}
+            unreadError={countsFailedIds?.has(mb.id) ?? false}
           />
         );
       })}
@@ -2464,6 +2224,7 @@ function RailAvatar({
   initial,
   title,
   unread,
+  unreadError,
 }: {
   active: boolean;
   onClick: () => void;
@@ -2472,8 +2233,10 @@ function RailAvatar({
   initial: string;
   title: string;
   unread: number | null;
+  /** EO-SWALLOWED-EMPTY-FIX-1 (F1): this mailbox's counts read FAILED. */
+  unreadError?: boolean;
 }) {
-  const hasUnread = unread != null && unread > 0;
+  const hasUnread = !unreadError && unread != null && unread > 0;
   return (
     <Tooltip content={title} side="right">
     <button
@@ -2498,7 +2261,15 @@ function RailAvatar({
       >
         {initial}
       </span>
-      {hasUnread && (
+      {unreadError && (
+        <span
+          className="absolute right-0 top-0 grid h-[15px] min-w-[15px] place-items-center rounded-lg border-2 border-surface-raised bg-warning px-[3px] text-[9px] font-bold leading-none text-white mono"
+          title="Unread count could not load - the mail engine is unreachable"
+        >
+          !
+        </span>
+      )}
+      {!unreadError && hasUnread && (
         <span className="absolute right-0 top-0 grid h-[15px] min-w-[15px] place-items-center rounded-lg border-2 border-surface-raised bg-accent px-[3px] text-[9px] font-bold leading-none text-white mono">
           {unread > 99 ? '99+' : unread}
         </span>

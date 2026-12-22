@@ -259,7 +259,10 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
 
   it('S3: folders — signed-in A cannot read/create/rename/delete B mailbox folders (engine untouched)', async () => {
     stalwart.calls.length = 0;
-    expect(await service.listMailboxFolders(A, UC_A, mbB)).toEqual([]);
+    // EO-SWALLOWED-EMPTY-FIX-1 (F2): the fence path stays ok + [] (not a failure).
+    const crossRead = await service.listMailboxFolders(A, UC_A, mbB);
+    expect(crossRead.folders).toEqual([]);
+    expect(crossRead.status).toBe('ok');
     expect(await service.createMailboxFolder(A, UC_A, mbB, 'hijack', null)).toBeNull();
     expect(await service.renameMailboxFolder(A, UC_A, mbB, SENTINEL_FOLDER_ID, 'x')).toEqual({
       updated: false,
@@ -282,7 +285,8 @@ describe('MailController/EmailService — signed-in cross-workspace isolation (I
     // B's own surface still works — the fence is per-workspace, not global.
     const userB = { ...memberB, __ucUid: UC_B } as never;
     const folders = await service.listMailboxFolders(B, UC_B, mbB);
-    expect(folders.map((f) => f.id)).toContain(SENTINEL_FOLDER_ID);
+    expect(folders.folders.map((f) => f.id)).toContain(SENTINEL_FOLDER_ID);
+    expect(folders.status).toBe('ok');
     const ctlB = await controller.listFolders(B, userB, mbB);
     expect(ctlB.folders.map((f: { id: string }) => f.id)).toContain(SENTINEL_FOLDER_ID);
   });

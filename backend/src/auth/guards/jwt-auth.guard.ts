@@ -26,8 +26,10 @@ import {
   hasBearerToken,
   isMcpRequest,
   setMcpInsufficientScopeHeader,
+  setMcpMissingOwnScopeHeader,
   setMcpUnauthorizedHeader,
 } from '../oauth-discovery/mcp-auth-header';
+import { McpMissingOwnScopeException } from '../mcp-own-scope';
 
 export type PatAuthenticatedUser = ResolvedPatRecord['user'] & { __patAuth: PatRecord };
 
@@ -160,7 +162,12 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       const request = context.switchToHttp().getRequest<Request>();
       const response = context.switchToHttp().getResponse?.();
       if (response) {
-        if (
+        if (err instanceof McpMissingOwnScopeException) {
+          // EO-OA1-OWN-SCOPE-1 (enforce): a sign-in token without Email-Ops'
+          // own MCP scope. The 401 stands; the challenge names the scope so
+          // the client re-requests sign-in with it.
+          setMcpMissingOwnScopeHeader(request, response, this.configService);
+        } else if (
           err instanceof NoWorkspaceAccessException ||
           err instanceof BrigadeTokenMissingWorkspaceException
         ) {

@@ -158,6 +158,10 @@ export function AgentRail({
   const [loaded, setLoaded] = useState(false);
   // Real server-computed metrics (null until the first fetch settles / on error).
   const [metrics, setMetrics] = useState<AgentMetrics | null>(null);
+  // EO-SWALLOWED-EMPTY-FIX-1 (E2): the metrics fetch itself REJECTED (network,
+  // 401, 5xx) - unknown, same as a server-side available:false. Never render
+  // the zeroed defaults as truth on a failed fetch.
+  const [metricsFetchFailed, setMetricsFetchFailed] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!workspaceId) {
@@ -177,8 +181,10 @@ export function AgentRail({
       // Endpoint absent / errored → degrade clean (empty feed, rail stays).
       setActivityOk(false);
     }
-    // Metrics are best-effort chrome: on failure fall back to nothing (the tiles
-    // then show the honest server default of 0 rather than an activity-count guess).
+    // Metrics are best-effort chrome: on failure fall back to nothing. A
+    // REJECTED fetch (EO-SWALLOWED-EMPTY-FIX-1 E2) is an UNKNOWN, rendered
+    // as n/a below - only a completed read (available:true) shows its counts.
+    setMetricsFetchFailed(metricsRes.status === 'rejected');
     setMetrics(metricsRes.status === 'fulfilled' ? metricsRes.value : null);
     setLoaded(true);
   }, [workspaceId]);
@@ -201,8 +207,12 @@ export function AgentRail({
 
   // Triaged/Sent are now REAL server-side counts over a 7d window (was a client
   // proxy of activity-feed volume). Awaiting stays the exact live pending queue.
-  const triaged = metrics?.triaged ?? 0;
-  const sent = metrics?.sent ?? 0;
+  // EO-SWALLOWED-EMPTY-FIX-1 (F4): available:false = the server-side read
+  // FAILED; render "could not load" instead of passing the zeroed counters off
+  // as truth. Awaiting is the local live queue, unaffected.
+  const metricsUnavailable = metricsFetchFailed || metrics?.available === false;
+  const triaged = metricsUnavailable ? 'n/a' : (metrics?.triaged ?? 0);
+  const sent = metricsUnavailable ? 'n/a' : (metrics?.sent ?? 0);
 
   // The dial targets one agent: prefer the one bound to the open mailbox, else the
   // first active agent, else the first agent.
@@ -331,13 +341,21 @@ export function AgentRail({
             <Stat
               n={triaged}
               label="Triaged"
-              hint="Threads agents filed into folders in the last 7 days — your own triage isn't counted"
+              hint={
+                metricsUnavailable
+                  ? 'Counters could not load right now (server error) - retry shortly'
+                  : "Threads agents filed into folders in the last 7 days — your own triage isn't counted"
+              }
             />
             <span className="my-2.5 w-px bg-border-subtle" />
             <Stat
               n={sent}
               label="Sent"
-              hint="Agent sends in the last 7 days — autonomous sends plus drafts you approved"
+              hint={
+                metricsUnavailable
+                  ? 'Counters could not load right now (server error) - retry shortly'
+                  : 'Agent sends in the last 7 days — autonomous sends plus drafts you approved'
+              }
             />
             <span className="my-2.5 w-px bg-border-subtle" />
             <Stat
@@ -429,14 +447,24 @@ export function AgentRail({
   );
 }
 
-function Stat({ n, label, warn, hint }: { n: number; label: string; warn?: boolean; hint?: string }) {
+function Stat({
+  n,
+  label,
+  warn,
+  hint,
+}: {
+  n: number | string;
+  label: string;
+  warn?: boolean;
+  hint?: string;
+}) {
   return (
     <Tooltip content={hint} disabled={!hint}>
       <div className="flex-1 px-1 py-2 text-center" tabIndex={hint ? 0 : undefined}>
         <div
           className={cn(
             'text-[19px] font-bold leading-none tracking-[-0.02em] mono',
-            warn && n > 0 ? 'text-warning' : 'text-primary',
+            warn && typeof n === 'number' && n > 0 ? 'text-warning' : 'text-primary',
           )}
         >
           {n}
