@@ -135,6 +135,27 @@ export function smsWebhooksEnabled(getEnv: EnvGetter = defaultGetter): boolean {
   return truthy(getEnv('SMS_WEBHOOKS_ENABLED'), false);
 }
 
+/**
+ * EO-REMOVAL-DEACTIVATE-1: whether a member removal ALSO deactivates the
+ * removed person's owned mailboxes in that workspace.
+ *
+ * Default OFF == today's behavior: the removal clears the person's Keycloak
+ * refresh token but leaves their mailbox rows active, so they are still
+ * polled. Flip to true (and only the seat's pre-line turns it on anywhere,
+ * because it stops a person's mail sync) and a removal then writes the same
+ * deactivate `deactivateOwnedMailboxes` writes: `active: false` and
+ * `inboundCursor: null` on the mailboxes the person OWNS in that workspace
+ * (ownerKind HUMAN and ownerKey one of the person's keys), history kept,
+ * never another member's mailbox and never a SHARED one.
+ *
+ * Parsed with the file's shared trimmed, case-insensitive `truthy` idiom:
+ * "unset/empty → `fallback`", "false/0/no/off → false", "true/1/yes/on →
+ * true", "anything else → `fallback`" — here with `fallback` = false.
+ */
+export function removalDeactivatesMailboxes(getEnv: EnvGetter = defaultGetter): boolean {
+  return truthy(getEnv('EO_REMOVAL_DEACTIVATES_MAILBOXES'), false);
+}
+
 /** The mail-engine name as a log-safe string (never a URL or credential). */
 export type MailEngineName = 'james' | 'stalwart' | 'none';
 

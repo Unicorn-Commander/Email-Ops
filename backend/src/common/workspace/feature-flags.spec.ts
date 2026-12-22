@@ -1,4 +1,4 @@
-import { tenancyEnabled } from './feature-flags';
+import { removalDeactivatesMailboxes, tenancyEnabled } from './feature-flags';
 
 /**
  * EO-CONFIG-3: the shared flag parser must trim. Before this fix truthy('true ')
@@ -36,5 +36,36 @@ describe('the shared feature-flag boolean parser (via tenancyEnabled)', () => {
     expect(tenancyEnabled(get('0'))).toBe(false);
     expect(tenancyEnabled(get('no'))).toBe(false);
     expect(tenancyEnabled(get('off'))).toBe(false);
+  });
+});
+
+/**
+ * EO-REMOVAL-DEACTIVATE-1: the mailbox-deactivate flag is default-OFF (a
+ * removal leaves mailboxes active until the seat's pre-line turns it on) and
+ * parses with the same shared truthy idiom.
+ */
+describe('EO_REMOVAL_DEACTIVATES_MAILBOXES (default OFF)', () => {
+  const get =
+    (value: string | undefined) =>
+    (key: string): string | undefined =>
+      key === 'EO_REMOVAL_DEACTIVATES_MAILBOXES' ? value : undefined;
+
+  it('unset, empty or junk keeps the OFF default: a removal deactivates nothing', () => {
+    expect(removalDeactivatesMailboxes(get(undefined))).toBe(false);
+    expect(removalDeactivatesMailboxes(get(''))).toBe(false);
+    expect(removalDeactivatesMailboxes(get('  '))).toBe(false);
+    expect(removalDeactivatesMailboxes(get('maybe'))).toBe(false);
+  });
+
+  it('any falsy word, trimmed and any case, stays OFF', () => {
+    for (const word of ['false', 'FALSE ', '0', 'no', 'off', 'Off']) {
+      expect(removalDeactivatesMailboxes(get(word))).toBe(false);
+    }
+  });
+
+  it('any truthy word, trimmed and any case, turns the deactivate ON', () => {
+    for (const word of ['true', 'TRUE', 'true ', '1', 'yes', 'on', ' ON']) {
+      expect(removalDeactivatesMailboxes(get(word))).toBe(true);
+    }
   });
 });
