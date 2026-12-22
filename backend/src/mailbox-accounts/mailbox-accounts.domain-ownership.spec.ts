@@ -91,7 +91,7 @@ describe('MailboxAccountsService.createMailbox domain ownership (AUD-EO-2)', () 
       ownerKind: MailboxOwnerKind.SHARED,
     });
 
-  it('org B cannot register an address on org A\'s domain', async () => {
+  it("org B cannot register an address on org A's domain", async () => {
     const { service, rows } = harness([
       { workspaceId: WS_A, domain: 'org-a.example', verified: true },
     ]);
@@ -113,7 +113,7 @@ describe('MailboxAccountsService.createMailbox domain ownership (AUD-EO-2)', () 
     expect(rows).toHaveLength(0);
   });
 
-  it('allows a mailbox on the workspace\'s own verified domain (canonical match)', async () => {
+  it("allows a mailbox on the workspace's own verified domain (canonical match)", async () => {
     const { service, rows } = harness([
       { workspaceId: WS_A, domain: 'org-a.example', verified: true },
     ]);
@@ -145,10 +145,10 @@ describe('MailboxAccountsService.createMailbox domain ownership (AUD-EO-2)', () 
 
   it('a freshly minted engine account flips the row to PROVISIONED', async () => {
     const ensureAccount = jest.fn().mockResolvedValue({ provisioned: true, reason: null });
-    const { service } = harness(
-      [{ workspaceId: WS_A, domain: 'org-a.example', verified: true }],
-      { isConfigured: () => true, ensureAccount } as Partial<MailEngineAdminPort>,
-    );
+    const { service } = harness([{ workspaceId: WS_A, domain: 'org-a.example', verified: true }], {
+      isConfigured: () => true,
+      ensureAccount,
+    } as Partial<MailEngineAdminPort>);
 
     await expect(create(service, WS_A, 'new@org-a.example')).resolves.toMatchObject({
       provision_state: MailboxProvisionState.PROVISIONED,

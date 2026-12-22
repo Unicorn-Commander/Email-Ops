@@ -37,7 +37,9 @@ describe('DeviceConfigService', () => {
   });
 
   it('builds a valid Apple mobileconfig shape without embedded password keys', () => {
-    const svc = new DeviceConfigService(makeConfig({ JAMES_JMAP_URL: 'https://mail.example.test/jmap' }));
+    const svc = new DeviceConfigService(
+      makeConfig({ JAMES_JMAP_URL: 'https://mail.example.test/jmap' }),
+    );
     const settings = svc.buildConnectionSettings({
       emailAddress: 'aaron@example.test',
       displayName: 'Aaron S',
@@ -52,17 +54,23 @@ describe('DeviceConfigService', () => {
 
     expect(xml).toContain('<plist version="1.0">');
     expect(xml).toContain('<string>com.apple.mail.managed</string>');
-    expect(xml).toContain('<key>IncomingMailServerHostName</key><string>mail.example.test</string>');
+    expect(xml).toContain(
+      '<key>IncomingMailServerHostName</key><string>mail.example.test</string>',
+    );
     expect(xml).toContain('<key>IncomingMailServerPortNumber</key><integer>993</integer>');
     expect(xml).toContain('<key>OutgoingMailServerPortNumber</key><integer>587</integer>');
-    expect(xml).toContain('<key>IncomingMailServerUsername</key><string>aaron@example.test</string>');
+    expect(xml).toContain(
+      '<key>IncomingMailServerUsername</key><string>aaron@example.test</string>',
+    );
     expect(xml).toContain('<key>OutgoingPasswordSameAsIncoming</key><true/>');
     expect(xml).not.toContain('IncomingPassword');
     expect(xml).not.toContain('OutgoingPassword</key>');
   });
 
   it('builds manual, Thunderbird, and Autodiscover payloads with canonical settings', () => {
-    const svc = new DeviceConfigService(makeConfig({ JAMES_JMAP_URL: 'https://mail.example.test/jmap' }));
+    const svc = new DeviceConfigService(
+      makeConfig({ JAMES_JMAP_URL: 'https://mail.example.test/jmap' }),
+    );
     const settings = svc.buildConnectionSettings({
       emailAddress: 'user@example.test',
       displayName: null,
@@ -74,7 +82,11 @@ describe('DeviceConfigService', () => {
     });
 
     expect(svc.buildManualSettings(settings)).toHaveLength(5);
-    expect(svc.buildThunderbirdAutoconfigXml('example.test')).toContain('<hostname>mail.example.test</hostname>');
-    expect(svc.buildAutodiscoverXml('user@example.test')).toContain('<LoginName>user@example.test</LoginName>');
+    expect(svc.buildThunderbirdAutoconfigXml('example.test')).toContain(
+      '<hostname>mail.example.test</hostname>',
+    );
+    expect(svc.buildAutodiscoverXml('user@example.test')).toContain(
+      '<LoginName>user@example.test</LoginName>',
+    );
   });
 });

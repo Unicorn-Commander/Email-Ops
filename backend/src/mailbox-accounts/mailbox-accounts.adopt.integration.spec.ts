@@ -1,4 +1,4 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Logger } from '@nestjs/common';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailboxAccountsService } from './mailbox-accounts.service';
@@ -30,6 +30,9 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
   let engineCalls: string[];
   let grantOk: boolean;
   let slowRotate: boolean;
+  let revokeOk: boolean;
+  let slowGrant: boolean;
+  let setPasswordFailures: number;
 
   const engine = () => ({
     isConfigured: () => true,
@@ -41,19 +44,26 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     },
     setPassword: async (a: string, pw: string) => {
       engineCalls.push('setPassword');
+      if (setPasswordFailures > 0) {
+        setPasswordFailures--;
+        throw new Error('timeout');
+      }
       if (slowRotate) await new Promise((r) => setTimeout(r, 400));
       logins.set(a, pw);
       return { provisioned: true, reason: null };
     },
     grantJmapDelegation: async () => {
       engineCalls.push('grant');
+      if (slowGrant) await new Promise((r) => setTimeout(r, 400));
       return grantOk
         ? { provisioned: true, reason: null }
         : { provisioned: false, reason: 'HTTP 500' };
     },
     revokeJmapDelegation: async () => {
       engineCalls.push('revoke');
-      return { provisioned: true, reason: null };
+      return revokeOk
+        ? { provisioned: true, reason: null }
+        : { provisioned: false, reason: 'HTTP 500' };
     },
     ensureAccount: async () => {
       engineCalls.push('ensureAccount');
@@ -122,6 +132,9 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     engineCalls = [];
     grantOk = true;
     slowRotate = false;
+    revokeOk = true;
+    slowGrant = false;
+    setPasswordFailures = 0;
     const c = admin.systemClient;
     await c.agentActionEvent.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
     await c.mailboxAccount.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
@@ -307,6 +320,12 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
         ownerKind: 'HUMAN',
         provisionState: 'REGISTERED',
         adoptHoldReason: 'rotating',
+        // The fact column: null only where the rotation was never confirmed.
+        adoptRotatedAt: ['rotating', 'rotate_unconfirmed'].includes(
+          String(over.adoptHoldReason ?? 'rotating'),
+        )
+          ? null
+          : new Date(),
         ...over,
       } as never,
     });
@@ -413,6 +432,108 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     });
   });
 
+  // ── adoptRotatedAt: the fact decides, on real rows ─────────────────────
+
+  const trigger = async (when: string) => {
+    await admin.$executeRawUnsafe(
+      `CREATE OR REPLACE FUNCTION eo4216_fail() RETURNS trigger AS $f$ BEGIN RAISE EXCEPTION 'eo4216 injected failure'; END $f$ LANGUAGE plpgsql`,
+    );
+    await admin.$executeRawUnsafe(
+      `CREATE TRIGGER eo4216_t BEFORE UPDATE ON mailbox_accounts FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION eo4216_fail()`,
+    );
+  };
+  const untrigger = () =>
+    admin.$executeRawUnsafe(`DROP TRIGGER IF EXISTS eo4216_t ON mailbox_accounts`);
+
+  it('probe a: a resume with the fact set, setPassword fails once, the next resume works with no credential', async () => {
+    await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+    setPasswordFailures = 1;
+    const first: any = await call();
+    expect(first.getStatus()).toBe(503);
+    expect(first.getResponse().message).toContain('no credential is needed');
+    expect((await rows())[0].adoptRotatedAt).not.toBeNull();
+    engineCalls = [];
+    const view: any = await call(WS_A, OWNER_A, 'not-needed');
+    expect(view.provision_state).toBe('PROVISIONED');
+    expect(engineCalls).toEqual(['setPassword', 'grant']);
+  });
+
+  it('probe e: the grant fails and the end write fails; the next resume after the claim aged needs no credential', async () => {
+    grantOk = false;
+    await trigger(`NEW."adoptHoldReason" = 'delegation_grant_failed'`);
+    let first: any;
+    try {
+      first = await call();
+    } finally {
+      await untrigger();
+    }
+    expect(first.getStatus()).toBe(502);
+    const [mid] = await rows();
+    expect(mid.adoptRotatedAt).not.toBeNull();
+    expect(mid.adoptRunId).not.toBeNull();
+    await admin.$executeRawUnsafe(
+      `UPDATE mailbox_accounts SET "adoptClaimedAt" = (now() AT TIME ZONE 'UTC') - interval '3 minutes' WHERE id='${mid.id}'`,
+    );
+    grantOk = true;
+    engineCalls = [];
+    const view: any = await call(WS_A, OWNER_A, 'not-needed');
+    expect(view.provision_state).toBe('PROVISIONED');
+    expect(engineCalls).toEqual(['setPassword', 'grant']);
+  });
+
+  it('the gap: setPassword worked, the write of the fact failed: start-over sentence, no promise, no grant', async () => {
+    await trigger(`NEW."adoptRotatedAt" IS NOT NULL`);
+    let err: any;
+    try {
+      err = await call();
+    } finally {
+      await untrigger();
+    }
+    expect(err.getStatus()).toBe(502);
+    expect(err.getResponse().code).toBe('adopt_rotated_unrecorded');
+    expect(err.getResponse().message).toContain('release it again on the source');
+    expect(err.getResponse().message).not.toContain('no credential is needed');
+    expect(engineCalls).toEqual(['verifyLogin', 'setPassword']);
+    const [row] = await rows();
+    expect(row).toMatchObject({
+      provisionState: 'REGISTERED',
+      active: false,
+      adoptRotatedAt: null,
+    });
+    expect(logins.get(ADDR)).not.toBe(CRED); // the old credential is dead
+  });
+
+  it('a revoke that keeps failing for a lost run: three tries, an audit row, one ERROR line with a digest only', async () => {
+    await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+    slowGrant = true;
+    revokeOk = false;
+    const lines: string[] = [];
+    const spy = jest.spyOn(Logger.prototype, 'error').mockImplementation((m: unknown) => {
+      lines.push(String(m));
+    });
+    const run = call();
+    await new Promise((x) => setTimeout(x, 200));
+    await admin.$executeRawUnsafe(`DELETE FROM mailbox_accounts WHERE "emailAddress" = '${ADDR}'`);
+    const err: any = await run;
+    spy.mockRestore();
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(engineCalls.filter((c) => c === 'revoke')).toHaveLength(3);
+    expect(
+      (await audits(WS_A)).some((a) => a.detail?.includes('reason=orphan_grant_revoke_failed')),
+    ).toBe(true);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/addr#[0-9a-f]{10}/);
+    expect(lines[0]).not.toContain(ADDR);
+  });
+
+  it('the address of the suite principal is refused with the neutral 409, no engine call', async () => {
+    const err: any = await service()
+      .adoptEngineAccount(WS_A, OWNER_A, { emailAddress: 'hq@example.com', credential: CRED })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(engineCalls).toEqual([]);
+  });
+
   // ── D: a delete while a run is working; Z: time zones ──────────────────
 
   it('D: a delete while a run is working is a 409 and the run ends PROVISIONED', async () => {
@@ -434,7 +555,7 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
 
   it('D: a row removed by raw SQL during a run: the run answers 409 and takes its own grant back once', async () => {
     await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
-    slowRotate = true;
+    slowGrant = true;
     const run = call();
     await new Promise((x) => setTimeout(x, 200));
     await admin.$executeRawUnsafe(`DELETE FROM mailbox_accounts WHERE "emailAddress" = '${ADDR}'`);
@@ -462,7 +583,7 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
       const prevApp = () => app;
       let saved: PrismaService;
       beforeAll(async () => {
-        await admin.$executeRawUnsafe(`ALTER ROLE postgres SET timezone = '${zone}'`);
+        await admin.$executeRawUnsafe(`ALTER ROLE CURRENT_USER SET timezone = '${zone}'`);
         await admin.$executeRawUnsafe(`ALTER ROLE email_ops_app SET timezone = '${zone}'`);
         saved = prevApp();
         // New connections pick up the role setting (the old pools keep theirs).
@@ -472,7 +593,7 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
       afterAll(async () => {
         await app.$disconnect();
         app = saved;
-        await admin.$executeRawUnsafe(`ALTER ROLE postgres RESET timezone`);
+        await admin.$executeRawUnsafe(`ALTER ROLE CURRENT_USER RESET timezone`);
         await admin.$executeRawUnsafe(`ALTER ROLE email_ops_app RESET timezone`);
       });
 

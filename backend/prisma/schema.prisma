@@ -719,6 +719,8 @@ model MailboxAccount {
   // and the database-clock time it was taken. Every write of the run carries the id.
   adoptRunId     String?
   adoptClaimedAt DateTime?
+  // Set once, by the guarded write right after a confirmed setPassword; never cleared.
+  adoptRotatedAt DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 

@@ -7,7 +7,11 @@ import { MailSignaturesService } from './mail-signatures.service';
 import { MailVacationService } from './mail-vacation.service';
 import { MailContactsService } from './mail-contacts.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { StalwartDraftRequest, StalwartSendResult, StalwartVacationState } from '../stalwart/stalwart.types';
+import {
+  StalwartDraftRequest,
+  StalwartSendResult,
+  StalwartVacationState,
+} from '../stalwart/stalwart.types';
 
 /**
  * ISO-EO-7: the per-mailbox auxiliary surfaces (signatures, vacation, contacts)
@@ -135,8 +139,18 @@ describe('mailbox auxiliary surfaces — cross-tenant fence (integration)', () =
     });
     await prisma.membership.createMany({
       data: [
-        { userKey: uidA, workspaceId: A, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
-        { userKey: uidB, workspaceId: B, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE },
+        {
+          userKey: uidA,
+          workspaceId: A,
+          role: WorkspaceRole.OWNER,
+          status: MembershipStatus.ACTIVE,
+        },
+        {
+          userKey: uidB,
+          workspaceId: B,
+          role: WorkspaceRole.OWNER,
+          status: MembershipStatus.ACTIVE,
+        },
       ],
     });
     const mbA = await prisma.mailboxAccount.create({
@@ -174,7 +188,12 @@ describe('mailbox auxiliary surfaces — cross-tenant fence (integration)', () =
       },
     });
     await prisma.mailContact.create({
-      data: { workspaceId: B, mailboxAccountId: mailboxB, email: 'client@ma-b.test', displayName: 'Client B' },
+      data: {
+        workspaceId: B,
+        mailboxAccountId: mailboxB,
+        email: 'client@ma-b.test',
+        displayName: 'Client B',
+      },
     });
   });
 
@@ -191,9 +210,7 @@ describe('mailbox auxiliary surfaces — cross-tenant fence (integration)', () =
 
   describe('signatures', () => {
     it('workspace A cannot list signatures of a workspace B mailbox', async () => {
-      await expect(
-        signatures.list(A, uidA, mailboxB),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(signatures.list(A, uidA, mailboxB)).rejects.toBeInstanceOf(NotFoundException);
     });
 
     it('workspace A cannot create a signature on a workspace B mailbox', async () => {
@@ -216,9 +233,9 @@ describe('mailbox auxiliary surfaces — cross-tenant fence (integration)', () =
     });
 
     it('workspace A cannot delete a workspace B signature; row remains', async () => {
-      await expect(
-        signatures.delete(A, uidA, mailboxB, signatureB),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(signatures.delete(A, uidA, mailboxB, signatureB)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
       expect(await prisma.mailSignature.findUnique({ where: { id: signatureB } })).toBeTruthy();
     });
   });

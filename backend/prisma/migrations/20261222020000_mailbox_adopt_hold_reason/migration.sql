@@ -11,3 +11,8 @@ ALTER TABLE "mailbox_accounts" ADD COLUMN IF NOT EXISTS "adoptHoldReason" TEXT;
 -- ends (held or PROVISIONED). Still additive: two nullable columns.
 ALTER TABLE "mailbox_accounts" ADD COLUMN IF NOT EXISTS "adoptRunId" TEXT;
 ALTER TABLE "mailbox_accounts" ADD COLUMN IF NOT EXISTS "adoptClaimedAt" TIMESTAMP(3);
+--
+-- The FACT that a confirmed setPassword happened: set by exactly one guarded
+-- write, directly after that call; no claim, failure path or resume clears it.
+-- A resume needs a fresh proof of the old credential exactly when this is NULL.
+ALTER TABLE "mailbox_accounts" ADD COLUMN IF NOT EXISTS "adoptRotatedAt" TIMESTAMP(3);
