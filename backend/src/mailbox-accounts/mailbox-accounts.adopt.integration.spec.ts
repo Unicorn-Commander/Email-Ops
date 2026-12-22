@@ -167,12 +167,16 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     ]);
   });
 
-  it('an ADMIN (not an owner) is refused with no engine call and no audit row', async () => {
+  it('an ADMIN (not an owner) is refused: no engine call, no row, ONE audit row', async () => {
     await expect(
       service().adoptEngineAccount(WS_A, ADMIN_A, { emailAddress: ADDR, credential: CRED }),
     ).rejects.toBeInstanceOf(ForbiddenException);
     expect(engineCalls).toEqual([]);
     expect(await rows()).toHaveLength(0);
+    const a = await audits(WS_A);
+    expect(a.map((x) => x.kind)).toEqual(['PROVISION_FAILED']);
+    expect(a[0].detail).toContain('reason=not_owner');
+    expect(a[0].actorUcUid).toBe(ADMIN_A);
   });
 
   it('an owner of ANOTHER workspace is refused here', async () => {
@@ -247,9 +251,70 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
       'PROVISION_REQUESTED',
       'PROVISION_FAILED',
     ]);
-    // The row now blocks a retry with the neutral 409 until the owner deletes it.
+  });
+
+  it('after the failed grant the SAME call from this workspace resumes: one row, no second proof', async () => {
+    grantOk = false;
+    await service()
+      .adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED })
+      .catch(() => undefined);
+    const pwAfterFirst = logins.get(ADDR);
+    expect(pwAfterFirst).not.toBe(CRED);
+    grantOk = true;
+    engineCalls = [];
+    // The credential is dead now (we rotated it); the repeat needs no proof.
+    const view = await service().adoptEngineAccount(WS_A, OWNER_A, {
+      emailAddress: ADDR,
+      credential: CRED,
+    });
+    expect(view.provision_state).toBe('PROVISIONED');
+    expect(engineCalls).toEqual(['setPassword', 'grant']);
+    const all = await rows();
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatchObject({
+      provisionState: 'PROVISIONED',
+      active: true,
+      adoptHoldReason: null,
+    });
+  });
+
+  it('a half-finished adoption by WS_A is refused to WS_B (neutral 409, no engine call)', async () => {
+    grantOk = false;
+    await service()
+      .adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED })
+      .catch(() => undefined);
+    engineCalls = [];
+    await expect(
+      service().adoptEngineAccount(WS_B, OWNER_B, { emailAddress: ADDR, credential: CRED }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(engineCalls).toEqual([]);
+  });
+
+  it('a crash after the rotation leaves a committed REGISTERED row that blocks others and resumes after the window', async () => {
+    // Simulate: the row was committed, then the process died (a "rotating" row).
+    await admin.systemClient.mailboxAccount.create({
+      data: {
+        workspaceId: WS_A,
+        emailAddress: ADDR,
+        active: false,
+        kind: 'human',
+        ownerKind: 'HUMAN',
+        provisionState: 'REGISTERED',
+        adoptHoldReason: 'rotating',
+      },
+    });
+    // Fresh: another request may still be running its engine calls.
     await expect(
       service().adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED }),
     ).rejects.toBeInstanceOf(ConflictException);
+    await admin.$executeRawUnsafe(
+      `UPDATE mailbox_accounts SET "updatedAt" = now() - interval '10 minutes' WHERE "emailAddress" = '${ADDR}'`,
+    );
+    const view = await service().adoptEngineAccount(WS_A, OWNER_A, {
+      emailAddress: ADDR,
+      credential: CRED,
+    });
+    expect(view.provision_state).toBe('PROVISIONED');
+    expect(await rows()).toHaveLength(1);
   });
 });

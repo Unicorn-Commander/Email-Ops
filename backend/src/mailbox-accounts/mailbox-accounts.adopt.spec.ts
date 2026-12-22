@@ -36,12 +36,15 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
     verifyLogin: jest.Mock;
     setPassword: jest.Mock;
     grantJmapDelegation: jest.Mock;
+    revokeJmapDelegation: jest.Mock;
     jmapPrincipal: jest.Mock;
     ensureAccount: jest.Mock;
   };
   let tx: any;
   let prisma: any;
-  let held: { id: string } | null;
+  let held: Record<string, any> | null;
+  let txOpen: boolean;
+  let engineCallsInTx: string[];
   let ownerRole: WorkspaceRole | null;
   let dbFailOn: string | null;
 
@@ -70,6 +73,8 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
     rows = [];
     setPasswordArgs = [];
     held = null;
+    txOpen = false;
+    engineCallsInTx = [];
     ownerRole = WorkspaceRole.OWNER;
     dbFailOn = null;
     for (const lvl of ['log', 'warn', 'error', 'debug', 'verbose'] as const) {
@@ -85,11 +90,18 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       }),
       setPassword: jest.fn(async (_a: string, pw: string) => {
         calls.push('setPassword');
+        if (txOpen) engineCallsInTx.push('setPassword');
         setPasswordArgs.push(pw);
         return { provisioned: true, reason: null };
       }),
       grantJmapDelegation: jest.fn(async () => {
         calls.push('grant');
+        if (txOpen) engineCallsInTx.push('grant');
+        return { provisioned: true, reason: null };
+      }),
+      revokeJmapDelegation: jest.fn(async () => {
+        calls.push('revoke');
+        if (txOpen) engineCallsInTx.push('revoke');
         return { provisioned: true, reason: null };
       }),
       jmapPrincipal: jest.fn(() => PRINCIPAL),
@@ -145,7 +157,14 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       },
     };
     prisma = {
-      withWorkspace: jest.fn(async (_w: string, _u: string | null, fn: any) => fn(tx)),
+      withWorkspace: jest.fn(async (_w: string, _u: string | null, fn: any) => {
+        txOpen = true;
+        try {
+          return await fn(tx);
+        } finally {
+          txOpen = false;
+        }
+      }),
       systemClient: {
         mailboxAccount: {
           findFirst: jest.fn(async () => {
@@ -173,11 +192,15 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       'lock',
       'heldCheck',
       'verifyLogin',
-      'setPassword',
       'rowCreate:REGISTERED:active=false',
+      'setPassword',
       'grant',
       'rowUpdate:PROVISIONED:none',
     ]);
+    // The row is created with its hold reason BEFORE the rotation; the
+    // password and the grant are never set inside a database transaction.
+    expect(tx.mailboxAccount.create.mock.calls[0][0].data.adoptHoldReason).toBe('rotating');
+    expect(engineCallsInTx).toEqual([]);
     expect(engine.verifyLogin).toHaveBeenCalledWith(ADDR, CRED);
     expect(engine.grantJmapDelegation).toHaveBeenCalledWith(ADDR, PRINCIPAL);
     expect(engine.ensureAccount).not.toHaveBeenCalled();
@@ -224,6 +247,10 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       expect(calls).toEqual([]);
       expect(engine.verifyLogin).not.toHaveBeenCalled();
       expect(tx.mailboxAccount.create).not.toHaveBeenCalled();
+      // A refused owner check leaves exactly one audit row.
+      expect(audits).toEqual([
+        `PROVISION_FAILED|${uid}|${WS}|adopt-engine-account refused reason=not_owner address=${ADDR}`,
+      ]);
     });
 
     it('a suspended owner', async () => {
@@ -324,7 +351,13 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
     });
 
     it('held by this very workspace answers the same text', async () => {
-      held = { id: 'same-ws-row' };
+      held = {
+        id: 'same-ws-row',
+        workspaceId: WS,
+        provisionState: 'PROVISIONED',
+        active: true,
+        adoptHoldReason: null,
+      };
       const a: any = await build()
         .adoptEngineAccount(WS, OWNER_UID, input())
         .catch((e) => e);
@@ -354,65 +387,202 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
     expect(engine.verifyLogin).not.toHaveBeenCalled();
   });
 
-  describe('each step failing on its own', () => {
-    it('rotation fails: nothing written, 503, the grant never runs', async () => {
-      engine.setPassword.mockResolvedValue({ provisioned: false, reason: 'HTTP 500' });
-      const err: any = await build()
-        .adoptEngineAccount(WS, OWNER_UID, input())
+  describe('each step failing on its own (the password is never lost silently)', () => {
+    const run = (over: Record<string, unknown> = {}) =>
+      build()
+        .adoptEngineAccount(WS, OWNER_UID, input(over))
         .catch((e) => e);
-      expect(err.getStatus()).toBe(503);
-      expect(tx.mailboxAccount.create).not.toHaveBeenCalled();
-      expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
-      expect(audits[1]).toContain('refused reason=rotate_failed');
-    });
+    const upd = (isProv: boolean) => (a: any) => {
+      const d = a.data;
+      if (isProv && d.provisionState === 'PROVISIONED') throw new Error('conn reset');
+      Object.assign(rows[0], d);
+      calls.push(`rowUpdate:${d.provisionState ?? '-'}:${d.adoptHoldReason ?? 'none'}`);
+      return rows[0];
+    };
 
-    it('the row write fails after rotation: the transaction rolls back (503), no grant', async () => {
+    it('the row create fails BEFORE the rotation: 503, nothing changed (true), no password set', async () => {
       tx.mailboxAccount.create.mockRejectedValue(new Error('disk full'));
-      const err: any = await build()
-        .adoptEngineAccount(WS, OWNER_UID, input())
-        .catch((e) => e);
+      const err: any = await run();
       expect(err.getStatus()).toBe(503);
-      expect(engine.setPassword).toHaveBeenCalledTimes(1);
+      expect(err.message).toContain('Nothing was changed');
+      expect(engine.setPassword).not.toHaveBeenCalled();
       expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
+      expect(audits[1]).toContain('refused reason=database_unavailable');
     });
 
-    it('the grant fails: row stays REGISTERED, inactive, with a reason; 502 tells the owner what to do', async () => {
-      engine.grantJmapDelegation.mockResolvedValue({ provisioned: false, reason: 'HTTP 500' });
-      const err: any = await build()
-        .adoptEngineAccount(WS, OWNER_UID, input())
-        .catch((e) => e);
-      expect(err).toBeInstanceOf(BadGatewayException);
-      expect(err.getResponse()).toMatchObject({
-        state: 'REGISTERED',
-        reason: 'delegation_grant_failed',
-      });
-      expect(err.getResponse().message).toContain('delete this mailbox');
-      expect(rows[0]).toMatchObject({
-        provisionState: 'REGISTERED',
-        active: false,
-        adoptHoldReason: 'delegation_grant_failed',
-      });
-      expect(calls).not.toContain('rowUpdate:PROVISIONED:none');
-      expect(audits[1]).toContain('held reason=delegation_grant_failed');
+    it('a unique-index loss (P2002) at the create: neutral 409, no password set', async () => {
+      const { Prisma } = jest.requireActual('@prisma/client');
+      tx.mailboxAccount.create.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' }),
+      );
+      const err: any = await run();
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(engine.setPassword).not.toHaveBeenCalled();
     });
+
+    it.each([
+      [
+        'answers no',
+        () => engine.setPassword.mockResolvedValue({ provisioned: false, reason: 'x' }),
+      ],
+      ['times out (throws)', () => engine.setPassword.mockRejectedValue(new Error('timeout'))],
+    ])(
+      'the rotation %s: 503 with its own code, the row stays held, no grant',
+      async (_n, setup) => {
+        setup();
+        const err: any = await run();
+        expect(err.getStatus()).toBe(503);
+        expect(err.getResponse()).toMatchObject({
+          code: 'adopt_rotation_unconfirmed',
+          state: 'REGISTERED',
+        });
+        expect(err.getResponse().message).toContain('may or may not still work');
+        expect(err.getResponse().message).toContain('Repeat the same request from this workspace');
+        expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
+        expect(rows[0]).toMatchObject({
+          provisionState: 'REGISTERED',
+          active: false,
+          adoptHoldReason: 'rotate_unconfirmed',
+        });
+        expect(audits[1]).toContain('refused reason=rotate_failed');
+      },
+    );
+
+    it.each([
+      [
+        'answers no',
+        () => engine.grantJmapDelegation.mockResolvedValue({ provisioned: false, reason: 'x' }),
+      ],
+      [
+        'times out (throws)',
+        () => engine.grantJmapDelegation.mockRejectedValue(new Error('timeout')),
+      ],
+    ])(
+      'the grant %s: rotated_then_failed (502), the row stays REGISTERED and held',
+      async (_n, setup) => {
+        setup();
+        const err: any = await run();
+        expect(err).toBeInstanceOf(BadGatewayException);
+        expect(err.getResponse()).toMatchObject({
+          code: 'adopt_rotated_then_failed',
+          state: 'REGISTERED',
+          reason: 'delegation_grant_failed',
+        });
+        const text = err.getResponse().message;
+        expect(text).toContain('password WAS changed');
+        expect(text).toContain('no person has seen');
+        expect(text).toContain('Repeat the same request from this workspace');
+        expect(text).not.toContain('Nothing was changed');
+        expect(rows[0]).toMatchObject({
+          provisionState: 'REGISTERED',
+          active: false,
+          adoptHoldReason: 'delegation_grant_failed',
+        });
+        expect(calls).not.toContain('rowUpdate:PROVISIONED:none');
+        expect(audits[1]).toContain(
+          'refused reason=rotated_then_failed detail=delegation_grant_failed',
+        );
+      },
+    );
 
     it('no suite principal: held without an engine grant call', async () => {
       engine.jmapPrincipal.mockReturnValue(null);
-      const err: any = await build()
-        .adoptEngineAccount(WS, OWNER_UID, input())
-        .catch((e) => e);
+      const err: any = await run();
       expect(err).toBeInstanceOf(BadGatewayException);
       expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
       expect(rows[0]).toMatchObject({ active: false, adoptHoldReason: 'no_suite_principal' });
     });
 
-    it('the PROVISIONED flip fails: rolled back, 503', async () => {
-      tx.mailboxAccount.update.mockRejectedValue(new Error('conn reset'));
-      const err: any = await build()
-        .adoptEngineAccount(WS, OWNER_UID, input())
-        .catch((e) => e);
-      expect(err).toBeInstanceOf(HttpException);
-      expect(err.getStatus()).toBe(503);
+    it('the PROVISIONED update fails: rotated_then_failed, the grant is taken back', async () => {
+      tx.mailboxAccount.update.mockImplementation(upd(true));
+      const err: any = await run();
+      expect(err).toBeInstanceOf(BadGatewayException);
+      expect(err.getResponse()).toMatchObject({
+        code: 'adopt_rotated_then_failed',
+        reason: 'provision_update_failed',
+      });
+      expect(engine.revokeJmapDelegation).toHaveBeenCalledTimes(1);
+      expect(engine.revokeJmapDelegation).toHaveBeenCalledWith(ADDR, PRINCIPAL);
+      expect(calls.indexOf('revoke')).toBeGreaterThan(calls.indexOf('grant'));
+      expect(rows[0]).toMatchObject({ provisionState: 'REGISTERED', active: false });
+      expect(audits[1]).toContain('rotated_then_failed detail=provision_update_failed');
+    });
+
+    it('the grant could not be taken back: the committed row says the grant exists', async () => {
+      tx.mailboxAccount.update.mockImplementation(upd(true));
+      engine.revokeJmapDelegation.mockResolvedValue({ provisioned: false, reason: 'x' });
+      const err: any = await run();
+      expect(err.getStatus()).toBe(502);
+      expect(rows[0].adoptHoldReason).toBe('delegation_granted');
+    });
+
+    it('toViewOne throws, then the repeat from this workspace succeeds (resume)', async () => {
+      const svc = build();
+      jest.spyOn(svc as any, 'toViewOne').mockRejectedValueOnce(new Error('view broke'));
+      const first: any = await svc.adoptEngineAccount(WS, OWNER_UID, input()).catch((e) => e);
+      expect(first).toBeInstanceOf(BadGatewayException);
+      expect(first.getResponse().reason).toBe('provision_update_failed');
+      expect(engine.setPassword).toHaveBeenCalledTimes(1);
+
+      // The first run left the committed row; the repeat finds it and resumes.
+      // (the fake tx does not roll back; a real one leaves exactly this row)
+      Object.assign(rows[0], {
+        provisionState: 'REGISTERED',
+        active: false,
+        adoptHoldReason: 'provision_update_failed',
+      });
+      held = { ...rows[0], workspaceId: WS };
+      tx.mailboxAccount.create.mockClear();
+      engine.verifyLogin.mockClear();
+      const view = await svc.adoptEngineAccount(
+        WS,
+        OWNER_UID,
+        input({ credential: 'ignored-now' }),
+      );
+      expect(view.provision_state).toBe('PROVISIONED');
+      expect(tx.mailboxAccount.create).not.toHaveBeenCalled();
+      expect(engine.verifyLogin).not.toHaveBeenCalled();
+      expect(engine.setPassword).toHaveBeenCalledTimes(2);
+      expect(rows[0]).toMatchObject({ provisionState: 'PROVISIONED', active: true });
+      expect(rows).toHaveLength(1);
+    });
+
+    it("another workspace's half-finished row is never resumed: neutral 409, no engine call", async () => {
+      held = {
+        id: 'r',
+        workspaceId: 'other-ws',
+        provisionState: 'REGISTERED',
+        active: false,
+        adoptHoldReason: 'rotating',
+      };
+      const err: any = await run();
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(engine.verifyLogin).not.toHaveBeenCalled();
+      expect(engine.setPassword).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'PROVISIONED and active',
+        { provisionState: 'PROVISIONED', active: true, adoptHoldReason: null },
+      ],
+      [
+        'REGISTERED with no hold reason',
+        { provisionState: 'REGISTERED', active: false, adoptHoldReason: null },
+      ],
+      [
+        'REGISTERED but active',
+        { provisionState: 'REGISTERED', active: true, adoptHoldReason: 'rotating' },
+      ],
+      [
+        'an unknown hold reason',
+        { provisionState: 'REGISTERED', active: false, adoptHoldReason: 'other' },
+      ],
+    ])("this workspace's own row that is %s is not resumable: 409", async (_n, st) => {
+      held = { id: 'r', workspaceId: WS, ...st };
+      const err: any = await run();
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(engine.setPassword).not.toHaveBeenCalled();
     });
   });
 
