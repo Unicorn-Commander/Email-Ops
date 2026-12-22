@@ -306,74 +306,77 @@ describe('KeycloakBrokerService', () => {
     ).resolves.toEqual({ ok: false, reason: 'no_session' });
     expect(global.fetch).not.toHaveBeenCalled();
   });
-/**
- * EO-ERRMASK-FIX-1c: a broker OUTAGE must be distinguishable from "no token /
- * not linked". getProviderAccessTokenOutcome carries the three-way verdict;
- * getProviderAccessToken keeps its exact null surface (unchanged for the
- * engine-mail-provider P3 lane and every existing caller).
- */
-describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c)', () => {
-  function failResponse(status: number) {
-    return { ok: false, status, text: async () => 'upstream error' } as any;
-  }
+  /**
+   * EO-ERRMASK-FIX-1c: a broker OUTAGE must be distinguishable from "no token /
+   * not linked". getProviderAccessTokenOutcome carries the three-way verdict;
+   * getProviderAccessToken keeps its exact null surface (unchanged for the
+   * engine-mail-provider P3 lane and every existing caller).
+   */
+  describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c)', () => {
+    function failResponse(status: number) {
+      return { ok: false, status, text: async () => 'upstream error' } as any;
+    }
 
-  it('a transport failure on the broker token fetch reports unavailable', async () => {
-    (global.fetch as jest.Mock)
-      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
-      .mockRejectedValueOnce(Object.assign(new Error('fetch failed'), { cause: new Error('ECONNREFUSED') }));
-    const svc = makeService();
-    await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
-      status: 'unavailable',
+    it('a transport failure on the broker token fetch reports unavailable', async () => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockRejectedValueOnce(
+          Object.assign(new Error('fetch failed'), { cause: new Error('ECONNREFUSED') }),
+        );
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+    });
+
+    it('a broker HTTP 5xx reports unavailable', async () => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(failResponse(503));
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'microsoft')).resolves.toEqual({
+        status: 'unavailable',
+      });
+    });
+
+    it('a broker HTTP 4xx (alias refused / not linked) reports not-linked, unchanged behavior', async () => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(failResponse(403));
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'not-linked',
+        cause: 'not_linked',
+      });
+    });
+
+    it('no stored refresh token reports not-linked (the real negative, no fetch)', async () => {
+      const svc = makeService();
+      await expect(
+        svc.getProviderAccessTokenOutcome({ id: 'u1', kcRefreshTokenEnc: null } as User, 'google'),
+      ).resolves.toEqual({ status: 'not-linked', cause: 'no_session' });
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it('a fetched provider token reports { status: token }', async () => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(okTextResponse('provider-access-token'));
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'token',
+        token: 'provider-access-token',
+      });
+    });
+
+    it('getProviderAccessToken keeps its null surface on an outage (unchanged)', async () => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockRejectedValueOnce(new Error('socket hang up'));
+      const svc = makeService();
+      await expect(svc.getProviderAccessToken(makeUser(), 'google')).resolves.toBeNull();
     });
   });
-
-  it('a broker HTTP 5xx reports unavailable', async () => {
-    (global.fetch as jest.Mock)
-      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
-      .mockResolvedValueOnce(failResponse(503));
-    const svc = makeService();
-    await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'microsoft')).resolves.toEqual({
-      status: 'unavailable',
-    });
-  });
-
-  it('a broker HTTP 4xx (alias refused / not linked) reports not-linked, unchanged behavior', async () => {
-    (global.fetch as jest.Mock)
-      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
-      .mockResolvedValueOnce(failResponse(403));
-    const svc = makeService();
-    await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
-      status: 'not-linked',
-    });
-  });
-
-  it('no stored refresh token reports not-linked (the real negative, no fetch)', async () => {
-    const svc = makeService();
-    await expect(
-      svc.getProviderAccessTokenOutcome({ id: 'u1', kcRefreshTokenEnc: null } as User, 'google'),
-    ).resolves.toEqual({ status: 'not-linked' });
-    expect(global.fetch).not.toHaveBeenCalled();
-  });
-
-  it('a fetched provider token reports { status: token }', async () => {
-    (global.fetch as jest.Mock)
-      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
-      .mockResolvedValueOnce(okTextResponse('provider-access-token'));
-    const svc = makeService();
-    await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
-      status: 'token',
-      token: 'provider-access-token',
-    });
-  });
-
-  it('getProviderAccessToken keeps its null surface on an outage (unchanged)', async () => {
-    (global.fetch as jest.Mock)
-      .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
-      .mockRejectedValueOnce(new Error('socket hang up'));
-    const svc = makeService();
-    await expect(svc.getProviderAccessToken(makeUser(), 'google')).resolves.toBeNull();
-  });
-});
 
   /**
    * EO-BROKER-WARN-1: Keycloak answers the broker token endpoint with a 4xx
@@ -391,11 +394,24 @@ describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c
       const svc = makeService();
       await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
         status: 'not-linked',
+        cause: 'not_linked',
       });
-      expect(logs.debug).toHaveBeenCalledWith(
-        'Keycloak broker token fetch failed with HTTP 400',
-      );
+      expect(logs.debug).toHaveBeenCalledWith('Keycloak broker token fetch failed with HTTP 400');
       expect(logs.warn).not.toHaveBeenCalled();
+      logs.restore();
+    });
+
+    it('a broker HTTP 429 is NOT an answer about the link: unavailable (F4)', async () => {
+      const logs = collectLogs();
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(statusResponse(429));
+
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      expect(logs.warn).toHaveBeenCalledWith('Keycloak broker token fetch failed with HTTP 429');
       logs.restore();
     });
 
@@ -409,9 +425,7 @@ describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c
       await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
         status: 'unavailable',
       });
-      expect(logs.warn).toHaveBeenCalledWith(
-        'Keycloak broker token fetch failed with HTTP 503',
-      );
+      expect(logs.warn).toHaveBeenCalledWith('Keycloak broker token fetch failed with HTTP 503');
       expect(logs.debug).not.toHaveBeenCalled();
       logs.restore();
     });
@@ -449,7 +463,10 @@ describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c
 
     it('a 400 with error=invalid_grant is the definitive grant_denied verdict', async () => {
       (global.fetch as jest.Mock).mockResolvedValueOnce(
-        refreshFailure(400, JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid refresh token' })),
+        refreshFailure(
+          400,
+          JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid refresh token' }),
+        ),
       );
       const svc = makeService();
       await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
@@ -458,23 +475,34 @@ describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c
       });
     });
 
-    it('a 4xx WITHOUT invalid_grant keeps the historical no_session verdict', async () => {
+    it('a 400 WITHOUT invalid_grant is the retryable rejected (an our-side fault, F1)', async () => {
       (global.fetch as jest.Mock).mockResolvedValueOnce(
         refreshFailure(400, JSON.stringify({ error: 'invalid_request' })),
       );
       const svc = makeService();
       await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
         ok: false,
-        reason: 'no_session',
+        reason: 'rejected',
       });
     });
 
-    it('an unparseable 4xx body keeps the historical status-code verdict (no_session)', async () => {
+    it('an unparseable 401 body is the retryable rejected (never a session verdict, F1)', async () => {
       (global.fetch as jest.Mock).mockResolvedValueOnce(refreshFailure(401, 'gateway says no'));
       const svc = makeService();
       await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
         ok: false,
-        reason: 'no_session',
+        reason: 'rejected',
+      });
+    });
+
+    it('a 401 invalid_client (a changed client secret) is rejected, not a session verdict (F1)', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce(
+        refreshFailure(401, JSON.stringify({ error: 'invalid_client' })),
+      );
+      const svc = makeService();
+      await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
+        ok: false,
+        reason: 'rejected',
       });
     });
 
@@ -499,7 +527,10 @@ describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c
     it('the denial verdict never leaks the token or the body into the logs', async () => {
       const logs = collectLogs();
       (global.fetch as jest.Mock).mockResolvedValueOnce(
-        refreshFailure(400, JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid refresh token' })),
+        refreshFailure(
+          400,
+          JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid refresh token' }),
+        ),
       );
       const svc = makeService();
       await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
@@ -517,12 +548,58 @@ describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c
       const svc = makeService();
       await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
         status: 'not-linked',
+        cause: 'grant_denied',
       });
 
       (global.fetch as jest.Mock).mockClear();
       (global.fetch as jest.Mock).mockResolvedValueOnce(refreshFailure(500, 'upstream error'));
       await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'microsoft')).resolves.toEqual({
         status: 'unavailable',
+      });
+    });
+  });
+
+  /**
+   * EO-REFRESH-RECONNECT-1 (F1) through the path the app really uses:
+   * authService.readKcRefreshState present, so refreshForBroker goes through
+   * refreshCalendarPerson (the calendar/broker shared refresh), not the
+   * compatibility branch. A 401 invalid_client (a changed client secret) is
+   * a fault on OUR side and must report unavailable (retryable), while a 400
+   * invalid_grant is the definitive denial and reports not-linked with the
+   * grant_denied cause.
+   */
+  describe('KeycloakBrokerService refresh verdicts via readKcRefreshState (F1)', () => {
+    function makeAppService() {
+      const appAuth = {
+        readKcRefreshState: jest.fn().mockResolvedValue(makeUser()),
+        rotateKcRefreshToken: jest.fn().mockResolvedValue(false),
+        storeKcRefreshToken: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuthService;
+      return new KeycloakBrokerService(config, appAuth);
+    }
+
+    it('a 401 invalid_client reports unavailable (an our-side fault, never a session verdict)', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        text: async () => JSON.stringify({ error: 'invalid_client' }),
+      } as any);
+      const svc = makeAppService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+    });
+
+    it('a 400 invalid_grant reports the definitive denial with the grant_denied cause', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: 'invalid_grant' }),
+      } as any);
+      const svc = makeAppService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'not-linked',
+        cause: 'grant_denied',
       });
     });
   });

@@ -42,6 +42,13 @@ export type BrokerTokenOutcome =
   | { status: 'unavailable' };
 
 /**
+ * The session-gone cause a 401 re-auth verdict can carry: no stored token
+ * (no_session) or a definitive refresh-grant denial (grant_denied). The
+ * broker-only cause not_linked never reaches the 401, so it is not here.
+ */
+export type ReauthCause = 'no_session' | 'grant_denied';
+
+/**
  * The re-auth verdict of a calendar/broker token refresh. reauthCause keeps
  * the session-gone cause (EO-REFRESH-RECONNECT-1) through the 401: the status
  * and code the calendar routes answer are UNCHANGED, the cause is internal.
@@ -50,7 +57,7 @@ export class CalendarIdentityError extends HttpException {
   constructor(
     status: 401 | 503,
     public readonly code: string,
-    public readonly reauthCause?: BrokerNotLinkedCause,
+    public readonly reauthCause?: ReauthCause,
   ) {
     super({ message: code, error: code }, status);
   }
@@ -326,7 +333,7 @@ export class KeycloakBrokerService {
         throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
       // The session-gone cause of the last definitive denial; the 401 re-auth
       // verdict at the end of an attempt carries it (EO-REFRESH-RECONNECT-1).
-      let lastDenial: BrokerNotLinkedCause | null = null;
+      let lastDenial: ReauthCause | null = null;
       let observed = await revalidate();
       if (!observed?.kcRefreshTokenEnc)
         throw new CalendarIdentityError(401, 'calendar_reauthentication_required', 'no_session');
@@ -361,12 +368,13 @@ export class KeycloakBrokerService {
           }
           return refreshed.accessToken;
         }
-        // EO-REFRESH-RECONNECT-1: a missing token or a DENIED refresh grant
-        // (invalid_grant) is a definitive "session gone" (401 re-auth path),
-        // not a retryable outage; a fault on OUR side (rejected client, 5xx,
-        // network) throws the retryable 503. The 401 routes answer UNCHANGED.
-        if (refreshed.reason === 'no_session' || refreshed.reason === 'grant_denied') {
-          lastDenial = refreshed.reason;
+        // EO-REFRESH-RECONNECT-1 (F1): only a DENIED refresh grant
+        // (invalid_grant) is a definitive "session gone" (401 re-auth path);
+        // a missing token is decided above (no_session); a fault on OUR side
+        // (rejected client, 5xx, network) throws the retryable 503. The 401
+        // routes answer UNCHANGED.
+        if (refreshed.reason === 'grant_denied') {
+          lastDenial = 'grant_denied';
         } else {
           throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
         }
@@ -666,7 +674,10 @@ export class KeycloakBrokerService {
         // the OAuth invalid_grant error (session gone / refresh token expired
         // or revoked). no_session stays reserved for a MISSING stored token.
         // Never log the body: it may echo the token.
-        if ((res.status === 400 || res.status === 401) && this.oauthErrorCode(res.text) === 'invalid_grant') {
+        if (
+          (res.status === 400 || res.status === 401) &&
+          this.oauthErrorCode(res.text) === 'invalid_grant'
+        ) {
           return { ok: false, reason: 'grant_denied' };
         }
         // Every other fault is on OUR side (a changed client secret, an
