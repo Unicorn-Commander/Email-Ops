@@ -26,6 +26,19 @@ import { MailReadStatus } from './mail-read-status';
 
 export type { MailReadStatus } from './mail-read-status';
 
+/**
+ * EO-REFRESH-RECONNECT-1: the DEFINITIVE "the owner's sign-in session is gone"
+ * verdict of an external delta-poll, with a machine-readable reason code. The
+ * owner can only fix it by signing in again (storeKcRefreshToken clears the
+ * stamped state) or re-linking the account. A transient fault (broker 5xx,
+ * network, database) is NOT a verdict: it still throws, so the watcher keeps
+ * today's warn + retry. Never carries an email address or a token.
+ */
+export type MailProviderNeedsReconnect = {
+  needsReconnect: true;
+  reason: 'no_owner' | 'no_user' | 'not_linked';
+};
+
 export interface MailProviderSendRequest {
   /** Internal authorization from the existing human/approval routing seam, never a DTO field. */
   sendAuthorization?: 'human' | 'approval';
@@ -234,12 +247,14 @@ export abstract class MailProviderPort {
    * per-mailbox high-water cursor), so the inbound watcher can classify + apply
    * rules on Gmail/M365 arrivals just like a sovereign mailbox. Baseline on the
    * first poll (sinceIso null → cursor stamped, no backlog). null when the
-   * account isn't connected / the engine is dormant — the watcher skips it.
+   * engine is dormant — the watcher skips it. A MailProviderNeedsReconnect
+   * verdict (EO-REFRESH-RECONNECT-1) means the owner's sign-in session is
+   * gone: the watcher stamps the mailbox once and stops polling it.
    */
   abstract pollInbound(
     mailbox: MailboxAccount,
     sinceIso: string | null,
-  ): Promise<InboundPollResult | null>;
+  ): Promise<InboundPollResult | MailProviderNeedsReconnect | null>;
 
   /**
    * The authoritative linked address for (provider, owning user) — fetched from
