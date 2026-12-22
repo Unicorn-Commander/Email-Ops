@@ -17,23 +17,27 @@ export type McpOwnScopeMode = 'off' | 'log' | 'enforce';
 let unknownModeLogged = false;
 
 /**
- * Read EO_MCP_OWN_SCOPE_MODE at call time. Default `log`; an unknown value is
- * treated as `log` and warned about ONCE per process (not once per request).
+ * Read EO_MCP_OWN_SCOPE_MODE at call time. The default is `off`: unset, blank
+ * and unknown values ALL resolve to `off`, and an unknown value is warned
+ * about ONCE per process (not once per request), the warning saying it uses
+ * off. `log` and `enforce` work only when set to exactly that word (trimmed,
+ * any letter case). In `off` the metadata is today's list and the door does
+ * no scope test and writes no line.
  */
 export function readMcpOwnScopeMode(
   get: (key: string) => string | undefined,
   warn?: (message: string) => void,
 ): McpOwnScopeMode {
   const raw = (get(MCP_OWN_SCOPE_MODE_KEY) || '').trim().toLowerCase();
-  if (raw === '' || raw === 'log') return 'log';
-  if (raw === 'off' || raw === 'enforce') return raw;
+  if (raw === '' || raw === 'off') return 'off';
+  if (raw === 'log' || raw === 'enforce') return raw;
   if (!unknownModeLogged) {
     unknownModeLogged = true;
     (warn || ((message: string) => console.warn(`[McpOwnScope] ${message}`)))(
-      `Unknown ${MCP_OWN_SCOPE_MODE_KEY}=${JSON.stringify(raw)}; treating as "log"`,
+      `Unknown ${MCP_OWN_SCOPE_MODE_KEY}=${JSON.stringify(raw)}; using off`,
     );
   }
-  return 'log';
+  return 'off';
 }
 
 /** True when a space-separated OAuth `scope` claim contains `scope`. */

@@ -48,8 +48,10 @@ If you see 'no Email-Ops access', your sign-in worked; ask your administrator fo
 suite app in `aud`, so a sign-in token for one app works at all of them. The realm
 now also carries an optional per-app scope; Email-Ops' own is `mcp-email-ops`. The
 MCP door checks a realm sign-in token for it under `EO_MCP_OWN_SCOPE_MODE`
-(`off` | `log` | `enforce`, default `log`): in `log` every realm token without the
-scope is accepted and writes ONE INFO line carrying its class only — `person`
+(`off` | `log` | `enforce`, default `off`; unset, blank and unknown values all
+resolve to `off`, and in `off` the metadata is unchanged and the door writes no
+line): in `log` every realm token without the scope is accepted and writes ONE
+INFO line carrying its class only — `person`
 (would be refused under `enforce`), `service` or `exchanged` (exempt) — never an
 id (no azp, client id, user id, token or email); `enforce` refuses a `person`
 token with `401` and a `WWW-Authenticate` challenge carrying
@@ -61,7 +63,7 @@ non-empty `client_id` claim whose `preferred_username` equals `service-account-`
 token-exchange token carries a non-empty `act.client_id`; both never carry the
 own scope, so they are exempt — never refused, and the exemption is never
 narrowed by an app setting or client list. Personal access tokens and non-MCP
-routes are never affected.
+routes are never affected. Before setting log or enforce, every registered AI client needs this app's scope on the sign-in server. A client without it is refused with invalid_scope at its next sign-in.
 
 ### Mint / revoke a PAT
 

@@ -503,12 +503,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   /**
    * EO-OA1-OWN-SCOPE-1: the MCP door's own-scope check, realm (Keycloak)
    * tokens only, mode read at call time from EO_MCP_OWN_SCOPE_MODE.
-   * off: no check, no line. log (default): EVERY realm token without the own
-   * scope writes ONE INFO line carrying its class only — person (would be
-   * refused under enforce), service or exchanged (exempt) — and is accepted
-   * exactly as today. enforce: a person token is refused with a 401 and the
-   * refusal line says class person; service and exchanged tokens are accepted
-   * without a line. The lines carry the token CLASS only, never an id: no
+   * off (default): no check, no line. log: EVERY realm token without the
+   * own scope writes ONE INFO line carrying its class only — person (would
+   * be refused under enforce), service or exchanged (exempt) — and is
+   * accepted exactly as today. enforce: a person token is refused with a
+   * 401 and the refusal line says class person; service and exchanged
+   * tokens are accepted without a line. The lines carry the token CLASS
+   * only, never an id: no
    * azp, no client id, no user id, no token, no email. CLFT-1217A-410 item 3:
    * ONLY the strict predicate (non-empty string client_id claim AND
    * preferred_username === "service-account-" + lower-cased client_id) is a

@@ -21,7 +21,7 @@ import {
 /**
  * EO-OA1-OWN-SCOPE-1: a sign-in (OAuth) token at the MCP door must carry
  * Email-Ops' own realm scope `mcp-email-ops`, behind EO_MCP_OWN_SCOPE_MODE
- * (off | log | enforce, default log). Personal API tokens, service tokens and
+ * (off | log | enforce, default off). Personal API tokens, service tokens and
  * non-MCP routes are never touched.
  */
 
@@ -240,14 +240,37 @@ describe('EO-OA1-OWN-SCOPE-1: Email-Ops own MCP scope on sign-in tokens', () => 
       ]);
     });
 
-    it('defaults to log mode when the setting is unset', () => {
-      expect(metadataScopes()).toEqual(metadataScopes('log'));
+    it('defaults to off mode when the setting is unset, serving the off list', () => {
+      expect(metadataScopes()).toEqual(['openid', 'profile', 'email', 'offline_access', 'mcp']);
+    });
+
+    it('treats an unknown value as off and warns only once, saying it uses off', () => {
+      const warn = jest.fn();
+      expect(readMcpOwnScopeMode(() => 'banana', warn)).toBe('off');
+      expect(readMcpOwnScopeMode(() => 'banana', warn)).toBe('off');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain('using off');
+    });
+
+    it('accepts log and enforce only as the exact word, trimmed, any letter case', () => {
+      expect(readMcpOwnScopeMode(() => ' LOG ')).toBe('log');
+      expect(readMcpOwnScopeMode(() => 'Enforce')).toBe('enforce');
+      expect(readMcpOwnScopeMode(() => 'OFF')).toBe('off');
+    });
+
+    it('unset, blank and unknown values all resolve to off, each serving the off list', () => {
+      const today = ['openid', 'profile', 'email', 'offline_access', 'mcp'];
+      for (const value of [undefined, '', '   ', 'banana']) {
+        expect(readMcpOwnScopeMode(() => value)).toBe('off');
+        expect(metadataScopes(value)).toEqual(today);
+      }
     });
 
     it('reads the mode at call time, not at construction', () => {
       const values: Record<string, string> = {
         KEYCLOAK_URL: 'https://auth.example.test',
         KEYCLOAK_REALM: 'uchub',
+        EO_MCP_OWN_SCOPE_MODE: 'log',
       };
       const service = new OAuthDiscoveryService({
         get: <T>(key: string) => values[key] as T,
@@ -258,13 +281,6 @@ describe('EO-OA1-OWN-SCOPE-1: Email-Ops own MCP scope on sign-in tokens', () => 
       expect(service.getMetadata(request).scopes_supported).not.toContain('mcp');
       values.EO_MCP_OWN_SCOPE_MODE = 'off';
       expect(service.getMetadata(request).scopes_supported).not.toContain(MCP_OWN_SCOPE);
-    });
-
-    it('treats an unknown value as log and warns only once', () => {
-      const warn = jest.fn();
-      expect(readMcpOwnScopeMode(() => 'banana', warn)).toBe('log');
-      expect(readMcpOwnScopeMode(() => 'banana', warn)).toBe('log');
-      expect(warn).toHaveBeenCalledTimes(1);
     });
   });
 
