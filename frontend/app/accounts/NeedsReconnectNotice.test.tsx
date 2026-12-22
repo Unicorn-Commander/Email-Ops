@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, before, describe, it } from 'node:test';
+import { useState } from 'react';
 import { JSDOM } from 'jsdom';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', {
@@ -90,8 +91,43 @@ describe('EO-REFRESH-RECONNECT-2 (send-back P1-1): needs-reconnect notice on the
     const noticeParagraph = status.querySelector('p');
     assert.ok(noticeParagraph, 'the notice carries a text paragraph');
     assert.equal(noticeParagraph!.textContent, RELINK_TEXT);
-    assert.ok(screen.getByRole('button', { name: 'Connect again' }));
+    const button = screen.getByRole('button', { name: 'Connect again' });
+    assert.equal(button.hasAttribute('disabled'), false);
     assert.throws(() => screen.getByRole('button', { name: 'Sign in again' }));
+  });
+
+  // EO-REFRESH-RECONNECT-3: the card disables Connect again while the connect
+  // flow is in flight, exactly like its own Connect button, so a second click
+  // cannot start a second request.
+  it('two clicks with a connect in flight start exactly one request', () => {
+    const { fireEvent, render, screen } = testing;
+    let requests = 0;
+    let resolveFlight: () => void = () => undefined;
+    const flight = new Promise<void>((resolve) => {
+      resolveFlight = resolve;
+    });
+    function CardLikeHarness() {
+      const [linking, setLinking] = useState(false);
+      const connect = () => {
+        setLinking(true);
+        requests += 1;
+        return flight;
+      };
+      return (
+        <notice.NeedsReconnectNotice
+          mode="relink"
+          reconnect={() => void connect()}
+          reconnectDisabled={linking}
+        />
+      );
+    }
+    render(<CardLikeHarness />);
+    const button = screen.getByRole('button', { name: 'Connect again' });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    assert.equal(requests, 1, 'the second click lands on the disabled button');
+    assert.equal(button.hasAttribute('disabled'), true);
+    resolveFlight();
   });
 
   it('the Sign in again button runs the existing sign-out-and-sign-in path once', () => {

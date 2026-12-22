@@ -26,6 +26,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    *   6. EO-REFRESH-RECONNECT-1: sign-in enumeration of the user's external
    *      mailboxes still stamped needs-reconnect (no workspace GUC exists at
    *      sign-in time); the per-row clear stays fenced through withWorkspace.
+   *   7. EO-REFRESH-RECONNECT-2/3: the connected-accounts list read counts the
+   *      caller's own stamped mailboxes per provider for the needsReconnect
+   *      word (the list route has no workspace GUC); only the closed word
+   *      leaves the server, and the link-live per-row clear stays fenced
+   *      through withWorkspace on the exact stamp value the read returned.
    *
    * Keep user-facing access behind its service authorization checks and an
    * explicit resolver predicate. Other follow-on mutations run through
