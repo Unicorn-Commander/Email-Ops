@@ -288,6 +288,15 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
   const everything = (answer: unknown) =>
     JSON.stringify([logs, audits, answer, tx.mailboxAccount.create.mock.calls]);
 
+  // The whole answer of a failed rotation: tests assert the entire sentence,
+  // so a broken join of the start-over sentence cannot hide in a part of it.
+  const ROTATION_UNCONFIRMED_MESSAGE =
+    'The mail engine did not confirm the password change. The old credential may or ' +
+    'may not still work. The mailbox is registered but NOT active. ' +
+    'To resume, repeat the same request from this workspace with the credential ' +
+    'the source showed; if that is no longer accepted, delete this mailbox, release ' +
+    'it again on the source, then adopt again with the new one-time credential.';
+
   it('happy path: the engine and the row are touched in exactly the designed order', async () => {
     const view = await build().adoptEngineAccount(WS, OWNER_UID, input());
     expect(calls).toEqual([
@@ -538,8 +547,7 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
           code: 'adopt_rotation_unconfirmed',
           state: 'REGISTERED',
         });
-        expect(err.getResponse().message).toContain('may or may not still work');
-        expect(err.getResponse().message).toContain('release it again on the source');
+        expect(err.getResponse().message).toBe(ROTATION_UNCONFIRMED_MESSAGE);
         expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
         expect(rows[0]).toMatchObject({
           provisionState: 'REGISTERED',
@@ -937,7 +945,7 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       const err: any = await run();
       expect(err.getStatus()).toBe(503);
       expect(err.getResponse().message).not.toContain('no credential is needed');
-      expect(err.getResponse().message).toContain('release it again on the source');
+      expect(err.getResponse().message).toBe(ROTATION_UNCONFIRMED_MESSAGE);
       expect(rows[0].adoptRotatedAt).toBeNull();
     });
 
@@ -967,8 +975,13 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       expect(err.getStatus()).toBe(502);
       const body = err.getResponse();
       expect(body.code).toBe('adopt_rotated_unrecorded');
-      expect(body.message).toContain('WAS changed');
-      expect(body.message).toContain('Delete this mailbox, release it again on the source');
+      expect(body.message).toBe(
+        'The login was proven and its password WAS changed, to a new one that nobody holds, ' +
+          'this install included, but the record of that change could not be saved. The ' +
+          'one-time credential no longer works, so a repeat cannot succeed. ' +
+          'Delete this mailbox, release it again on the source, then adopt again with the ' +
+          'new one-time credential.',
+      );
       expect(body.message).not.toContain('no credential is needed');
       expect(body.message).not.toContain('Repeat the same request');
       expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
