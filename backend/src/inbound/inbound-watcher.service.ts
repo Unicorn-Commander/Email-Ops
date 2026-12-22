@@ -2,7 +2,7 @@ import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { MailProviderPort } from '../mail-provider/mail-provider.port';
+import { MailProviderNeedsReconnect, MailProviderPort } from '../mail-provider/mail-provider.port';
 import { InboundPollResult, InboundMessageRef } from '../stalwart/stalwart.types';
 import { MailTriageService } from '../mail-triage/mail-triage.service';
 import { MailRulesService } from '../mail-rules/mail-rules.service';
@@ -59,6 +59,15 @@ export function rulesApplyBackoffMs(attempts: number): number {
 
 /** EO-SILENT-F5: the inbound cron period (CronExpression.EVERY_MINUTE). */
 export const INBOUND_SWEEP_INTERVAL_MS = 60_000;
+
+/**
+ * EO-REFRESH-RECONNECT-1 (F2): a stamped mailbox is re-polled once its stamp
+ * is older than this. Relinking Google/Microsoft from the accounts page (and
+ * a later owner assignment) does NOT go through storeKcRefreshToken, so the
+ * stamp would otherwise stay until the owner signs in again. A re-verdict
+ * moves the stamp forward (next recheck an hour out); a good poll clears it.
+ */
+export const NEEDS_RECONNECT_RECHECK_MS = 60 * 60_000;
 
 /**
  * The inbound half of the agent-email fabric: a per-mailbox JMAP delta poll that
@@ -127,8 +136,19 @@ export class InboundWatcherService {
     // External (Gmail/M365) polling is gated separately + default-off, so this
     // deploys inert on a ring where the watcher already runs on sovereign mail.
     const includeExternal = inboundWatcherExternalEnabled();
+    // EO-REFRESH-RECONNECT-1: mailboxes whose owner's sign-in session is gone
+    // are stamped (needsReconnectAt) and skipped here — no more once-a-minute
+    // re-attempt of a dead token. F2: a stamp older than the recheck window is
+    // polled once more (a relink from the accounts page does not clear it);
+    // that recheck is an hour apart, not a minute.
+    const recheckBefore = new Date(Date.now() - NEEDS_RECONNECT_RECHECK_MS);
+    const reconnectWhere = {
+      OR: [{ needsReconnectAt: null }, { needsReconnectAt: { lt: recheckBefore } }],
+    };
     const mailboxes = await this.prisma.systemClient.mailboxAccount.findMany({
-      where: includeExternal ? { active: true } : { active: true, provider: 'stalwart' },
+      where: includeExternal
+        ? { active: true, ...reconnectWhere }
+        : { active: true, provider: 'stalwart', ...reconnectWhere },
       take: 500,
       orderBy: { updatedAt: 'asc' },
     });
@@ -287,10 +307,27 @@ export class InboundWatcherService {
   private async pollOne(mb: MailboxAccount, mailboxRules?: MailRuleRow[]): Promise<number> {
     // Route the delta-poll by mailbox kind: external (Gmail/M365) via the
     // provider port, sovereign via James. Both return the same InboundPollResult.
-    const result: InboundPollResult | null = this.mailProvider.handles(mb)
+    const result: InboundPollResult | MailProviderNeedsReconnect | null = this.mailProvider.handles(
+      mb,
+    )
       ? await this.mailProvider.pollInbound(mb, mb.inboundCursor)
       : await this.stalwart.pollInbound(mb.emailAddress, mb.inboundCursor);
     if (!result) return 0; // engine dormant / degrade-clean
+    // EO-REFRESH-RECONNECT-1: the owner's sign-in session is gone. Stamp the
+    // mailbox ONCE (conditional write) and log exactly one line (mailbox id +
+    // reason code); a re-verdict after the recheck window only moves the stamp
+    // forward and logs nothing.
+    if ('needsReconnect' in result) {
+      await this.recordNeedsReconnect(mb, result.reason);
+      return 0;
+    }
+    // F2: a stamped mailbox polled again after the recheck window and got a
+    // REAL poll result: the state is stale, clear both columns (fenced,
+    // conditional on the stamp we read) and let the mailbox re-enter the
+    // ordinary pool.
+    if (mb.needsReconnectAt != null) {
+      await this.clearNeedsReconnect(mb);
+    }
 
     let processed = 0;
     let stoppedAt: InboundMessageRef | null = null;
@@ -326,6 +363,59 @@ export class InboundWatcherService {
       );
     }
     return processed;
+  }
+
+  /**
+   * EO-REFRESH-RECONNECT-1: record a needs-reconnect verdict. A FIRST verdict
+   * stamps the mailbox once (conditional on needsReconnectAt still being null,
+   * fenced through withWorkspace, so a race with a sign-in that just cleared
+   * it is a no-op) and logs exactly one line: the mailbox id and the reason
+   * code ONLY, never an email address, never a token. A RE-verdict on an
+   * already-stamped row (the F2 recheck window) moves the stamp forward,
+   * conditional on the stamp we read, and logs nothing.
+   */
+  private async recordNeedsReconnect(
+    mb: MailboxAccount,
+    reason: MailProviderNeedsReconnect['reason'],
+  ): Promise<void> {
+    const stamp = new Date();
+    if (mb.needsReconnectAt == null) {
+      // The opposite sign-in race also heals itself: if the owner signed in
+      // just BEFORE this stamp (their clear ran first), the stamp outlives a
+      // FRESH session. That is bounded: the F2 recheck window polls this
+      // mailbox once more after NEEDS_RECONNECT_RECHECK_MS, that poll uses the
+      // new refresh token, and a real result clears both columns (clearNeedsReconnect).
+      const stamped = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+        tx.mailboxAccount.updateMany({
+          where: { id: mb.id, needsReconnectAt: null },
+          data: { needsReconnectAt: stamp, needsReconnectReason: reason },
+        }),
+      );
+      if (stamped.count === 1) {
+        this.logger.warn(`inbound mailbox ${mb.id} needs reconnect: ${reason}`);
+      }
+      return;
+    }
+    await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+      tx.mailboxAccount.updateMany({
+        where: { id: mb.id, needsReconnectAt: mb.needsReconnectAt },
+        data: { needsReconnectAt: stamp, needsReconnectReason: reason },
+      }),
+    );
+  }
+
+  /**
+   * F2: clear the needs-reconnect state after a successful recheck poll.
+   * Conditional on the stamp we read (a concurrent re-stamp or a sign-in
+   * clear wins), so this can never clobber a newer verdict.
+   */
+  private async clearNeedsReconnect(mb: MailboxAccount): Promise<void> {
+    await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+      tx.mailboxAccount.updateMany({
+        where: { id: mb.id, needsReconnectAt: mb.needsReconnectAt },
+        data: { needsReconnectAt: null, needsReconnectReason: null },
+      }),
+    );
   }
 
   /** One message: claim, classify, rules, agent draft, finish. */

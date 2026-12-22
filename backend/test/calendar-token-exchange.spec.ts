@@ -238,11 +238,17 @@ describe('calendar person exchange', () => {
     expect(prisma.user.findUnique).not.toHaveBeenCalled();
   });
 
-  it('missing_key_or_token_requires_reauthentication', async () => {
+  it('missing_token_requires_reauthentication', async () => {
     const x = setup({ user: { kcRefreshTokenEnc: null } });
     await expect(x.client.request(x.request, x.operation)).rejects.toMatchObject({ status: 401 });
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('missing_key_is_a_fault_on_our_side (G1)', async () => {
+    // A token IS stored but the key is gone: the owner cannot fix that by
+    // signing in again, so the route answers the retryable 503, not the 401.
     const withToken = setup();
+    const previousKey = process.env.CONNECTED_ACCOUNT_ENC_KEY;
     delete process.env.CONNECTED_ACCOUNT_ENC_KEY;
     const realBroker = new KeycloakBrokerService(
       {
@@ -258,11 +264,13 @@ describe('calendar person exchange', () => {
     );
     await expect(
       realBroker.refreshCalendarPerson(withToken.user.id, async () => withToken.user),
-    ).rejects.toMatchObject({ status: 401 });
+    ).rejects.toMatchObject({ status: 503 });
     expect(global.fetch).not.toHaveBeenCalled();
+    if (previousKey === undefined) delete process.env.CONNECTED_ACCOUNT_ENC_KEY;
+    else process.env.CONNECTED_ACCOUNT_ENC_KEY = previousKey;
   });
 
-  it('undecryptable_refresh_token_requires_reauthentication', async () => {
+  it('undecryptable_refresh_token_is_a_fault_on_our_side (G1)', async () => {
     const x = setup();
     const realBroker = new KeycloakBrokerService(
       {
@@ -283,7 +291,7 @@ describe('calendar person exchange', () => {
         ...x.user,
         kcRefreshTokenEnc: 'bad-ciphertext',
       })),
-    ).rejects.toMatchObject({ status: 401 });
+    ).rejects.toMatchObject({ status: 503 });
     expect(global.fetch).not.toHaveBeenCalled();
   });
 

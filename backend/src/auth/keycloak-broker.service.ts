@@ -8,24 +8,63 @@ import { decrypt } from '../connected-accounts/crypto';
 
 type IdpAlias = 'google' | 'microsoft';
 
-export type BrokerUnlinkReason = 'no_session' | 'broker_down' | 'rejected';
+/**
+ * 'no_session' — no stored refresh token at all (never signed in / revoked
+ * locally). 'grant_denied' (EO-REFRESH-RECONNECT-1) — a stored refresh token
+ * exists but Keycloak DEFINITIVELY denied the refresh grant
+ * (error=invalid_grant: session gone / token expired or revoked). Both are
+ * definitive negatives the owner can only fix by signing in again.
+ * 'rejected' / 'broker_down' are retryable faults on OUR side (a changed
+ * client secret, an unauthorized client, a 5xx, the network) — never a
+ * session verdict, and never a needs-reconnect stamp.
+ */
+export type BrokerUnlinkReason = 'no_session' | 'grant_denied' | 'broker_down' | 'rejected';
+
+/**
+ * EO-REFRESH-RECONNECT-1: the session-gone cause carried on a 'not-linked'
+ * verdict: no stored token (no_session), a definitive refresh-grant denial
+ * (grant_denied), or a live session with the alias simply not linked
+ * (not_linked). The inbound sweep stores it as the needsReconnectReason so
+ * the next lane can tell the owner "sign in again" from "reconnect Google".
+ */
+export type BrokerNotLinkedCause = 'no_session' | 'grant_denied' | 'not_linked';
 
 /**
  * EO-ERRMASK-FIX-1c: the three-way verdict of a provider-token read. A
  * Keycloak OUTAGE ('unavailable') must never be answered as 'not-linked' —
  * a linked user was told to sign in again while the broker was simply down.
- * 'not-linked' stays reserved for the real negative (no stored session /
- * the alias is genuinely not linked).
+ * G2: a refusal of OUR broker token (401) or OUR client (403) on the broker
+ * token endpoint reports unavailable too: it says nothing about the owner's
+ * link. 'not-linked' stays reserved for the real negative (no stored session /
+ * the alias genuinely refused or missing: 400, 404, empty or tokenless 200)
+ * and carries its cause.
  */
 export type BrokerTokenOutcome =
   | { status: 'token'; token: string }
-  | { status: 'not-linked' }
+  | { status: 'not-linked'; cause: BrokerNotLinkedCause }
   | { status: 'unavailable' };
 
+/**
+ * The session-gone cause a 401 re-auth verdict can carry: no stored token
+ * (no_session) or a definitive refresh-grant denial (grant_denied). The
+ * broker-only cause not_linked never reaches the 401, so it is not here.
+ */
+export type ReauthCause = 'no_session' | 'grant_denied';
+
+/**
+ * The re-auth verdict of a calendar/broker token refresh. reauthCause keeps
+ * the session-gone cause (EO-REFRESH-RECONNECT-1) through the 401: the cause
+ * is internal, but the status the calendar routes answer DID change for
+ * faults on OUR side (G4): a rejected client (invalid_client) or an
+ * undecryptable stored token (G1) now answers 503
+ * calendar_identity_unavailable, where it answered 401 before; a definitive
+ * session verdict (invalid_grant, no stored token) still answers 401.
+ */
 export class CalendarIdentityError extends HttpException {
   constructor(
     status: 401 | 503,
     public readonly code: string,
+    public readonly reauthCause?: ReauthCause,
   ) {
     super({ message: code, error: code }, status);
   }
@@ -68,8 +107,13 @@ export class KeycloakBrokerService {
   async getProviderAccessTokenOutcome(user: User, alias: IdpAlias): Promise<BrokerTokenOutcome> {
     const refreshed = await this.refreshForBroker(user);
     if (!refreshed.ok) {
-      return refreshed.reason === 'no_session'
-        ? { status: 'not-linked' }
+      // EO-REFRESH-RECONNECT-1: a missing session or a DENIED refresh grant
+      // (invalid_grant) is a definitive negative, both meaning "sign in
+      // again" — with the cause kept. A fault on OUR side (rejected client,
+      // 5xx, network) is retryable and stays 'unavailable': it must never be
+      // read as the owner's session being gone.
+      return refreshed.reason === 'no_session' || refreshed.reason === 'grant_denied'
+        ? { status: 'not-linked', cause: refreshed.reason }
         : { status: 'unavailable' };
     }
     return this.fetchBrokerTokenOutcome(refreshed.accessToken, alias);
@@ -193,20 +237,33 @@ export class KeycloakBrokerService {
     }
   }
 
-  private loadRefreshToken(encrypted?: string | null): string | null {
+  /**
+   * EO-REFRESH-RECONNECT-1 (G1): the stored-token read keeps the two negatives
+   * apart. `unreadable: false` with a null token is "no token stored" (the
+   * owner's own state, the no_session verdict). `unreadable: true` is a token
+   * that IS stored but cannot be decrypted (a missing, changed or wrong key,
+   * damaged text): a fault on OUR side, never a session verdict. The crypto
+   * library's error text is never kept or logged here.
+   */
+  private loadRefreshToken(encrypted?: string | null): {
+    token: string | null;
+    unreadable: boolean;
+  } {
     const raw = encrypted?.trim();
     if (!raw) {
-      return null;
+      return { token: null, unreadable: false };
     }
     try {
       const parsed = decrypt<{ refresh_token?: string; refreshToken?: string; token?: string }>(
         raw,
       );
       const token = parsed.refresh_token ?? parsed.refreshToken ?? parsed.token;
-      return typeof token === 'string' && token.trim() ? token.trim() : null;
+      return {
+        token: typeof token === 'string' && token.trim() ? token.trim() : null,
+        unreadable: false,
+      };
     } catch {
-      this.logger.warn('Failed to decrypt Keycloak refresh token');
-      return null;
+      return { token: null, unreadable: true };
     }
   }
 
@@ -226,14 +283,24 @@ export class KeycloakBrokerService {
         if (!latest?.kcRefreshTokenEnc) return { ok: false, reason: 'no_session' };
         return { ok: true, accessToken };
       } catch (error) {
+        // EO-REFRESH-RECONNECT-1: the 401 re-auth verdict carries the session
+        // cause (no token stored vs. a definitive grant denial); everything
+        // else (rejected client, 5xx, network) is a retryable broker_down.
         if (error instanceof CalendarIdentityError && error.statusCode === 401)
-          return { ok: false, reason: 'no_session' };
+          return { ok: false, reason: error.reauthCause ?? 'no_session' };
         return { ok: false, reason: 'broker_down' };
       }
     }
-    const refreshToken = this.loadRefreshToken(user.kcRefreshTokenEnc);
-    if (!refreshToken) return { ok: false, reason: 'no_session' };
-    const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken, this.timeoutMs);
+    const loaded = this.loadRefreshToken(user.kcRefreshTokenEnc);
+    // G1: a stored token we cannot decrypt is a fault on OUR side: retryable
+    // broker_down, never the no_session verdict (signing in again cannot fix
+    // our key), plus the rate-limited alarm.
+    if (loaded.unreadable) {
+      this.alarmStoredTokenUnreadable();
+      return { ok: false, reason: 'broker_down' };
+    }
+    if (!loaded.token) return { ok: false, reason: 'no_session' };
+    const refreshed = await this.refreshKeycloakAccessTokenDetailed(loaded.token, this.timeoutMs);
     if (!refreshed.ok) return refreshed;
     if (refreshed.refreshToken) {
       await this.authService.storeKcRefreshToken(user, refreshed.refreshToken);
@@ -291,14 +358,26 @@ export class KeycloakBrokerService {
         throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
       if (!this.issuer || !this.clientId || !this.clientSecret)
         throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+      // The session-gone cause of the last definitive denial; the 401 re-auth
+      // verdict at the end of an attempt carries it (EO-REFRESH-RECONNECT-1).
+      let lastDenial: ReauthCause | null = null;
       let observed = await revalidate();
       if (!observed?.kcRefreshTokenEnc)
-        throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+        throw new CalendarIdentityError(401, 'calendar_reauthentication_required', 'no_session');
       for (let attempt = 0; attempt < 2; attempt++) {
         const ciphertext = observed.kcRefreshTokenEnc;
-        const refreshToken = this.loadRefreshToken(ciphertext);
-        if (!refreshToken)
-          throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+        const loaded = this.loadRefreshToken(ciphertext);
+        // G1: a stored token we cannot decrypt is a fault on OUR side (a
+        // missing, changed or wrong key, damaged text): the retryable 503,
+        // never the 401 "sign in again" — signing in again cannot fix our
+        // key — plus the rate-limited alarm. The sweep stamps NOTHING for it.
+        if (loaded.unreadable) {
+          this.alarmStoredTokenUnreadable();
+          throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        }
+        if (!loaded.token)
+          throw new CalendarIdentityError(401, 'calendar_reauthentication_required', 'no_session');
+        const refreshToken = loaded.token;
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
         const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken, remaining);
@@ -325,16 +404,30 @@ export class KeycloakBrokerService {
           }
           return refreshed.accessToken;
         }
-        if (refreshed.reason !== 'no_session')
+        // EO-REFRESH-RECONNECT-1 (F1) + G4: only a DENIED refresh grant
+        // (invalid_grant) is a definitive "session gone" and keeps the 401
+        // re-auth answer; a missing token is decided above (no_session, also
+        // 401); a fault on OUR side (rejected client, 5xx, network) throws
+        // the retryable 503. That is the route-level change: an
+        // invalid_client refusal answers 503 calendar_identity_unavailable
+        // now, not the old 401 sign-in-again.
+        if (refreshed.reason === 'grant_denied') {
+          lastDenial = 'grant_denied';
+        } else {
           throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        }
         await new Promise((resolve) =>
           setTimeout(resolve, Math.min(50, Math.max(0, deadline - Date.now()))),
         );
         observed = (await revalidate()) as User;
         if (!observed?.kcRefreshTokenEnc)
-          throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+          throw new CalendarIdentityError(401, 'calendar_reauthentication_required', 'no_session');
         if (attempt === 0 && observed.kcRefreshTokenEnc !== ciphertext) continue;
-        throw new CalendarIdentityError(401, 'calendar_reauthentication_required');
+        throw new CalendarIdentityError(
+          401,
+          'calendar_reauthentication_required',
+          lastDenial ?? 'no_session',
+        );
       }
       throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
     } finally {
@@ -490,11 +583,19 @@ export class KeycloakBrokerService {
     });
     const work = async () => {
       const response = await fetch(url, { ...init, signal: controller.signal });
-      return {
-        ok: response.ok,
-        status: response.status,
-        text: response.ok ? await this.readBounded(response) : '',
-      };
+      // EO-REFRESH-RECONNECT-1: 4xx token-endpoint answers carry the OAuth
+      // error code in the body (e.g. error=invalid_grant) — read it, bounded
+      // and failure-safe (an unreadable/oversized body just yields '').
+      const readBody = response.ok || (response.status >= 400 && response.status < 500);
+      let text = '';
+      if (readBody) {
+        try {
+          text = await this.readBounded(response);
+        } catch {
+          text = '';
+        }
+      }
+      return { ok: response.ok, status: response.status, text };
     };
     try {
       return await Promise.race([work(), timedOut]);
@@ -607,8 +708,26 @@ export class KeycloakBrokerService {
       );
       if (!res.ok) {
         this.logger.warn(`Keycloak refresh token exchange failed with HTTP ${res.status}`);
-        if (res.status === 400 || res.status === 401) return { ok: false, reason: 'no_session' };
-        if (res.status === 403) return { ok: false, reason: 'rejected' };
+        // EO-REFRESH-RECONNECT-1 (F1): the ONLY definitive session denial is
+        // the OAuth invalid_grant error (session gone / refresh token expired
+        // or revoked). no_session stays reserved for a MISSING stored token.
+        // Never log the body: it may echo the token.
+        if (
+          (res.status === 400 || res.status === 401) &&
+          this.oauthErrorCode(res.text) === 'invalid_grant'
+        ) {
+          return { ok: false, reason: 'grant_denied' };
+        }
+        // Every other fault is on OUR side (a changed client secret, an
+        // unauthorized client, a 5xx): a retryable 'rejected'/'broker_down',
+        // never a session verdict. G3: the alarm slot is reserved for
+        // rejections of 400/401/403 (F6); a 5xx keeps its warn line above
+        // and never uses the slot, so a short outage cannot hide a real
+        // rejection for an hour.
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          this.alarmKeycloakClientRejected(res.status, this.oauthErrorCode(res.text));
+          return { ok: false, reason: 'rejected' };
+        }
         return { ok: false, reason: 'broker_down' };
       }
 
@@ -622,10 +741,56 @@ export class KeycloakBrokerService {
         accessToken,
         refreshToken: this.extractString(payload, ['refresh_token', 'refreshToken']),
       };
-    } catch (err) {
+    } catch {
+      // G3: a network/timeout fault is on OUR side: retryable. It keeps its
+      // warn line but never uses the alarm slot, so a short network error
+      // cannot hide a real rejection for an hour.
       this.logger.warn('Keycloak refresh token exchange failed');
       return { ok: false, reason: 'broker_down' };
     }
+  }
+
+  /**
+   * F6 + G3: ONE alarm per hour per process, and ONLY for a rejection of
+   * 400, 401 or 403 on the token endpoint (our client or our token refused).
+   * A 5xx or a network error keeps its warn line and never uses this slot,
+   * so a short outage cannot hide a real rejection for an hour. The sweep
+   * stamps NOTHING for any of these: only a definitive session verdict
+   * (no_session / grant_denied) does. The line is logger.error with the
+   * fixed words, the HTTP status and the OAuth error code — never an
+   * address, a token, or a body.
+   */
+  private static readonly CLIENT_REJECTED_ALARM_INTERVAL_MS = 60 * 60 * 1000;
+  private clientRejectedAlarmAt = 0;
+  private static readonly STORED_TOKEN_UNREADABLE_ALARM_INTERVAL_MS = 60 * 60 * 1000;
+  private storedTokenUnreadableAlarmAt = 0;
+
+  /**
+   * G1: ONE alarm per hour per process when a stored sign-in token cannot be
+   * decrypted (a missing, changed or wrong key, damaged text — a fault on OUR
+   * side). Fixed words only: never an id, never the ciphertext, never the
+   * crypto library's error text. The sweep stamps NOTHING for this; the
+   * calendar routes answer the retryable 503.
+   */
+  private alarmStoredTokenUnreadable(): void {
+    const now = Date.now();
+    if (
+      now - this.storedTokenUnreadableAlarmAt <
+      KeycloakBrokerService.STORED_TOKEN_UNREADABLE_ALARM_INTERVAL_MS
+    )
+      return;
+    this.storedTokenUnreadableAlarmAt = now;
+    this.logger.error('stored sign-in token unreadable');
+  }
+
+  private alarmKeycloakClientRejected(status: number | null, errorCode: string | null): void {
+    const now = Date.now();
+    if (now - this.clientRejectedAlarmAt < KeycloakBrokerService.CLIENT_REJECTED_ALARM_INTERVAL_MS)
+      return;
+    this.clientRejectedAlarmAt = now;
+    const detail =
+      status == null ? 'network error' : `HTTP ${status}${errorCode ? ` ${errorCode}` : ''}`;
+    this.logger.error(`keycloak client rejected: ${detail}`);
   }
 
   /** Linked IdP aliases for the bearer token's user, or null if the list failed. */
@@ -686,26 +851,43 @@ export class KeycloakBrokerService {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (!res.ok) {
-        // EO-BROKER-WARN-1: a 4xx is Keycloak's ordinary "not linked" answer
-        // for this alias, not a fault; only a 5xx is an outage worth a WARN.
-        if (res.status >= 500) {
+        // EO-BROKER-WARN-1: a 5xx is an outage worth a WARN.
+        // F4: 408 (timeout) and 429 (rate limited) are NOT an answer about
+        // the link either — they are transient, so they report unavailable.
+        // G2: 401 (our broker token refused/expired) and 403 (our client
+        // refused) are about OUR token or OUR client, not about the owner's
+        // link: the owner may be linked fine, so neither may report
+        // not-linked. Both report unavailable with the same warn as the
+        // transient statuses. not_linked stays for 400 (alias refused),
+        // 404, and an empty or tokenless 200.
+        if (
+          res.status >= 500 ||
+          res.status === 408 ||
+          res.status === 429 ||
+          res.status === 401 ||
+          res.status === 403
+        ) {
           this.logger.warn(`Keycloak broker token fetch failed with HTTP ${res.status}`);
           return { status: 'unavailable' };
         }
         this.logger.debug(`Keycloak broker token fetch failed with HTTP ${res.status}`);
-        return { status: 'not-linked' };
+        return { status: 'not-linked', cause: 'not_linked' };
       }
 
       const text = (await res.text()).trim();
-      if (!text) return { status: 'not-linked' };
+      if (!text) return { status: 'not-linked', cause: 'not_linked' };
 
       if (text.startsWith('{') || text.startsWith('[')) {
         try {
           const payload = JSON.parse(text) as Record<string, unknown>;
           const token = this.extractString(payload, ['access_token', 'token', 'accessToken']);
-          return token ? { status: 'token', token } : { status: 'not-linked' };
+          return token ? { status: 'token', token } : { status: 'not-linked', cause: 'not_linked' };
         } catch {
-          return { status: 'not-linked' };
+          // H3: a 200 whose body does not parse is not an answer about the
+          // owner: report it like the transient statuses, unavailable with
+          // the same warn. An empty or tokenless 200 stays not_linked.
+          this.logger.warn(`Keycloak broker token fetch failed with HTTP ${res.status}`);
+          return { status: 'unavailable' };
         }
       }
 
@@ -724,5 +906,20 @@ export class KeycloakBrokerService {
       }
     }
     return null;
+  }
+
+  /**
+   * Parse the OAuth `error` code out of a token-endpoint error body
+   * (e.g. `{"error":"invalid_grant"}`). Null on anything unreadable — the
+   * caller falls back to the status-code verdict.
+   */
+  private oauthErrorCode(body: string): string | null {
+    try {
+      const payload = JSON.parse(body) as Record<string, unknown>;
+      const code = payload.error ?? payload['error_code'];
+      return typeof code === 'string' && code.trim() ? code.trim().toLowerCase() : null;
+    } catch {
+      return null;
+    }
   }
 }

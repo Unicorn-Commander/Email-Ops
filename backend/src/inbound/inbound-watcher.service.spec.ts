@@ -33,14 +33,23 @@ describe('InboundWatcherService', () => {
         for (const d of data) {
           if (rows.has(k(d))) continue;
           rows.set(k(d), {
-            id: k(d), rulesAppliedAt: null, processedAt: null, attempts: 0,
-            draftStatus: null, draftAttempts: 0, draftRetryAt: null, draftMessage: null, ...d,
+            id: k(d),
+            rulesAppliedAt: null,
+            processedAt: null,
+            attempts: 0,
+            draftStatus: null,
+            draftAttempts: 0,
+            draftRetryAt: null,
+            draftMessage: null,
+            ...d,
           });
           count += 1;
         }
         return { count };
       }),
-      findUnique: jest.fn(async ({ where }: any) => rows.get(k(where.mailboxId_messageKey)) ?? null),
+      findUnique: jest.fn(
+        async ({ where }: any) => rows.get(k(where.mailboxId_messageKey)) ?? null,
+      ),
       // Only the pending-draft query shape the watcher issues. Rows are COPIED
       // (like Prisma returns): a later write to the row never mutates what the
       // reader already saw.
@@ -64,7 +73,8 @@ describe('InboundWatcherService', () => {
           if (where.processedAt === null && r.processedAt != null) continue;
           if (where.claimedAt && r.claimedAt.getTime() !== where.claimedAt.getTime()) continue;
           if (where.draftStatus && r.draftStatus !== where.draftStatus) continue;
-          if (where.draftRetryAt && r.draftRetryAt?.getTime() !== where.draftRetryAt.getTime()) continue;
+          if (where.draftRetryAt && r.draftRetryAt?.getTime() !== where.draftRetryAt.getTime())
+            continue;
           for (const [f, v] of Object.entries(data)) {
             r[f] = v && typeof v === 'object' && 'increment' in v ? r[f] + (v as any).increment : v;
           }
@@ -86,9 +96,11 @@ describe('InboundWatcherService', () => {
   }) {
     const classifyInbound = jest.fn().mockResolvedValue({});
     const update = jest.fn().mockResolvedValue({});
+    const updateMany = jest.fn().mockResolvedValue({ count: 0 });
     const findMany = jest.fn().mockResolvedValue(opts.mailboxes);
     const rulesFindMany = opts.rulesFindMany ?? jest.fn().mockResolvedValue(opts.rules ?? []);
-    const applyInbound = opts.applyInbound ?? jest.fn().mockResolvedValue({ matched: 0, applied: 0 });
+    const applyInbound =
+      opts.applyInbound ?? jest.fn().mockResolvedValue({ matched: 0, applied: 0 });
     const draftReplyForInbound =
       opts.draftReplyForInbound ?? jest.fn().mockResolvedValue({ status: 'staged', id: 'drafted' });
     const claims = claimStore();
@@ -96,7 +108,7 @@ describe('InboundWatcherService', () => {
       systemClient: { mailboxAccount: { findMany }, mailRule: { findMany: rulesFindMany } },
       withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
         cb({
-          mailboxAccount: { update },
+          mailboxAccount: { update, updateMany },
           inboundProcessedMessage: claims,
         }),
       ),
@@ -116,7 +128,19 @@ describe('InboundWatcherService', () => {
       { applyInbound } as any,
       { draftReplyOutcome: draftReplyForInbound } as any,
     );
-    return { svc, claims, classifyInbound, update, findMany, stalwart, mailProvider, rulesFindMany, applyInbound, draftReplyForInbound };
+    return {
+      svc,
+      claims,
+      classifyInbound,
+      update,
+      updateMany,
+      findMany,
+      stalwart,
+      mailProvider,
+      rulesFindMany,
+      applyInbound,
+      draftReplyForInbound,
+    };
   }
 
   afterEach(() => {
@@ -127,12 +151,23 @@ describe('InboundWatcherService', () => {
   it('classifies each new message and advances the cursor to the high-water mark', async () => {
     const { svc, classifyInbound, update } = make({
       mailboxes: [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: '2026-01-01T00:00:00Z', ownerKind: 'SHARED' },
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: '2026-01-01T00:00:00Z',
+          ownerKind: 'SHARED',
+        },
       ],
       poll: async () => ({
         cursor: '2026-02-01T00:00:00Z',
         newMessages: [
-          { threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: '2026-01-15T00:00:00Z' },
+          {
+            threadId: 't1',
+            fromAddress: 'p@q.test',
+            subject: 'hi',
+            receivedAt: '2026-01-15T00:00:00Z',
+          },
           { threadId: 't2', fromAddress: null, subject: null, receivedAt: '2026-02-01T00:00:00Z' },
         ],
       }),
@@ -144,31 +179,62 @@ describe('InboundWatcherService', () => {
       fromAddress: 'p@q.test',
       subject: 'hi',
     });
-    expect(update).toHaveBeenCalledWith({ where: { id: 'mb1' }, data: { inboundCursor: '2026-02-01T00:00:00Z' } });
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'mb1' },
+      data: { inboundCursor: '2026-02-01T00:00:00Z' },
+    });
   });
 
   it('gates external polling behind INBOUND_WATCHER_EXTERNAL_ENABLED (default → sovereign-only query)', async () => {
-    const { svc, findMany } = make({ mailboxes: [], poll: async () => ({ cursor: null, newMessages: [] }) });
+    // F2: the sweep query admits stamped mailboxes again once their stamp is
+    // older than the recheck window (null OR needsReconnectAt < now-60min).
+    const reconnectWhere = (extra: Record<string, unknown> = {}) => ({
+      active: true,
+      ...extra,
+      OR: [{ needsReconnectAt: null }, { needsReconnectAt: { lt: expect.any(Date) } }],
+    });
+    const { svc, findMany } = make({
+      mailboxes: [],
+      poll: async () => ({ cursor: null, newMessages: [] }),
+    });
     await svc.runSweep();
-    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { active: true, provider: 'stalwart' } }));
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: reconnectWhere({ provider: 'stalwart' }),
+      }),
+    );
     findMany.mockClear();
     process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = 'true';
     await svc.runSweep();
-    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { active: true } }));
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: reconnectWhere() }));
   });
 
   it('polls an EXTERNAL (gmail/microsoft) mailbox through the provider port, not James', async () => {
     process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = 'true';
     const { svc, classifyInbound, update, stalwart, mailProvider } = make({
       mailboxes: [
-        { id: 'mbx', workspaceId: 'ws1', emailAddress: 'aaron@x.tech', provider: 'gmail', inboundCursor: '2026-01-01T00:00:00Z', ownerKind: 'HUMAN' },
+        {
+          id: 'mbx',
+          workspaceId: 'ws1',
+          emailAddress: 'aaron@x.tech',
+          provider: 'gmail',
+          inboundCursor: '2026-01-01T00:00:00Z',
+          ownerKind: 'HUMAN',
+        },
       ],
       poll: async () => ({ cursor: null, newMessages: [] }), // sovereign path (unused here)
       providerPoll: async () => ({
         // The provider's cursor fence is the NEWEST message's id/time, not a
         // separate epoch: the message below carries the cursor forward.
         cursor: '2026-01-20T00:00:00Z',
-        newMessages: [{ threadId: 'tg', fromAddress: 'sender@ext.com', subject: 'ext', receivedAt: '2026-01-20T00:00:00Z' }],
+        newMessages: [
+          {
+            threadId: 'tg',
+            fromAddress: 'sender@ext.com',
+            subject: 'ext',
+            receivedAt: '2026-01-20T00:00:00Z',
+          },
+        ],
       }),
     });
     expect(await svc.runSweep()).toBe(1);
@@ -185,25 +251,77 @@ describe('InboundWatcherService', () => {
     });
     // The cursor advances to the newest PROCESSED message (the per-message
     // claim makes a mid-batch crash re-deliver at most the unprocessed tail).
-    expect(update).toHaveBeenCalledWith({ where: { id: 'mbx' }, data: { inboundCursor: '2026-01-20T00:00:00Z' } });
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'mbx' },
+      data: { inboundCursor: '2026-01-20T00:00:00Z' },
+    });
+  });
+
+  it('an EXTERNAL broker outage (5xx) keeps the historical warn + retry: no stamp, the next sweep re-polls', async () => {
+    process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = 'true';
+    const { svc, updateMany, mailProvider } = make({
+      mailboxes: [
+        {
+          id: 'mbx',
+          workspaceId: 'ws1',
+          emailAddress: 'aaron@x.tech',
+          provider: 'gmail',
+          inboundCursor: null,
+          ownerKind: 'HUMAN',
+        },
+      ],
+      poll: async () => ({ cursor: null, newMessages: [] }),
+      providerPoll: async () => {
+        throw new Error('broker unavailable');
+      },
+    });
+    // First sweep: the per-mailbox catch warns and moves on; a transient fault
+    // is NOT a needs-reconnect verdict, so nothing is stamped.
+    expect(await svc.runSweep()).toBe(0);
+    expect(updateMany).not.toHaveBeenCalled();
+    // Next sweep: the same mailbox is polled again (retry, not skip).
+    expect(await svc.runSweep()).toBe(0);
+    expect(mailProvider.pollInbound).toHaveBeenCalledTimes(2);
+    expect(updateMany).not.toHaveBeenCalled();
   });
 
   it('baselines a fresh mailbox: advances the cursor, classifies nothing', async () => {
     const { svc, classifyInbound, update } = make({
-      mailboxes: [{ id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: null, ownerKind: 'SHARED' }],
+      mailboxes: [
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: null,
+          ownerKind: 'SHARED',
+        },
+      ],
       poll: async () => ({ cursor: '2026-02-01T00:00:00Z', newMessages: [] }),
     });
     expect(await svc.runSweep()).toBe(0);
     expect(classifyInbound).not.toHaveBeenCalled();
-    expect(update).toHaveBeenCalledWith({ where: { id: 'mb1' }, data: { inboundCursor: '2026-02-01T00:00:00Z' } });
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'mb1' },
+      data: { inboundCursor: '2026-02-01T00:00:00Z' },
+    });
   });
 
   it('still classifies mail delivered to an AGENT mailbox (reply-routing seam)', async () => {
     const { svc, classifyInbound } = make({
-      mailboxes: [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: 'c', ownerKind: 'AGENT' }],
+      mailboxes: [
+        {
+          id: 'mba',
+          workspaceId: 'ws1',
+          emailAddress: 'agent@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'AGENT',
+        },
+      ],
       poll: async () => ({
         cursor: 'd',
-        newMessages: [{ threadId: 'ta', fromAddress: 'human@x.test', subject: 'help', receivedAt: 'd' }],
+        newMessages: [
+          { threadId: 'ta', fromAddress: 'human@x.test', subject: 'help', receivedAt: 'd' },
+        ],
       }),
     });
     expect(await svc.runSweep()).toBe(1);
@@ -218,10 +336,20 @@ describe('InboundWatcherService', () => {
 
   it('hands an AGENT-mailbox message to the agent-reply runtime', async () => {
     const { svc, draftReplyForInbound } = make({
-      mailboxes: [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: 'c', ownerKind: 'AGENT' }],
+      mailboxes: [
+        {
+          id: 'mba',
+          workspaceId: 'ws1',
+          emailAddress: 'agent@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'AGENT',
+        },
+      ],
       poll: async () => ({
         cursor: 'd',
-        newMessages: [{ threadId: 'ta', fromAddress: 'human@x.test', subject: 'help', receivedAt: 'd' }],
+        newMessages: [
+          { threadId: 'ta', fromAddress: 'human@x.test', subject: 'help', receivedAt: 'd' },
+        ],
       }),
     });
     expect(await svc.runSweep()).toBe(1);
@@ -235,10 +363,25 @@ describe('InboundWatcherService', () => {
 
   it('does NOT hand spam delivered to an AGENT mailbox to the reply runtime', async () => {
     const { svc, classifyInbound, draftReplyForInbound } = make({
-      mailboxes: [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'contact@x.test', inboundCursor: 'c', ownerKind: 'AGENT' }],
+      mailboxes: [
+        {
+          id: 'mba',
+          workspaceId: 'ws1',
+          emailAddress: 'contact@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'AGENT',
+        },
+      ],
       poll: async () => ({
         cursor: 'd',
-        newMessages: [{ threadId: 'spam-thread', fromAddress: 'bulk@spam.test', subject: 'buy now', receivedAt: 'd' }],
+        newMessages: [
+          {
+            threadId: 'spam-thread',
+            fromAddress: 'bulk@spam.test',
+            subject: 'buy now',
+            receivedAt: 'd',
+          },
+        ],
       }),
     });
     classifyInbound.mockResolvedValueOnce({ disposition: 'SPAM' });
@@ -249,7 +392,15 @@ describe('InboundWatcherService', () => {
 
   it('does NOT invoke the agent-reply runtime for non-AGENT mailboxes', async () => {
     const { svc, draftReplyForInbound } = make({
-      mailboxes: [{ id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' }],
+      mailboxes: [
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'SHARED',
+        },
+      ],
       poll: async () => ({
         cursor: 'd',
         newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: 'd' }],
@@ -261,18 +412,35 @@ describe('InboundWatcherService', () => {
 
   it('an agent-reply failure parks the draft and still advances the cursor (EO168-R3-P2-1)', async () => {
     const messages = [
-      { threadId: 'ta', fromAddress: 'human@x.test', subject: 'help', receivedAt: '2026-06-01T00:00:00Z' },
+      {
+        threadId: 'ta',
+        fromAddress: 'human@x.test',
+        subject: 'help',
+        receivedAt: '2026-06-01T00:00:00Z',
+      },
     ];
     const classifyInbound = jest.fn().mockResolvedValue({});
     const update = jest.fn().mockResolvedValue({});
     const prisma = makeDedupePrisma(
-      [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: '2026-05-01T00:00:00Z', ownerKind: 'AGENT' }],
+      [
+        {
+          id: 'mba',
+          workspaceId: 'ws1',
+          emailAddress: 'agent@x.test',
+          inboundCursor: '2026-05-01T00:00:00Z',
+          ownerKind: 'AGENT',
+        },
+      ],
       update,
     );
     const draftReplyForInbound = jest.fn().mockRejectedValue(new Error('llm exploded'));
     const svc = new InboundWatcherService(
       prisma as any,
-      { pollInbound: jest.fn().mockResolvedValue({ cursor: '2026-06-01T00:00:00Z', newMessages: messages }) } as any,
+      {
+        pollInbound: jest
+          .fn()
+          .mockResolvedValue({ cursor: '2026-06-01T00:00:00Z', newMessages: messages }),
+      } as any,
       { handles: jest.fn().mockReturnValue(false) } as any,
       { classifyInbound } as any,
       { applyInbound: jest.fn() } as any,
@@ -282,7 +450,10 @@ describe('InboundWatcherService', () => {
     expect(classifyInbound).toHaveBeenCalledTimes(1);
     // Triage ran, so the message finishes and the cursor moves; the draft is
     // parked for a later retry instead of holding the mailbox.
-    expect(update).toHaveBeenCalledWith({ where: { id: 'mba' }, data: { inboundCursor: '2026-06-01T00:00:00Z' } });
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'mba' },
+      data: { inboundCursor: '2026-06-01T00:00:00Z' },
+    });
     expect(draftReplyForInbound).toHaveBeenCalledTimes(1);
     const row = [...prisma.claims.rows.values()][0];
     expect(row).toMatchObject({ draftStatus: 'pending', draftAttempts: 1 });
@@ -291,7 +462,15 @@ describe('InboundWatcherService', () => {
 
   it('degrade-clean: a null poll classifies nothing and leaves the cursor untouched', async () => {
     const { svc, classifyInbound, update } = make({
-      mailboxes: [{ id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' }],
+      mailboxes: [
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'SHARED',
+        },
+      ],
       poll: async () => null,
     });
     await svc.runSweep();
@@ -301,11 +480,16 @@ describe('InboundWatcherService', () => {
 
   function makeDedupePrisma(mailboxes: any[], update: jest.Mock, rules: any[] = []) {
     const claims = claimStore();
+    const updateMany = jest.fn().mockResolvedValue({ count: 0 });
     return {
       claims,
-      systemClient: { mailboxAccount: { findMany: jest.fn().mockResolvedValue(mailboxes) }, mailRule: { findMany: jest.fn().mockResolvedValue(rules) } },
+      updateMany,
+      systemClient: {
+        mailboxAccount: { findMany: jest.fn().mockResolvedValue(mailboxes) },
+        mailRule: { findMany: jest.fn().mockResolvedValue(rules) },
+      },
       withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
-        cb({ mailboxAccount: { update }, inboundProcessedMessage: claims }),
+        cb({ mailboxAccount: { update, updateMany }, inboundProcessedMessage: claims }),
       ),
     };
   }
@@ -315,8 +499,20 @@ describe('InboundWatcherService', () => {
     const update = jest.fn().mockResolvedValue({});
     const prisma = makeDedupePrisma(
       [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'bad@x.test', inboundCursor: '2026-03-01T00:00:00Z', ownerKind: 'SHARED' },
-        { id: 'mb2', workspaceId: 'ws2', emailAddress: 'ok@x.test', inboundCursor: '2026-03-01T00:00:00Z', ownerKind: 'SHARED' },
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'bad@x.test',
+          inboundCursor: '2026-03-01T00:00:00Z',
+          ownerKind: 'SHARED',
+        },
+        {
+          id: 'mb2',
+          workspaceId: 'ws2',
+          emailAddress: 'ok@x.test',
+          inboundCursor: '2026-03-01T00:00:00Z',
+          ownerKind: 'SHARED',
+        },
       ],
       update,
     );
@@ -326,7 +522,14 @@ describe('InboundWatcherService', () => {
         .mockRejectedValueOnce(new Error('boom'))
         .mockResolvedValueOnce({
           cursor: '2026-03-01T00:00:00Z',
-          newMessages: [{ threadId: 't9', fromAddress: 'z@z.test', subject: 's', receivedAt: '2026-03-01T00:00:00Z' }],
+          newMessages: [
+            {
+              threadId: 't9',
+              fromAddress: 'z@z.test',
+              subject: 's',
+              receivedAt: '2026-03-01T00:00:00Z',
+            },
+          ],
         }),
     };
     const svc = new InboundWatcherService(
@@ -344,18 +547,36 @@ describe('InboundWatcherService', () => {
 
   it('a re-sweep of a half-processed batch does not re-draft the claimed message (Kit F92)', async () => {
     const messages = [
-      { threadId: 'ta', messageId: 'msg-1', fromAddress: 'human@x.test', subject: 'help', receivedAt: '2026-06-01T00:00:00Z' },
+      {
+        threadId: 'ta',
+        messageId: 'msg-1',
+        fromAddress: 'human@x.test',
+        subject: 'help',
+        receivedAt: '2026-06-01T00:00:00Z',
+      },
     ];
     const classifyInbound = jest.fn().mockResolvedValue({});
     const update = jest.fn().mockResolvedValue({});
     const prisma = makeDedupePrisma(
-      [{ id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: '2026-05-01T00:00:00Z', ownerKind: 'AGENT' }],
+      [
+        {
+          id: 'mba',
+          workspaceId: 'ws1',
+          emailAddress: 'agent@x.test',
+          inboundCursor: '2026-05-01T00:00:00Z',
+          ownerKind: 'AGENT',
+        },
+      ],
       update,
     );
     const draftReplyForInbound = jest.fn().mockResolvedValue({ status: 'staged', id: 'drafted' });
     const svc = new InboundWatcherService(
       prisma as any,
-      { pollInbound: jest.fn().mockResolvedValue({ cursor: '2026-06-01T00:00:00Z', newMessages: messages }) } as any,
+      {
+        pollInbound: jest
+          .fn()
+          .mockResolvedValue({ cursor: '2026-06-01T00:00:00Z', newMessages: messages }),
+      } as any,
       { handles: jest.fn().mockReturnValue(false) } as any,
       { classifyInbound } as any,
       { applyInbound: jest.fn() } as any,
@@ -399,8 +620,20 @@ describe('InboundWatcherService', () => {
   it('preloads enabled rules ONCE per sweep and applies the mailbox group per new message', async () => {
     const { svc, applyInbound, rulesFindMany } = make({
       mailboxes: [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
-        { id: 'mb2', workspaceId: 'ws2', emailAddress: 'b@y.test', inboundCursor: 'c', ownerKind: 'SHARED' },
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'SHARED',
+        },
+        {
+          id: 'mb2',
+          workspaceId: 'ws2',
+          emailAddress: 'b@y.test',
+          inboundCursor: 'c',
+          ownerKind: 'SHARED',
+        },
       ],
       rules: [ruleRow],
       poll: async (mb: string) => ({
@@ -414,7 +647,9 @@ describe('InboundWatcherService', () => {
     expect(await svc.runSweep()).toBe(2);
     // ONE cross-tenant enabled-rules load for the whole sweep (systemClient doctrine).
     expect(rulesFindMany).toHaveBeenCalledTimes(1);
-    expect(rulesFindMany).toHaveBeenCalledWith(expect.objectContaining({ where: { enabled: true } }));
+    expect(rulesFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { enabled: true } }),
+    );
     // Applied ONLY for the mailbox that has rules, with the preloaded group passed through.
     expect(applyInbound).toHaveBeenCalledTimes(1);
     expect(applyInbound).toHaveBeenCalledWith(
@@ -430,7 +665,13 @@ describe('InboundWatcherService', () => {
   it('zero-rules mailboxes do no rules work at all', async () => {
     const { svc, applyInbound, classifyInbound } = make({
       mailboxes: [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'SHARED',
+        },
       ],
       rules: [],
       poll: async () => ({
@@ -447,7 +688,15 @@ describe('InboundWatcherService', () => {
     const classifyInbound = jest.fn().mockResolvedValue({});
     const update = jest.fn().mockResolvedValue({});
     const prisma = makeDedupePrisma(
-      [{ id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: '2026-03-01T00:00:00Z', ownerKind: 'SHARED' }],
+      [
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: '2026-03-01T00:00:00Z',
+          ownerKind: 'SHARED',
+        },
+      ],
       update,
       [ruleRow],
     );
@@ -456,7 +705,14 @@ describe('InboundWatcherService', () => {
       {
         pollInbound: jest.fn().mockResolvedValue({
           cursor: '2026-04-01T00:00:00Z',
-          newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: '2026-04-01T00:00:00Z' }],
+          newMessages: [
+            {
+              threadId: 't1',
+              fromAddress: 'p@q.test',
+              subject: 'hi',
+              receivedAt: '2026-04-01T00:00:00Z',
+            },
+          ],
         }),
       } as any,
       { handles: jest.fn().mockReturnValue(false) } as any,
@@ -482,7 +738,13 @@ describe('InboundWatcherService', () => {
   it('EO-168-G-1: a rules failure parks the claim (1 min backoff); the next sweep does NOT retry', async () => {
     const { svc, claims, applyInbound } = make({
       mailboxes: [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'SHARED',
+        },
       ],
       rules: [ruleRow],
       applyInbound: jest.fn().mockRejectedValue(new Error('rules exploded')),
@@ -508,7 +770,13 @@ describe('InboundWatcherService', () => {
   it('EO-168-G-1: after a takeover the next backoff doubles (attempt 2 -> 2 min)', async () => {
     const { svc, claims, applyInbound } = make({
       mailboxes: [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'SHARED',
+        },
       ],
       rules: [ruleRow],
       applyInbound: jest.fn().mockRejectedValue(new Error('rules exploded')),
@@ -533,12 +801,25 @@ describe('InboundWatcherService', () => {
   it('a rules PRELOAD failure degrades clean: the sweep still classifies + advances', async () => {
     const { svc, classifyInbound, update, applyInbound } = make({
       mailboxes: [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: 'c', ownerKind: 'SHARED' },
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: 'c',
+          ownerKind: 'SHARED',
+        },
       ],
       rulesFindMany: jest.fn().mockRejectedValue(new Error('relation "mail_rules" does not exist')),
       poll: async () => ({
         cursor: '2026-05-01T00:00:00Z',
-        newMessages: [{ threadId: 't1', fromAddress: 'p@q.test', subject: 'hi', receivedAt: '2026-05-01T00:00:00Z' }],
+        newMessages: [
+          {
+            threadId: 't1',
+            fromAddress: 'p@q.test',
+            subject: 'hi',
+            receivedAt: '2026-05-01T00:00:00Z',
+          },
+        ],
       }),
     });
     expect(await svc.runSweep()).toBe(1);
@@ -553,14 +834,26 @@ describe('InboundWatcherService', () => {
   // ------------------------------------------- EO167: claims, cursor, drafts
 
   const agentBox = (cursor = '2026-07-01T00:00:00Z') => ({
-    id: 'mba', workspaceId: 'ws1', emailAddress: 'agent@x.test', inboundCursor: cursor, ownerKind: 'AGENT',
+    id: 'mba',
+    workspaceId: 'ws1',
+    emailAddress: 'agent@x.test',
+    inboundCursor: cursor,
+    ownerKind: 'AGENT',
   });
   const m = (id: string, at: string) => ({
-    threadId: `t-${id}`, messageId: id, fromAddress: 'human@x.test', subject: id, receivedAt: at,
+    threadId: `t-${id}`,
+    messageId: id,
+    fromAddress: 'human@x.test',
+    subject: id,
+    receivedAt: at,
   });
 
   it('F-4: a claim-store error stops the mailbox there; the message is never skipped past', async () => {
-    const msgs = [m('a', '2026-07-02T00:00:00Z'), m('b', '2026-07-03T00:00:00Z'), m('c', '2026-07-04T00:00:00Z')];
+    const msgs = [
+      m('a', '2026-07-02T00:00:00Z'),
+      m('b', '2026-07-03T00:00:00Z'),
+      m('c', '2026-07-04T00:00:00Z'),
+    ];
     const { svc, claims, update, draftReplyForInbound } = make({
       mailboxes: [agentBox()],
       poll: async () => ({ cursor: '2026-07-04T00:00:00Z', newMessages: msgs }),
@@ -575,15 +868,36 @@ describe('InboundWatcherService', () => {
     expect(await svc.runSweep()).toBe(1);
     // c was NOT processed (no skip past b), and the cursor stops at a.
     expect(draftReplyForInbound).toHaveBeenCalledTimes(1);
-    expect(update).toHaveBeenCalledWith({ where: { id: 'mba' }, data: { inboundCursor: '2026-07-02T00:00:00Z' } });
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'mba' },
+      data: { inboundCursor: '2026-07-02T00:00:00Z' },
+    });
   });
 
   it('F-6: the same message key in two mailboxes is processed in BOTH', async () => {
-    const shared = { threadId: 't', messageIdHeader: '<same@example.com>', fromAddress: 'p@q.test', subject: 's', receivedAt: '2026-07-02T00:00:00Z' };
+    const shared = {
+      threadId: 't',
+      messageIdHeader: '<same@example.com>',
+      fromAddress: 'p@q.test',
+      subject: 's',
+      receivedAt: '2026-07-02T00:00:00Z',
+    };
     const { svc, classifyInbound } = make({
       mailboxes: [
-        { id: 'mb1', workspaceId: 'ws1', emailAddress: 'a@x.test', inboundCursor: '2026-07-01T00:00:00Z', ownerKind: 'SHARED' },
-        { id: 'mb2', workspaceId: 'ws1', emailAddress: 'b@x.test', inboundCursor: '2026-07-01T00:00:00Z', ownerKind: 'SHARED' },
+        {
+          id: 'mb1',
+          workspaceId: 'ws1',
+          emailAddress: 'a@x.test',
+          inboundCursor: '2026-07-01T00:00:00Z',
+          ownerKind: 'SHARED',
+        },
+        {
+          id: 'mb2',
+          workspaceId: 'ws1',
+          emailAddress: 'b@x.test',
+          inboundCursor: '2026-07-01T00:00:00Z',
+          ownerKind: 'SHARED',
+        },
       ],
       poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: [shared] }),
     });
@@ -594,21 +908,34 @@ describe('InboundWatcherService', () => {
   it('F-7: a live claim of another sweep holds the cursor at the newest processed receivedAt strictly older than it', async () => {
     // b and c share a receivedAt: the cursor must stay BELOW c's time, or the
     // poll filter (receivedAt > cursor) would never deliver c again.
-    const msgs = [m('a', '2026-07-02T00:00:00Z'), m('b', '2026-07-03T00:00:00Z'), m('c', '2026-07-03T00:00:00Z')];
+    const msgs = [
+      m('a', '2026-07-02T00:00:00Z'),
+      m('b', '2026-07-03T00:00:00Z'),
+      m('c', '2026-07-03T00:00:00Z'),
+    ];
     const { svc, claims, update } = make({
       mailboxes: [agentBox()],
       poll: async () => ({ cursor: '2026-07-03T00:00:00Z', newMessages: msgs }),
     });
     claims.rows.set('mba|id:c', {
-      id: 'mba|id:c', mailboxId: 'mba', messageKey: 'id:c', claimedAt: new Date(), processedAt: null, attempts: 1,
+      id: 'mba|id:c',
+      mailboxId: 'mba',
+      messageKey: 'id:c',
+      claimedAt: new Date(),
+      processedAt: null,
+      attempts: 1,
     });
     expect(await svc.runSweep()).toBe(2);
-    expect(update).toHaveBeenCalledWith({ where: { id: 'mba' }, data: { inboundCursor: '2026-07-02T00:00:00Z' } });
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'mba' },
+      data: { inboundCursor: '2026-07-02T00:00:00Z' },
+    });
   });
 
   it('EO168-R3-P2-1: a parked draft is retried after its backoff and staged once', async () => {
     const msgs = [m('a', '2026-07-02T00:00:00Z')];
-    const draft = jest.fn()
+    const draft = jest
+      .fn()
       .mockResolvedValueOnce({ status: 'failed', reason: 'llm_unavailable' })
       .mockResolvedValueOnce({ status: 'staged', id: 'x' });
     const { svc, claims } = make({
@@ -625,7 +952,10 @@ describe('InboundWatcherService', () => {
     row.draftRetryAt = new Date(Date.now() - 1);
     expect(await svc.runSweep()).toBe(0);
     expect(draft).toHaveBeenCalledTimes(2);
-    expect(draft.mock.calls[1][2]).toMatchObject({ threadId: 't-a', receivedAt: '2026-07-02T00:00:00Z' });
+    expect(draft.mock.calls[1][2]).toMatchObject({
+      threadId: 't-a',
+      receivedAt: '2026-07-02T00:00:00Z',
+    });
     expect(row).toMatchObject({ draftStatus: 'staged', draftAttempts: 2, draftRetryAt: null });
     expect(await svc.runSweep()).toBe(0);
     expect(draft).toHaveBeenCalledTimes(2);
@@ -709,13 +1039,19 @@ describe('InboundWatcherService', () => {
       const draft = jest.fn((..._a: unknown[]) => new Promise(() => undefined));
       const { svc, claims } = make({
         mailboxes: [agentBox()],
-        poll: async () => ({ cursor: '2026-07-02T00:00:00Z', newMessages: [m('a', '2026-07-02T00:00:00Z')] }),
+        poll: async () => ({
+          cursor: '2026-07-02T00:00:00Z',
+          newMessages: [m('a', '2026-07-02T00:00:00Z')],
+        }),
         draftReplyForInbound: draft,
       });
       const run = svc.runSweep();
       await jest.advanceTimersByTimeAsync(DRAFT_TIMEOUT_MS + 1);
       expect(await run).toBe(1);
-      expect([...claims.rows.values()][0]).toMatchObject({ draftStatus: 'pending', draftAttempts: 1 });
+      expect([...claims.rows.values()][0]).toMatchObject({
+        draftStatus: 'pending',
+        draftAttempts: 1,
+      });
       // EO168-R2-P3-3: the timed-out draft is told to stop.
       const signal = draft.mock.calls[0][3] as AbortSignal;
       expect(signal.aborted).toBe(true);

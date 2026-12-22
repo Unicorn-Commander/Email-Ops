@@ -23,6 +23,9 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    *   4. Mail-domain verification's bounded daily scheduler scan.
    *   5. Invitation identity/list-mine lookup by normalized email, and atomic
    *      acceptance by token hash followed by id + workspace-scoped writes.
+   *   6. EO-REFRESH-RECONNECT-1: sign-in enumeration of the user's external
+   *      mailboxes still stamped needs-reconnect (no workspace GUC exists at
+   *      sign-in time); the per-row clear stays fenced through withWorkspace.
    *
    * Keep user-facing access behind its service authorization checks and an
    * explicit resolver predicate. Other follow-on mutations run through

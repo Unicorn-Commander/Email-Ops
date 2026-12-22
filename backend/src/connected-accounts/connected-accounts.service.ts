@@ -2082,10 +2082,12 @@ export class ConnectedAccountsService {
   }
 
   private disconnectFailure(
-    reason: 'no_session' | 'broker_down' | 'rejected',
+    reason: 'no_session' | 'grant_denied' | 'broker_down' | 'rejected',
     provider: ConnectedProvider,
   ): BadRequestException | ForbiddenException | BadGatewayException | ServiceUnavailableException {
-    if (reason === 'no_session') {
+    // grant_denied (refresh grant refused) is the session being gone, exactly
+    // like no_session: sign out and back in fixes it.
+    if (reason === 'no_session' || reason === 'grant_denied') {
       return new ForbiddenException({
         code: 'sso_session_expired',
         message:

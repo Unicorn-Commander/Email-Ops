@@ -29,6 +29,7 @@ import {
   MailProviderListResult,
   MailProviderDraftRequest,
   MailProviderDraftResult,
+  MailProviderNeedsReconnect,
   MailProviderPort,
   MailProviderSendRequest,
   MailProviderSendResult,
@@ -39,6 +40,16 @@ import { parseSearchQuery, buildGmailQuery } from '../stalwart/search-query';
 import { InboundPollResult } from '../stalwart/stalwart.types';
 
 type ExternalProvider = 'gmail' | 'microsoft';
+
+/**
+ * EO-REFRESH-RECONNECT-1: narrows the credentials/verdict union. A plain `in`
+ * check cannot discriminate because Record<string, unknown> admits every key.
+ */
+function isNeedsReconnect(
+  value: Record<string, unknown> | MailProviderNeedsReconnect,
+): value is MailProviderNeedsReconnect {
+  return (value as { needsReconnect?: unknown }).needsReconnect === true;
+}
 
 @Injectable()
 export class EngineMailProvider extends MailProviderPort {
@@ -75,7 +86,7 @@ export class EngineMailProvider extends MailProviderPort {
     if (!this.engine.isConfigured()) return this.emptyPage('engine_not_configured');
 
     const auth = await this.authFor(mailbox);
-    if (!auth) return this.emptyPage('provider_auth_failed');
+    if (!auth || 'needsReconnect' in auth) return this.emptyPage('provider_auth_failed');
 
     // Query mapping is PER PROVIDER. Gmail wants app operators rewritten into
     // Gmail `q` syntax. Microsoft must receive the RAW query and parse it itself
@@ -135,7 +146,7 @@ export class EngineMailProvider extends MailProviderPort {
       return { messages: [], status: 'engine_not_configured' };
     }
     const auth = await this.authFor(mailbox);
-    if (!auth) return { messages: [], status: 'provider_auth_failed' };
+    if (!auth || 'needsReconnect' in auth) return { messages: [], status: 'provider_auth_failed' };
     const res = await this.engine.getMailThread(auth.provider, auth.credentials, threadId);
     if (!res) return { messages: [], status: 'engine_unreachable' };
     const status = parseMailReadStatus(res.status);
@@ -176,7 +187,7 @@ export class EngineMailProvider extends MailProviderPort {
     req: MailProviderSendRequest,
   ): Promise<MailProviderSendResult> {
     const auth = await this.authFor(mailbox);
-    if (!auth) {
+    if (!auth || 'needsReconnect' in auth) {
       return {
         accepted: false,
         providerMessageId: null,
@@ -230,7 +241,7 @@ export class EngineMailProvider extends MailProviderPort {
     req: MailProviderDraftRequest,
   ): Promise<MailProviderDraftResult> {
     const auth = await this.authFor(mailbox);
-    if (!auth) {
+    if (!auth || 'needsReconnect' in auth) {
       return {
         created: false,
         draftId: null,
@@ -272,7 +283,7 @@ export class EngineMailProvider extends MailProviderPort {
   async deleteDraft(mailbox: MailboxAccount, draftId: string): Promise<boolean> {
     if (!draftId) return false;
     const auth = await this.authFor(mailbox);
-    if (!auth) return false;
+    if (!auth || 'needsReconnect' in auth) return false;
     const res = await this.engine.deleteMailDraft(auth.provider, auth.credentials, draftId);
     return res?.ok === true;
   }
@@ -286,28 +297,28 @@ export class EngineMailProvider extends MailProviderPort {
 
   async archiveThread(mailbox: MailboxAccount, threadId: string): Promise<boolean> {
     const auth = await this.authFor(mailbox);
-    if (!auth) return false;
+    if (!auth || 'needsReconnect' in auth) return false;
     const res = await this.engine.archiveMailThread(auth.provider, auth.credentials, threadId);
     return res?.ok === true && (res.moved ?? 0) > 0;
   }
 
   async trashThread(mailbox: MailboxAccount, threadId: string): Promise<boolean> {
     const auth = await this.authFor(mailbox);
-    if (!auth) return false;
+    if (!auth || 'needsReconnect' in auth) return false;
     const res = await this.engine.trashMailThread(auth.provider, auth.credentials, threadId);
     return res?.ok === true && (res.moved ?? 0) > 0;
   }
 
   async spamThread(mailbox: MailboxAccount, threadId: string): Promise<boolean> {
     const auth = await this.authFor(mailbox);
-    if (!auth) return false;
+    if (!auth || 'needsReconnect' in auth) return false;
     const res = await this.engine.spamMailThread(auth.provider, auth.credentials, threadId);
     return res?.ok === true && (res.moved ?? 0) > 0;
   }
 
   async restoreThreadToInbox(mailbox: MailboxAccount, threadId: string): Promise<boolean> {
     const auth = await this.authFor(mailbox);
-    if (!auth) return false;
+    if (!auth || 'needsReconnect' in auth) return false;
     const res = await this.engine.restoreMailThreadToInbox(
       auth.provider,
       auth.credentials,
@@ -318,7 +329,7 @@ export class EngineMailProvider extends MailProviderPort {
 
   async setThreadRead(mailbox: MailboxAccount, threadId: string, read: boolean): Promise<boolean> {
     const auth = await this.authFor(mailbox);
-    if (!auth) return false;
+    if (!auth || 'needsReconnect' in auth) return false;
     const res = await this.engine.setMailThreadRead(
       auth.provider,
       auth.credentials,
@@ -334,7 +345,7 @@ export class EngineMailProvider extends MailProviderPort {
     flagged: boolean,
   ): Promise<boolean> {
     const auth = await this.authFor(mailbox);
-    if (!auth) return false;
+    if (!auth || 'needsReconnect' in auth) return false;
     const res = await this.engine.flagMailThread(
       auth.provider,
       auth.credentials,
@@ -348,7 +359,7 @@ export class EngineMailProvider extends MailProviderPort {
     mailbox: MailboxAccount,
   ): Promise<{ inboxUnread: number; inboxTotal: number } | null> {
     const auth = await this.authFor(mailbox);
-    if (!auth) return null;
+    if (!auth || 'needsReconnect' in auth) return null;
     const stats = await this.engine.getInboxStats(auth.provider, auth.credentials);
     if (!stats) return null;
     return { inboxUnread: stats.unread_count ?? 0, inboxTotal: stats.total_messages ?? 0 };
@@ -357,9 +368,13 @@ export class EngineMailProvider extends MailProviderPort {
   async pollInbound(
     mailbox: MailboxAccount,
     sinceIso: string | null,
-  ): Promise<InboundPollResult | null> {
+  ): Promise<InboundPollResult | MailProviderNeedsReconnect | null> {
+    // EO-REFRESH-RECONNECT-1: a missing/denied owner token is a DEFINITIVE
+    // verdict the watcher stamps + stops polling on; an outage still throws
+    // from authFor (retryable, today's behavior).
     const auth = await this.authFor(mailbox);
     if (!auth) return null;
+    if ('needsReconnect' in auth) return auth;
     const res = await this.engine.pollInbound(auth.provider, auth.credentials, sinceIso);
     if (!res) return null;
     return {
@@ -381,7 +396,7 @@ export class EngineMailProvider extends MailProviderPort {
     attachmentId: string,
   ): Promise<{ data: Buffer; contentType: string | null; filename: string | null } | null> {
     const auth = await this.authFor(mailbox);
-    if (!auth) return null;
+    if (!auth || 'needsReconnect' in auth) return null;
     const res = await this.engine.getMailAttachment(
       auth.provider,
       auth.credentials,
@@ -404,7 +419,7 @@ export class EngineMailProvider extends MailProviderPort {
    */
   async resolveOwnAddress(provider: ExternalProvider, ucUid: string): Promise<string | null> {
     const credentials = await this.credentialsForUser(provider, ucUid);
-    if (!credentials) return null;
+    if (isNeedsReconnect(credentials)) return null;
     const profile = await this.engine.getAccountProfile(provider, credentials);
     const email = profile?.email?.trim().toLowerCase();
     return email || null;
@@ -455,20 +470,22 @@ export class EngineMailProvider extends MailProviderPort {
   }
 
   /**
-   * {credentials} for (provider, owning user keycloakId) via the KC broker, or null.
+   * {credentials} for (provider, owning user keycloakId) via the KC broker, or
+   * a typed needs-reconnect verdict (EO-REFRESH-RECONNECT-1).
    *
-   * EO-ERRMASK-P3-1a: null stays reserved for the REAL negatives (no owning
-   * user key, no User row, no broker session / no linked account). A database
-   * error or a broker OUTAGE/5xx is not "not connected": it throws a retryable
-   * 503 so a connected mailbox is never shown "mailbox not connected" while
-   * storage or Keycloak is simply down. Fail closed: credentials are never
-   * answered on an error (mirrors safeBrokerToken from EO-ERRMASK-FIX-1c).
+   * EO-ERRMASK-P3-1a: a verdict stays reserved for the REAL negatives (no
+   * owning user key, no User row, no broker session / no linked account — the
+   * owner's sign-in session is gone). A database error or a broker OUTAGE/5xx
+   * is not "not connected": it throws a retryable 503 so a connected mailbox is
+   * never shown "mailbox not connected" while storage or Keycloak is simply
+   * down. Fail closed: credentials are never answered on an error (mirrors
+   * safeBrokerToken from EO-ERRMASK-FIX-1c).
    */
   private async credentialsForUser(
     provider: ExternalProvider,
     ucUid: string | null,
-  ): Promise<Record<string, unknown> | null> {
-    if (!ucUid) return null;
+  ): Promise<Record<string, unknown> | MailProviderNeedsReconnect> {
+    if (!ucUid) return { needsReconnect: true, reason: 'no_owner' };
     let user: User | null;
     try {
       // The mailbox ownerKey is the owning user's identity, but depending on the
@@ -486,7 +503,7 @@ export class EngineMailProvider extends MailProviderPort {
       );
       throw this.credentialsCheckUnavailable();
     }
-    if (!user) return null;
+    if (!user) return { needsReconnect: true, reason: 'no_user' };
     let outcome: BrokerTokenOutcome;
     try {
       outcome = await this.broker.getProviderAccessTokenOutcome(user, this.aliasFor(provider));
@@ -502,16 +519,30 @@ export class EngineMailProvider extends MailProviderPort {
       );
       throw this.credentialsCheckUnavailable();
     }
-    return outcome.status === 'token' ? this.credentialsFor(provider, outcome.token) : null;
+    // 'not-linked' is definitive (no stored session / grant denied / alias
+    // not linked): a needs-reconnect verdict carrying the broker's cause
+    // (F3), never a bare null.
+    return outcome.status === 'token'
+      ? this.credentialsFor(provider, outcome.token)
+      : { needsReconnect: true, reason: outcome.cause };
   }
 
-  /** Resolve {provider, credentials} for a mailbox via the KC broker, or null. */
+  /**
+   * Resolve {provider, credentials} for a mailbox via the KC broker, or a
+   * needs-reconnect verdict (EO-REFRESH-RECONNECT-1). null only for a mailbox
+   * this provider does not serve (the router already gates on handles()).
+   */
   private async authFor(
     mailbox: MailboxAccount,
-  ): Promise<{ provider: ExternalProvider; credentials: Record<string, unknown> } | null> {
+  ): Promise<
+    | { provider: ExternalProvider; credentials: Record<string, unknown> }
+    | MailProviderNeedsReconnect
+    | null
+  > {
     const provider = this.providerOf(mailbox);
     if (!provider) return null;
     const credentials = await this.credentialsForUser(provider, mailbox.ownerKey);
-    return credentials ? { provider, credentials } : null;
+    if (isNeedsReconnect(credentials)) return credentials;
+    return { provider, credentials };
   }
 }
