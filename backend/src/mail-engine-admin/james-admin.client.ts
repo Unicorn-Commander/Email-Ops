@@ -31,7 +31,7 @@
 
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { domainToASCII } from 'url';
 import {
   EngineAccountInfo,
@@ -150,7 +150,7 @@ export class JamesAdminClient extends MailEngineAdminPort {
       return await this.fetchWithTimeout(`${base}${path}`, init);
     } catch (err) {
       this.logger.warn(
-        `James WebAdmin ${method} ${path} transport error: ${(err as Error).message}`,
+        `James WebAdmin ${method} ${this.logPath(path)} transport error: ${(err as Error).message}`,
       );
       return null;
     }
@@ -168,11 +168,35 @@ export class JamesAdminClient extends MailEngineAdminPort {
     res: Response | null,
     what: string,
     idempotentConflict = false,
+    logWhat: string = what,
   ): EngineProvisionResult {
     if (this.ok(res, idempotentConflict)) return { provisioned: true, reason: null };
     const reason = res ? `${what} → HTTP ${res.status}` : `${what} → transport error`;
-    this.logger.warn(`James admin: ${reason}`);
+    this.logger.warn(
+      `James admin: ${res ? `${logWhat} → HTTP ${res.status}` : `${logWhat} → transport error`}`,
+    );
     return { provisioned: false, reason };
+  }
+
+  /**
+   * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): a short stable digest of an address for log
+   * lines, so a line can be matched to a mailbox without naming the person.
+   */
+  private addrDigest(address: string): string {
+    return `addr#${createHash('sha256').update(address.trim().toLowerCase()).digest('hex').slice(0, 10)}`;
+  }
+
+  /** A request path with the user segment (the address) replaced by its digest. */
+  private logPath(path: string): string {
+    return path.replace(/^\/users\/([^/?]+)/, (_m, a: string) => {
+      let raw = a;
+      try {
+        raw = decodeURIComponent(a);
+      } catch {
+        /* keep the encoded form for the digest */
+      }
+      return `/users/${this.addrDigest(raw)}`;
+    });
   }
 
   private seg(s: string): string {
@@ -338,7 +362,9 @@ export class JamesAdminClient extends MailEngineAdminPort {
       ? `grantJmapDelegation(${address} -> ${delegate}) → HTTP ${grantRes.status}`
       : `grantJmapDelegation(${address} -> ${delegate}) → transport error`;
     this.logger.error(
-      `James admin: ${reason} — the engine account exists but is UNREADABLE by the ` +
+      `James admin: grantJmapDelegation(${this.addrDigest(address)} -> ${this.addrDigest(delegate)}) → ${
+        grantRes ? `HTTP ${grantRes.status}` : 'transport error'
+      }; the engine account exists but is UNREADABLE by the ` +
         'JMAP principal (half-bound); reporting provisioned:false so the mailbox stays REGISTERED',
     );
     return { provisioned: false, reason };
@@ -363,7 +389,7 @@ export class JamesAdminClient extends MailEngineAdminPort {
     if (this.ok(res)) return { provisioned: true, reason: null };
     const detail = res ? `HTTP ${res.status}` : 'transport error';
     this.logger.warn(
-      `James admin: revokeJmapDelegation(${address} -> ${principal}) → ${detail} — ` +
+      `James admin: revokeJmapDelegation(${this.addrDigest(address)} -> ${this.addrDigest(principal)}) → ${detail}; ` +
         `failing closed with ${JMAP_DELEGATION_REVOKE_FAILED}`,
     );
     return { provisioned: false, reason: JMAP_DELEGATION_REVOKE_FAILED };
@@ -377,7 +403,12 @@ export class JamesAdminClient extends MailEngineAdminPort {
     // accepted). Do NOT re-run ensureAccount here: that would also re-apply the
     // default quota over any custom one.
     const res = await this.req('PUT', `/users/${this.seg(address)}?force`, { password });
-    return this.result(res, `setPassword(${address})`, false);
+    return this.result(
+      res,
+      `setPassword(${address})`,
+      false,
+      `setPassword(${this.addrDigest(address)})`,
+    );
   }
 
   jmapPrincipal(): string | null {
