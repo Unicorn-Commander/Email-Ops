@@ -457,6 +457,7 @@ model Workspace {
   createdAt         DateTime               @default(now())
   updatedAt         DateTime               @updatedAt
   memberships       Membership[]
+  membershipControlPlaneAudits MembershipControlPlaneAudit[]
   mailboxAccounts   MailboxAccount[]
   mailSignatures    MailSignature[]
   mailVacationSettings MailVacationSetting[]
@@ -501,6 +502,28 @@ model Workspace {
   @@map("workspaces")
 }
 
+/// Who removed a person (EO-MEMBER-ADD-1). Exactly two values.
+enum MembershipRevokedSource {
+  CONTROL_PLANE
+  WORKSPACE
+}
+
+/// One row per control-plane member add or removal (EO-MEMBER-ADD-1): result
+/// code, actor, workspace and subject. Never an address and never a token.
+model MembershipControlPlaneAudit {
+  id          String    @id @default(uuid())
+  workspaceId String
+  action      String // 'ADD' | 'REMOVE'
+  result      String // e.g. 'created', 'opened', 'workspace_removed', 'removed'
+  actor       String    @default("control plane")
+  subject     String
+  createdAt   DateTime  @default(now())
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+  @@map("membership_control_plane_audits")
+}
+
 model Membership {
   userKey     String // == User.keycloakId == uchub sub
   workspaceId String
@@ -514,6 +537,11 @@ model Membership {
   // moment can bring the person back. NULL on every other status; a REVOKED row
   // with NULL here is closed to every way back (see membership-revocation.ts).
   revokedAt   DateTime?
+  // EO-MEMBER-ADD-1: WHO set REVOKED. Written in the same statement as the
+  // status; cleared in the same statement that sets the row back to ACTIVE.
+  // NULL (every row that was REVOKED before this column, and any row that is
+  // not REVOKED) is closed: a control-plane ADD never opens it.
+  revokedSource MembershipRevokedSource?
   workspace   Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   mailboxGrants MailboxGrant[]
   agentGrants   AgentGrant[]

@@ -32,6 +32,7 @@ import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
 import { encrypt } from '../connected-accounts/crypto';
 import { WorkspacesController } from '../workspaces/workspaces.controller';
 import { WorkspacesService } from '../workspaces/workspaces.service';
+import { MemberAddService } from './member-add.service';
 import { MemberRemovalService } from './member-removal.service';
 import {
   OpsCenterServiceJwtGuard,
@@ -82,6 +83,8 @@ class FakeDb {
     invitation: [],
     mailboxGrant: [],
     agentGrant: [],
+    // EO-MEMBER-ADD-1: one audit row per control-plane add or removal.
+    membershipControlPlaneAudit: [],
   };
   creates: Record<string, number> = {};
   activeTransactions = 0;
@@ -89,7 +92,10 @@ class FakeDb {
   failRevokedWrite: Error | null = null;
 
   snapshot() {
-    return JSON.stringify(this.tables, (_k, v) => v);
+    // The audit rows are a log of what was asked, not state a refusal may not
+    // change (a refused call is audited), so they stay out of "unchanged".
+    const { membershipControlPlaneAudit: _audit, ...state } = this.tables;
+    return JSON.stringify(state, (_k, v) => v);
   }
 
   /**
@@ -97,8 +103,9 @@ class FakeDb {
    * removal moves that moment forward (EOREM-1) and changes nothing else.
    */
   snapshotIgnoringRevokedMoment() {
+    const { membershipControlPlaneAudit: _audit, ...state } = this.tables;
     return JSON.stringify({
-      ...this.tables,
+      ...state,
       membership: this.tables.membership.map(({ revokedAt: _moment, ...row }) => row),
     });
   }
@@ -1222,6 +1229,11 @@ const ROUTES: Array<[string, string, unknown?]> = [
   ['PATCH', '', { org_id: ORG, status: 'active' }],
   ['PATCH', `/${WS_A}`, { state: 'active' }],
   ['DELETE', `/${WS_A}/members/sub-ada`],
+  [
+    'POST',
+    `/${WS_A}/members`,
+    { subject: 'sub-ada', role: 'member', eventAt: '2026-01-01T00:00:00Z' },
+  ],
 ];
 
 function serviceToken(overrides: Record<string, unknown> = {}) {
@@ -1245,6 +1257,7 @@ async function startApp(env: Record<string, string>) {
       { provide: KeycloakBrokerService, useValue: w.broker },
       WorkspaceProvisioningService,
       MemberRemovalService,
+      MemberAddService,
       ProvisioningEnabledGuard,
       OpsCenterServiceJwtGuard,
       ProvisioningJtiStore,
@@ -1312,6 +1325,7 @@ describe('provisioning routes with the flag OFF', () => {
       'PATCH /',
       'PATCH :workspaceId',
       'POST /',
+      'POST :workspaceId/members',
     ]);
   });
 

@@ -93,20 +93,26 @@ export function SpaceSwitcher() {
   }
 
   return (
-    <div className="relative" ref={wrapRef}>
+    <div className="relative min-w-0 max-w-full shrink-0" ref={wrapRef}>
       <button
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
         title="Switch space"
+        // EO-HEADER-OVERLAP-1: the visible label truncates away on a narrow bar;
+        // the accessible name still carries the active space's name.
+        aria-label={`Switch space: ${label}`}
         className={cn(
+          // EO-HEADER-OVERLAP-1: the picker stands beside the label and never
+          // spills over the mailbox select. When the top bar runs out of room
+          // the label text gives way (glyph + caret remain), the box does not.
           'inline-flex max-w-[170px] items-center gap-1.5 rounded-token border border-subtle bg-surface-raised px-2 py-1 text-xs font-medium text-secondary',
           'transition-colors duration-fast ease-token hover:bg-surface-overlay hover:text-primary',
         )}
       >
         {canonical ? <CanonicalGlyph kind={canonical.glyph} /> : <SpaceGlyph space={activeSpace} />}
-        <span className="min-w-0 truncate">{label}</span>
+        <span className="hidden min-w-0 truncate [@container(min-width:70rem)]:inline">{label}</span>
         <Caret open={open} />
       </button>
 
