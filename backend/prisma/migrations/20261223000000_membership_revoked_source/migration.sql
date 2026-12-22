@@ -32,6 +32,9 @@
 --       DROP FUNCTION "memberships_clear_revoked_source"();
 --       ALTER TABLE "memberships" DROP COLUMN "revokedSource";
 --       DROP TYPE "MembershipRevokedSource";
+--     The table membership_control_plane_audits and the row in _prisma_migrations
+--     stay after the drop by hand, so a later migrate deploy does not apply this
+--     migration again.
 --
 -- Also here: a small audit table, one row per control-plane member add or
 -- removal (result code, actor, workspace, subject; never an address or token).
