@@ -1591,4 +1591,43 @@ describe('JamesClient', () => {
       ]);
     });
   });
+
+  describe('EO-SWALLOWED-EMPTY-FIX-1 (E1): listThreads failed reads are null', () => {
+    it('a 200 carrying only an error methodResponse is a failed read (null), not []', async () => {
+      const fetchSpy = mockJmapFetch([SESSION], {
+        methodResponses: [['error', { type: 'server-error' }, 'c1']],
+      });
+      global.fetch = fetchSpy as any;
+      const client = new JamesClient(makeConfig(CONFIGURED));
+      await expect(
+        client.listThreads('hq@unicorncommander.ai', 'jane@acme.test'),
+      ).resolves.toBeNull();
+    });
+
+    it('a 200 whose methodResponses carry no Email/get is a failed read (null)', async () => {
+      const fetchSpy = mockJmapFetch([SESSION], {
+        methodResponses: [['Email/query', { ids: ['e-1'], total: 1 }, '0']],
+      });
+      global.fetch = fetchSpy as any;
+      const client = new JamesClient(makeConfig(CONFIGURED));
+      await expect(
+        client.listThreads('hq@unicorncommander.ai', 'jane@acme.test'),
+      ).resolves.toBeNull();
+    });
+
+    it('success path unchanged: a completed Email/get with no matches is []', async () => {
+      const fetchSpy = mockJmapFetch([SESSION], {
+        methodResponses: [
+          ['Email/query', { ids: [], total: 0 }, '0'],
+          ['Email/get', { list: [], notFound: [] }, '1'],
+          ['Thread/get', { list: [] }, '2'],
+        ],
+      });
+      global.fetch = fetchSpy as any;
+      const client = new JamesClient(makeConfig(CONFIGURED));
+      await expect(
+        client.listThreads('hq@unicorncommander.ai', 'jane@acme.test'),
+      ).resolves.toEqual([]);
+    });
+  });
 });

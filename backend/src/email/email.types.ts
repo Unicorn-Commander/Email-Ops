@@ -5,7 +5,9 @@
  * (its backend/src/email-ops/email-ops.types.ts + email-ops.client.ts) so the
  * cockpit federates Email-Ops for real. The MCP server emits exactly these as
  * the tool `structuredContent`:
- *   - list_threads_with_contact -> { threads: ThreadView[] }
+ *   - list_threads_with_contact -> { threads: ThreadView[], engine_unavailable?: true }
+ *     (the additive engine_unavailable flag = the live engine read FAILED and
+ *     the list is SoR-only; EO-SWALLOWED-EMPTY-FIX-1 F5, old consumers ignore it)
  *   - list_thread_messages      -> { messages: MessageView[] }
  *   - compose_email             -> MessageComposeView
  *

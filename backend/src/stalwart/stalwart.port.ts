@@ -58,10 +58,11 @@ export abstract class StalwartPort {
 
   /**
    * List mailbox THREADS that involve `address` (the contact's deliverable
-   * address) in the given mailbox. Read-only. Returns [] when not configured /
-   * unknown / the call fails (degrade-clean).
+   * address) in the given mailbox. Read-only. [] when not configured or the
+   * read COMPLETED with nothing; null when the call FAILED
+   * (EO-SWALLOWED-EMPTY-FIX-1 F5: a failed read is not "no threads").
    */
-  abstract listThreads(mailbox: string, address: string): Promise<StalwartThread[]>;
+  abstract listThreads(mailbox: string, address: string): Promise<StalwartThread[] | null>;
 
   /**
    * List the MESSAGES in one thread (bodies as previews only). Read-only.
@@ -241,9 +242,10 @@ export abstract class StalwartPort {
   /**
    * List every folder (JMAP Mailbox) under the mailbox's own account — system
    * role folders AND user-created custom folders — for the folder rail /
-   * move-to menu. Returns [] when not configured / the call fails.
+   * move-to menu. [] when not configured or the read COMPLETED; null when the
+   * call FAILED (EO-SWALLOWED-EMPTY-FIX-1 F2: an outage is not an empty rail).
    */
-  abstract listFolders(mailbox: string): Promise<StalwartMailFolder[]>;
+  abstract listFolders(mailbox: string): Promise<StalwartMailFolder[] | null>;
 
   /**
    * Create a user folder (a `role: null` Mailbox) named `name`, optionally

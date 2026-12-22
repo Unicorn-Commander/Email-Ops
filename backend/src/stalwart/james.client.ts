@@ -516,14 +516,15 @@ export class JamesClient extends StalwartPort {
 
   // --- StalwartPort implementation ----------------------------------------
 
-  async listThreads(mailbox: string, address: string): Promise<StalwartThread[]> {
+  async listThreads(mailbox: string, address: string): Promise<StalwartThread[] | null> {
     if (!this.jmapUrl) return [];
     // Standard JMAP against the MAILBOX's own (delegated) account: query
     // collapsed-by-thread (one representative email per thread) filtered by the
     // CONTACT's address — the port contract is "threads that involve `address`",
     // so the from/to filter is real filtering, not an account workaround — then
     // fetch those emails, and fetch the threads for accurate message counts.
-    // Tolerant of missing pieces (degrade to []).
+    // Tolerant of the secondary Thread/get piece; a missing/errored Email/get
+    // is a failed read (null), not an empty one.
     const responses = await this.jmap(
       [
         [
@@ -561,9 +562,16 @@ export class JamesClient extends StalwartPort {
       ],
       mailbox,
     );
-    if (!responses) return [];
+    // EO-SWALLOWED-EMPTY-FIX-1 (F5): null responses = the JMAP call FAILED.
+    // That is NOT "no threads with this contact" — flag it so the MCP read
+    // stops answering with a silently-incomplete 200. [] stays the
+    // completed-read / unconfigured answer.
+    if (!responses) return null;
     const emails = this.named(responses, 'Email/get')?.list;
-    if (!Array.isArray(emails)) return [];
+    // EO-SWALLOWED-EMPTY-FIX-1 (E1): an HTTP 200 whose methodResponses carry
+    // no Email/get list (absent, or an error methodResponse instead) is a
+    // FAILED read, exactly like listFolders - not a completed empty one.
+    if (!Array.isArray(emails)) return null;
     const threadList = this.named(responses, 'Thread/get')?.list;
     const countByThread = new Map<string, number>();
     if (Array.isArray(threadList)) {
@@ -1889,8 +1897,14 @@ export class JamesClient extends StalwartPort {
     }
   }
 
-  /** Every folder under the mailbox's account (JMAP `Mailbox/get` all ids). */
-  async listFolders(mailbox: string): Promise<StalwartMailFolder[]> {
+  /**
+   * Every folder under the mailbox's account (JMAP `Mailbox/get` all ids).
+   * EO-SWALLOWED-EMPTY-FIX-1 (F2): returns null when the JMAP call FAILED
+   * (transport error, HTTP error, non-JSON body, or an error methodResponse) —
+   * that is NOT an empty folder; [] stays reserved for a completed read
+   * (including the unconfigured degrade-clean path).
+   */
+  async listFolders(mailbox: string): Promise<StalwartMailFolder[] | null> {
     if (!this.jmapUrl) return [];
     const responses = await this.jmap(
       [
@@ -1902,9 +1916,9 @@ export class JamesClient extends StalwartPort {
       ],
       mailbox,
     );
-    if (!responses) return [];
+    if (!responses) return null;
     const list = this.named(responses, 'Mailbox/get')?.list;
-    if (!Array.isArray(list)) return [];
+    if (!Array.isArray(list)) return null;
     return list
       .filter(
         (m): m is Record<string, unknown> =>

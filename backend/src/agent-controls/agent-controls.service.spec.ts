@@ -142,14 +142,27 @@ describe('AgentControlsService', () => {
       }
     });
 
-    it('is degrade-clean: returns zeros (never throws) when a query fails', async () => {
+    it('EO-SWALLOWED-EMPTY-FIX-1 (F4): a DB failure returns zeros + available:false (never throws)', async () => {
       const tx = makeTx();
       tx.threadDisposition.count.mockRejectedValue(new Error('db down'));
       tx.agentActionEvent.count.mockResolvedValue(3);
       tx.agentInboxItem.count.mockResolvedValue(1);
 
       const out = await svcOf(tx).getMetrics(WS, UID, 7);
-      expect(out).toEqual({ triaged: 0, sent: 0, awaiting: 0, window_days: 7 });
+      // The zeros are no longer silent: available:false tells the rail the
+      // counters could not load, so an outage never renders as a real zero.
+      expect(out).toEqual({ triaged: 0, sent: 0, awaiting: 0, window_days: 7, available: false });
+    });
+
+    it('EO-SWALLOWED-EMPTY-FIX-1 (F4): the success response carries no available field', async () => {
+      const tx = makeTx();
+      tx.threadDisposition.count.mockResolvedValue(1);
+      tx.agentActionEvent.count.mockResolvedValue(2);
+      tx.agentInboxItem.count.mockResolvedValue(0);
+
+      const out = await svcOf(tx).getMetrics(WS, UID, 7);
+      expect(out).toEqual({ triaged: 1, sent: 2, awaiting: 0, window_days: 7 });
+      expect('available' in out).toBe(false);
     });
 
     it('clamps the window to 1–90 days', async () => {

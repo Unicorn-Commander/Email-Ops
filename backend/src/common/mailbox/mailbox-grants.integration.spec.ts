@@ -384,7 +384,7 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
         .filter((m) => ['owner', 'desk', 'perry'].includes(m))
         .map((m) => `thr-${m}`)
         .sort();
-      const rest = await email.listThreadsWithContact(WS, key, CONTACT);
+      const { threads: rest } = await email.listThreadsWithContact(WS, key, CONTACT);
       expect(
         rest
           .map((t) => t.id)
@@ -533,7 +533,7 @@ describe('EO-VIS-1 mailbox visibility by grant (integration, runtime role)', () 
 
     it('list_threads_with_contact: REST and MCP, no coworker HUMAN thread', async () => {
       const expected = mailboxes.map((m) => `thr-${m}`).sort();
-      const rest = await email.listThreadsWithContact(WS, key, CONTACT);
+      const { threads: rest } = await email.listThreadsWithContact(WS, key, CONTACT);
       expect(
         rest
           .map((t) => t.id)

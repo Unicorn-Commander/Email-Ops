@@ -365,6 +365,12 @@ export interface EmailOpsUser {
   lastName: string;
   /** HTTPS avatar URL from the signed-in user's Keycloak profile claims. */
   avatarUrl?: string | null;
+  /**
+   * EO-SWALLOWED-EMPTY-FIX-1 (F6, additive): true when the broker avatar read
+   * FAILED this time — the missing photo is an outage, not "no photo set".
+   * The UI keeps its initials fallback; the flag makes the failure visible.
+   */
+  avatarUnavailable?: boolean;
 }
 
 export async function fetchMe(token?: string): Promise<EmailOpsUser> {
@@ -1809,6 +1815,12 @@ export interface AgentMetrics {
   sent: number;
   awaiting: number;
   window_days: number;
+  /**
+   * EO-SWALLOWED-EMPTY-FIX-1 (F4, additive): false = the metrics read FAILED
+   * server-side and the zeros are a degradation, not real counters.
+   * Absent on every successful read.
+   */
+  available?: boolean;
 }
 
 /**

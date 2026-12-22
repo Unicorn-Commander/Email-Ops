@@ -282,7 +282,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'list_threads_with_contact',
       description:
-        'List the mailbox THREADS with a customer’s contact (the customer-360 email history). Federated from the Apache James mailbox + the workspace’s own outbound SoR rows, deduped by thread. Read-only / viewer-level — does NOT require the dual SKU. Returns { threads: [...] }.',
+        'List the mailbox THREADS with a customer’s contact (the customer-360 email history). Federated from the Apache James mailbox + the workspace’s own outbound SoR rows, deduped by thread. Read-only / viewer-level — does NOT require the dual SKU. Returns { threads: [...] } (plus engine_unavailable:true when the live mailbox read failed and only stored rows are listed).',
       input_schema: {
         type: 'object',
         properties: {

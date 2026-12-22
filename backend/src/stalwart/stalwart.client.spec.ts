@@ -224,11 +224,29 @@ describe('StalwartClient', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it('reads return [] (never throw) on a transport error', async () => {
+    it('reads never throw on a transport error: failed listThreads is null (F5), listMessages []', async () => {
       global.fetch = jest.fn().mockRejectedValue(new Error('ECONNREFUSED')) as any;
       const client = new StalwartClient(makeConfig(CONFIGURED));
-      await expect(client.listThreads('m', 'a')).resolves.toEqual([]);
+      // EO-SWALLOWED-EMPTY-FIX-1 (F5): a FAILED contact-thread read is null,
+      // not a silent [] (an outage is not "no threads with this contact").
+      await expect(client.listThreads('m', 'a')).resolves.toBeNull();
       await expect(client.listMessages('m', 't')).resolves.toEqual([]);
+    });
+
+    it('EO-SWALLOWED-EMPTY-FIX-1 (E1): a 200 carrying only an error methodResponse is a failed read (null), not []', async () => {
+      global.fetch = jest.fn().mockResolvedValue(
+        jsonResponse({ methodResponses: [['error', { type: 'server-error' }, '0']] }),
+      ) as any;
+      const client = new StalwartClient(makeConfig(CONFIGURED));
+      await expect(client.listThreads('m', 'a')).resolves.toBeNull();
+    });
+
+    it('EO-SWALLOWED-EMPTY-FIX-1 (E1): success path unchanged - a completed Email/query with zero threads is []', async () => {
+      global.fetch = jest.fn().mockResolvedValue(
+        jsonResponse({ methodResponses: [['Email/query', { threads: [] }, '0']] }),
+      ) as any;
+      const client = new StalwartClient(makeConfig(CONFIGURED));
+      await expect(client.listThreads('m', 'a')).resolves.toEqual([]);
     });
 
     it('a Postmark transport failure returns fixed text with no host or IP:port', async () => {
