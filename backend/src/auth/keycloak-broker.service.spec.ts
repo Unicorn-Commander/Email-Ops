@@ -433,4 +433,97 @@ describe('KeycloakBrokerService.getProviderAccessTokenOutcome (EO-ERRMASK-FIX-1c
       logs.restore();
     });
   });
+
+  /**
+   * EO-REFRESH-RECONNECT-1: a DEFINITIVE refresh-grant denial (OAuth
+   * invalid_grant: the owner's session is gone) must stay distinguishable from
+   * an outage (5xx / network), which is retryable. unlinkBrokerIdentity
+   * surfaces the raw BrokerUnlinkReason, so it pins the distinction; the
+   * getProviderAccessTokenOutcome contract (the engine provider's surface)
+   * maps the denial to the definitive not-linked.
+   */
+  describe('KeycloakBrokerService refresh grant denied vs outage (EO-REFRESH-RECONNECT-1)', () => {
+    function refreshFailure(status: number, body: string) {
+      return { ok: false, status, text: async () => body } as any;
+    }
+
+    it('a 400 with error=invalid_grant is the definitive grant_denied verdict', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce(
+        refreshFailure(400, JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid refresh token' })),
+      );
+      const svc = makeService();
+      await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
+        ok: false,
+        reason: 'grant_denied',
+      });
+    });
+
+    it('a 4xx WITHOUT invalid_grant keeps the historical no_session verdict', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce(
+        refreshFailure(400, JSON.stringify({ error: 'invalid_request' })),
+      );
+      const svc = makeService();
+      await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
+        ok: false,
+        reason: 'no_session',
+      });
+    });
+
+    it('an unparseable 4xx body keeps the historical status-code verdict (no_session)', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce(refreshFailure(401, 'gateway says no'));
+      const svc = makeService();
+      await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
+        ok: false,
+        reason: 'no_session',
+      });
+    });
+
+    it('a 5xx refresh failure stays the retryable broker_down (never grant_denied)', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce(refreshFailure(503, 'upstream error'));
+      const svc = makeService();
+      await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
+        ok: false,
+        reason: 'broker_down',
+      });
+    });
+
+    it('a network throw on the refresh stays broker_down', async () => {
+      (global.fetch as jest.Mock).mockRejectedValueOnce(new Error('socket hang up'));
+      const svc = makeService();
+      await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
+        ok: false,
+        reason: 'broker_down',
+      });
+    });
+
+    it('the denial verdict never leaks the token or the body into the logs', async () => {
+      const logs = collectLogs();
+      (global.fetch as jest.Mock).mockResolvedValueOnce(
+        refreshFailure(400, JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid refresh token' })),
+      );
+      const svc = makeService();
+      await expect(svc.unlinkBrokerIdentity(makeUser(), 'google')).resolves.toEqual({
+        ok: false,
+        reason: 'grant_denied',
+      });
+      expect(logs.text()).not.toMatch(/kc-refresh-token|Invalid refresh token/);
+      logs.restore();
+    });
+
+    it('getProviderAccessTokenOutcome: invalid_grant is definitive not-linked; a 5xx is unavailable', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce(
+        refreshFailure(400, JSON.stringify({ error: 'invalid_grant' })),
+      );
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'not-linked',
+      });
+
+      (global.fetch as jest.Mock).mockClear();
+      (global.fetch as jest.Mock).mockResolvedValueOnce(refreshFailure(500, 'upstream error'));
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'microsoft')).resolves.toEqual({
+        status: 'unavailable',
+      });
+    });
+  });
 });

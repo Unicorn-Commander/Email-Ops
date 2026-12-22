@@ -86,6 +86,7 @@ describe('InboundWatcherService', () => {
   }) {
     const classifyInbound = jest.fn().mockResolvedValue({});
     const update = jest.fn().mockResolvedValue({});
+    const updateMany = jest.fn().mockResolvedValue({ count: 0 });
     const findMany = jest.fn().mockResolvedValue(opts.mailboxes);
     const rulesFindMany = opts.rulesFindMany ?? jest.fn().mockResolvedValue(opts.rules ?? []);
     const applyInbound = opts.applyInbound ?? jest.fn().mockResolvedValue({ matched: 0, applied: 0 });
@@ -96,7 +97,7 @@ describe('InboundWatcherService', () => {
       systemClient: { mailboxAccount: { findMany }, mailRule: { findMany: rulesFindMany } },
       withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
         cb({
-          mailboxAccount: { update },
+          mailboxAccount: { update, updateMany },
           inboundProcessedMessage: claims,
         }),
       ),
@@ -116,7 +117,7 @@ describe('InboundWatcherService', () => {
       { applyInbound } as any,
       { draftReplyOutcome: draftReplyForInbound } as any,
     );
-    return { svc, claims, classifyInbound, update, findMany, stalwart, mailProvider, rulesFindMany, applyInbound, draftReplyForInbound };
+    return { svc, claims, classifyInbound, update, updateMany, findMany, stalwart, mailProvider, rulesFindMany, applyInbound, draftReplyForInbound };
   }
 
   afterEach(() => {
@@ -150,11 +151,17 @@ describe('InboundWatcherService', () => {
   it('gates external polling behind INBOUND_WATCHER_EXTERNAL_ENABLED (default → sovereign-only query)', async () => {
     const { svc, findMany } = make({ mailboxes: [], poll: async () => ({ cursor: null, newMessages: [] }) });
     await svc.runSweep();
-    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { active: true, provider: 'stalwart' } }));
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { active: true, provider: 'stalwart', needsReconnectAt: null },
+      }),
+    );
     findMany.mockClear();
     process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = 'true';
     await svc.runSweep();
-    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { active: true } }));
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { active: true, needsReconnectAt: null } }),
+    );
   });
 
   it('polls an EXTERNAL (gmail/microsoft) mailbox through the provider port, not James', async () => {
@@ -186,6 +193,27 @@ describe('InboundWatcherService', () => {
     // The cursor advances to the newest PROCESSED message (the per-message
     // claim makes a mid-batch crash re-deliver at most the unprocessed tail).
     expect(update).toHaveBeenCalledWith({ where: { id: 'mbx' }, data: { inboundCursor: '2026-01-20T00:00:00Z' } });
+  });
+
+  it('an EXTERNAL broker outage (5xx) keeps the historical warn + retry: no stamp, the next sweep re-polls', async () => {
+    process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = 'true';
+    const { svc, updateMany, mailProvider } = make({
+      mailboxes: [
+        { id: 'mbx', workspaceId: 'ws1', emailAddress: 'aaron@x.tech', provider: 'gmail', inboundCursor: null, ownerKind: 'HUMAN' },
+      ],
+      poll: async () => ({ cursor: null, newMessages: [] }),
+      providerPoll: async () => {
+        throw new Error('broker unavailable');
+      },
+    });
+    // First sweep: the per-mailbox catch warns and moves on; a transient fault
+    // is NOT a needs-reconnect verdict, so nothing is stamped.
+    expect(await svc.runSweep()).toBe(0);
+    expect(updateMany).not.toHaveBeenCalled();
+    // Next sweep: the same mailbox is polled again (retry, not skip).
+    expect(await svc.runSweep()).toBe(0);
+    expect(mailProvider.pollInbound).toHaveBeenCalledTimes(2);
+    expect(updateMany).not.toHaveBeenCalled();
   });
 
   it('baselines a fresh mailbox: advances the cursor, classifies nothing', async () => {
@@ -301,11 +329,13 @@ describe('InboundWatcherService', () => {
 
   function makeDedupePrisma(mailboxes: any[], update: jest.Mock, rules: any[] = []) {
     const claims = claimStore();
+    const updateMany = jest.fn().mockResolvedValue({ count: 0 });
     return {
       claims,
+      updateMany,
       systemClient: { mailboxAccount: { findMany: jest.fn().mockResolvedValue(mailboxes) }, mailRule: { findMany: jest.fn().mockResolvedValue(rules) } },
       withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
-        cb({ mailboxAccount: { update }, inboundProcessedMessage: claims }),
+        cb({ mailboxAccount: { update, updateMany }, inboundProcessedMessage: claims }),
       ),
     };
   }

@@ -588,8 +588,25 @@ describe('EngineMailProvider', () => {
     ]);
   });
 
-  it('pollInbound degrades clean to null (no token / no result)', async () => {
-    expect(await make({ user: { keycloakId: 'k' }, token: null }).provider.pollInbound(gmailbox(), null)).toBeNull();
+  it('pollInbound answers the typed needs-reconnect verdict when the owner token is gone (EO-REFRESH-RECONNECT-1)', async () => {
+    // No broker session (no stored token / the refresh grant was denied): the
+    // DEFINITIVE verdict, not a bare null.
+    expect(
+      await make({ user: { keycloakId: 'k' }, token: null }).provider.pollInbound(gmailbox(), null),
+    ).toEqual({ needsReconnect: true, reason: 'not_linked' });
+    // The owner lookup found no User row at all.
+    expect(await make({ user: null }).provider.pollInbound(gmailbox(), null)).toEqual({
+      needsReconnect: true,
+      reason: 'no_user',
+    });
+    // The mailbox carries no owner key to resolve.
+    expect(
+      await make({ user: { keycloakId: 'k' }, token: null }).provider.pollInbound(
+        gmailbox({ ownerKey: null }),
+        null,
+      ),
+    ).toEqual({ needsReconnect: true, reason: 'no_owner' });
+    // A dormant engine (token resolved, engine answered nothing) is still null.
     expect(
       await make({ user: { keycloakId: 'k' }, token: 'gtok', poll: null }).provider.pollInbound(gmailbox(), null),
     ).toBeNull();

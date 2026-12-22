@@ -9,10 +9,19 @@ import { decrypt } from '../connected-accounts/crypto';
 const KEY = Buffer.alloc(32, 19).toString('base64');
 
 describe('AuthService.storeKcRefreshToken', () => {
+  const mailboxAccount = {
+    findMany: jest.fn().mockResolvedValue([]),
+    updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+  };
   const prisma = {
     user: {
       update: jest.fn().mockResolvedValue({}),
     },
+    mailboxAccount,
+    systemClient: { mailboxAccount },
+    withWorkspace: jest.fn(async (_ws: string, _key: string | null, run: (tx: unknown) => Promise<unknown>) =>
+      run({ mailboxAccount }),
+    ),
   } as unknown as PrismaService;
 
   const jwt = {
@@ -24,6 +33,8 @@ describe('AuthService.storeKcRefreshToken', () => {
   beforeEach(() => {
     process.env.CONNECTED_ACCOUNT_ENC_KEY = KEY;
     jest.clearAllMocks();
+    (mailboxAccount.findMany as jest.Mock).mockResolvedValue([]);
+    (mailboxAccount.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
   });
 
   afterEach(() => {
@@ -57,6 +68,124 @@ describe('AuthService.storeKcRefreshToken', () => {
     const svc = makeService();
     await svc.storeKcRefreshToken({ id: 'u1' } as any, 'refresh-123');
     expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * EO-REFRESH-RECONNECT-1: a stored refresh token means the owner just signed
+ * in again, so the needs-reconnect state the inbound sweep stamped on this
+ * user's external mailboxes is stale and must be cleared (fenced per row,
+ * cross-workspace enumeration on the sanctioned systemClient). Degrade-clean:
+ * a clear failure never fails the sign-in.
+ */
+describe('AuthService.storeKcRefreshToken clears needs-reconnect (EO-REFRESH-RECONNECT-1)', () => {
+  const mailboxAccount = {
+    findMany: jest.fn().mockResolvedValue([]),
+    updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+  };
+  const prisma = {
+    user: {
+      update: jest.fn().mockResolvedValue({}),
+    },
+    mailboxAccount,
+    systemClient: { mailboxAccount },
+    withWorkspace: jest.fn(async (_ws: string, _key: string | null, run: (tx: unknown) => Promise<unknown>) =>
+      run({ mailboxAccount }),
+    ),
+  } as unknown as PrismaService;
+
+  const prevKey = process.env.CONNECTED_ACCOUNT_ENC_KEY;
+
+  beforeEach(() => {
+    process.env.CONNECTED_ACCOUNT_ENC_KEY = KEY;
+    jest.clearAllMocks();
+    (mailboxAccount.findMany as jest.Mock).mockResolvedValue([]);
+    (mailboxAccount.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+  });
+
+  afterEach(() => {
+    if (prevKey === undefined) delete process.env.CONNECTED_ACCOUNT_ENC_KEY;
+    else process.env.CONNECTED_ACCOUNT_ENC_KEY = prevKey;
+  });
+
+  function makeService() {
+    return new AuthService({ sign: jest.fn() } as any, prisma);
+  }
+
+  it('clears the stamped state on every external mailbox owned by the user, fenced per workspace', async () => {
+    (mailboxAccount.findMany as jest.Mock).mockResolvedValue([
+      { id: 'mb-gmail', workspaceId: 'ws-a' },
+      { id: 'mb-msft', workspaceId: 'ws-b' },
+    ]);
+    const svc = makeService();
+    await svc.storeKcRefreshToken({ id: 'u1', keycloakId: 'kc-1' } as any, 'refresh-123');
+
+    // The token was stored first...
+    expect(prisma.user.update).toHaveBeenCalledTimes(1);
+    // ...and the enumeration scanned ONLY external providers with stamped state,
+    // under BOTH owner-key flavors (the sub and the local User.id).
+    expect(mailboxAccount.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          provider: { in: ['gmail', 'microsoft'] },
+          needsReconnectAt: { not: null },
+          ownerKey: { in: ['kc-1', 'u1'] },
+        }),
+      }),
+    );
+    // Every per-row mutation stays fenced through withWorkspace for THAT row's
+    // workspace and re-checks the stamp (a concurrent sweep may have set it
+    // again between enumeration and clear: only still-stamped rows clear).
+    expect(prisma.withWorkspace).toHaveBeenCalledTimes(2);
+    expect(prisma.withWorkspace).toHaveBeenNthCalledWith(1, 'ws-a', 'kc-1', expect.any(Function));
+    expect(prisma.withWorkspace).toHaveBeenNthCalledWith(2, 'ws-b', 'kc-1', expect.any(Function));
+    expect(mailboxAccount.updateMany).toHaveBeenCalledTimes(2);
+    const [firstArg, secondArg] = (mailboxAccount.updateMany as jest.Mock).mock.calls.map(
+      (call: unknown[]) => call[0],
+    );
+    expect(firstArg).toEqual({
+      where: { id: 'mb-gmail', needsReconnectAt: { not: null } },
+      data: { needsReconnectAt: null, needsReconnectReason: null },
+    });
+    expect(secondArg).toEqual({
+      where: { id: 'mb-msft', needsReconnectAt: { not: null } },
+      data: { needsReconnectAt: null, needsReconnectReason: null },
+    });
+  });
+
+  it('writes nothing per-row when no mailbox carries stamped state', async () => {
+    (mailboxAccount.findMany as jest.Mock).mockResolvedValue([]);
+    const svc = makeService();
+    await svc.storeKcRefreshToken({ id: 'u1', keycloakId: 'kc-1' } as any, 'refresh-123');
+    expect(mailboxAccount.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.withWorkspace).not.toHaveBeenCalled();
+    expect(mailboxAccount.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('a clear failure never fails the sign-in (the token is still stored)', async () => {
+    (mailboxAccount.findMany as jest.Mock).mockRejectedValue(
+      new Error('connection to server lost'),
+    );
+    const svc = makeService();
+    await expect(
+      svc.storeKcRefreshToken({ id: 'u1', keycloakId: 'kc-1' } as any, 'refresh-123'),
+    ).resolves.toBeUndefined();
+    expect(prisma.user.update).toHaveBeenCalledTimes(1);
+    expect(prisma.withWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('an unlinked local user (no keycloakId) still clears by the local User.id', async () => {
+    (mailboxAccount.findMany as jest.Mock).mockResolvedValue([
+      { id: 'mb-local', workspaceId: 'ws-a' },
+    ]);
+    const svc = makeService();
+    await svc.storeKcRefreshToken({ id: 'u1', keycloakId: null } as any, 'refresh-123');
+    expect(mailboxAccount.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ ownerKey: { in: ['u1'] } }),
+      }),
+    );
+    expect(prisma.withWorkspace).toHaveBeenCalledTimes(1);
   });
 });
 

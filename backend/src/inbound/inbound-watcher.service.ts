@@ -292,10 +292,11 @@ export class InboundWatcherService {
   private async pollOne(mb: MailboxAccount, mailboxRules?: MailRuleRow[]): Promise<number> {
     // Route the delta-poll by mailbox kind: external (Gmail/M365) via the
     // provider port, sovereign via James. Both return the same InboundPollResult.
-    const result: InboundPollResult | MailProviderNeedsReconnect | null =
-      this.mailProvider.handles(mb)
-        ? await this.mailProvider.pollInbound(mb, mb.inboundCursor)
-        : await this.stalwart.pollInbound(mb.emailAddress, mb.inboundCursor);
+    const result: InboundPollResult | MailProviderNeedsReconnect | null = this.mailProvider.handles(
+      mb,
+    )
+      ? await this.mailProvider.pollInbound(mb, mb.inboundCursor)
+      : await this.stalwart.pollInbound(mb.emailAddress, mb.inboundCursor);
     if (!result) return 0; // engine dormant / degrade-clean
     // EO-REFRESH-RECONNECT-1: the owner's sign-in session is gone. Stamp the
     // mailbox ONCE (conditional on needsReconnectAt being null) so later
