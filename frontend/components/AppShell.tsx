@@ -166,7 +166,14 @@ export function Topbar({
   // only). The stop switch (Pause all agents) is visible wherever it was
   // before; no control is removed, only hidden when there is no room.
   return (
-    <header className="shrink-0 border-b border-subtle bg-surface-raised">
+    // EO-HEADER-OVERLAP-1 (containment trap): container-type below makes the bar
+    // a stacking context, so the absolute menus inside it (SpaceSwitcher,
+    // WorkspaceSwitcher, AccountMenu) could paint UNDER page content (e.g. the
+    // sticky z-20 banner on /insights). Lift the bar above every in-page z-index
+    // (max sticky z-20) but stay under the portaled overlays: Dialog z-50,
+    // Toast z-60, Tooltip z-160. The ManageSpaces dialog renders through the
+    // Radix portal in ui/Dialog, so containment never lays it out in the bar.
+    <header className="relative z-30 shrink-0 border-b border-subtle bg-surface-raised">
       <div className="[container-type:inline-size] flex h-12 items-center gap-3 pl-3 pr-3.5">
         {/* Brand mark — the icon rail is brand-less, so identity lives here (matches /mail). */}
         <div className="flex shrink-0 items-center gap-2.5 pr-1">
