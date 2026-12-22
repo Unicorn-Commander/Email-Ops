@@ -90,6 +90,8 @@ const INTEGRATION_SPECS = [
   'mailbox-accounts/mail-vacation.integration.spec.ts',
   'mailbox-accounts/mailbox-accounts.connect-claim.integration.spec.ts',
   'mailbox-accounts/mailbox-accounts.owner-gate.integration.spec.ts',
+  // EO-ADOPT-ENGINE-ACCOUNT-1 (L3): adopt flow on real rows, concurrency, RLS.
+  'mailbox-accounts/mailbox-accounts.adopt.integration.spec.ts',
   // Batch C (EO167): scheduler cross-process lock on real Postgres.
   'scheduling/scheduling.worker.lock.integration.spec.ts',
   'scheduling/scheduling.snooze-wake.integration.spec.ts',

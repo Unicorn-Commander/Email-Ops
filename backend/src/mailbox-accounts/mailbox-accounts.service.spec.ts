@@ -27,11 +27,13 @@ describe('MailboxAccountsService (workspace default mailbox)', () => {
     } as MailboxAccount;
   }
 
-  function make(options: {
-    existing?: MailboxAccount | null;
-    workspaceDefault?: MailboxAccount | null;
-    replacement?: MailboxAccount | null;
-  } = {}) {
+  function make(
+    options: {
+      existing?: MailboxAccount | null;
+      workspaceDefault?: MailboxAccount | null;
+      replacement?: MailboxAccount | null;
+    } = {},
+  ) {
     const existing = options.existing === undefined ? row() : options.existing;
     const workspaceDefault = options.workspaceDefault ?? null;
     const replacement = options.replacement ?? null;
@@ -49,18 +51,21 @@ describe('MailboxAccountsService (workspace default mailbox)', () => {
         create: jest.fn(async ({ data }: { data: Record<string, unknown> }) =>
           row({ ...data, id: 'mb-created' } as Partial<MailboxAccount>),
         ),
-        update: jest.fn(async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) =>
-          row({
-            ...(where.id === existing?.id ? existing : replacement),
-            ...data,
-          } as Partial<MailboxAccount>),
+        update: jest.fn(
+          async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) =>
+            row({
+              ...(where.id === existing?.id ? existing : replacement),
+              ...data,
+            } as Partial<MailboxAccount>),
         ),
       },
       agentMailbox: { count: jest.fn().mockResolvedValue(0) },
       agentActionEvent: { create: jest.fn().mockResolvedValue({}) },
     };
     const prisma = {
-      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) => fn(tx)),
+      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) =>
+        fn(tx),
+      ),
     };
     const admin = { isConfigured: () => false };
     const service = new MailboxAccountsService(

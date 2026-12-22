@@ -1,4 +1,4 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JamesAdminClient } from './james-admin.client';
 import {
@@ -43,8 +43,12 @@ describe('JamesAdminClient', () => {
       const fetchSpy = jest.fn();
       global.fetch = fetchSpy as any;
       await expect(client.ensureDomain('acme.test')).resolves.toMatchObject({ provisioned: false });
-      await expect(client.ensureAccount('a@acme.test')).resolves.toMatchObject({ provisioned: false });
-      await expect(client.setQuota('a@acme.test', 1024)).resolves.toMatchObject({ provisioned: false });
+      await expect(client.ensureAccount('a@acme.test')).resolves.toMatchObject({
+        provisioned: false,
+      });
+      await expect(client.setQuota('a@acme.test', 1024)).resolves.toMatchObject({
+        provisioned: false,
+      });
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
@@ -88,7 +92,10 @@ describe('JamesAdminClient', () => {
       const r = await client.ensureAccount('alice@acme.test', { quotaBytes: 1073741824 });
       expect(r.provisioned).toBe(true);
 
-      const calls = fetchSpy.mock.calls.map((c) => ({ url: c[0] as string, init: c[1] as RequestInit }));
+      const calls = fetchSpy.mock.calls.map((c) => ({
+        url: c[0] as string,
+        init: c[1] as RequestInit,
+      }));
       // domain ensured first
       expect(calls.some((c) => c.url.endsWith('/domains/acme.test'))).toBe(true);
       // user created with a password body
@@ -120,7 +127,9 @@ describe('JamesAdminClient', () => {
 
     it('ensureAccount({ mustCreate }) refuses an existing login (409) without touching it', async () => {
       const fetchSpy = jest.fn(async (url: string, init: RequestInit) =>
-        /\/users\/[^/]+$/.test(url) && init.method === 'PUT' ? statusResponse(409) : statusResponse(204),
+        /\/users\/[^/]+$/.test(url) && init.method === 'PUT'
+          ? statusResponse(409)
+          : statusResponse(204),
       );
       global.fetch = fetchSpy as any;
       const client = new JamesAdminClient(makeConfig(CONFIGURED));
@@ -134,7 +143,9 @@ describe('JamesAdminClient', () => {
 
     it('AUD-EO-2: ensureAccount({ mustCreate }) never PUTs a domain when the user PUT 409s', async () => {
       const fetchSpy = jest.fn(async (url: string, init: RequestInit) =>
-        /\/users\/[^/]+$/.test(url) && init.method === 'PUT' ? statusResponse(409) : statusResponse(204),
+        /\/users\/[^/]+$/.test(url) && init.method === 'PUT'
+          ? statusResponse(409)
+          : statusResponse(204),
       );
       global.fetch = fetchSpy as any;
       const client = new JamesAdminClient(makeConfig(CONFIGURED));
@@ -191,15 +202,23 @@ describe('JamesAdminClient', () => {
     it('listDomains maps the string array', async () => {
       global.fetch = jest.fn().mockResolvedValue(statusResponse(200, ['a.test', 'b.test'])) as any;
       const client = new JamesAdminClient(makeConfig(CONFIGURED));
-      await expect(client.listDomains()).resolves.toEqual([{ domain: 'a.test' }, { domain: 'b.test' }]);
+      await expect(client.listDomains()).resolves.toEqual([
+        { domain: 'a.test' },
+        { domain: 'b.test' },
+      ]);
     });
 
     it('listAccounts maps the {username} array to addresses', async () => {
       global.fetch = jest
         .fn()
-        .mockResolvedValue(statusResponse(200, [{ username: 'a@x.test' }, { username: 'b@x.test' }])) as any;
+        .mockResolvedValue(
+          statusResponse(200, [{ username: 'a@x.test' }, { username: 'b@x.test' }]),
+        ) as any;
       const client = new JamesAdminClient(makeConfig(CONFIGURED));
-      await expect(client.listAccounts()).resolves.toEqual([{ address: 'a@x.test' }, { address: 'b@x.test' }]);
+      await expect(client.listAccounts()).resolves.toEqual([
+        { address: 'a@x.test' },
+        { address: 'b@x.test' },
+      ]);
     });
 
     it('reports provisioned:false (never throws) on a transport error', async () => {
@@ -378,7 +397,9 @@ describe('JamesAdminClient', () => {
     });
 
     it('grantJmapDelegation fails closed with the same reason string ensureAccount used', async () => {
-      global.fetch = jest.fn().mockResolvedValue(statusResponse(500, { error: 'boom body' })) as any;
+      global.fetch = jest
+        .fn()
+        .mockResolvedValue(statusResponse(500, { error: 'boom body' })) as any;
       const client = new JamesAdminClient(makeConfig(CONFIGURED));
       const r = await client.grantJmapDelegation('alice@acme.test', 'hq@suite.test');
       expect(r).toEqual({
@@ -438,5 +459,131 @@ describe('JamesAdminClient', () => {
       });
       expect(fetchSpy).not.toHaveBeenCalled();
     });
+  });
+});
+
+/** EO-ADOPT-ENGINE-ACCOUNT-1 (L3): verifyLogin is the proof of control. */
+describe('JamesAdminClient failure log lines on the adopt path carry a digest, not the address', () => {
+  const origFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = origFetch;
+    jest.restoreAllMocks();
+  });
+  const ADDR = 'dana.private@acme.test';
+  const PRINCIPAL = 'hq@suite.test';
+  const make = () =>
+    new JamesAdminClient(
+      makeConfig({
+        JAMES_WEBADMIN_URL: 'http://james.test:8000',
+        JAMES_JMAP_BASIC: 'hq@suite.test:pw',
+      }),
+    );
+
+  it.each([
+    ['HTTP 500', () => jest.fn().mockResolvedValue(statusResponse(500))],
+    ['a transport error', () => jest.fn().mockRejectedValue(new Error('boom'))],
+  ])(
+    'setPassword, grant and revoke failing with %s log no address and no path with it',
+    async (_n, mk) => {
+      const lines: string[] = [];
+      for (const l of ['log', 'warn', 'error', 'debug', 'verbose'] as const) {
+        jest
+          .spyOn(Logger.prototype, l)
+          .mockImplementation((m: unknown) => void lines.push(String(m)));
+      }
+      global.fetch = mk() as any;
+      const c = make();
+      await c.setPassword(ADDR, 'pw-new');
+      await c.grantJmapDelegation(ADDR, PRINCIPAL);
+      await c.revokeJmapDelegation(ADDR, PRINCIPAL);
+      const blob = lines.join('\n');
+      expect(lines.length).toBeGreaterThanOrEqual(3);
+      expect(blob).toMatch(/addr#[0-9a-f]{10}/);
+      expect(blob).not.toContain('dana');
+      expect(blob).not.toContain('acme.test');
+      expect(blob).not.toContain(encodeURIComponent(ADDR));
+    },
+  );
+});
+
+describe('JamesAdminClient.verifyLogin (JMAP session as that login)', () => {
+  const origFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = origFetch;
+    jest.restoreAllMocks();
+  });
+  const CFG = { JAMES_JMAP_URL: 'http://james.test:8000/jmap/', JAMES_WEBADMIN_URL: 'http://a' };
+  const ADDR = 'dana@example.com';
+  const PW = 'one-time:with:colons';
+  const client = (env: Record<string, string | undefined> = CFG) =>
+    new JamesAdminClient(makeConfig(env));
+
+  it('valid: GETs /session with Basic auth as that login, refusing redirects', async () => {
+    const f = jest.fn().mockResolvedValue(statusResponse(200, { username: 'Dana@Example.com' }));
+    global.fetch = f as any;
+    expect(await client().verifyLogin(ADDR, PW)).toBe('valid');
+    const [url, init] = f.mock.calls[0];
+    expect(url).toBe('http://james.test:8000/jmap/session');
+    expect(init.method).toBe('GET');
+    expect(init.redirect).toBe('error');
+    expect(init.headers.Authorization).toBe(
+      `Basic ${Buffer.from(`${ADDR}:${PW}`).toString('base64')}`,
+    );
+  });
+
+  it.each([401, 403])('HTTP %i is invalid', async (st) => {
+    global.fetch = jest.fn().mockResolvedValue(statusResponse(st)) as any;
+    expect(await client().verifyLogin(ADDR, PW)).toBe('invalid');
+  });
+
+  it('a session naming another principal is invalid', async () => {
+    global.fetch = jest
+      .fn()
+      .mockResolvedValue(statusResponse(200, { username: 'hq@example.com' })) as any;
+    expect(await client().verifyLogin(ADDR, PW)).toBe('invalid');
+  });
+
+  it('a 200 whose body cannot be read is unavailable (503), not invalid (403)', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      json: async () => {
+        throw new SyntaxError('Unexpected token < in JSON');
+      },
+    }) as any;
+    expect(await client().verifyLogin(ADDR, PW)).toBe('unavailable');
+  });
+
+  it('5xx, transport error and an unconfigured engine are unavailable (not invalid)', async () => {
+    global.fetch = jest.fn().mockResolvedValue(statusResponse(503)) as any;
+    expect(await client().verifyLogin(ADDR, PW)).toBe('unavailable');
+    global.fetch = jest.fn().mockRejectedValue(new Error('boom')) as any;
+    expect(await client().verifyLogin(ADDR, PW)).toBe('unavailable');
+    const f = jest.fn();
+    global.fetch = f as any;
+    expect(await client({}).verifyLogin(ADDR, PW)).toBe('unavailable');
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it('an address with a colon or an empty password never leaves the process', async () => {
+    const f = jest.fn();
+    global.fetch = f as any;
+    expect(await client().verifyLogin('a:b@example.com', PW)).toBe('invalid');
+    expect(await client().verifyLogin(ADDR, '')).toBe('invalid');
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it('the password is in no log line', async () => {
+    const lines: string[] = [];
+    for (const l of ['log', 'warn', 'error', 'debug', 'verbose'] as const) {
+      jest
+        .spyOn(Logger.prototype, l)
+        .mockImplementation((m: unknown) => void lines.push(String(m)));
+    }
+    global.fetch = jest.fn().mockResolvedValue(statusResponse(500)) as any;
+    await client().verifyLogin(ADDR, PW);
+    global.fetch = jest.fn().mockRejectedValue(new Error(`dial ${PW}`)) as any;
+    await client().verifyLogin(ADDR, PW);
+    expect(JSON.stringify(lines)).not.toContain(PW);
   });
 });

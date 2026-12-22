@@ -11,12 +11,15 @@
 import {
   BadRequestException,
   ConflictException,
+  BadGatewayException,
   ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
+  NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes, randomUUID } from 'crypto';
 import { domainToASCII } from 'url';
 import {
   AgentActionKind,
@@ -51,6 +54,7 @@ import {
 } from './mailbox-accounts.types';
 import { ProvisioningPolicyService } from '../provisioning/provisioning-policy.service';
 import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
+import { adoptEngineAccountEnabled } from '../common/workspace/feature-flags';
 
 /**
  * The one outcome of a policy-gated mailbox create, shared by EVERY door (the REST
@@ -60,6 +64,18 @@ import { assertUnderWorkspaceCap } from '../common/workspace-cap-guard';
 export type CreateMailboxOutcome =
   | { status: 'created'; mailbox: MailboxView }
   | { status: 'pending_approval'; request: unknown };
+
+/** How long a second adopter of the SAME address waits for the first before a 503. */
+const ADOPT_LOCK_TIMEOUT_MS = 5000;
+/** Up to three sequential engine calls (10s client timeout each) plus the writes. */
+const ADOPT_TX_TIMEOUT_MS = 45_000;
+/** A "rotating" row younger than this is a request still running its engine calls. */
+const ADOPT_INFLIGHT_MS = 120_000;
+/** A held row may be resumed for this long after it was registered (database clock). */
+const ADOPT_RESUME_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** A guarded write of an adoption run changed no row: another run owns it now. */
+class AdoptLostError extends Error {}
 
 @Injectable()
 export class MailboxAccountsService {
@@ -700,6 +716,15 @@ export class MailboxAccountsService {
       // REQUESTER on an approval replay (not only the approver).
       patch = await this.guardManagePatch(tx, workspaceId, ucUid, scope, existing, patch, opts);
 
+      // EO-ADOPT-ENGINE-ACCOUNT-1 (L3): a row held by a half-finished adoption
+      // is finished by repeating the adopt call, never by switching it on here.
+      if (existing.adoptHoldReason && (patch.active === true || patch.isDefault === true)) {
+        throw new ConflictException(
+          'This mailbox is held by an unfinished adoption. Repeat the adopt request to ' +
+            'finish it, or delete the mailbox.',
+        );
+      }
+
       // Changing ownership is an administrative action even when the caller is
       // otherwise allowed to edit the mailbox through a policy path. Keep the
       // check here as well as in the REST controller so approval replay and any
@@ -850,6 +875,48 @@ export class MailboxAccountsService {
         });
       }
 
+      // EO-ADOPT-ENGINE-ACCOUNT-1 (L3): a held (half-adopted) row may name a
+      // delegation grant on the engine. Take the grant back FIRST; when that
+      // cannot be done the row stays, so a grant always has a row that names it.
+      if (mailbox.adoptHoldReason) {
+        // Same advisory lock as adoption transaction A, then the claim is read
+        // again under it: a run that is working (claim younger than two minutes,
+        // database clock, UTC both sides) means 409, never a delete under it.
+        try {
+          await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${ADOPT_LOCK_TIMEOUT_MS}ms'`);
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-adopt:${mailbox.emailAddress.toLowerCase()}`}, 0))`;
+        } catch (err) {
+          if (!/lock timeout|55P03/i.test(String((err as Error)?.message ?? err))) throw err;
+          throw new ServiceUnavailableException(
+            'Another adoption of this address is in progress. Try again.',
+          );
+        }
+        const [claim] = await tx.$queryRaw<{ claim_s: number | null }[]>`
+          SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - "adoptClaimedAt"))::float8 AS claim_s
+            FROM "mailbox_accounts" WHERE "id" = ${mailbox.id}`;
+        if (!claim) return null;
+        if (claim.claim_s !== null && claim.claim_s * 1000 < ADOPT_INFLIGHT_MS) {
+          throw new ConflictException('This adoption is still running. Try again in two minutes.');
+        }
+        const principal = this.admin.jmapPrincipal();
+        if (principal) {
+          let revoked = false;
+          try {
+            revoked =
+              this.admin.isConfigured() &&
+              (await this.admin.revokeJmapDelegation(mailbox.emailAddress, principal)).provisioned;
+          } catch {
+            revoked = false;
+          }
+          if (!revoked) {
+            throw new ServiceUnavailableException(
+              'The mail engine access for this mailbox could not be taken back, so the ' +
+                'mailbox was not deleted. Try again later.',
+            );
+          }
+        }
+      }
+
       await tx.mailboxAccount.delete({ where: { id: mailbox.id } });
       return { id: mailbox.id, deleted: true as const };
     });
@@ -923,8 +990,10 @@ export class MailboxAccountsService {
    * key — no database read at all), an ADMIN or MEMBER, a suspended or
    * removed owner, an owner of ANOTHER workspace (the lookup is fenced to
    * this workspaceId), and a platform admin who holds no membership here.
-   * A database error refuses too (fails closed) and carries no detail in the
-   * answer. No route or caller yet; the adoption door will run it.
+   * A REAL refusal is the 403 above. A database FAILURE is not a refusal: it
+   * answers 503 (fails closed, nothing proceeds), logs ONE line carrying the
+   * error class and the workspace id only, and carries no detail in the answer.
+   * The adoption door (adoptEngineAccount) runs it.
    */
   async assertWorkspaceOwner(
     tx: WorkspaceTxClient,
@@ -955,8 +1024,8 @@ export class MailboxAccountsService {
         });
         if (membership) break;
       }
-    } catch {
-      throw refused();
+    } catch (err) {
+      throw this.adoptDbUnavailable(err, workspaceId);
     }
     if (
       !membership ||
@@ -965,6 +1034,688 @@ export class MailboxAccountsService {
     ) {
       throw refused();
     }
+  }
+
+  /** One line, error class + workspace id only; the answer is a bare 503. */
+  private adoptDbUnavailable(err: unknown, workspaceId: string): ServiceUnavailableException {
+    const cls = err instanceof Error ? err.constructor.name : typeof err;
+    this.logger.warn(`adopt: database unavailable (${cls}) workspace=${workspaceId}`);
+    return new ServiceUnavailableException('The service is unavailable. Nothing was changed.');
+  }
+
+  /**
+   * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): adopt an EXISTING engine login after the
+   * owner proves control of it. Order: switch, owner check, then
+   *   A. ONE short transaction: lock the address, refuse if this install
+   *      already holds a row for it (any workspace, active or not), PROVE
+   *      possession (JMAP session as that login) and COMMIT the row REGISTERED,
+   *      inactive, with hold reason "rotating". The proof is made inside the
+   *      transaction that writes the row, so a proof made earlier, elsewhere,
+   *      or for another workspace or address buys nothing.
+   *   B. OUTSIDE any transaction: setPassword (our own fresh value), then the
+   *      delegation grant.
+   *   C. A second short transaction: PROVISIONED, active, audit "done".
+   * A failure after the rotation can therefore never lose the password: the
+   * committed row says this workspace proved control, and a repeat of the same
+   * call from this workspace RESUMES (it may set the password again; it needs no
+   * second proof, the old credential being dead). Another workspace, or a row
+   * that is not REGISTERED/inactive/held, is refused with the neutral 409.
+   *
+   * Never calls ensureAccount (it would PUT a password, and its 409 stays).
+   *
+   * Lock note: the advisory lock is held only in transaction A, across ONE
+   * engine call (the JMAP check), bounded by that client's own timeout. No lock
+   * or transaction is held across setPassword or the grant.
+   *
+   * The credential, our password and the engine's answers never reach a log, an
+   * error or an audit row.
+   */
+  async adoptEngineAccount(
+    workspaceId: string,
+    ucUid: string | null,
+    input: { emailAddress: string; credential: string; inboundCursor?: string | null },
+  ): Promise<MailboxView> {
+    // The switch again, before ANY work (the route guard already answers 404).
+    if (!adoptEngineAccountEnabled()) throw new NotFoundException();
+    const address = input.emailAddress.trim().toLowerCase();
+    this.assertValidAddress(address);
+    const domain = this.canonicalDomainOf(address);
+    const cursor = input.inboundCursor?.trim() || null;
+
+    // 1. OWNER check (own transaction; a database failure is a 503, not a 403).
+    try {
+      await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        this.assertWorkspaceOwner(tx, workspaceId, ucUid),
+      );
+    } catch (err) {
+      if (err instanceof ForbiddenException) {
+        // A real refusal leaves one audit row (the route's throttle bounds them).
+        await this.recordAdoptRefusal(workspaceId, ucUid, address, 'not_owner');
+      }
+      if (err instanceof HttpException) throw err;
+      throw this.adoptDbUnavailable(err, workspaceId);
+    }
+    if (!this.admin.isConfigured()) {
+      throw new ServiceUnavailableException(
+        'The mail engine is not available. Nothing was changed.',
+      );
+    }
+
+    // 2. Audit: started (committed on its own, so a later rollback keeps it).
+    try {
+      await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        this.recordAction(
+          tx,
+          workspaceId,
+          AgentActionKind.PROVISION_REQUESTED,
+          ucUid,
+          `adopt-engine-account started address=${address}`,
+        ),
+      );
+    } catch (err) {
+      throw this.adoptDbUnavailable(err, workspaceId);
+    }
+
+    // 3. Transaction A: lock, held check, proof, REGISTERED row (committed).
+    let claim: { rowId: string; runId: string; rotatedConfirmed: boolean };
+    try {
+      const policy = await this.policy.getEffectivePolicy(workspaceId, ucUid);
+      claim = await this.prisma.withWorkspace(
+        workspaceId,
+        ucUid,
+        (tx) =>
+          this.adoptRegisterInTx(
+            tx,
+            workspaceId,
+            ucUid,
+            address,
+            domain,
+            input.credential,
+            cursor,
+            {
+              cap: policy.maxMailboxesPerWorkspace,
+            },
+          ),
+        { maxWait: 10_000, timeout: ADOPT_TX_TIMEOUT_MS },
+      );
+    } catch (err) {
+      let thrown: unknown = err;
+      let code = (err as { adoptCode?: string } | null)?.adoptCode ?? 'refused';
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        thrown = this.adoptNeutralConflict();
+        code = 'address_held';
+      } else if (!(err instanceof HttpException)) {
+        thrown = this.adoptDbUnavailable(err, workspaceId);
+        code = 'database_unavailable';
+      }
+      await this.recordAdoptRefusal(workspaceId, ucUid, address, code);
+      throw thrown;
+    }
+
+    // 4. The engine calls, outside any transaction.
+    return this.adoptFinish(
+      workspaceId,
+      ucUid,
+      address,
+      claim.rowId,
+      claim.runId,
+      claim.rotatedConfirmed,
+    );
+  }
+
+  private async adoptFinish(
+    workspaceId: string,
+    ucUid: string | null,
+    address: string,
+    rowId: string,
+    runId: string,
+    rotatedConfirmed: boolean,
+  ): Promise<MailboxView> {
+    const own = { rowId, runId };
+    // Re-check the claim directly before the password changes. One window stays
+    // (design doc): a newer run may take over between this read and setPassword.
+    const still = await this.adoptStillOwns(workspaceId, ucUid, own);
+    if (still === 'lost') throw await this.adoptSuperseded(workspaceId, ucUid, address);
+    if (still === 'unknown') {
+      throw new ServiceUnavailableException('The service is unavailable. Nothing was changed.');
+    }
+    // ROTATE: our own fresh password; the value the person typed is dead.
+    let rotated: { provisioned: boolean } | null = null;
+    try {
+      rotated = await this.admin.setPassword(address, randomBytes(32).toString('base64url'));
+    } catch {
+      rotated = null;
+    }
+    if (!rotated?.provisioned) {
+      const owned = await this.adoptGuardedWrite(workspaceId, ucUid, own, {
+        adoptHoldReason: 'rotate_unconfirmed',
+        release: true,
+      });
+      if (owned === 'lost') throw await this.adoptSuperseded(workspaceId, ucUid, address);
+      await this.recordAdoptRefusal(workspaceId, ucUid, address, 'rotate_failed');
+      throw this.adoptRefuse(
+        'rotate_failed',
+        new ServiceUnavailableException({
+          statusCode: 503,
+          error: 'Service Unavailable',
+          code: 'adopt_rotation_unconfirmed',
+          state: 'REGISTERED',
+          message:
+            'The mail engine did not confirm the password change. The old credential may or ' +
+            'may not still work. The mailbox is registered but NOT active. ' +
+            (rotatedConfirmed
+              ? 'An earlier run of this adoption did change the password: repeat the same ' +
+                'request from an owner of this workspace within 24 hours; no credential is needed.'
+              : 'To resume, repeat the same request from this workspace with the credential ' +
+                'the source showed; if that is no longer accepted,' +
+                MailboxAccountsService.ADOPT_START_OVER.charAt(0).toLowerCase() +
+                MailboxAccountsService.ADOPT_START_OVER.slice(2)),
+        }),
+      );
+    }
+
+    // From here the password HAS changed. Record that FACT in its own column, by
+    // a write guarded by the run id; nothing else ever sets or clears it.
+    const rec = await this.adoptGuardedWrite(workspaceId, ucUid, own, {
+      adoptHoldReason: 'rotated',
+      rotated: true,
+    });
+    if (rec === 'lost') throw await this.adoptSuperseded(workspaceId, ucUid, address);
+    if (rec === 'unknown') {
+      // The gap that stays by nature: the password changed, the row still says
+      // "not rotated" and the old credential is dead. Only a start-over helps.
+      await this.recordAdoptRefusal(
+        workspaceId,
+        ucUid,
+        address,
+        'rotated_then_failed',
+        'rotation_unrecorded',
+      );
+      throw this.adoptRefuse(
+        'rotated_then_failed',
+        new BadGatewayException({
+          statusCode: 502,
+          error: 'Bad Gateway',
+          code: 'adopt_rotated_unrecorded',
+          state: 'REGISTERED',
+          reason: 'rotation_unrecorded',
+          message:
+            'The login was proven and its password WAS changed, to a new one that nobody holds, ' +
+            'this install included, but the record of that change could not be saved. The ' +
+            'one-time credential no longer works, so a repeat cannot succeed.' +
+            MailboxAccountsService.ADOPT_START_OVER,
+        }),
+      );
+    }
+    // Every failure from here on is rotated_then_failed.
+    const principal = this.admin.jmapPrincipal();
+    let holdReason: string | null = null;
+    let granted = false;
+    if (!principal) holdReason = 'no_suite_principal';
+    else {
+      let g: { provisioned: boolean } | null = null;
+      try {
+        g = await this.admin.grantJmapDelegation(address, principal);
+      } catch {
+        g = null;
+      }
+      if (g?.provisioned) granted = true;
+      else holdReason = 'delegation_grant_failed';
+    }
+    if (holdReason) {
+      const owned = await this.adoptGuardedWrite(workspaceId, ucUid, own, {
+        adoptHoldReason: holdReason,
+        release: true,
+      });
+      if (owned === 'lost') throw await this.adoptSuperseded(workspaceId, ucUid, address);
+      await this.recordAdoptRefusal(workspaceId, ucUid, address, 'rotated_then_failed', holdReason);
+      throw this.adoptRotatedThenFailed(holdReason);
+    }
+
+    // Transaction C: PROVISIONED, guarded by id, REGISTERED and this run id.
+    try {
+      return await this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+        const existingDefault = await tx.mailboxAccount.findFirst({
+          where: { workspaceId, isDefault: true },
+          select: { id: true },
+        });
+        const changed = await tx.mailboxAccount.updateMany({
+          where: {
+            id: rowId,
+            provisionState: MailboxProvisionState.REGISTERED,
+            adoptRunId: runId,
+          },
+          data: {
+            provisionState: MailboxProvisionState.PROVISIONED,
+            active: true,
+            adoptHoldReason: null,
+            adoptRunId: null,
+            adoptClaimedAt: null,
+            isDefault: !existingDefault,
+          },
+        });
+        if (changed.count !== 1) throw new AdoptLostError();
+        const done = await tx.mailboxAccount.findUniqueOrThrow({ where: { id: rowId } });
+        await this.recordAction(
+          tx,
+          workspaceId,
+          AgentActionKind.PROVISION_APPLIED,
+          ucUid,
+          `adopt-engine-account done address=${address}`,
+        );
+        return this.toViewOne(tx, done);
+      });
+    } catch (err) {
+      // This run lost the row: it stops, writes nothing more and revokes nothing.
+      if (err instanceof AdoptLostError) {
+        throw await this.adoptLost(workspaceId, ucUid, address, granted);
+      }
+      // The row stays REGISTERED (the transaction rolled back to the committed
+      // claim). First prove, by a guarded write, that this run still owns it;
+      // only then take the grant back, so the engine holds no grant the row
+      // does not name. When the revoke fails the row says the grant exists.
+      const owned = await this.adoptGuardedWrite(workspaceId, ucUid, own, {
+        adoptHoldReason: 'provision_update_failed',
+      });
+      if (owned === 'lost') throw await this.adoptLost(workspaceId, ucUid, address, granted);
+      let finalReason = 'provision_update_failed';
+      if (owned === 'owned' && granted && principal) {
+        let revoked = false;
+        try {
+          revoked = (await this.admin.revokeJmapDelegation(address, principal)).provisioned;
+        } catch {
+          revoked = false;
+        }
+        if (!revoked) finalReason = 'delegation_granted';
+        else granted = false;
+      } else if (owned === 'unknown' && granted) {
+        finalReason = 'delegation_granted';
+      }
+      const end = await this.adoptGuardedWrite(workspaceId, ucUid, own, {
+        adoptHoldReason: finalReason,
+        release: true,
+      });
+      if (end === 'lost') throw await this.adoptLost(workspaceId, ucUid, address, granted);
+      await this.recordAdoptRefusal(
+        workspaceId,
+        ucUid,
+        address,
+        'rotated_then_failed',
+        'provision_update_failed',
+      );
+      throw this.adoptRotatedThenFailed('provision_update_failed');
+    }
+  }
+
+  private adoptRotatedThenFailed(reason: string): BadGatewayException {
+    return this.adoptRefuse(
+      'rotated_then_failed',
+      new BadGatewayException({
+        statusCode: 502,
+        error: 'Bad Gateway',
+        code: 'adopt_rotated_then_failed',
+        state: 'REGISTERED',
+        reason,
+        message:
+          'The login was proven and its password WAS changed, to a new one that nobody holds, ' +
+          'this install included. The mailbox is reached through our delegated access; for a ' +
+          'phone or mail program the owner makes an app password. A later step failed, so the ' +
+          'mailbox is registered but NOT active. Repeat the same request from an owner of this ' +
+          'workspace within 24 hours to finish; the credential you entered is not needed again.',
+      }),
+    );
+  }
+
+  /**
+   * A run that lost the row. Under the address lock it looks whether ANY row for
+   * the address still exists. None (the row was deleted under it): nobody else
+   * can own the grant, so it takes its own grant back. Some row: that row's run
+   * owns the grant now, so it revokes nothing. The lock is held across ONE
+   * engine call (the client's own timeout) so a new adoption cannot grant in
+   * between. Then the usual 409.
+   */
+  private async adoptLost(
+    workspaceId: string,
+    ucUid: string | null,
+    address: string,
+    granted: boolean,
+  ): Promise<ConflictException> {
+    const principal = this.admin.jmapPrincipal();
+    if (granted && principal) {
+      let orphan = false;
+      try {
+        await this.prisma.systemClient.$transaction(
+          async (tx) => {
+            await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${ADOPT_LOCK_TIMEOUT_MS}ms'`);
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-adopt:${address}`}, 0))`;
+            const left = await tx.mailboxAccount.count({
+              where: { emailAddress: { equals: address, mode: 'insensitive' } },
+            });
+            if (left > 0) return;
+            // Read the ANSWER: three tries in all, then it is an orphan grant.
+            let ok = false;
+            for (let i = 0; i < 3 && !ok; i++) {
+              try {
+                ok = (await this.admin.revokeJmapDelegation(address, principal)).provisioned;
+              } catch {
+                ok = false;
+              }
+            }
+            orphan = !ok;
+          },
+          { timeout: 45_000, maxWait: 5_000 },
+        );
+      } catch (err) {
+        // Name what failed: the database (class only), never the engine's words.
+        const cls = err instanceof Error ? err.constructor.name : typeof err;
+        this.logger.warn(
+          `adopt: database step of the lost run failed (${cls}) workspace=${workspaceId}`,
+        );
+      }
+      if (orphan) {
+        this.logger.error(
+          `adopt: orphan grant, revoke failed after 3 tries ${MailboxAccountsService.addrDigest(address)} workspace=${workspaceId}`,
+        );
+        await this.recordAdoptRefusal(workspaceId, ucUid, address, 'orphan_grant_revoke_failed');
+      }
+    }
+    return this.adoptSuperseded(workspaceId, ucUid, address);
+  }
+
+  /** The 409 of a run that lost the row to a newer run. Audited; nothing else is written. */
+  private async adoptSuperseded(
+    workspaceId: string,
+    ucUid: string | null,
+    address: string,
+  ): Promise<ConflictException> {
+    await this.recordAdoptRefusal(workspaceId, ucUid, address, 'run_superseded');
+    return this.adoptRefuse(
+      'run_superseded',
+      new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'adopt_run_superseded',
+        message:
+          'A newer request took over this adoption, so this one stopped and wrote nothing ' +
+          'more. Check the mailbox list; repeat the request only if it is still not active.',
+      }),
+    );
+  }
+
+  /**
+   * One write of THIS run: matches only id + REGISTERED + this run id, so a run
+   * that lost the row changes nothing. 'owned' = one row changed; 'lost' = zero
+   * rows (another run owns it now); 'unknown' = the database failed (logged,
+   * ownership could not be proven). `release` also ends the claim.
+   */
+  private async adoptGuardedWrite(
+    workspaceId: string,
+    ucUid: string | null,
+    own: { rowId: string; runId: string },
+    change: { adoptHoldReason: string; release?: boolean; rotated?: boolean },
+  ): Promise<'owned' | 'lost' | 'unknown'> {
+    try {
+      const res = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        tx.mailboxAccount.updateMany({
+          where: {
+            id: own.rowId,
+            provisionState: MailboxProvisionState.REGISTERED,
+            adoptRunId: own.runId,
+          },
+          data: {
+            adoptHoldReason: change.adoptHoldReason,
+            ...(change.rotated ? { adoptRotatedAt: new Date() } : {}),
+            ...(change.release ? { adoptRunId: null, adoptClaimedAt: null } : {}),
+          },
+        }),
+      );
+      return res.count === 1 ? 'owned' : 'lost';
+    } catch (err) {
+      this.adoptDbUnavailable(err, workspaceId);
+      return 'unknown';
+    }
+  }
+
+  /** Read-only: does this run still own the claim? ('unknown' = database failed, logged). */
+  private async adoptStillOwns(
+    workspaceId: string,
+    ucUid: string | null,
+    own: { rowId: string; runId: string },
+  ): Promise<'owned' | 'lost' | 'unknown'> {
+    try {
+      const n = await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        tx.mailboxAccount.count({
+          where: {
+            id: own.rowId,
+            provisionState: MailboxProvisionState.REGISTERED,
+            adoptRunId: own.runId,
+          },
+        }),
+      );
+      return n === 1 ? 'owned' : 'lost';
+    } catch (err) {
+      this.adoptDbUnavailable(err, workspaceId);
+      return 'unknown';
+    }
+  }
+
+  /** Same digest as the engine client's log lines: matches a line to a mailbox, names nobody. */
+  private static addrDigest(address: string): string {
+    return `addr#${createHash('sha256').update(address.trim().toLowerCase()).digest('hex').slice(0, 10)}`;
+  }
+
+  private adoptNeutralConflict(): ConflictException {
+    return Object.assign(new ConflictException('That address cannot be adopted here.'), {
+      adoptCode: 'address_held',
+    });
+  }
+
+  private adoptRefuse<E extends HttpException>(code: string, e: E): E {
+    return Object.assign(e, { adoptCode: code });
+  }
+
+  private async recordAdoptRefusal(
+    workspaceId: string,
+    ucUid: string | null,
+    address: string,
+    code: string,
+    detail?: string,
+  ): Promise<void> {
+    try {
+      await this.prisma.withWorkspace(workspaceId, ucUid, (tx) =>
+        this.recordAction(
+          tx,
+          workspaceId,
+          AgentActionKind.PROVISION_FAILED,
+          ucUid,
+          `adopt-engine-account refused reason=${code}${detail ? ` detail=${detail}` : ''} address=${address}`,
+        ),
+      );
+    } catch (err) {
+      this.adoptDbUnavailable(err, workspaceId);
+    }
+  }
+
+  private static readonly ADOPT_START_OVER =
+    ' Delete this mailbox, release it again on the source, then adopt again with the new ' +
+    'one-time credential.';
+
+  private async adoptRegisterInTx(
+    tx: WorkspaceTxClient,
+    workspaceId: string,
+    ucUid: string | null,
+    address: string,
+    domain: string,
+    credential: string,
+    cursor: string | null,
+    opts: { cap: number | null | undefined },
+  ): Promise<{ rowId: string; runId: string; rotatedConfirmed: boolean }> {
+    // Lock: one adoption per address at a time, across every workspace.
+    try {
+      await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${ADOPT_LOCK_TIMEOUT_MS}ms'`);
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`eo-adopt:${address}`}, 0))`;
+    } catch (err) {
+      if (!/lock timeout|55P03/i.test(String((err as Error)?.message ?? err))) throw err;
+      throw this.adoptRefuse(
+        'lock_timeout',
+        new ServiceUnavailableException(
+          'Another adoption of this address is in progress. Try again.',
+        ),
+      );
+    }
+
+    // Refuse when this install already holds a row for the address: any
+    // workspace, active or not, one neutral answer (system client: RLS would
+    // hide another workspace's row from the tenant client). The ONE exception
+    // is this workspace's own half-finished adoption: the only row of that
+    // address, REGISTERED, inactive, with a known hold code (RESUME).
+    const rows = await this.prisma.systemClient.mailboxAccount.findMany({
+      where: { emailAddress: { equals: address, mode: 'insensitive' } },
+      select: {
+        id: true,
+        workspaceId: true,
+        provisionState: true,
+        active: true,
+        adoptHoldReason: true,
+        adoptRotatedAt: true,
+      },
+    });
+    // The suite's own principal is never adoptable (the grant would name itself).
+    const principalNow = this.admin.jmapPrincipal();
+    if (principalNow && principalNow.trim().toLowerCase() === address.toLowerCase()) {
+      throw this.adoptNeutralConflict();
+    }
+    const held = rows.length === 1 ? rows[0] : null;
+    // A held row is any REGISTERED, inactive row of THIS workspace that carries a
+    // hold description. The code is a text for people; it decides nothing.
+    const resumable =
+      !!held &&
+      held.workspaceId === workspaceId &&
+      held.provisionState === MailboxProvisionState.REGISTERED &&
+      !held.active &&
+      !!held.adoptHoldReason;
+    if (rows.length > 0 && !resumable) throw this.adoptNeutralConflict();
+
+    let needsProof = true;
+    if (resumable && held) {
+      // The DATABASE clock judges both the age of the row and of the claim. The
+      // columns are TIMESTAMP(3) WITHOUT a zone. "createdAt" is filled by Prisma's
+      // @default(now()), which the Prisma engine writes in UTC; "adoptClaimedAt" is
+      // written below as now() AT TIME ZONE 'UTC'. So the difference is taken in
+      // UTC on both sides: bare now() would be turned into the SESSION zone and be
+      // off by its offset.
+      const [age] = await this.prisma.systemClient.$queryRaw<
+        { row_s: number; claim_s: number | null }[]
+      >`SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - "createdAt"))::float8 AS row_s,
+               EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - "adoptClaimedAt"))::float8 AS claim_s
+          FROM "mailbox_accounts" WHERE "id" = ${held.id}`;
+      if (!age) throw this.adoptNeutralConflict();
+      if (age.claim_s !== null && age.claim_s * 1000 < ADOPT_INFLIGHT_MS) {
+        throw this.adoptRefuse(
+          'adopt_in_progress',
+          new ConflictException('This adoption is still running. Try again in two minutes.'),
+        );
+      }
+      if (age.row_s * 1000 > ADOPT_RESUME_WINDOW_MS) {
+        throw this.adoptRefuse(
+          'held_expired',
+          new ConflictException(
+            `That address cannot be adopted here.${MailboxAccountsService.ADOPT_START_OVER}`,
+          ),
+        );
+      }
+      // The ONE fact that decides: did a confirmed setPassword ever happen?
+      needsProof = held.adoptRotatedAt === null;
+    }
+
+    const binding = await tx.mailDomain.findFirst({
+      where: { workspaceId, domain, verified: true },
+      select: { id: true },
+    });
+    if (!binding) {
+      throw this.adoptRefuse(
+        'domain_not_bound',
+        new ForbiddenException(
+          `Mail domain "${domain}" is not bound and verified for this workspace.`,
+        ),
+      );
+    }
+
+    if (!held) {
+      try {
+        await assertUnderWorkspaceCap(tx, 'mailbox', workspaceId, opts.cap, () =>
+          tx.mailboxAccount.count({ where: { workspaceId } }),
+        );
+      } catch (err) {
+        throw this.adoptRefuse('workspace_cap', err as HttpException);
+      }
+    }
+
+    // PROVE possession as that login (a fresh row, or a held row whose
+    // rotation is unconfirmed). Nothing is written or changed before this.
+    if (needsProof) {
+      const proof = await this.admin.verifyLogin(address, credential);
+      if (proof === 'invalid') {
+        throw this.adoptRefuse(
+          'bad_credential',
+          new ForbiddenException(
+            `That credential was not accepted for this address.${held ? MailboxAccountsService.ADOPT_START_OVER : ''}`,
+          ),
+        );
+      }
+      if (proof === 'unavailable') {
+        throw this.adoptRefuse(
+          'engine_unavailable',
+          new ServiceUnavailableException(
+            'The mail engine could not be reached. Nothing was changed.',
+          ),
+        );
+      }
+    }
+
+    const runId = randomUUID();
+    let rowId: string;
+    if (held) {
+      rowId = held.id;
+    } else {
+      // REGISTER (committed with this transaction, BEFORE any password changes):
+      // inactive, so never polled; the hold reason says the rotation is next.
+      const owner = ucUid
+        ? await tx.user.findFirst({
+            where: { OR: [{ keycloakId: ucUid }, { id: ucUid }] },
+            select: { id: true, keycloakId: true },
+          })
+        : null;
+      const row = await tx.mailboxAccount.create({
+        data: {
+          workspaceId,
+          emailAddress: address,
+          ownerKind: MailboxOwnerKind.HUMAN,
+          ownerKey: owner?.keycloakId ?? owner?.id ?? ucUid,
+          kind: 'human',
+          postmarkLane: false,
+          isDefault: false,
+          active: false,
+          inboundCursor: cursor,
+          provisionState: MailboxProvisionState.REGISTERED,
+          adoptHoldReason: 'rotating',
+        },
+      });
+      rowId = row.id;
+    }
+    // CLAIM (first run and resume alike), the database clock, still under the lock.
+    const claimed = await tx.$executeRaw`
+      UPDATE "mailbox_accounts"
+         SET "adoptHoldReason" = 'rotating', "adoptRunId" = ${runId},
+             "adoptClaimedAt" = (now() AT TIME ZONE 'UTC')
+       WHERE "id" = ${rowId} AND "provisionState" = 'REGISTERED' AND "active" = false`;
+    if (claimed !== 1) {
+      throw this.adoptRefuse(
+        'run_superseded',
+        new ConflictException('This adoption could not be claimed. Try again.'),
+      );
+    }
+    return { rowId, runId, rotatedConfirmed: !!held && held.adoptRotatedAt !== null };
   }
 
   /** Every key a user is known by: the given key, User.id and keycloakId. */

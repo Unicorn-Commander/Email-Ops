@@ -48,13 +48,17 @@ describe('MailboxAccountsController (device connection)', () => {
 
   it('serves mobileconfig with nosniff and a sandbox CSP', async () => {
     const xml = '<plist></plist>';
-    const buildOwnAppleMobileconfig = jest.fn().mockResolvedValue({ filename: 'mail.mobileconfig', xml });
+    const buildOwnAppleMobileconfig = jest
+      .fn()
+      .mockResolvedValue({ filename: 'mail.mobileconfig', xml });
     const res = { set: jest.fn(), send: jest.fn() } as any;
     await make({ buildOwnAppleMobileconfig }).mobileconfig(WS, user(), 'mb-1', res);
-    expect(res.set).toHaveBeenCalledWith(expect.objectContaining({
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "sandbox; default-src 'none'",
-    }));
+    expect(res.set).toHaveBeenCalledWith(
+      expect.objectContaining({
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+      }),
+    );
     expect(res.send).toHaveBeenCalledWith(xml);
   });
 
@@ -70,7 +74,8 @@ describe('MailboxAccountsController (device connection)', () => {
     // plain filename fallback must stay inside [A-Za-z0-9._-].
     expect(cd).not.toMatch(/[\r\n]/);
     expect(cd).toMatch(/^attachment; filename="[A-Za-z0-9._-]+"; filename\*=UTF-8''[^"\r\n]*$/);
-    const [, fallback, encoded] = cd.match(/^attachment; filename="([^"]*)"; filename\*=UTF-8''(.*)$/) ?? [];
+    const [, fallback, encoded] =
+      cd.match(/^attachment; filename="([^"]*)"; filename\*=UTF-8''(.*)$/) ?? [];
     expect(fallback).toBe('bo_b__X-Injected__evil_c-d_.mobileconfig');
     // filename* is the exact name, UTF-8 percent-encoded (RFC 5987 form).
     expect(decodeURIComponent(encoded)).toBe(dangerous);
@@ -85,7 +90,7 @@ describe('MailboxAccountsController (device connection)', () => {
     const res = { set: jest.fn(), send: jest.fn() } as any;
     await make({ buildOwnAppleMobileconfig }).mobileconfig(WS, user(), 'mb-1', res);
     expect(res.set.mock.calls[0][0]['Content-Disposition']).toBe(
-      "attachment; filename=\"aaron-fabrikam-email.mobileconfig\"; filename*=UTF-8''aaron-fabrikam-email.mobileconfig",
+      'attachment; filename="aaron-fabrikam-email.mobileconfig"; filename*=UTF-8\'\'aaron-fabrikam-email.mobileconfig',
     );
   });
 
@@ -108,16 +113,18 @@ describe('MailboxAccountsController (device connection)', () => {
 
   it('GET connection maps a missing mailbox to 404', async () => {
     const getOwnConnectionSettings = jest.fn().mockResolvedValue(null);
-    await expect(make({ getOwnConnectionSettings }).connection(WS, user(), 'missing')).rejects.toBeInstanceOf(
-      NotFoundException,
-    );
+    await expect(
+      make({ getOwnConnectionSettings }).connection(WS, user(), 'missing'),
+    ).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it('GET connection preserves owner-scope denial as 403', async () => {
-    const getOwnConnectionSettings = jest.fn().mockRejectedValue(new ForbiddenException('not owner'));
-    await expect(make({ getOwnConnectionSettings }).connection(WS, user(), 'mb-2')).rejects.toBeInstanceOf(
-      ForbiddenException,
-    );
+    const getOwnConnectionSettings = jest
+      .fn()
+      .mockRejectedValue(new ForbiddenException('not owner'));
+    await expect(
+      make({ getOwnConnectionSettings }).connection(WS, user(), 'mb-2'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('POST app-password reset delegates with the caller ucUid', async () => {
@@ -129,15 +136,17 @@ describe('MailboxAccountsController (device connection)', () => {
 
   it('DELETE is owner-only and delegates the scoped reference check', async () => {
     const deleteMailbox = jest.fn().mockResolvedValue({ id: 'mb-1', deleted: true });
-    await expect(make({ deleteMailbox }).remove(WS, user(), WorkspaceRole.OWNER, 'mb-1')).resolves.toEqual({
+    await expect(
+      make({ deleteMailbox }).remove(WS, user(), WorkspaceRole.OWNER, 'mb-1'),
+    ).resolves.toEqual({
       id: 'mb-1',
       deleted: true,
     });
     expect(deleteMailbox).toHaveBeenCalledWith(WS, 'kc-aaron', 'mb-1');
 
-    await expect(make({ deleteMailbox }).remove(WS, user(), WorkspaceRole.ADMIN, 'mb-1')).rejects.toBeInstanceOf(
-      ForbiddenException,
-    );
+    await expect(
+      make({ deleteMailbox }).remove(WS, user(), WorkspaceRole.ADMIN, 'mb-1'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
     expect(deleteMailbox).toHaveBeenCalledTimes(1);
   });
 });

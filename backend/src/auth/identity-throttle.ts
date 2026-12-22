@@ -10,6 +10,8 @@ import {
   ThrottlerStorage,
 } from '@nestjs/throttler';
 import { createHash } from 'crypto';
+import { ADOPT_ROUTE_KEY } from '../mailbox-accounts/adopt-switch.guard';
+import { adoptEngineAccountEnabled } from '../common/workspace/feature-flags';
 import { isMcpRequest } from './oauth-discovery/mcp-auth-header';
 
 export type ThrottlePrincipalKind = 'session' | 'pat' | 'mcp' | 'anonymous';
@@ -55,6 +57,18 @@ export const DEFAULT_THROTTLE_IP_PER_MIN = 200;
  * Named-throttler SkipThrottle maps MUST include `ip` as well as short/long
  * (v5: a missing name is still enforced). Use SKIP_ALL_THROTTLERS.
  */
+
+/**
+ * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): the adopt route's own tight profile. Every
+ * attempt counts (a wrong credential is a guess at someone's login), so the cap
+ * is counted per session or token (the tracker's key), not per person: 3 a
+ * minute, 10 an hour. ProfiledThrottlerGuard
+ * takes the lower of this and the credential profile, so it can only tighten.
+ */
+export const ADOPT_THROTTLE = {
+  short: { ttl: 60_000, limit: 3 },
+  long: { ttl: 3_600_000, limit: 10 },
+} as const;
 
 export const SKIP_ALL_THROTTLERS = { short: true, long: true, ip: true } as const;
 
@@ -214,8 +228,17 @@ export class ProfiledThrottlerGuard extends ThrottlerGuard {
   }
 
   protected async handleRequest(requestProps: ThrottlerRequest): Promise<boolean> {
-    const { context, limit, throttler } = requestProps;
+    const { context, throttler } = requestProps;
     const { req } = this.getRequestResponse(context);
+    // EO-ADOPT-ENGINE-ACCOUNT-1 (L3): with the switch OFF the adopt route must
+    // answer exactly as an unknown route. An unknown path never reaches a
+    // throttler (no count, no x-ratelimit headers, no 429), so neither does
+    // this handler: return before the storage is touched or a header is set.
+    const adoptOff =
+      !!this.reflector.get<boolean>(ADOPT_ROUTE_KEY, context.getHandler()) &&
+      !adoptEngineAccountEnabled();
+    if (adoptOff) return true;
+    const limit = requestProps.limit;
     const profile = throttleProfile(req);
     const profileLimit =
       throttler.name === 'short'

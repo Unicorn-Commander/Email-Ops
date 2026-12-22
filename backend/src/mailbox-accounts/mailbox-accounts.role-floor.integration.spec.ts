@@ -110,11 +110,24 @@ describe('EO-ROLE-FLOOR-1 mailbox settings: viewers are read-only (integration)'
     });
     await prisma.membership.createMany({
       data: [
-        { userKey: viewer.keycloakId, workspaceId: ws, role: WorkspaceRole.VIEWER, status: MembershipStatus.ACTIVE },
-        { userKey: member.keycloakId, workspaceId: ws, role: WorkspaceRole.MEMBER, status: MembershipStatus.ACTIVE },
+        {
+          userKey: viewer.keycloakId,
+          workspaceId: ws,
+          role: WorkspaceRole.VIEWER,
+          status: MembershipStatus.ACTIVE,
+        },
+        {
+          userKey: member.keycloakId,
+          workspaceId: ws,
+          role: WorkspaceRole.MEMBER,
+          status: MembershipStatus.ACTIVE,
+        },
       ],
     });
-    const config = new ConfigService({ JWT_SECRET: 'mb-floor-tests-only', EMAIL_OPS_TENANCY_ENABLED: 'true' });
+    const config = new ConfigService({
+      JWT_SECRET: 'mb-floor-tests-only',
+      EMAIL_OPS_TENANCY_ENABLED: 'true',
+    });
     auth = new AuthService(new JwtService({ secret: 'mb-floor-tests-only' }), prisma);
     const mod = await Test.createTestingModule({
       controllers: [MailboxAccountsController],
@@ -146,7 +159,10 @@ describe('EO-ROLE-FLOOR-1 mailbox settings: viewers are read-only (integration)'
       await prisma.user.deleteMany({ where: { id: { in: [viewer?.id, member?.id] } } });
       await prisma.$disconnect();
     }
-    for (const [name, value] of Object.entries({ DATABASE_URL: prev.db, ADMIN_DATABASE_URL: prev.admin })) {
+    for (const [name, value] of Object.entries({
+      DATABASE_URL: prev.db,
+      ADMIN_DATABASE_URL: prev.admin,
+    })) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
@@ -187,9 +203,27 @@ describe('EO-ROLE-FLOOR-1 mailbox settings: viewers are read-only (integration)'
   });
 
   it.each([
-    ['POST', `${mailboxId}/signatures`, 'createSignature', 'signatureCreate', { name: 'work', html: '<p>hi</p>' }],
-    ['PATCH', `${mailboxId}/signatures/sig-1`, 'updateSignature', 'signatureUpdate', { name: 'work2' }],
-    ['POST', `${mailboxId}/signatures/sig-1/default`, 'setDefaultSignature', 'signatureSetDefault', undefined],
+    [
+      'POST',
+      `${mailboxId}/signatures`,
+      'createSignature',
+      'signatureCreate',
+      { name: 'work', html: '<p>hi</p>' },
+    ],
+    [
+      'PATCH',
+      `${mailboxId}/signatures/sig-1`,
+      'updateSignature',
+      'signatureUpdate',
+      { name: 'work2' },
+    ],
+    [
+      'POST',
+      `${mailboxId}/signatures/sig-1/default`,
+      'setDefaultSignature',
+      'signatureSetDefault',
+      undefined,
+    ],
     ['DELETE', `${mailboxId}/signatures/sig-1`, 'deleteSignature', 'signatureDelete', undefined],
   ] as const)(
     'VIEWER %s signatures route (%s) = 403 before the signature service',
