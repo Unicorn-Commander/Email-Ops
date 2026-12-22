@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import {
@@ -35,6 +37,28 @@ describe('inboundWorkspaceProcessingNote (the exact copy)', () => {
       'This list is saved. It does not run yet for some of the mailboxes you can see.',
     );
     expect(inboundWorkspaceProcessingNote('on')).toBe('');
+  });
+});
+
+describe('the sender-list sentences (one copy, two surfaces)', () => {
+  // The dialog's copy lives in a TSX file this project does not compile, so
+  // the drift guard reads it as text: both surfaces must carry the byte-
+  // identical off and partial sentences the backend note answers.
+  const featureFlagsSrc = readFileSync(
+    path.join(__dirname, '../common/workspace/feature-flags.ts'),
+    'utf8',
+  );
+  const dialogSrc = readFileSync(
+    path.join(__dirname, '../../../frontend/components/mail/SendersDialog.tsx'),
+    'utf8',
+  );
+
+  it('the dialog copy is byte-identical to the backend note', () => {
+    for (const state of ['off', 'partial'] as const) {
+      const sentence = inboundWorkspaceProcessingNote(state);
+      expect(featureFlagsSrc).toContain(sentence);
+      expect(dialogSrc).toContain(sentence);
+    }
   });
 });
 
