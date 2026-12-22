@@ -38,11 +38,12 @@ So:
   by the connected-account engine, so the sovereign engine does not matter.
 - A mailbox whose mail is only imported (external IMAP) never runs rules here,
   so it is always shown as off.
+- A connected mailbox that is waiting for a new sign-in is not read until its
+  owner signs in again, so its rules do not run in that time.
 
 When the state is off, the Rules dialog says the rules are saved but do not run
 yet. Nothing is lost: turn the switch on and the saved rules start acting on new
 mail without changing anything you have set up.
-<!-- backend/src/common/workspace/feature-flags.ts:113-168; backend/src/mail-rules/mail-rules.service.ts:94-134; frontend/components/mail/RulesDialog.tsx:1124-1131 -->
 
 ## What a rule holds
 
