@@ -1,6 +1,7 @@
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { workspaceInactiveProblem } from '../common/workspace/membership.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { inboundProcessingForProvider } from '../common/workspace/feature-flags';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import { MailProviderPort } from '../mail-provider/mail-provider.port';
 import { MailRulesService } from './mail-rules.service';
@@ -45,6 +46,9 @@ describe('MailRulesService', () => {
       // closed case — the forward must NOT be sent).
       omitSuppressions?: boolean;
       omitMembership?: boolean;
+      // The sovereign engine name bound to the StalwartPort double (default
+      // 'james' — the engine that actually polls sovereign inbound).
+      engine?: 'james' | 'stalwart';
     } = {},
   ) {
     // EO-FWD-1 r2: stateful mail_rule_forwards double — create() appends a row
@@ -115,6 +119,7 @@ describe('MailRulesService', () => {
       ),
     } as unknown as PrismaService;
     const stalwart = {
+      name: opts.engine ?? 'james',
       moveThreadToMailbox: jest.fn().mockResolvedValue(true),
       moveThreadToFolder: jest.fn().mockResolvedValue(true),
       setThreadRead: jest.fn().mockResolvedValue(true),
@@ -216,8 +221,9 @@ describe('MailRulesService', () => {
       else process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = saved.external;
     };
 
-    const makeFor = (provider: string) => {
+    const makeFor = (provider: string, engine: 'james' | 'stalwart' = 'james') => {
       const { service } = make({
+        engine,
         tx: {
           mailboxAccount: {
             findFirst: jest.fn().mockResolvedValue({ ...mailbox, provider }),
@@ -230,12 +236,23 @@ describe('MailRulesService', () => {
       return service;
     };
 
-    it('sovereign (stalwart): on with the master switch on, off with it off', async () => {
-      const service = makeFor('stalwart');
+    it('sovereign (stalwart) on the James engine: on with the master switch on, off with it off', async () => {
+      const service = makeFor('stalwart', 'james');
       let saved = saveEnv();
       setEnv('true', 'false');
       expect((await service.list(WS, UC, 'mb-1')).processing).toBe('on');
       setEnv('false', 'true');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      restoreEnv(saved);
+    });
+
+    it('sovereign (stalwart) on the legacy engine: off even with both switches on', async () => {
+      // The legacy Stalwart engine has no inbound poll — the watcher polls
+      // sovereign inboxes through the engine, and only James polls — so the
+      // mailbox never processes under it, no matter what the switches say.
+      const service = makeFor('stalwart', 'stalwart');
+      let saved = saveEnv();
+      setEnv('true', 'true');
       expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
       restoreEnv(saved);
     });
@@ -267,6 +284,56 @@ describe('MailRulesService', () => {
       let saved = saveEnv();
       setEnv('true', 'true');
       expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      restoreEnv(saved);
+    });
+  });
+
+  describe('inboundProcessingForProvider (engine x provider, the pure resolution)', () => {
+    const saveEnv = () => ({
+      master: process.env.INBOUND_WATCHER_ENABLED,
+      external: process.env.INBOUND_WATCHER_EXTERNAL_ENABLED,
+    });
+    const setEnv = (master: string, external: string) => {
+      process.env.INBOUND_WATCHER_ENABLED = master;
+      process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = external;
+    };
+    const restoreEnv = (saved: { master: string; external: string }) => {
+      if (saved.master === undefined) delete process.env.INBOUND_WATCHER_ENABLED;
+      else process.env.INBOUND_WATCHER_ENABLED = saved.master;
+      if (saved.external === undefined) delete process.env.INBOUND_WATCHER_EXTERNAL_ENABLED;
+      else process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = saved.external;
+    };
+
+    it('a sovereign (stalwart) mailbox is on only when the engine is the one that polls (james)', () => {
+      const saved = saveEnv();
+      setEnv('true', 'false');
+      expect(inboundProcessingForProvider('stalwart', 'james')).toBe('on');
+      expect(inboundProcessingForProvider('stalwart', 'stalwart')).toBe('off');
+      expect(inboundProcessingForProvider('stalwart', 'none')).toBe('off');
+      restoreEnv(saved);
+    });
+
+    it('an external OAuth mailbox is polled by the connected-account engine, so the sovereign engine is irrelevant', () => {
+      const saved = saveEnv();
+      setEnv('true', 'true');
+      expect(inboundProcessingForProvider('gmail', 'james')).toBe('on');
+      expect(inboundProcessingForProvider('gmail', 'stalwart')).toBe('on');
+      expect(inboundProcessingForProvider('gmail', 'none')).toBe('on');
+      setEnv('true', 'false');
+      expect(inboundProcessingForProvider('gmail', 'james')).toBe('off');
+      expect(inboundProcessingForProvider('microsoft', 'stalwart')).toBe('off');
+      restoreEnv(saved);
+    });
+
+    it('with the master switch off, every provider and engine is off', () => {
+      const saved = saveEnv();
+      setEnv('false', 'true');
+      for (const engine of ['james', 'stalwart', 'none'] as const) {
+        expect(inboundProcessingForProvider('stalwart', engine)).toBe('off');
+        expect(inboundProcessingForProvider('gmail', engine)).toBe('off');
+        expect(inboundProcessingForProvider('microsoft', engine)).toBe('off');
+        expect(inboundProcessingForProvider('external_imap', engine)).toBe('off');
+      }
       restoreEnv(saved);
     });
   });

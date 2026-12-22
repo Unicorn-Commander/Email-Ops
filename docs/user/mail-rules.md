@@ -31,15 +31,18 @@ Two switches control it, both off by default:
 So:
 
 - A Stalwart mailbox (your own Email-Ops mail) runs its rules when the master
-  switch is on.
-- A connected Gmail or Microsoft mailbox needs both switches on.
+  switch is on and Email-Ops runs the James mail engine — the engine that polls
+  inbound mail (the legacy Stalwart engine has no inbound poll, so under it the
+  mailbox is shown as off).
+- A connected Gmail or Microsoft mailbox needs both switches on; it is polled
+  by the connected-account engine, so the sovereign engine does not matter.
 - A mailbox whose mail is only imported (external IMAP) never runs rules here,
   so it is always shown as off.
 
 When the state is off, the Rules dialog says the rules are saved but do not run
 yet. Nothing is lost: turn the switch on and the saved rules start acting on new
 mail without changing anything you have set up.
-<!-- backend/src/common/workspace/feature-flags.ts:113-162; backend/src/mail-rules/mail-rules.service.ts:94-118; frontend/components/mail/RulesDialog.tsx:1124-1131 -->
+<!-- backend/src/common/workspace/feature-flags.ts:113-168; backend/src/mail-rules/mail-rules.service.ts:94-134; frontend/components/mail/RulesDialog.tsx:1124-1131 -->
 
 ## What a rule holds
 

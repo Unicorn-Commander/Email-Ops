@@ -19,6 +19,7 @@ import {
 import {
   InboundProcessingState,
   inboundProcessingForProvider,
+  MailEngineName,
 } from '../common/workspace/feature-flags';
 import { SuppressionService } from '../unsubscribe/suppression.service';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
@@ -96,6 +97,15 @@ export class MailRulesService {
   ) {}
 
   /**
+   * The active sovereign engine as its log-safe name. The DI layer always
+   * resolves the port to the James or the legacy Stalwart client, so the name
+   * is exactly one of those two.
+   */
+  private get mailEngineName(): MailEngineName {
+    return this.stalwart.name === 'james' ? 'james' : 'stalwart';
+  }
+
+  /**
    * The mailbox's rules, priority ascending, plus the automatic-processing
    * state of THAT mailbox. `processing` tells the UI and the agent tools the
    * truth up front: 'on' means new mail is filed/marked as it arrives, 'off'
@@ -115,7 +125,10 @@ export class MailRulesService {
         orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }],
       });
       const rules = rows.map((row) => this.view(row));
-      const processing = inboundProcessingForProvider(mailbox.provider);
+      const processing = inboundProcessingForProvider(
+        mailbox.provider,
+        this.mailEngineName,
+      );
       return { rules, processing };
     });
   }
@@ -133,7 +146,7 @@ export class MailRulesService {
   ): Promise<InboundProcessingState> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const mailbox = await this.assertMailbox(tx, workspaceId, ucUid, mailboxId);
-      return inboundProcessingForProvider(mailbox.provider);
+      return inboundProcessingForProvider(mailbox.provider, this.mailEngineName);
     });
   }
 

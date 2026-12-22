@@ -128,23 +128,28 @@ export function inboundWatcherExternalEnabled(getEnv: EnvGetter = defaultGetter)
 export type InboundProcessingState = 'on' | 'off';
 
 /**
- * Resolve the automatic-processing state for ONE mailbox, from its provider
- * and the two watcher switches. This is the single source of truth for the
- * "processing" field the rule surfaces return, so the UI and the agent-facing
- * tools always tell the same truth:
+ * Resolve the automatic-processing state for ONE mailbox, from its provider,
+ * the active sovereign mail engine and the two watcher switches. This is the
+ * single source of truth for the "processing" field the rule surfaces return,
+ * so the UI and the agent-facing tools always tell the same truth:
  *
  *   - the master switch INBOUND_WATCHER_ENABLED is off, or the provider is one
  *     the sweep never polls (external_imap, or any unknown value), so 'off';
- *   - a sovereign (stalwart) mailbox needs only the master switch, so 'on';
- *   - an external OAuth mailbox (gmail / microsoft) needs BOTH switches, so
- *     'on' only when the external switch is on too.
+ *   - a sovereign (stalwart) mailbox needs the master switch AND a polling
+ *     engine: the watcher polls sovereign inboxes through the engine's
+ *     pollInbound, and only the James engine polls (the legacy Stalwart engine
+ *     has no inbound poll), so 'on' only when the engine is 'james';
+ *   - an external OAuth mailbox (gmail / microsoft) is polled by the
+ *     connected-account engine, not the sovereign one, so it needs BOTH
+ *     switches and is 'on' only when the external switch is on too.
  */
 export function inboundProcessingForProvider(
   provider: string,
+  engine: MailEngineName,
   getEnv: EnvGetter = defaultGetter,
 ): InboundProcessingState {
   if (!inboundWatcherEnabled(getEnv)) return 'off';
-  if (provider === 'stalwart') return 'on';
+  if (provider === 'stalwart') return engine === 'james' ? 'on' : 'off';
   if (provider === 'gmail' || provider === 'microsoft') {
     return inboundWatcherExternalEnabled(getEnv) ? 'on' : 'off';
   }
