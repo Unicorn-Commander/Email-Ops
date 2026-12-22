@@ -60,3 +60,49 @@ Cost of the overlap window (between step 1 and step 4 both installs poll the sam
 - Proof mechanism: OPTION R APPROVED. Source-install rotation (`mail-engine-admin.port.ts:87-94`), no nonce channel. A null source cursor BASELINES on the target per `james.client.ts:2055-2061`, and the owner is told in the UI that the backlog is not imported. Approval is OWNER only; ADMINs may not co-approve.
 - Additions binding on the build: (a) after the target install proves possession it sets its OWN fresh password at once (`mail-engine-admin.port.ts:87-94`), so the value the person saw and typed is dead within the same request (folded into 2, step 3); (b) proof attempts are rate-limited via the named-throttler profile pattern (`src/auth/identity-throttle.ts:22-38`) and both installs write an audit row per attempt on their `AgentActionEvent`-style substrate (`prisma/schema.prisma:1653-1665`) (folded into 2); (c) the revoke-grant primitive and the "revoke only when the principals differ" rule get their own tests (folded into 3).
 - CLASS B: the build PR is read by the seat. First use on any outside person's mailbox needs that person's OK through Aaron.
+
+## L3: the target side (switch ADOPT_ENGINE_ACCOUNT_ENABLED, off everywhere)
+
+Order of one call: switch, sign-in, workspace, tight throttle (3 a minute and 10 an hour,
+counted per session or token, not per person), OWNER check from the database, audit
+"started", then
+
+- **A, one short transaction**: advisory lock on the address; refuse when the install holds
+  a row for it (any workspace, active or not; one neutral 409); the proof (a JMAP session as
+  that login) where the table below asks for one; commit the row REGISTERED, inactive, hold
+  reason `rotating`, and CLAIM it (a fresh random run id and the database clock).
+- **Engine calls, no transaction open**: `setPassword` (our own random value, never shown to
+  anyone, so nobody holds it, this install included), then the delegation grant.
+- **C, one short transaction**: PROVISIONED and active, only if the row still says
+  REGISTERED and carries this run's id.
+
+Every write after A carries the row id, state REGISTERED and the run id. Zero rows changed
+means the run lost the row: it stops, writes nothing more, revokes nothing, answers 409.
+A claim younger than 120 seconds refuses the next run ("still running, try again in two
+minutes", said only to the owner of the row's workspace; everybody else gets the neutral
+text). A failed run ends its claim. Any active OWNER of the workspace may resume, not only
+the one who started it. A resume is allowed for 24 hours from the row's registration
+(database clock); after that every held row is refused with the start-over sentence:
+delete this mailbox, release it again on the source, adopt again with the new one-time
+credential. Deleting a held row first takes the delegation back (503 and the row stays if
+that fails); `updateMailbox` cannot make a held row active or default (409).
+
+| State (hold reason) | What the row says | What the engine holds | What a repeat does |
+|---|---|---|---|
+| none yet (proof failed, engine down, owner check refused) | no row | old credential, no grant | nothing was changed; adopt again |
+| `rotating`, claim younger than 120 s | REGISTERED, inactive, run id set | unknown (a run is working) | refused: still running |
+| `rotating`, claim stale (crashed run) | REGISTERED, inactive | unknown: old or new password | needs a FRESH proof with the credential in the request; wrong credential: neutral 403 plus the start-over sentence, no engine call |
+| `rotate_unconfirmed` | REGISTERED, inactive | unknown: setPassword was not confirmed | same as stale `rotating` |
+| `no_suite_principal` | REGISTERED, inactive | our password, no grant | resumes without a proof (within 24 h): setPassword again, grant, PROVISIONED |
+| `delegation_grant_failed` | REGISTERED, inactive | our password, grant not confirmed | same |
+| `provision_update_failed` | REGISTERED, inactive | our password, grant taken back | same |
+| `delegation_granted` | REGISTERED, inactive | our password, grant present (revoke failed) | same; the row names the grant, so a delete revokes it first |
+| none (PROVISIONED) | PROVISIONED, active, no hold, no run id | our password, grant | refused: neutral 409 |
+| any held row older than 24 h | as above | as above | refused with the start-over sentence (own workspace) |
+
+Failure answers: before the rotation, "nothing was changed" is true. After it, the answer
+says the password was changed, that nobody holds the new one, that the mailbox is reached
+through our delegated access (an app password serves a phone or mail program), and that the
+same call from an owner of this workspace finishes it within 24 hours. Audit reason
+`rotated_then_failed`. On this path the engine client logs a digest of the address
+(`addr#` plus ten hex characters), never the address or the path that holds it.

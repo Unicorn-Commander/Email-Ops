@@ -42,7 +42,9 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
   };
   let tx: any;
   let prisma: any;
-  let held: Record<string, any> | null;
+  let dbNow: number;
+  let failProvisioned: boolean;
+  let updateManyHook: ((a: any) => void) | null;
   let txOpen: boolean;
   let engineCallsInTx: string[];
   let ownerRole: WorkspaceRole | null;
@@ -72,7 +74,9 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
     logs = [];
     rows = [];
     setPasswordArgs = [];
-    held = null;
+    dbNow = Date.parse('2026-12-22T12:00:00.000Z');
+    failProvisioned = false;
+    updateManyHook = null;
     txOpen = false;
     engineCallsInTx = [];
     ownerRole = WorkspaceRole.OWNER;
@@ -114,8 +118,22 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       $executeRawUnsafe: jest.fn(async () => {
         calls.push('lockTimeout');
       }),
-      $executeRaw: jest.fn(async () => {
-        calls.push('lock');
+      $executeRaw: jest.fn(async (strings: TemplateStringsArray, ...vals: any[]) => {
+        if (/pg_advisory/.test(strings.join('?'))) {
+          calls.push('lock');
+          return 1;
+        }
+        // The claim: UPDATE ... SET hold 'rotating', run id, claimed-at = now()
+        const [runId, rowId] = vals;
+        const row = rows.find((r) => r.id === rowId);
+        if (!row || row.provisionState !== 'REGISTERED' || row.active) return 0;
+        calls.push('claim');
+        Object.assign(row, {
+          adoptHoldReason: 'rotating',
+          adoptRunId: runId,
+          adoptClaimedAt: new Date(dbNow),
+        });
+        return 1;
       }),
       user: {
         findFirst: jest.fn(async () => {
@@ -139,14 +157,32 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
         findFirst: jest.fn(async () => null),
         create: jest.fn(async ({ data }: any) => {
           calls.push(`rowCreate:${data.provisionState}:active=${data.active}`);
-          const row = { id: 'mb1', createdAt: new Date(), updatedAt: new Date(), ...data };
+          const row = {
+            id: 'mb1',
+            createdAt: new Date(dbNow),
+            updatedAt: new Date(dbNow),
+            adoptRunId: null,
+            adoptClaimedAt: null,
+            ...data,
+          };
           rows.push(row);
           return row;
         }),
-        update: jest.fn(async ({ data }: any) => {
+        findUniqueOrThrow: jest.fn(async ({ where }: any) => rows.find((r) => r.id === where.id)),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          if (data.provisionState === 'PROVISIONED' && failProvisioned)
+            throw new Error('conn reset');
+          updateManyHook?.({ where, data });
+          const row = rows.find(
+            (r) =>
+              r.id === where.id &&
+              r.provisionState === where.provisionState &&
+              r.adoptRunId === where.adoptRunId,
+          );
           calls.push(`rowUpdate:${data.provisionState ?? '-'}:${data.adoptHoldReason ?? 'none'}`);
-          Object.assign(rows[0], data);
-          return rows[0];
+          if (!row) return { count: 0 };
+          Object.assign(row, data);
+          return { count: 1 };
         }),
       },
       agentActionEvent: {
@@ -159,19 +195,44 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
     prisma = {
       withWorkspace: jest.fn(async (_w: string, _u: string | null, fn: any) => {
         txOpen = true;
+        // A database failure rolls the transaction back (a refusal of ours
+        // leaves what earlier, committed transactions wrote).
+        const snap = rows.map((r) => ({ ...r }));
         try {
           return await fn(tx);
+        } catch (e) {
+          if (!(e instanceof HttpException)) {
+            for (const r of rows)
+              Object.assign(
+                r,
+                snap.find((x) => x.id === r.id),
+              );
+          }
+          throw e;
         } finally {
           txOpen = false;
         }
       }),
       systemClient: {
         mailboxAccount: {
-          findFirst: jest.fn(async () => {
+          findMany: jest.fn(async () => {
             calls.push('heldCheck');
-            return held;
+            return rows.filter((r) => r.emailAddress.toLowerCase() === ADDR);
           }),
         },
+        $queryRaw: jest.fn(async (_s: unknown, id: string) => {
+          const r = rows.find((x) => x.id === id);
+          return r
+            ? [
+                {
+                  row_s: (dbNow - new Date(r.createdAt).getTime()) / 1000,
+                  claim_s: r.adoptClaimedAt
+                    ? (dbNow - new Date(r.adoptClaimedAt).getTime()) / 1000
+                    : null,
+                },
+              ]
+            : [];
+        }),
       },
     };
   });
@@ -181,6 +242,27 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
     if (flag === undefined) delete process.env.ADOPT_ENGINE_ACCOUNT_ENABLED;
     else process.env.ADOPT_ENGINE_ACCOUNT_ENABLED = flag;
   });
+
+  const HOUR = 3_600_000;
+  /** A row already on the install (any workspace, any state); the default is a held own row. */
+  const seed = (over: Record<string, unknown> = {}) => {
+    const row = {
+      id: 'mb1',
+      workspaceId: WS,
+      emailAddress: ADDR,
+      provisionState: 'REGISTERED',
+      active: false,
+      adoptHoldReason: 'delegation_grant_failed',
+      adoptRunId: null,
+      adoptClaimedAt: null,
+      isDefault: false,
+      createdAt: new Date(dbNow - HOUR),
+      updatedAt: new Date(dbNow - HOUR),
+      ...over,
+    };
+    rows.push(row);
+    return row;
+  };
 
   const everything = (answer: unknown) =>
     JSON.stringify([logs, audits, answer, tx.mailboxAccount.create.mock.calls]);
@@ -193,6 +275,7 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       'heldCheck',
       'verifyLogin',
       'rowCreate:REGISTERED:active=false',
+      'claim',
       'setPassword',
       'grant',
       'rowUpdate:PROVISIONED:none',
@@ -338,32 +421,36 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
 
   describe('an address this install already holds: one neutral 409, before any proof', () => {
     it('held by another workspace (active or not: the lookup is not filtered by either)', async () => {
-      held = { id: 'other-ws-row' };
+      seed({ workspaceId: 'other-ws' });
       const err: any = await build()
         .adoptEngineAccount(WS, OWNER_UID, input())
         .catch((e) => e);
       expect(err).toBeInstanceOf(ConflictException);
       expect(err.message).toBe('That address cannot be adopted here.');
-      const where = prisma.systemClient.mailboxAccount.findFirst.mock.calls[0][0].where;
+      const where = prisma.systemClient.mailboxAccount.findMany.mock.calls[0][0].where;
       expect(where).toEqual({ emailAddress: { equals: ADDR, mode: 'insensitive' } });
       expect(engine.verifyLogin).not.toHaveBeenCalled();
       expect(engine.setPassword).not.toHaveBeenCalled();
     });
 
-    it('held by this very workspace answers the same text', async () => {
-      held = {
-        id: 'same-ws-row',
-        workspaceId: WS,
-        provisionState: 'PROVISIONED',
-        active: true,
-        adoptHoldReason: null,
-      };
+    it('held by this very workspace and active answers the same text', async () => {
+      seed({ provisionState: 'PROVISIONED', active: true, adoptHoldReason: null });
       const a: any = await build()
         .adoptEngineAccount(WS, OWNER_UID, input())
         .catch((e) => e);
       expect(a.getResponse()).toEqual(
         new ConflictException('That address cannot be adopted here.').getResponse(),
       );
+    });
+
+    it('two rows of the address (own held row and another) are never resumed', async () => {
+      seed();
+      seed({ id: 'mb2', workspaceId: 'other-ws' });
+      const a: any = await build()
+        .adoptEngineAccount(WS, OWNER_UID, input())
+        .catch((e) => e);
+      expect(a.message).toBe('That address cannot be adopted here.');
+      expect(engine.setPassword).not.toHaveBeenCalled();
     });
 
     it('a unique-index loss at the row write maps to the same neutral 409', async () => {
@@ -392,13 +479,6 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       build()
         .adoptEngineAccount(WS, OWNER_UID, input(over))
         .catch((e) => e);
-    const upd = (isProv: boolean) => (a: any) => {
-      const d = a.data;
-      if (isProv && d.provisionState === 'PROVISIONED') throw new Error('conn reset');
-      Object.assign(rows[0], d);
-      calls.push(`rowUpdate:${d.provisionState ?? '-'}:${d.adoptHoldReason ?? 'none'}`);
-      return rows[0];
-    };
 
     it('the row create fails BEFORE the rotation: 503, nothing changed (true), no password set', async () => {
       tx.mailboxAccount.create.mockRejectedValue(new Error('disk full'));
@@ -437,12 +517,14 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
           state: 'REGISTERED',
         });
         expect(err.getResponse().message).toContain('may or may not still work');
-        expect(err.getResponse().message).toContain('Repeat the same request from this workspace');
+        expect(err.getResponse().message).toContain('release it again on the source');
         expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
         expect(rows[0]).toMatchObject({
           provisionState: 'REGISTERED',
           active: false,
           adoptHoldReason: 'rotate_unconfirmed',
+          adoptRunId: null,
+          adoptClaimedAt: null,
         });
         expect(audits[1]).toContain('refused reason=rotate_failed');
       },
@@ -470,13 +552,16 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
         });
         const text = err.getResponse().message;
         expect(text).toContain('password WAS changed');
-        expect(text).toContain('no person has seen');
-        expect(text).toContain('Repeat the same request from this workspace');
+        expect(text).toContain('nobody holds');
+        expect(text).toContain('this install included');
+        expect(text).toContain('app password');
+        expect(text).not.toContain('no person has seen');
         expect(text).not.toContain('Nothing was changed');
         expect(rows[0]).toMatchObject({
           provisionState: 'REGISTERED',
           active: false,
           adoptHoldReason: 'delegation_grant_failed',
+          adoptRunId: null,
         });
         expect(calls).not.toContain('rowUpdate:PROVISIONED:none');
         expect(audits[1]).toContain(
@@ -494,7 +579,7 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
     });
 
     it('the PROVISIONED update fails: rotated_then_failed, the grant is taken back', async () => {
-      tx.mailboxAccount.update.mockImplementation(upd(true));
+      failProvisioned = true;
       const err: any = await run();
       expect(err).toBeInstanceOf(BadGatewayException);
       expect(err.getResponse()).toMatchObject({
@@ -504,59 +589,60 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       expect(engine.revokeJmapDelegation).toHaveBeenCalledTimes(1);
       expect(engine.revokeJmapDelegation).toHaveBeenCalledWith(ADDR, PRINCIPAL);
       expect(calls.indexOf('revoke')).toBeGreaterThan(calls.indexOf('grant'));
-      expect(rows[0]).toMatchObject({ provisionState: 'REGISTERED', active: false });
+      expect(rows[0]).toMatchObject({
+        provisionState: 'REGISTERED',
+        active: false,
+        adoptHoldReason: 'provision_update_failed',
+        adoptRunId: null,
+      });
       expect(audits[1]).toContain('rotated_then_failed detail=provision_update_failed');
     });
 
     it('the grant could not be taken back: the committed row says the grant exists', async () => {
-      tx.mailboxAccount.update.mockImplementation(upd(true));
+      failProvisioned = true;
       engine.revokeJmapDelegation.mockResolvedValue({ provisioned: false, reason: 'x' });
       const err: any = await run();
       expect(err.getStatus()).toBe(502);
       expect(rows[0].adoptHoldReason).toBe('delegation_granted');
     });
 
-    it('toViewOne throws, then the repeat from this workspace succeeds (resume)', async () => {
+    it('toViewOne throws, then the repeat from this workspace succeeds (resume, no proof)', async () => {
       const svc = build();
       jest.spyOn(svc as any, 'toViewOne').mockRejectedValueOnce(new Error('view broke'));
       const first: any = await svc.adoptEngineAccount(WS, OWNER_UID, input()).catch((e) => e);
       expect(first).toBeInstanceOf(BadGatewayException);
       expect(first.getResponse().reason).toBe('provision_update_failed');
       expect(engine.setPassword).toHaveBeenCalledTimes(1);
+      expect(rows[0]).toMatchObject({ provisionState: 'REGISTERED', active: false });
 
-      // The first run left the committed row; the repeat finds it and resumes.
-      // (the fake tx does not roll back; a real one leaves exactly this row)
-      Object.assign(rows[0], {
-        provisionState: 'REGISTERED',
-        active: false,
-        adoptHoldReason: 'provision_update_failed',
-      });
-      held = { ...rows[0], workspaceId: WS };
       tx.mailboxAccount.create.mockClear();
       engine.verifyLogin.mockClear();
-      const view = await svc.adoptEngineAccount(
-        WS,
-        OWNER_UID,
-        input({ credential: 'ignored-now' }),
-      );
+      const view = await svc.adoptEngineAccount(WS, OWNER_UID, input({ credential: 'ignored' }));
       expect(view.provision_state).toBe('PROVISIONED');
       expect(tx.mailboxAccount.create).not.toHaveBeenCalled();
       expect(engine.verifyLogin).not.toHaveBeenCalled();
       expect(engine.setPassword).toHaveBeenCalledTimes(2);
-      expect(rows[0]).toMatchObject({ provisionState: 'PROVISIONED', active: true });
+      expect(rows[0]).toMatchObject({
+        provisionState: 'PROVISIONED',
+        active: true,
+        adoptHoldReason: null,
+        adoptRunId: null,
+      });
       expect(rows).toHaveLength(1);
     });
 
+    it('any active OWNER of the workspace may resume, not only the one who started', async () => {
+      seed({ ownerKey: 'kc-first-owner' });
+      const view = await build().adoptEngineAccount(WS, 'kc-second-owner', input());
+      expect(view.provision_state).toBe('PROVISIONED');
+      expect(audits[0]).toContain('kc-second-owner');
+    });
+
     it("another workspace's half-finished row is never resumed: neutral 409, no engine call", async () => {
-      held = {
-        id: 'r',
-        workspaceId: 'other-ws',
-        provisionState: 'REGISTERED',
-        active: false,
-        adoptHoldReason: 'rotating',
-      };
+      seed({ workspaceId: 'other-ws', adoptHoldReason: 'rotating' });
       const err: any = await run();
       expect(err).toBeInstanceOf(ConflictException);
+      expect(err.message).toBe('That address cannot be adopted here.');
       expect(engine.verifyLogin).not.toHaveBeenCalled();
       expect(engine.setPassword).not.toHaveBeenCalled();
     });
@@ -579,10 +665,216 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
         { provisionState: 'REGISTERED', active: false, adoptHoldReason: 'other' },
       ],
     ])("this workspace's own row that is %s is not resumable: 409", async (_n, st) => {
-      held = { id: 'r', workspaceId: WS, ...st };
+      seed(st);
       const err: any = await run();
       expect(err).toBeInstanceOf(ConflictException);
       expect(engine.setPassword).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the resume rules: a proof only when the rotation is unknown, 24 hours at most', () => {
+    const run = (over: Record<string, unknown> = {}) =>
+      build()
+        .adoptEngineAccount(WS, OWNER_UID, input(over))
+        .catch((e) => e);
+    const SENTENCE =
+      'Delete this mailbox, release it again on the source, then adopt again with the new one-time credential.';
+    const KNOWN = [
+      'delegation_grant_failed',
+      'no_suite_principal',
+      'provision_update_failed',
+      'delegation_granted',
+    ];
+    const UNKNOWN = ['rotating', 'rotate_unconfirmed'];
+
+    it.each(KNOWN)(
+      '%s at 23 hours resumes without a proof (even a wrong credential)',
+      async (code) => {
+        seed({ adoptHoldReason: code, createdAt: new Date(dbNow - 23 * HOUR) });
+        engine.verifyLogin.mockResolvedValue('invalid');
+        const view: any = await run({ credential: 'whatever' });
+        expect(view.provision_state).toBe('PROVISIONED');
+        expect(engine.verifyLogin).not.toHaveBeenCalled();
+        expect(engine.setPassword).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([...KNOWN, ...UNKNOWN])(
+      '%s at 25 hours is refused with the sentence, no engine call',
+      async (code) => {
+        seed({ adoptHoldReason: code, createdAt: new Date(dbNow - 25 * HOUR) });
+        const err: any = await run();
+        expect(err).toBeInstanceOf(ConflictException);
+        expect(err.message).toBe(`That address cannot be adopted here.${' '}${SENTENCE}`);
+        expect(engine.verifyLogin).not.toHaveBeenCalled();
+        expect(engine.setPassword).not.toHaveBeenCalled();
+        expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
+        expect(engine.revokeJmapDelegation).not.toHaveBeenCalled();
+      },
+    );
+
+    it("the age of another workspace's expired row is not revealed: neutral text only", async () => {
+      seed({ workspaceId: 'other-ws', createdAt: new Date(dbNow - 25 * HOUR) });
+      const err: any = await run();
+      expect(err.message).toBe('That address cannot be adopted here.');
+    });
+
+    it.each(UNKNOWN)(
+      '%s at 23 hours needs a fresh proof: a wrong credential is refused, NO engine write',
+      async (code) => {
+        seed({
+          adoptHoldReason: code,
+          createdAt: new Date(dbNow - 23 * HOUR),
+          adoptClaimedAt: null,
+        });
+        engine.verifyLogin.mockResolvedValue('invalid');
+        const err: any = await run({ credential: 'somebody-changed-it' });
+        expect(err).toBeInstanceOf(ForbiddenException);
+        expect(err.message).toBe(`That credential was not accepted for this address. ${SENTENCE}`);
+        expect(engine.verifyLogin).toHaveBeenCalledWith(ADDR, 'somebody-changed-it');
+        expect(engine.setPassword).not.toHaveBeenCalled();
+        expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
+        expect(engine.revokeJmapDelegation).not.toHaveBeenCalled();
+        expect(rows[0].adoptRunId).toBeNull();
+      },
+    );
+
+    it.each(UNKNOWN)(
+      '%s at 23 hours with the right credential resumes and finishes',
+      async (code) => {
+        seed({ adoptHoldReason: code, createdAt: new Date(dbNow - 23 * HOUR) });
+        const view: any = await run();
+        expect(view.provision_state).toBe('PROVISIONED');
+        expect(calls.filter((c) => c === 'verifyLogin')).toHaveLength(1);
+        expect(calls.indexOf('verifyLogin')).toBeLessThan(calls.indexOf('setPassword'));
+        expect(engine.setPassword).toHaveBeenCalledTimes(1);
+        expect(rows[0]).toMatchObject({ active: true, adoptRunId: null, adoptHoldReason: null });
+      },
+    );
+
+    it('rotate_unconfirmed with the engine unable to answer the proof: 503, nothing written', async () => {
+      seed({ adoptHoldReason: 'rotate_unconfirmed' });
+      engine.verifyLogin.mockResolvedValue('unavailable');
+      const err: any = await run();
+      expect(err.getStatus()).toBe(503);
+      expect(engine.setPassword).not.toHaveBeenCalled();
+    });
+
+    it('a claim younger than 120 seconds: the owner of the workspace is told to wait', async () => {
+      seed({
+        adoptHoldReason: 'rotating',
+        adoptRunId: 'run-a',
+        adoptClaimedAt: new Date(dbNow - 30_000),
+      });
+      const err: any = await run();
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.message).toBe('This adoption is still running. Try again in two minutes.');
+      expect(engine.setPassword).not.toHaveBeenCalled();
+      expect(rows[0].adoptRunId).toBe('run-a');
+    });
+
+    it("a claim younger than 120 seconds on ANOTHER workspace's row: the neutral text", async () => {
+      seed({
+        workspaceId: 'other-ws',
+        adoptHoldReason: 'rotating',
+        adoptRunId: 'run-a',
+        adoptClaimedAt: new Date(dbNow - 30_000),
+      });
+      const err: any = await run();
+      expect(err.message).toBe('That address cannot be adopted here.');
+    });
+
+    it('a claim older than 120 seconds is taken over (a crashed run), with a fresh proof', async () => {
+      seed({
+        adoptHoldReason: 'rotating',
+        adoptRunId: 'run-dead',
+        adoptClaimedAt: new Date(dbNow - 121_000),
+      });
+      const view: any = await run();
+      expect(view.provision_state).toBe('PROVISIONED');
+      expect(engine.verifyLogin).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('one run at a time, and the loser writes nothing', () => {
+    it('two resumes at once: one 200, one 409, one setPassword, one grant, no run id left', async () => {
+      seed({ adoptHoldReason: 'delegation_grant_failed' });
+      // The first run is held inside setPassword while the second arrives.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      engine.setPassword.mockImplementation(async (_a: string, pw: string) => {
+        calls.push('setPassword');
+        setPasswordArgs.push(pw);
+        await gate;
+        return { provisioned: true, reason: null };
+      });
+      const svc = build();
+      const first = svc.adoptEngineAccount(WS, OWNER_UID, input());
+      await new Promise((r) => setImmediate(r));
+      const second: any = await svc.adoptEngineAccount(WS, OWNER_UID, input()).catch((e) => e);
+      expect(second).toBeInstanceOf(ConflictException);
+      expect(second.message).toBe('This adoption is still running. Try again in two minutes.');
+      release();
+      const view = await first;
+      expect(view.provision_state).toBe('PROVISIONED');
+      expect(engine.setPassword).toHaveBeenCalledTimes(1);
+      expect(engine.grantJmapDelegation).toHaveBeenCalledTimes(1);
+      expect(engine.revokeJmapDelegation).not.toHaveBeenCalled();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        provisionState: 'PROVISIONED',
+        active: true,
+        adoptHoldReason: null,
+        adoptRunId: null,
+      });
+    });
+
+    it('a run that lost the row (stale claim taken over) answers 409 and never revokes', async () => {
+      seed({ adoptHoldReason: 'delegation_grant_failed' });
+      // Run 1 sits inside the grant; its claim goes stale; run 2 takes over.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      engine.grantJmapDelegation.mockImplementationOnce(async () => {
+        calls.push('grant');
+        await gate;
+        return { provisioned: true, reason: null };
+      });
+      const svc = build();
+      const first = svc.adoptEngineAccount(WS, OWNER_UID, input()).catch((e) => e);
+      await new Promise((r) => setImmediate(r));
+      dbNow += 130_000; // the database clock moves past the 120 second claim
+      // run 2 is a resume of a row in code 'rotating' (run 1's claim): needs a proof
+      const second: any = await svc.adoptEngineAccount(WS, OWNER_UID, input());
+      expect(second.provision_state).toBe('PROVISIONED');
+      release();
+      const loser: any = await first;
+      expect(loser).toBeInstanceOf(ConflictException);
+      expect(loser.getResponse()).toMatchObject({ code: 'adopt_run_superseded' });
+      expect(engine.revokeJmapDelegation).not.toHaveBeenCalled();
+      expect(rows[0]).toMatchObject({
+        provisionState: 'PROVISIONED',
+        active: true,
+        adoptRunId: null,
+      });
+      expect(audits.some((a) => a.includes('refused reason=run_superseded'))).toBe(true);
+    });
+
+    it('the loser of a failed transaction C does not revoke either', async () => {
+      seed({ adoptHoldReason: 'delegation_grant_failed' });
+      failProvisioned = true;
+      // Another run claims the row while this one is between its failing write and the revoke.
+      updateManyHook = ({ data }) => {
+        if (data.adoptHoldReason === 'provision_update_failed') {
+          rows[0].adoptRunId = 'someone-else';
+        }
+      };
+      const err: any = await build()
+        .adoptEngineAccount(WS, OWNER_UID, input())
+        .catch((e) => e);
+      // the hook ran before the match, so the guarded hold write lost
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(engine.revokeJmapDelegation).not.toHaveBeenCalled();
+      expect(rows[0].adoptRunId).toBe('someone-else');
     });
   });
 
@@ -609,10 +901,9 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       () => engine.setPassword.mockResolvedValueOnce({ provisioned: false, reason: 'x' }),
       () => engine.grantJmapDelegation.mockResolvedValueOnce({ provisioned: false, reason: 'x' }),
       () => {
-        held = { id: 'x' };
+        seed({ workspaceId: 'other-ws' });
       },
     ]) {
-      held = null;
       rows.length = 0;
       setup();
       const e: any = await build()

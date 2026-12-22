@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { MailboxAccount, MailboxOwnerKind, MailboxProvisionState } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailEngineAdminPort } from '../mail-engine-admin/mail-engine-admin.port';
@@ -25,15 +25,19 @@ describe('MailboxAccountsService.deleteMailbox', () => {
     updatedAt: new Date('2026-11-06T00:00:00Z'),
   } as MailboxAccount;
 
-  function make(overrides: {
-    messages?: Array<{ threadId: string | null }>;
-    agents?: number;
-    kits?: number;
-    standingApprovals?: number;
-  } = {}) {
+  function make(
+    overrides: {
+      messages?: Array<{ threadId: string | null }>;
+      agents?: number;
+      kits?: number;
+      standingApprovals?: number;
+      row?: Partial<MailboxAccount> & { adoptHoldReason?: string | null };
+      engine?: Record<string, unknown>;
+    } = {},
+  ) {
     const tx = {
       mailboxAccount: {
-        findFirst: jest.fn().mockResolvedValue(mailbox),
+        findFirst: jest.fn().mockResolvedValue({ ...mailbox, ...(overrides.row ?? {}) }),
         delete: jest.fn().mockResolvedValue(mailbox),
       },
       emailMessage: {
@@ -46,11 +50,13 @@ describe('MailboxAccountsService.deleteMailbox', () => {
       },
     };
     const prisma = {
-      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) => fn(tx)),
+      withWorkspace: jest.fn((_ws: string, _uid: string | null, fn: (t: unknown) => unknown) =>
+        fn(tx),
+      ),
     };
     const service = new MailboxAccountsService(
       prisma as unknown as PrismaService,
-      {} as MailEngineAdminPort,
+      (overrides.engine ?? {}) as unknown as MailEngineAdminPort,
       {} as DeviceConfigService,
     );
     return { service, tx };
@@ -92,5 +98,45 @@ describe('MailboxAccountsService.deleteMailbox', () => {
       },
     });
     expect(tx.mailboxAccount.delete).not.toHaveBeenCalled();
+  });
+
+  describe('a row held by an unfinished adoption (EO-ADOPT-ENGINE-ACCOUNT-1)', () => {
+    const held = { adoptHoldReason: 'delegation_granted' };
+    const engineWith = (revoke: jest.Mock) => ({
+      jmapPrincipal: jest.fn(() => 'hq@example.com'),
+      isConfigured: jest.fn(() => true),
+      revokeJmapDelegation: revoke,
+    });
+
+    it('takes the grant back first, then deletes', async () => {
+      const revoke = jest.fn().mockResolvedValue({ provisioned: true, reason: null });
+      const { service, tx } = make({ row: held, engine: engineWith(revoke) });
+      await expect(service.deleteMailbox(WS, 'owner-1', mailbox.id)).resolves.toEqual({
+        id: mailbox.id,
+        deleted: true,
+      });
+      expect(revoke).toHaveBeenCalledWith(mailbox.emailAddress, 'hq@example.com');
+      expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.mailboxAccount.delete.mock.invocationCallOrder[0],
+      );
+    });
+
+    it.each([
+      ['answers no', jest.fn().mockResolvedValue({ provisioned: false, reason: 'x' })],
+      ['throws', jest.fn().mockRejectedValue(new Error('timeout'))],
+    ])('the revoke %s: 503 and the row stays', async (_n, revoke) => {
+      const { service, tx } = make({ row: held, engine: engineWith(revoke) });
+      await expect(service.deleteMailbox(WS, 'owner-1', mailbox.id)).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+      expect(tx.mailboxAccount.delete).not.toHaveBeenCalled();
+    });
+
+    it('a row that is not held never touches the engine', async () => {
+      const revoke = jest.fn();
+      const { service } = make({ engine: engineWith(revoke) });
+      await service.deleteMailbox(WS, 'owner-1', mailbox.id);
+      expect(revoke).not.toHaveBeenCalled();
+    });
   });
 });

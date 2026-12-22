@@ -715,6 +715,10 @@ model MailboxAccount {
   // EO-ADOPT-ENGINE-ACCOUNT-1 L3: why an ADOPTED row is held at REGISTERED
   // (a fixed code, never a secret). NULL on every other row.
   adoptHoldReason String?
+  // The claim of the one adoption run now working on the row: a random run id
+  // and the database-clock time it was taken. Every write of the run carries the id.
+  adoptRunId     String?
+  adoptClaimedAt DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 

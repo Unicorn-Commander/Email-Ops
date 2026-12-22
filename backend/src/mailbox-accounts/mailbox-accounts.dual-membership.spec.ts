@@ -27,9 +27,8 @@ describe('MailboxAccountsService.updateMailbox ownerKey (dual membership rows)',
     const tx = {
       user: { findFirst: jest.fn().mockResolvedValue({ id: 'legacy-id', keycloakId: 'kc-sub' }) },
       membership: {
-        findUnique: jest.fn(
-          async (args: { where: { userKey_workspaceId: { userKey: string } } }) =>
-            full(args.where.userKey_workspaceId.userKey),
+        findUnique: jest.fn(async (args: { where: { userKey_workspaceId: { userKey: string } } }) =>
+          full(args.where.userKey_workspaceId.userKey),
         ),
         findFirst: jest.fn().mockResolvedValue(full('legacy-id')),
       },
@@ -80,4 +79,26 @@ describe('MailboxAccountsService.updateMailbox ownerKey (dual membership rows)',
       expect(tx.mailboxAccount.update).toHaveBeenCalled();
     },
   );
+
+  describe('a row held by an unfinished adoption cannot be switched on (EO-ADOPT-ENGINE-ACCOUNT-1)', () => {
+    const heldRow = { ...mailbox, active: false, adoptHoldReason: 'delegation_granted' };
+    it.each([{ active: true }, { isDefault: true }, { active: true, isDefault: true }])(
+      '%j is 409 with the fixed text and writes nothing',
+      async (patch) => {
+        const { service, tx } = make({ 'kc-sub': owner });
+        tx.mailboxAccount.findFirst.mockResolvedValue(heldRow);
+        const err: any = await service.updateMailbox(WS, 'kc-sub', 'mb-1', patch).catch((e) => e);
+        expect(err.getStatus()).toBe(409);
+        expect(err.message).toMatch(/held by an unfinished adoption/);
+        expect(tx.mailboxAccount.update).not.toHaveBeenCalled();
+      },
+    );
+
+    it('an unrelated edit (display name) is still allowed', async () => {
+      const { service, tx } = make({ 'kc-sub': owner });
+      tx.mailboxAccount.findFirst.mockResolvedValue(heldRow);
+      await service.updateMailbox(WS, 'kc-sub', 'mb-1', { displayName: 'Dana' });
+      expect(tx.mailboxAccount.update).toHaveBeenCalled();
+    });
+  });
 });

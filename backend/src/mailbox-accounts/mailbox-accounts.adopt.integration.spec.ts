@@ -29,6 +29,7 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
   let logins: Map<string, string>;
   let engineCalls: string[];
   let grantOk: boolean;
+  let slowRotate: boolean;
 
   const engine = () => ({
     isConfigured: () => true,
@@ -40,6 +41,7 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     },
     setPassword: async (a: string, pw: string) => {
       engineCalls.push('setPassword');
+      if (slowRotate) await new Promise((r) => setTimeout(r, 400));
       logins.set(a, pw);
       return { provisioned: true, reason: null };
     },
@@ -115,6 +117,7 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     logins = new Map([[ADDR, CRED]]);
     engineCalls = [];
     grantOk = true;
+    slowRotate = false;
     const c = admin.systemClient;
     await c.agentActionEvent.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
     await c.mailboxAccount.deleteMany({ where: { workspaceId: { in: WS_IDS } } });
@@ -290,9 +293,8 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     expect(engineCalls).toEqual([]);
   });
 
-  it('a crash after the rotation leaves a committed REGISTERED row that blocks others and resumes after the window', async () => {
-    // Simulate: the row was committed, then the process died (a "rotating" row).
-    await admin.systemClient.mailboxAccount.create({
+  const heldRow = (over: Record<string, unknown> = {}) =>
+    admin.systemClient.mailboxAccount.create({
       data: {
         workspaceId: WS_A,
         emailAddress: ADDR,
@@ -301,20 +303,108 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
         ownerKind: 'HUMAN',
         provisionState: 'REGISTERED',
         adoptHoldReason: 'rotating',
-      },
+        ...over,
+      } as never,
     });
-    // Fresh: another request may still be running its engine calls.
-    await expect(
-      service().adoptEngineAccount(WS_A, OWNER_A, { emailAddress: ADDR, credential: CRED }),
-    ).rejects.toBeInstanceOf(ConflictException);
-    await admin.$executeRawUnsafe(
-      `UPDATE mailbox_accounts SET "updatedAt" = now() - interval '10 minutes' WHERE "emailAddress" = '${ADDR}'`,
+  const age = (hours: number) =>
+    admin.$executeRawUnsafe(
+      `UPDATE mailbox_accounts SET "createdAt" = now() - interval '${hours} hours' WHERE "emailAddress" = '${ADDR}'`,
     );
-    const view = await service().adoptEngineAccount(WS_A, OWNER_A, {
-      emailAddress: ADDR,
-      credential: CRED,
-    });
+  const call = (ws = WS_A, uid = OWNER_A, credential = CRED) =>
+    service()
+      .adoptEngineAccount(ws, uid, { emailAddress: ADDR, credential })
+      .catch((e) => e);
+
+  it('a crashed run (rotating): refused while its claim is fresh, resumed with a fresh proof once stale', async () => {
+    const r = await heldRow();
+    await admin.$executeRawUnsafe(
+      `UPDATE mailbox_accounts SET "adoptRunId"='dead-run', "adoptClaimedAt"=now() WHERE id='${r.id}'`,
+    );
+    const busy: any = await call();
+    expect(busy).toBeInstanceOf(ConflictException);
+    expect(busy.message).toBe('This adoption is still running. Try again in two minutes.');
+    expect(engineCalls).toEqual([]);
+    await admin.$executeRawUnsafe(
+      `UPDATE mailbox_accounts SET "adoptClaimedAt" = now() - interval '3 minutes' WHERE id='${r.id}'`,
+    );
+    const view: any = await call();
     expect(view.provision_state).toBe('PROVISIONED');
+    expect(engineCalls).toEqual(['verifyLogin', 'setPassword', 'grant']);
     expect(await rows()).toHaveLength(1);
+    expect((await rows())[0]).toMatchObject({
+      adoptRunId: null,
+      adoptHoldReason: null,
+      active: true,
+    });
+  });
+
+  it('the review probe: an aged row, somebody changed the password, a wrong credential: refused, NO engine write', async () => {
+    await heldRow({ adoptHoldReason: 'rotate_unconfirmed' });
+    await age(23);
+    logins.set(ADDR, 'somebody-changed-it');
+    const err: any = await call();
+    expect(err).toBeInstanceOf(ForbiddenException);
+    expect(err.message).toContain('Delete this mailbox, release it again on the source');
+    expect(engineCalls).toEqual(['verifyLogin']);
+    expect(logins.get(ADDR)).toBe('somebody-changed-it');
+    expect((await rows())[0]).toMatchObject({ active: false, adoptRunId: null });
+  });
+
+  it.each(['delegation_grant_failed', 'rotating', 'rotate_unconfirmed'])(
+    '%s at 25 hours is refused with the sentence and no engine call (database clock)',
+    async (code) => {
+      await heldRow({ adoptHoldReason: code });
+      await age(25);
+      const err: any = await call();
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.message).toContain('release it again on the source');
+      expect(engineCalls).toEqual([]);
+    },
+  );
+
+  it('a known code at 23 hours resumes with no proof even with the wrong credential', async () => {
+    await heldRow({ adoptHoldReason: 'delegation_granted' });
+    await age(23);
+    const view: any = await call(WS_A, OWNER_A, 'wrong');
+    expect(view.provision_state).toBe('PROVISIONED');
+    expect(engineCalls).toEqual(['setPassword', 'grant']);
+  });
+
+  it('two resumes at once: one 200, one 409, one setPassword, one grant, a clean final row', async () => {
+    await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+    slowRotate = true;
+    const [a, b] = await Promise.all([call(), call()]);
+    const ok = [a, b].filter((x) => x?.provision_state === 'PROVISIONED');
+    const lost = [a, b].filter((x) => x instanceof ConflictException);
+    expect(ok).toHaveLength(1);
+    expect(lost).toHaveLength(1);
+    expect(engineCalls.filter((c) => c === 'setPassword')).toHaveLength(1);
+    expect(engineCalls.filter((c) => c === 'grant')).toHaveLength(1);
+    const all = await rows();
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatchObject({
+      provisionState: 'PROVISIONED',
+      active: true,
+      adoptHoldReason: null,
+      adoptRunId: null,
+    });
+  });
+
+  it('a run that lost its row writes nothing and revokes nothing (guard on the real row)', async () => {
+    const r = await heldRow({ adoptHoldReason: 'delegation_grant_failed' });
+    slowRotate = true;
+    const first = call();
+    await new Promise((x) => setTimeout(x, 150));
+    // Another run takes the row over while the first sits inside setPassword.
+    await admin.$executeRawUnsafe(
+      `UPDATE mailbox_accounts SET "adoptRunId"='newer-run' WHERE id='${r.id}'`,
+    );
+    const err: any = await first;
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(engineCalls).not.toContain('revoke');
+    expect((await rows())[0]).toMatchObject({
+      provisionState: 'REGISTERED',
+      adoptRunId: 'newer-run',
+    });
   });
 });
