@@ -29,14 +29,24 @@ import {
 type Load = 'loading' | 'ready' | 'error';
 
 /**
- * The exact copy shown when blocked senders are saved but not running yet,
- * keyed by the workspace's processing state. Kept in sync with the backend's
- * inboundWorkspaceProcessingNote, so the UI and the agent tools cannot drift.
+ * The exact copy shown when the sender list is saved but not running yet,
+ * keyed by the workspace's processing state and whether the list holds a
+ * blocked rule: with trusted senders only, the list itself is the subject.
+ * Returns null when the list runs on every mailbox, or when the state is
+ * unknown (null, e.g. a response without the field). Kept in sync with the
+ * backend's inboundWorkspaceProcessingNote, so the UI and the agent tools
+ * cannot drift.
  */
-export const BLOCKING_NOT_RUNNING_TEXT: Record<'off' | 'partial', string> = {
-  off: 'Blocking is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.',
-  partial: 'Blocking is saved. It does not run yet for some mailboxes of this workspace.',
-};
+export function senderListNoticeText(
+  state: SenderProcessingState | null,
+  hasBlockedRule: boolean,
+): string | null {
+  if (state !== 'off' && state !== 'partial') return null;
+  const subject = hasBlockedRule ? 'Blocking' : 'This list';
+  return state === 'off'
+    ? `${subject} is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.`
+    : `${subject} is saved. It does not run yet for some mailboxes of this workspace.`;
+}
 
 function messageOf(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.message;
@@ -163,6 +173,10 @@ export function SendersDialog({
 
   const blocked = policies.filter((p) => p.kind === 'BLOCK');
   const trusted = policies.filter((p) => p.kind === 'ALLOW');
+  // The saved-but-not-running notice: shown for ANY saved rule (blocked or
+  // trusted), and only while the state is the exact 'off' or 'partial' word.
+  const notice =
+    policies.length > 0 ? senderListNoticeText(processing, blocked.length > 0) : null;
 
   return (
     <Dialog
@@ -265,12 +279,12 @@ export function SendersDialog({
           </div>
         ) : (
           <div className="space-y-4">
-            {blocked.length > 0 && (processing === 'off' || processing === 'partial') ? (
+            {notice ? (
               <p
                 role="status"
                 className="rounded-token border border-subtle bg-surface-base/40 px-3 py-2.5 text-xs text-tertiary"
               >
-                {BLOCKING_NOT_RUNNING_TEXT[processing]}
+                {notice}
               </p>
             ) : null}
             <PolicyGroup
