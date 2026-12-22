@@ -58,7 +58,9 @@ function make(opts: {
           .fn()
           .mockResolvedValue(
             opts.brokerOutcome ??
-              (opts.token ? { status: 'token', token: opts.token } : { status: 'not-linked' }),
+              (opts.token
+                ? { status: 'token', token: opts.token }
+                : { status: 'not-linked', cause: 'not_linked' }),
           ),
   } as unknown as KeycloakBrokerService;
   const engine = {
@@ -147,12 +149,19 @@ describe('EngineMailProvider', () => {
   });
 
   it('microsoft uses the microsoft alias + access_token credentials', async () => {
-    const { provider, broker, engine } = make({ user: { keycloakId: 'kc-sub-1' }, token: 'mtok', threads: { threads: [] } });
+    const { provider, broker, engine } = make({
+      user: { keycloakId: 'kc-sub-1' },
+      token: 'mtok',
+      threads: { threads: [] },
+    });
     await provider.listInbox(gmailbox({ provider: 'microsoft', kind: 'microsoft' }), {
       folder: 'spam',
       limit: 25,
     });
-    expect(broker.getProviderAccessTokenOutcome).toHaveBeenCalledWith(expect.anything(), 'microsoft');
+    expect(broker.getProviderAccessTokenOutcome).toHaveBeenCalledWith(
+      expect.anything(),
+      'microsoft',
+    );
     expect(engine.listMailThreads).toHaveBeenCalledWith(
       'microsoft',
       { access_token: 'mtok' },
@@ -168,7 +177,17 @@ describe('EngineMailProvider', () => {
       user: { keycloakId: 'kc-sub-1' },
       token: 'gtok',
       threads: {
-        threads: [{ id: 't2', subject: 'Promo', participants: [], last_message_at: null, last_snippet: null, message_count: 1, unread: false }],
+        threads: [
+          {
+            id: 't2',
+            subject: 'Promo',
+            participants: [],
+            last_message_at: null,
+            last_snippet: null,
+            message_count: 1,
+            unread: false,
+          },
+        ],
         next_page_token: 'PAGE_2',
         has_more: true,
       },
@@ -249,9 +268,17 @@ describe('EngineMailProvider', () => {
 
   it.each([
     ['engine_not_configured', { configured: false }, 'engine_not_configured'],
-    ['provider_auth_failed (no owner)', { ownerKey: null as string | null }, 'provider_auth_failed'],
+    [
+      'provider_auth_failed (no owner)',
+      { ownerKey: null as string | null },
+      'provider_auth_failed',
+    ],
     ['provider_auth_failed (no user)', { user: null }, 'provider_auth_failed'],
-    ['provider_auth_failed (no token)', { user: { keycloakId: 'kc-sub-1' }, token: null }, 'provider_auth_failed'],
+    [
+      'provider_auth_failed (no token)',
+      { user: { keycloakId: 'kc-sub-1' }, token: null },
+      'provider_auth_failed',
+    ],
     [
       'engine_unreachable (null engine result)',
       { user: { keycloakId: 'kc-sub-1' }, token: 'gtok', threads: null },
@@ -266,17 +293,21 @@ describe('EngineMailProvider', () => {
       },
       'provider_error',
     ],
-  ] as const)('listInbox surfaces %s instead of a silent empty mailbox', async (_label, opts, status) => {
-    const ownerKey = 'ownerKey' in opts ? (opts as { ownerKey: string | null }).ownerKey : 'kc-sub-1';
-    const { provider, engine } = make(opts as Parameters<typeof make>[0]);
-    const out = await provider.listInbox(gmailbox({ ownerKey }), { folder: 'inbox', limit: 50 });
-    expect(out.threads).toEqual([]);
-    expect(out.status).toBe(status);
-    expect(JSON.stringify(out)).not.toMatch(/gtok|token=/i);
-    if (status === 'engine_not_configured' || status === 'provider_auth_failed') {
-      expect(engine.listMailThreads).not.toHaveBeenCalled();
-    }
-  });
+  ] as const)(
+    'listInbox surfaces %s instead of a silent empty mailbox',
+    async (_label, opts, status) => {
+      const ownerKey =
+        'ownerKey' in opts ? (opts as { ownerKey: string | null }).ownerKey : 'kc-sub-1';
+      const { provider, engine } = make(opts as Parameters<typeof make>[0]);
+      const out = await provider.listInbox(gmailbox({ ownerKey }), { folder: 'inbox', limit: 50 });
+      expect(out.threads).toEqual([]);
+      expect(out.status).toBe(status);
+      expect(JSON.stringify(out)).not.toMatch(/gtok|token=/i);
+      if (status === 'engine_not_configured' || status === 'provider_auth_failed') {
+        expect(engine.listMailThreads).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it('send: maps an accepted engine result; not-connected → accepted:false (engine never called)', async () => {
     const happy = make({
@@ -292,7 +323,9 @@ describe('EngineMailProvider', () => {
       body: 'b',
       cc: ['c@y.test'],
       bcc: ['d@y.test'],
-      attachments: [{ filename: 'brief.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQ=' }],
+      attachments: [
+        { filename: 'brief.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQ=' },
+      ],
     });
     expect(ok).toEqual({ accepted: true, providerMessageId: 'pm-1', threadId: 't9', reason: null });
     expect(happy.engine.sendMail).toHaveBeenCalledWith(
@@ -303,7 +336,9 @@ describe('EngineMailProvider', () => {
         toAddresses: ['a@y.test', 'b@y.test'],
         cc: ['c@y.test'],
         bcc: ['d@y.test'],
-        attachments: [{ filename: 'brief.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQ=' }],
+        attachments: [
+          { filename: 'brief.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQ=' },
+        ],
       }),
     );
 
@@ -318,20 +353,34 @@ describe('EngineMailProvider', () => {
         to: 'a@y.test',
         subject: 'draft',
         body: 'b',
-        attachments: [{ filename: 'brief.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQ=' }],
+        attachments: [
+          { filename: 'brief.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQ=' },
+        ],
       }),
     ).resolves.toMatchObject({ created: true, draftId: 'draft-1' });
     expect(draftProvider.engine.createMailDraft).toHaveBeenCalledWith(
       'gmail',
       { token: 'gtok' },
       expect.objectContaining({
-        attachments: [{ filename: 'brief.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQ=' }],
+        attachments: [
+          { filename: 'brief.pdf', mimeType: 'application/pdf', contentBase64: 'JVBERi0xLjQ=' },
+        ],
       }),
     );
 
     const notConnected = make({ user: { keycloakId: 'kc-sub-1' }, token: null });
-    const res = await notConnected.provider.send(gmailbox(), { from: 'person84@example.com', to: 'x@y.test', subject: 's', body: 'b' });
-    expect(res).toEqual({ accepted: false, providerMessageId: null, threadId: null, reason: 'account_not_connected' });
+    const res = await notConnected.provider.send(gmailbox(), {
+      from: 'person84@example.com',
+      to: 'x@y.test',
+      subject: 's',
+      body: 'b',
+    });
+    expect(res).toEqual({
+      accepted: false,
+      providerMessageId: null,
+      threadId: null,
+      reason: 'account_not_connected',
+    });
     expect(notConnected.engine.sendMail).not.toHaveBeenCalled();
   });
 
@@ -343,7 +392,12 @@ describe('EngineMailProvider', () => {
     const unknown = make({
       user: { keycloakId: 'kc-sub-1' },
       token: 'gtok',
-      send: { accepted: false, provider_message_id: null, thread_id: null, reason: 'UNKNOWN_OUTCOME' },
+      send: {
+        accepted: false,
+        provider_message_id: null,
+        thread_id: null,
+        reason: 'UNKNOWN_OUTCOME',
+      },
     });
     expect(await unknown.provider.send(gmailbox(), req)).toEqual({
       accepted: false,
@@ -374,7 +428,11 @@ describe('EngineMailProvider', () => {
   });
 
   it('trashThread: ok && moved>0 → true; not-connected → false without touching the engine', async () => {
-    const happy = make({ user: { keycloakId: 'kc-sub-1' }, token: 'gtok', trash: { ok: true, moved: 2 } });
+    const happy = make({
+      user: { keycloakId: 'kc-sub-1' },
+      token: 'gtok',
+      trash: { ok: true, moved: 2 },
+    });
     expect(await happy.provider.trashThread(gmailbox(), 't1')).toBe(true);
     expect(happy.engine.trashMailThread).toHaveBeenCalledWith('gmail', { token: 'gtok' }, 't1');
 
@@ -394,9 +452,17 @@ describe('EngineMailProvider', () => {
   });
 
   it('restoreThreadToInbox: ok && moved>0 → true; not-connected → false without touching the engine', async () => {
-    const happy = make({ user: { keycloakId: 'kc-sub-1' }, token: 'gtok', restore: { ok: true, moved: 2 } });
+    const happy = make({
+      user: { keycloakId: 'kc-sub-1' },
+      token: 'gtok',
+      restore: { ok: true, moved: 2 },
+    });
     expect(await happy.provider.restoreThreadToInbox(gmailbox(), 't1')).toBe(true);
-    expect(happy.engine.restoreMailThreadToInbox).toHaveBeenCalledWith('gmail', { token: 'gtok' }, 't1');
+    expect(happy.engine.restoreMailThreadToInbox).toHaveBeenCalledWith(
+      'gmail',
+      { token: 'gtok' },
+      't1',
+    );
 
     const notConnected = make({ user: { keycloakId: 'kc-sub-1' }, token: null });
     expect(await notConnected.provider.restoreThreadToInbox(gmailbox(), 't1')).toBe(false);
@@ -408,10 +474,24 @@ describe('EngineMailProvider', () => {
     // doesn't know — the across-mailboxes probe relies on that reading as
     // "did not move" so the loop keeps looking / the caller reports failure.
     const base = { user: { keycloakId: 'kc-sub-1' }, token: 'gtok' };
-    expect(await make({ ...base, archive: { ok: true, moved: 0 } }).provider.archiveThread(gmailbox(), 't1')).toBe(false);
-    expect(await make({ ...base, trash: { ok: true, moved: 0 } }).provider.trashThread(gmailbox(), 't1')).toBe(false);
-    expect(await make({ ...base, spam: { ok: true, moved: 0 } }).provider.spamThread(gmailbox(), 't1')).toBe(false);
-    expect(await make({ ...base, restore: { ok: true, moved: 0 } }).provider.restoreThreadToInbox(gmailbox(), 't1')).toBe(false);
+    expect(
+      await make({ ...base, archive: { ok: true, moved: 0 } }).provider.archiveThread(
+        gmailbox(),
+        't1',
+      ),
+    ).toBe(false);
+    expect(
+      await make({ ...base, trash: { ok: true, moved: 0 } }).provider.trashThread(gmailbox(), 't1'),
+    ).toBe(false);
+    expect(
+      await make({ ...base, spam: { ok: true, moved: 0 } }).provider.spamThread(gmailbox(), 't1'),
+    ).toBe(false);
+    expect(
+      await make({ ...base, restore: { ok: true, moved: 0 } }).provider.restoreThreadToInbox(
+        gmailbox(),
+        't1',
+      ),
+    ).toBe(false);
   });
 
   it('setThreadRead: forwards the read flag (microsoft credentials shape) and maps ok', async () => {
@@ -421,7 +501,11 @@ describe('EngineMailProvider', () => {
       readSet: { ok: true, moved: 4 },
     });
     expect(
-      await provider.setThreadRead(gmailbox({ provider: 'microsoft', kind: 'microsoft' }), 't1', false),
+      await provider.setThreadRead(
+        gmailbox({ provider: 'microsoft', kind: 'microsoft' }),
+        't1',
+        false,
+      ),
     ).toBe(true);
     expect(engine.setMailThreadRead).toHaveBeenCalledWith(
       'microsoft',
@@ -433,11 +517,29 @@ describe('EngineMailProvider', () => {
 
   it('triage verbs degrade clean: dormant engine (null) or engine ok:false → false', async () => {
     const base = { user: { keycloakId: 'kc-sub-1' }, token: 'gtok' };
-    expect(await make({ ...base, archive: null }).provider.archiveThread(gmailbox(), 't1')).toBe(false);
-    expect(await make({ ...base, trash: { ok: false, moved: 0 } }).provider.trashThread(gmailbox(), 't1')).toBe(false);
+    expect(await make({ ...base, archive: null }).provider.archiveThread(gmailbox(), 't1')).toBe(
+      false,
+    );
+    expect(
+      await make({ ...base, trash: { ok: false, moved: 0 } }).provider.trashThread(
+        gmailbox(),
+        't1',
+      ),
+    ).toBe(false);
     expect(await make({ ...base, spam: null }).provider.spamThread(gmailbox(), 't1')).toBe(false);
-    expect(await make({ ...base, restore: { ok: false, moved: 0 } }).provider.restoreThreadToInbox(gmailbox(), 't1')).toBe(false);
-    expect(await make({ ...base, readSet: { ok: false, moved: 0 } }).provider.setThreadRead(gmailbox(), 't1', true)).toBe(false);
+    expect(
+      await make({ ...base, restore: { ok: false, moved: 0 } }).provider.restoreThreadToInbox(
+        gmailbox(),
+        't1',
+      ),
+    ).toBe(false);
+    expect(
+      await make({ ...base, readSet: { ok: false, moved: 0 } }).provider.setThreadRead(
+        gmailbox(),
+        't1',
+        true,
+      ),
+    ).toBe(false);
   });
 
   it('resolveOwnAddress returns the provider-authoritative address, lowercased', async () => {
@@ -451,26 +553,44 @@ describe('EngineMailProvider', () => {
   });
 
   it('resolveOwnAddress degrades clean: no token / no profile / blank email → null', async () => {
-    expect(await make({ user: { keycloakId: 'k' }, token: null }).provider.resolveOwnAddress('gmail', 'k')).toBeNull();
     expect(
-      await make({ user: { keycloakId: 'k' }, token: 'gtok', profile: null }).provider.resolveOwnAddress('gmail', 'k'),
-    ).toBeNull();
-    expect(
-      await make({ user: { keycloakId: 'k' }, token: 'gtok', profile: { email: '  ' } }).provider.resolveOwnAddress(
+      await make({ user: { keycloakId: 'k' }, token: null }).provider.resolveOwnAddress(
         'gmail',
         'k',
       ),
     ).toBeNull();
+    expect(
+      await make({
+        user: { keycloakId: 'k' },
+        token: 'gtok',
+        profile: null,
+      }).provider.resolveOwnAddress('gmail', 'k'),
+    ).toBeNull();
+    expect(
+      await make({
+        user: { keycloakId: 'k' },
+        token: 'gtok',
+        profile: { email: '  ' },
+      }).provider.resolveOwnAddress('gmail', 'k'),
+    ).toBeNull();
   });
 
   it('setThreadFlagged: forwards to the engine flag route and maps ok', async () => {
-    const { provider, engine } = make({ user: { keycloakId: 'kc-sub-1' }, token: 'gtok', flagSet: { ok: true } });
+    const { provider, engine } = make({
+      user: { keycloakId: 'kc-sub-1' },
+      token: 'gtok',
+      flagSet: { ok: true },
+    });
     expect(await provider.setThreadFlagged(gmailbox(), 't1', true)).toBe(true);
     expect(engine.flagMailThread).toHaveBeenCalledWith('gmail', { token: 'gtok' }, 't1', true);
   });
 
   it('setThreadFlagged degrades clean to false when not connected', async () => {
-    const { provider } = make({ user: { keycloakId: 'kc-sub-1' }, token: null, flagSet: { ok: true } });
+    const { provider } = make({
+      user: { keycloakId: 'kc-sub-1' },
+      token: null,
+      flagSet: { ok: true },
+    });
     expect(await provider.setThreadFlagged(gmailbox(), 't1', true)).toBe(false);
   });
 
@@ -478,7 +598,20 @@ describe('EngineMailProvider', () => {
     const { provider } = make({
       user: { keycloakId: 'kc-sub-1' },
       token: 'gtok',
-      threads: { threads: [{ id: 't1', subject: 'S', participants: [], last_message_at: null, last_snippet: null, message_count: 1, unread: false, flagged: true }] },
+      threads: {
+        threads: [
+          {
+            id: 't1',
+            subject: 'S',
+            participants: [],
+            last_message_at: null,
+            last_snippet: null,
+            message_count: 1,
+            unread: false,
+            flagged: true,
+          },
+        ],
+      },
     });
     const out = await provider.listInbox(gmailbox(), { folder: 'inbox', limit: 50 });
     expect(out.threads[0].flagged).toBe(true);
@@ -494,9 +627,13 @@ describe('EngineMailProvider', () => {
   });
 
   it('getInboxCounts degrades clean to null (no token / no stats)', async () => {
-    expect(await make({ user: { keycloakId: 'k' }, token: null }).provider.getInboxCounts(gmailbox())).toBeNull();
     expect(
-      await make({ user: { keycloakId: 'k' }, token: 'gtok', stats: null }).provider.getInboxCounts(gmailbox()),
+      await make({ user: { keycloakId: 'k' }, token: null }).provider.getInboxCounts(gmailbox()),
+    ).toBeNull();
+    expect(
+      await make({ user: { keycloakId: 'k' }, token: 'gtok', stats: null }).provider.getInboxCounts(
+        gmailbox(),
+      ),
     ).toBeNull();
   });
 
@@ -515,7 +652,15 @@ describe('EngineMailProvider', () => {
             sent_at: null,
             preview: 'p',
             direction: 'received',
-            attachments: [{ id: 'att9', filename: 'doc.pdf', mime_type: 'application/pdf', size: 1234, cid: null }],
+            attachments: [
+              {
+                id: 'att9',
+                filename: 'doc.pdf',
+                mime_type: 'application/pdf',
+                size: 1234,
+                cid: null,
+              },
+            ],
           },
         ],
       },
@@ -529,7 +674,11 @@ describe('EngineMailProvider', () => {
 
   it.each([
     ['engine_not_configured', { configured: false }, 'engine_not_configured'],
-    ['provider_auth_failed', { user: { keycloakId: 'kc-sub-1' }, token: null }, 'provider_auth_failed'],
+    [
+      'provider_auth_failed',
+      { user: { keycloakId: 'kc-sub-1' }, token: null },
+      'provider_auth_failed',
+    ],
     [
       'engine_unreachable',
       { user: { keycloakId: 'kc-sub-1' }, token: 'gtok', thread: null },
@@ -544,17 +693,25 @@ describe('EngineMailProvider', () => {
       },
       'provider_error',
     ],
-  ] as const)('listThreadMessages surfaces %s instead of a silent empty thread', async (_label, opts, status) => {
-    const { provider } = make(opts);
-    const out = await provider.listThreadMessages(gmailbox(), 't1');
-    expect(out).toEqual({ messages: [], status });
-  });
+  ] as const)(
+    'listThreadMessages surfaces %s instead of a silent empty thread',
+    async (_label, opts, status) => {
+      const { provider } = make(opts);
+      const out = await provider.listThreadMessages(gmailbox(), 't1');
+      expect(out).toEqual({ messages: [], status });
+    },
+  );
 
   it('downloadAttachment: decodes engine base64 bytes', async () => {
     const { provider } = make({
       user: { keycloakId: 'kc-sub-1' },
       token: 'gtok',
-      attachment: { found: true, content_base64: Buffer.from('hello').toString('base64'), mime_type: 'text/plain', filename: 'a.txt' },
+      attachment: {
+        found: true,
+        content_base64: Buffer.from('hello').toString('base64'),
+        mime_type: 'text/plain',
+        filename: 'a.txt',
+      },
     });
     const res = await provider.downloadAttachment(gmailbox(), 'm1', 'att9');
     expect(res?.data.toString('utf8')).toBe('hello');
@@ -563,10 +720,18 @@ describe('EngineMailProvider', () => {
 
   it('downloadAttachment degrades clean to null (not found / no token)', async () => {
     expect(
-      await make({ user: { keycloakId: 'k' }, token: 'gtok', attachment: { found: false } }).provider.downloadAttachment(gmailbox(), 'm', 'a'),
+      await make({
+        user: { keycloakId: 'k' },
+        token: 'gtok',
+        attachment: { found: false },
+      }).provider.downloadAttachment(gmailbox(), 'm', 'a'),
     ).toBeNull();
     expect(
-      await make({ user: { keycloakId: 'k' }, token: null }).provider.downloadAttachment(gmailbox(), 'm', 'a'),
+      await make({ user: { keycloakId: 'k' }, token: null }).provider.downloadAttachment(
+        gmailbox(),
+        'm',
+        'a',
+      ),
     ).toBeNull();
   });
 
@@ -577,14 +742,28 @@ describe('EngineMailProvider', () => {
       poll: {
         cursor: '2026-08-25T00:00:00Z',
         new_messages: [
-          { thread_id: 't1', from_address: 'a@b.com', to_addresses: ['me@x.com'], subject: 'hi', received_at: '2026-08-24T00:00:00Z', agent_autoreply: false },
+          {
+            thread_id: 't1',
+            from_address: 'a@b.com',
+            to_addresses: ['me@x.com'],
+            subject: 'hi',
+            received_at: '2026-08-24T00:00:00Z',
+            agent_autoreply: false,
+          },
         ],
       },
     });
     const res = await provider.pollInbound(gmailbox(), '2026-08-23T00:00:00Z');
     expect(res?.cursor).toBe('2026-08-25T00:00:00Z');
     expect(res?.newMessages).toEqual([
-      { threadId: 't1', fromAddress: 'a@b.com', toAddresses: ['me@x.com'], subject: 'hi', receivedAt: '2026-08-24T00:00:00Z', agentAutoreply: false },
+      {
+        threadId: 't1',
+        fromAddress: 'a@b.com',
+        toAddresses: ['me@x.com'],
+        subject: 'hi',
+        receivedAt: '2026-08-24T00:00:00Z',
+        agentAutoreply: false,
+      },
     ]);
   });
 
@@ -606,9 +785,26 @@ describe('EngineMailProvider', () => {
         null,
       ),
     ).toEqual({ needsReconnect: true, reason: 'no_owner' });
+    // F3: the broker's not-linked cause is carried through, so the stored
+    // reason says what the owner has to do (sign in again vs reconnect).
+    expect(
+      await make({
+        user: { keycloakId: 'k' },
+        brokerOutcome: { status: 'not-linked', cause: 'grant_denied' },
+      }).provider.pollInbound(gmailbox(), null),
+    ).toEqual({ needsReconnect: true, reason: 'grant_denied' });
+    expect(
+      await make({
+        user: { keycloakId: 'k' },
+        brokerOutcome: { status: 'not-linked', cause: 'no_session' },
+      }).provider.pollInbound(gmailbox(), null),
+    ).toEqual({ needsReconnect: true, reason: 'no_session' });
     // A dormant engine (token resolved, engine answered nothing) is still null.
     expect(
-      await make({ user: { keycloakId: 'k' }, token: 'gtok', poll: null }).provider.pollInbound(gmailbox(), null),
+      await make({ user: { keycloakId: 'k' }, token: 'gtok', poll: null }).provider.pollInbound(
+        gmailbox(),
+        null,
+      ),
     ).toBeNull();
   });
 
@@ -622,10 +818,9 @@ describe('EngineMailProvider', () => {
     // A representative Prisma engine-unavailable blip (P1001 can't reach the
     // server). Fictional host only - no real address, no credential.
     function dbBlip(): Error {
-      return Object.assign(
-        new Error("Can't reach database server at `db.example.com:5432`"),
-        { code: 'P1001' },
-      );
+      return Object.assign(new Error("Can't reach database server at `db.example.com:5432`"), {
+        code: 'P1001',
+      });
     }
 
     it('listInbox: a database blip in the owner lookup rethrows as 503, not "not connected"', async () => {
@@ -639,7 +834,12 @@ describe('EngineMailProvider', () => {
     it('send: a database blip rethrows as 503 instead of account_not_connected (nothing sent)', async () => {
       const { provider, engine } = make({ prismaThrows: dbBlip() });
       await expect(
-        provider.send(gmailbox(), { from: 'me@example.com', to: 'x@example.com', subject: 's', body: 'b' }),
+        provider.send(gmailbox(), {
+          from: 'me@example.com',
+          to: 'x@example.com',
+          subject: 's',
+          body: 'b',
+        }),
       ).rejects.toBeInstanceOf(ServiceUnavailableException);
       expect(engine.sendMail).not.toHaveBeenCalled();
     });
@@ -676,13 +876,11 @@ describe('EngineMailProvider', () => {
         }).provider.resolveOwnAddress('gmail', 'kc-sub-1'),
       ).rejects.toBeInstanceOf(ServiceUnavailableException);
       // The REAL negatives stay the honest null (the caller falls back).
-      expect(
-        await make({ user: null }).provider.resolveOwnAddress('gmail', 'kc-sub-1'),
-      ).toBeNull();
+      expect(await make({ user: null }).provider.resolveOwnAddress('gmail', 'kc-sub-1')).toBeNull();
       expect(
         await make({
           user: { keycloakId: 'kc-sub-1' },
-          brokerOutcome: { status: 'not-linked' },
+          brokerOutcome: { status: 'not-linked', cause: 'not_linked' },
         }).provider.resolveOwnAddress('gmail', 'kc-sub-1'),
       ).toBeNull();
     });
@@ -690,7 +888,7 @@ describe('EngineMailProvider', () => {
     it('the genuine not-linked verdict still degrades to provider_auth_failed (unchanged)', async () => {
       const { provider, engine } = make({
         user: { keycloakId: 'kc-sub-1' },
-        brokerOutcome: { status: 'not-linked' },
+        brokerOutcome: { status: 'not-linked', cause: 'not_linked' },
       });
       const out = await provider.listInbox(gmailbox(), { folder: 'inbox', limit: 50 });
       expect(out.threads).toEqual([]);
