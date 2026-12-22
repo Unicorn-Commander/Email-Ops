@@ -26,6 +26,16 @@ import { MailboxScope, MembershipStatus, Prisma, WorkspaceRole } from '@prisma/c
  * between the others. The link also applies a removal on record under one
  * key to the person's rows under the other (`carryRemovals`).
  *
+ * WHO removed (EO-MEMBER-ADD-1): every statement that sets REVOKED writes
+ * `revokedSource` in the same statement, and every statement that sets the row
+ * back to ACTIVE (or any non-REVOKED status) clears it in the same statement.
+ * Only the control plane's own member removal writes CONTROL_PLANE; everything
+ * else writes WORKSPACE. The control plane's member ADD may open only a row
+ * marked CONTROL_PLANE: the mark is part of the ONE revive predicate
+ * (`revivableBefore`, `removedUnderAnyKey`), switched on by `controlPlane`;
+ * the invitation and admin re-add paths call them without it. A NULL mark (a
+ * row that was REVOKED before the column existed) is closed.
+ *
  * Lock order, the same in every transaction that touches these rows:
  * invitations, then the workspace row, then the User row, then the
  * active-owner rows, then the person's membership rows. The workspace row
@@ -51,8 +61,32 @@ export const DB_NOW = Prisma.sql`date_trunc('milliseconds', clock_timestamp() AT
  * THE revive predicate, on a `memberships` row aliased `m`: the row is REVOKED,
  * its moment is known, and that moment is strictly before `moment`.
  */
-export function revivableBefore(moment: Prisma.Sql): Prisma.Sql {
-  return Prisma.sql`m."status" = 'REVOKED' AND m."revokedAt" IS NOT NULL AND m."revokedAt" < ${moment}`;
+export function revivableBefore(
+  moment: Prisma.Sql,
+  opts: { controlPlane?: boolean } = {},
+): Prisma.Sql {
+  const mark = opts.controlPlane
+    ? Prisma.sql` AND m."revokedSource" = 'CONTROL_PLANE'`
+    : Prisma.empty;
+  return Prisma.sql`m."status" = 'REVOKED' AND m."revokedAt" IS NOT NULL AND m."revokedAt" < ${moment}${mark}`;
+}
+
+/** Who sets REVOKED. The control plane's own member removal is the only CONTROL_PLANE writer. */
+export type RevokedSource = 'CONTROL_PLANE' | 'WORKSPACE';
+
+/**
+ * The mark a removal leaves, decided INSIDE the UPDATE from the stored row
+ * (never read first, compared in code, written second). `row` is the alias of
+ * the row being revoked, as it is BEFORE this statement. A workspace removal
+ * always ends WORKSPACE. A control-plane removal of a row that is already
+ * REVOKED keeps what is stored (WORKSPACE stays WORKSPACE, NULL stays NULL);
+ * of any other row it writes CONTROL_PLANE.
+ */
+function revokedSourceAfter(source: RevokedSource, row: string): Prisma.Sql {
+  if (source === 'WORKSPACE') return Prisma.sql`'WORKSPACE'::"MembershipRevokedSource"`;
+  const r = Prisma.raw(row);
+  return Prisma.sql`CASE WHEN ${r}."status" = 'REVOKED' THEN ${r}."revokedSource"
+        ELSE 'CONTROL_PLANE'::"MembershipRevokedSource" END`;
 }
 
 /**
@@ -106,9 +140,13 @@ export function removedUnderAnyKey(
   workspaceId: Prisma.Sql,
   keys: string[],
   moment: Prisma.Sql | null,
+  opts: { controlPlane?: boolean } = {},
 ): Prisma.Sql {
+  const mark = opts.controlPlane
+    ? Prisma.sql` AND o."revokedSource" = 'CONTROL_PLANE'`
+    : Prisma.empty;
   const unlessOlder = moment
-    ? Prisma.sql`AND NOT (o."revokedAt" IS NOT NULL AND o."revokedAt" < ${moment})`
+    ? Prisma.sql`AND NOT (o."revokedAt" IS NOT NULL AND o."revokedAt" < ${moment}${mark})`
     : Prisma.empty;
   return Prisma.sql`EXISTS (
       SELECT 1 FROM "memberships" AS o
@@ -136,6 +174,7 @@ export interface LockedMemberRow {
   role: WorkspaceRole;
   status: MembershipStatus;
   revokedAt: Date | null;
+  revokedSource: RevokedSource | null;
   isDefault: boolean;
 }
 
@@ -154,7 +193,8 @@ export async function lockMemberRows(
   if (keys.length === 0) return [];
   const strength = mode === 'SHARE' ? Prisma.sql`FOR SHARE` : Prisma.sql`FOR UPDATE`;
   return tx.$queryRaw<LockedMemberRow[]>(Prisma.sql`
-    SELECT "userKey", "role"::text AS "role", "status"::text AS "status", "revokedAt", "isDefault"
+    SELECT "userKey", "role"::text AS "role", "status"::text AS "status", "revokedAt",
+           "revokedSource"::text AS "revokedSource", "isDefault"
     FROM "memberships"
     WHERE "workspaceId" = ${workspaceId} AND "userKey" IN (${Prisma.join(keys)})
     ORDER BY "userKey"
@@ -181,17 +221,20 @@ export async function writeRevoked(
   workspaceId: string,
   userKey: string,
   eventAt: Date | null = null,
+  source: RevokedSource = 'WORKSPACE',
 ): Promise<void> {
   const event = eventAt
     ? Prisma.sql`(${eventAt.toISOString()}::timestamptz AT TIME ZONE 'UTC')`
     : Prisma.sql`NULL::timestamp`;
   await tx.$executeRaw(Prisma.sql`
     INSERT INTO "memberships" AS m
-      ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt")
+      ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt", "revokedSource")
     VALUES
-      (${userKey}, ${workspaceId}, 'VIEWER', 'REVOKED', false, ${DB_NOW}, GREATEST(${DB_NOW}, ${event}))
+      (${userKey}, ${workspaceId}, 'VIEWER', 'REVOKED', false, ${DB_NOW}, GREATEST(${DB_NOW}, ${event}),
+       ${Prisma.raw(`'${source}'`)}::"MembershipRevokedSource")
     ON CONFLICT ("userKey", "workspaceId") DO UPDATE
-      SET "status" = 'REVOKED',
+      SET "revokedSource" = ${revokedSourceAfter(source, 'm')},
+          "status" = 'REVOKED',
           "isDefault" = false,
           "revokedAt" = GREATEST(m."revokedAt", ${event}, ${DB_NOW},
             CASE WHEN m."revokedAt" <= ${DB_NOW}
@@ -211,11 +254,13 @@ export async function writeRevokedUnderKeys(
   workspaceId: string,
   subject: string,
   otherKeys: string[],
+  source: RevokedSource = 'WORKSPACE',
 ): Promise<number> {
   if (otherKeys.length === 0) return 0;
   return tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
-    SET "status" = 'REVOKED',
+    SET "revokedSource" = ${revokedSourceAfter(source, 'm')},
+        "status" = 'REVOKED',
         "isDefault" = false,
         "revokedAt" = date_trunc('milliseconds', GREATEST(m."revokedAt", s."revokedAt"))
     FROM "memberships" AS s
@@ -241,15 +286,30 @@ export async function carryRemovals(tx: RawClient, keys: string[]): Promise<void
   await tx.$queryRaw(Prisma.sql`
     SELECT 1 FROM "memberships" WHERE "userKey" IN (${Prisma.join(all)})
     ORDER BY "workspaceId", "userKey" FOR UPDATE`);
+  // The row set keeps the mark of the row(s) whose moment it keeps (the latest;
+  // an unknown moment outranks any known one). Where several rows carry that
+  // same moment, WORKSPACE wins, then NULL, so a tie never opens a way back.
   await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
-    SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = date_trunc('milliseconds', removed."at")
+    SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = date_trunc('milliseconds', removed."at"),
+        "revokedSource" = removed."src"
     FROM (
-      SELECT r."workspaceId",
-             CASE WHEN bool_or(r."revokedAt" IS NULL) THEN NULL ELSE max(r."revokedAt") END AS "at"
-      FROM "memberships" AS r
-      WHERE r."userKey" IN (${Prisma.join(all)}) AND r."status" = 'REVOKED'
-      GROUP BY r."workspaceId"
+      SELECT g."workspaceId", g."at",
+        (SELECT CASE WHEN bool_or(k."revokedSource" = 'WORKSPACE') THEN 'WORKSPACE'
+                     WHEN bool_or(k."revokedSource" IS NULL) THEN NULL
+                     ELSE 'CONTROL_PLANE' END::"MembershipRevokedSource"
+           FROM "memberships" AS k
+           WHERE k."workspaceId" = g."workspaceId" AND k."userKey" IN (${Prisma.join(all)})
+             AND k."status" = 'REVOKED'
+             AND ((g."at" IS NULL AND k."revokedAt" IS NULL)
+               OR (g."at" IS NOT NULL AND k."revokedAt" = g."at"))) AS "src"
+      FROM (
+        SELECT r."workspaceId",
+               CASE WHEN bool_or(r."revokedAt" IS NULL) THEN NULL ELSE max(r."revokedAt") END AS "at"
+        FROM "memberships" AS r
+        WHERE r."userKey" IN (${Prisma.join(all)}) AND r."status" = 'REVOKED'
+        GROUP BY r."workspaceId"
+      ) AS g
     ) AS removed
     WHERE m."workspaceId" = removed."workspaceId" AND m."userKey" IN (${Prisma.join(all)})`);
 }
@@ -270,6 +330,7 @@ export async function writeRevokedIfStatus(
     UPDATE "memberships" AS m
     SET "status" = 'REVOKED',
         "isDefault" = false,
+        "revokedSource" = 'WORKSPACE',
         "revokedAt" = GREATEST(m."revokedAt", date_trunc('milliseconds', ${issuedAt}::timestamp))
     WHERE m."workspaceId" = ${workspaceId} AND m."userKey" = ${userKey}
       AND m."status" = ${expected}::"MembershipStatus"`);
@@ -317,7 +378,7 @@ export async function reviveByInvitation(
 ): Promise<boolean> {
   const changed = await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
-    SET "status" = 'ACTIVE', "role" = i."role", "revokedAt" = NULL, "isDefault" = ${args.makeDefault}
+    SET "status" = 'ACTIVE', "role" = i."role", "revokedAt" = NULL, "revokedSource" = NULL, "isDefault" = ${args.makeDefault}
     FROM "invitations" AS i
     WHERE i."id" = ${args.invitationId} AND i."workspaceId" = ${args.workspaceId}
       AND i."status" = 'PENDING'
@@ -372,11 +433,17 @@ export async function reviveAt(
     role?: WorkspaceRole;
     mailboxScope?: MailboxScope;
     isDefault?: boolean;
+    /**
+     * The control plane's member ADD: only a row marked CONTROL_PLANE opens
+     * (this row and every other key of the person). The in-app paths leave it off.
+     */
+    controlPlane?: boolean;
   },
 ): Promise<boolean> {
   const sets: Prisma.Sql[] = [
     Prisma.sql`"status" = ${args.status ?? MembershipStatus.ACTIVE}::"MembershipStatus"`,
     Prisma.sql`"revokedAt" = NULL`,
+    Prisma.sql`"revokedSource" = NULL`,
   ];
   if (args.role !== undefined) sets.push(Prisma.sql`"role" = ${args.role}::"WorkspaceRole"`);
   if (args.mailboxScope !== undefined) {
@@ -386,13 +453,15 @@ export async function reviveAt(
   const moment = Prisma.sql`date_trunc('milliseconds', ${args.decidedAt}::timestamp)`;
   const predicate = args.restorePrune
     ? Prisma.sql`m."status" = 'REVOKED' AND m."revokedAt" = ${moment}`
-    : revivableBefore(moment);
+    : revivableBefore(moment, { controlPlane: args.controlPlane });
   const keys = args.keys?.length ? args.keys : [args.userKey];
   // This row's exact prune stamp is allowed; every other key still uses the
   // strict fence (an equal, newer or unknown removal refuses the undo).
   const otherKeys = args.restorePrune ? keys.filter((key) => key !== args.userKey) : keys;
   const blocked = otherKeys.length
-    ? removedUnderAnyKey(Prisma.sql`${args.workspaceId}`, otherKeys, moment)
+    ? removedUnderAnyKey(Prisma.sql`${args.workspaceId}`, otherKeys, moment, {
+        controlPlane: args.controlPlane,
+      })
     : Prisma.sql`false`;
   const changed = await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
@@ -459,16 +528,26 @@ export async function insertActiveMembership(
     isDefault: boolean;
     keys: string[];
     invitationId?: string;
+    /**
+     * The control plane's member ADD (EO-MEMBER-ADD-1): the person's REVOKED
+     * rows under other keys stand against the create unless they are marked
+     * CONTROL_PLANE and older than this moment (UTC text, as `reviveAt`'s).
+     */
+    controlPlaneAt?: string;
   },
 ): Promise<boolean> {
   const moment = args.invitationId
     ? Prisma.sql`(SELECT i."createdAt" FROM "invitations" AS i WHERE i."id" = ${args.invitationId} AND i."workspaceId" = ${args.workspaceId})`
-    : null;
+    : args.controlPlaneAt
+      ? Prisma.sql`date_trunc('milliseconds', ${args.controlPlaneAt}::timestamp)`
+      : null;
   const inserted = await tx.$executeRaw(Prisma.sql`
     INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt")
     SELECT ${args.userKey}, ${args.workspaceId}, ${args.role}::"WorkspaceRole",
            'ACTIVE'::"MembershipStatus", ${args.isDefault}::boolean, ${DB_NOW}
-    WHERE NOT ${removedUnderAnyKey(Prisma.sql`${args.workspaceId}`, args.keys, moment)}
+    WHERE NOT ${removedUnderAnyKey(Prisma.sql`${args.workspaceId}`, args.keys, moment, {
+      controlPlane: Boolean(args.controlPlaneAt),
+    })}
     ON CONFLICT ("userKey", "workspaceId") DO NOTHING`);
   return inserted === 1;
 }

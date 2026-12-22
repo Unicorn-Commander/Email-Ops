@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { WorkspaceModule } from '../common/workspace/workspace.module';
 import { ProvisioningPolicyController } from './provisioning-policy.controller';
 import { ProvisioningPolicyService } from './provisioning-policy.service';
+import { MemberAddService } from './member-add.service';
 import { MemberRemovalModule } from './member-removal.module';
 import { WorkspaceProvisioningController } from './workspace-provisioning.controller';
 import {
@@ -24,6 +25,7 @@ import { WorkspaceProvisioningService } from './workspace-provisioning.service';
   providers: [
     ProvisioningPolicyService,
     WorkspaceProvisioningService,
+    MemberAddService,
     ProvisioningEnabledGuard,
     OpsCenterServiceJwtGuard,
     ProvisioningJtiStore,

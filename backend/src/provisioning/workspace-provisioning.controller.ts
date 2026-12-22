@@ -27,7 +27,9 @@ import {
   validateSync,
 } from 'class-validator';
 import { OpsCenterServiceJwtGuard, ProvisioningEnabledGuard } from './workspace-provisioning.auth';
-import { parseOptionalEventAt } from './event-at';
+import { parseEventAt, parseOptionalEventAt } from './event-at';
+import { MemberAddService, MemberAddView } from './member-add.service';
+import { roleFromWire } from '../workspaces/workspaces.types';
 import { MemberRemovalService } from './member-removal.service';
 import {
   PatchProvisionedWorkspaceInput,
@@ -228,6 +230,7 @@ export class WorkspaceProvisioningController {
   constructor(
     private readonly provisioning: WorkspaceProvisioningService,
     private readonly removal: MemberRemovalService,
+    private readonly memberAdd: MemberAddService,
   ) {}
 
   @Post()
@@ -294,6 +297,47 @@ export class WorkspaceProvisioningController {
     return { ...view, state: view.status };
   }
 
+  @Post(':workspaceId/members')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Add a person to a workspace (idempotent). Never undoes a removal made in the app.',
+  })
+  @ApiResponse({ status: 200, description: '{workspace_id, subject, role, status}.' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'subject, role or eventAt missing or malformed, or eventAt more than 5 seconds ahead.',
+  })
+  @ApiResponse({ status: 404, description: 'Unknown workspace.' })
+  @ApiResponse({
+    status: 409,
+    description:
+      'code workspace_removed: the person was removed here and stays removed. ' +
+      'code stale_membership_event: the removal is at or after eventAt. Nothing was written.',
+  })
+  async addMember(
+    @Param('workspaceId') workspaceId: string,
+    @Body() body?: Record<string, unknown>,
+  ): Promise<MemberAddView> {
+    const fields = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const subject = typeof fields.subject === 'string' ? fields.subject.trim() : '';
+    if (!subject || subject.length > 255) {
+      throw new BadRequestException('subject is required (1 to 255 characters).');
+    }
+    const roleWire = typeof fields.role === 'string' ? fields.role.trim().toLowerCase() : '';
+    if (!['viewer', 'member', 'manager', 'admin', 'owner'].includes(roleWire)) {
+      throw new BadRequestException('role must be one of viewer, member, manager, admin, owner.');
+    }
+    const eventAt = parseEventAt(fields.eventAt);
+    const workspace = await this.provisioning.findMappedById(workspaceId);
+    return this.memberAdd.add(
+      workspace.id,
+      subject,
+      roleFromWire(roleWire as Parameters<typeof roleFromWire>[0]),
+      eventAt,
+    );
+  }
+
   @Delete(':workspaceId/members/:subject')
   @HttpCode(204)
   @ApiOperation({
@@ -325,6 +369,10 @@ export class WorkspaceProvisioningController {
     if (!key || key.length > 255) return;
     // C11: removing the last active owner is a 409 whose body carries code
     // LAST_ADMIN; a workspace is never orphaned.
-    await this.removal.remove(workspace.id, key, { eventAt, lastOwnerConflict409: true });
+    await this.removal.remove(workspace.id, key, {
+      eventAt,
+      lastOwnerConflict409: true,
+      controlPlane: true,
+    });
   }
 }

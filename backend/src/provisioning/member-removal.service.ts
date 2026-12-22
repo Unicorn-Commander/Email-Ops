@@ -22,10 +22,12 @@ import {
   eventAtIsTooFarAhead,
   lockMemberRows,
   lockPersonKeys,
+  RevokedSource,
   revokePendingInvitationsOf,
   writeRevoked,
   writeRevokedUnderKeys,
 } from '../common/workspace/membership-revocation';
+import { recordControlPlaneAudit } from './control-plane-audit';
 import { KeycloakBrokerService } from '../auth/keycloak-broker.service';
 
 /** What one removal revokes, by credential kind. Counts only, never secrets. */
@@ -82,6 +84,13 @@ export interface MemberRemovalOptions {
    * names the removal lane itself (`member-removal`).
    */
   actorUcUid?: string | null;
+  /**
+   * EO-MEMBER-ADD-1: set ONLY by the control plane's member DELETE route. The
+   * row is marked CONTROL_PLANE (sticky, see `writeRevoked`) and one audit row
+   * is written with the result. Every other caller leaves it off and its
+   * removal is marked WORKSPACE.
+   */
+  controlPlane?: boolean;
 }
 
 const NOTHING: RevocationPlan = {
@@ -196,13 +205,21 @@ export class MemberRemovalService {
     // An `eventAt` more than five seconds ahead of the DATABASE clock is
     // refused whole, before anything is revoked anywhere (Davis included).
     if (options.eventAt && (await eventAtIsTooFarAhead(this.prisma, options.eventAt))) {
+      await this.auditRefusal(workspaceId, subject, options, 'event_at_refused');
       throw new BadRequestException('eventAt is more than 5 seconds in the future.');
     }
     // The last-owner refusal happens BEFORE the Davis revoke: a refused
     // removal must not revoke anything anywhere. The same check runs locked
     // inside the transaction below and stays authoritative; this read-only
     // pass only keeps a doomed removal from reaching Davis.
-    await this.refuseIfLastOwner(workspaceId, subject, options);
+    try {
+      await this.refuseIfLastOwner(workspaceId, subject, options);
+    } catch (error) {
+      if (error instanceof ConflictException || error instanceof BadRequestException) {
+        await this.auditRefusal(workspaceId, subject, options, 'last_admin');
+      }
+      throw error;
+    }
     const people = await this.people(subject);
     const userIds = people.map((user) => user.id);
     const confirmedAtDavis = await this.revokeDeviceKeysAtDavis(workspaceId, userIds);
@@ -319,12 +336,14 @@ export class MemberRemovalService {
 
         // EOREM-1: the row stays, REVOKED, stamped by the database clock in this
         // one statement (after the locks above). Never a delete.
-        await writeRevoked(tx, workspaceId, subject, options.eventAt ?? null);
+        const source: RevokedSource = options.controlPlane ? 'CONTROL_PLANE' : 'WORKSPACE';
+        await writeRevoked(tx, workspaceId, subject, options.eventAt ?? null, source);
         await writeRevokedUnderKeys(
           tx,
           workspaceId,
           subject,
           personKeys.filter((key) => key !== subject),
+          source,
         );
         // The grants hung off the row through ON DELETE CASCADE; the row no
         // longer goes, so they are deleted here. A re-added member starts with
@@ -347,6 +366,16 @@ export class MemberRemovalService {
           options.actorUcUid ?? null,
         );
 
+        // The audit row is part of this transaction: no removal without it.
+        if (options.controlPlane) {
+          await recordControlPlaneAudit(tx, {
+            workspaceId,
+            action: 'REMOVE',
+            result: wasMember ? 'removed' : 'already_removed',
+            subject,
+          });
+        }
+
         return {
           removed: wasMember,
           revoked: {
@@ -365,6 +394,7 @@ export class MemberRemovalService {
     } catch (error) {
       if (error instanceof LastOwnerRefusal) {
         await this.stampDavisConfirmedKeysAfterRefusal(workspaceId, confirmedAtDavis);
+        await this.auditRefusal(workspaceId, subject, options, 'last_admin');
         throw this.lastOwnerError(options);
       }
       throw error;
@@ -383,6 +413,23 @@ export class MemberRemovalService {
       }
     }
     return result;
+  }
+
+  /**
+   * A control-plane removal that was refused (nothing removed) still leaves its
+   * one audit row, written alone. A database error here propagates: the caller
+   * gets a 5xx, never the refusal it would have got.
+   */
+  private async auditRefusal(
+    workspaceId: string,
+    subject: string,
+    options: MemberRemovalOptions,
+    result: string,
+  ): Promise<void> {
+    if (!options.controlPlane) return;
+    await this.prisma.withWorkspace(workspaceId, null, (tx) =>
+      recordControlPlaneAudit(tx, { workspaceId, action: 'REMOVE', result, subject }),
+    );
   }
 
   /** Feature-flag reads go through ConfigService when present, else the env. */
