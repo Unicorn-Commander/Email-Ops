@@ -89,7 +89,9 @@ describe('MailRulesTools', () => {
         enabled: true,
         priority: 10,
       }),
-    ).resolves.toEqual({ rule: ruleView, processing: 'on', processing_note: ON_NOTE });
+    // The rule's fields ride at the top level (plus processing + note), not in
+    // a { rule: ... } wrapper.
+    ).resolves.toEqual({ ...ruleView, processing: 'on', processing_note: ON_NOTE });
 
     expect(mailRules.create).toHaveBeenCalledWith('ws-1', 'uc-user-1', 'mb-1', {
       name: 'Newsletters to archive',
@@ -212,7 +214,7 @@ describe('MailRulesTools', () => {
         match: { all: [{ field: 'fromDomain', op: 'equals', value: 'news.test' }] },
         actions: [{ type: 'ARCHIVE' }],
       }),
-    ).resolves.toEqual({ rule: ruleView, processing: 'off', processing_note: OFF_NOTE });
+    ).resolves.toEqual({ ...ruleView, processing: 'off', processing_note: OFF_NOTE });
   });
 
   it('maps delete to { ok:true } or the standard not-found reason (both carry the note)', async () => {

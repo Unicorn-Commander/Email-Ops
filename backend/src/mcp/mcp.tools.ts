@@ -2136,7 +2136,7 @@ export class MailRulesTools {
       enabled?: boolean;
       priority?: number;
     },
-  ): Promise<{ rule: MailRuleView; processing: InboundProcessingState; processing_note: string }> {
+  ): Promise<MailRuleView & { processing: InboundProcessingState; processing_note: string }> {
     const workspaceId = await this.resolve(user, args.workspace_id);
     const { processing, processing_note } = await this.processingFor(
       user,
@@ -2155,7 +2155,9 @@ export class MailRulesTools {
         actions: args.actions,
       },
     );
-    return { rule, processing, processing_note };
+    // The rule's fields ride at the top level (plus processing + note), so the
+    // answer is the rule itself, not a wrapper around it.
+    return { ...rule, processing, processing_note };
   }
 
   /** Update any subset of a rule's fields; provided fields re-validate as on create. */
@@ -2172,7 +2174,7 @@ export class MailRulesTools {
       priority?: number;
     },
   ): Promise<
-    | { rule: MailRuleView; processing: InboundProcessingState; processing_note: string }
+    | (MailRuleView & { processing: InboundProcessingState; processing_note: string })
     | { status: string; reason: string; processing: InboundProcessingState; processing_note: string }
   > {
     // State read BEFORE the write, like create: a failed read updates nothing.
@@ -2195,8 +2197,9 @@ export class MailRulesTools {
         actions: args.actions,
       },
     );
+    // Like create: the rule's fields ride at the top level, not in a wrapper.
     return view
-      ? { rule: view, processing, processing_note }
+      ? { ...view, processing, processing_note }
       : { status: 'not_found', reason: 'rule not found in this mailbox', processing, processing_note };
   }
 

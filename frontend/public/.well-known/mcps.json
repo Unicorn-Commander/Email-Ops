@@ -2544,7 +2544,7 @@
     },
     {
       "name": "create_mail_rule",
-      "description": "Create an inbound rule on one mailbox: a name, a match tree ({ all / any } groups of { field, op, value } conditions over from/to/subject/fromDomain), and an ordered actions list (MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, STOP). priority auto-assigns past the current max when omitted. The service validates match + actions exactly as on REST — a bad payload is refused, never stored raw. Member-level write; runs AS the calling user. The rule is saved immediately but only RUNS once automatic processing is on for this mailbox; the answer carries processing + processing_note so you know whether it is active yet. Returns { rule, processing, processing_note }.",
+      "description": "Create an inbound rule on one mailbox: a name, a match tree ({ all / any } groups of { field, op, value } conditions over from/to/subject/fromDomain), and an ordered actions list (MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, STOP). priority auto-assigns past the current max when omitted. The service validates match + actions exactly as on REST — a bad payload is refused, never stored raw. Member-level write; runs AS the calling user. The rule is saved immediately but only RUNS once automatic processing is on for this mailbox; the answer carries processing + processing_note so you know whether it is active yet. Returns the created rule’s fields at the top level (id, mailbox_id, name, enabled, priority, match, actions, hit_count, last_hit_at, created_at, updated_at) plus processing and processing_note.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2592,7 +2592,7 @@
     },
     {
       "name": "update_mail_rule",
-      "description": "Update any subset of an inbound rule’s fields (name, enabled, priority, match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. Member-level write; runs AS the calling user. The rule only RUNS once automatic processing is on for this mailbox. Returns { rule, processing, processing_note }, or { status: \"not_found\", reason, processing, processing_note } when the rule is not in this workspace + mailbox.",
+      "description": "Update any subset of an inbound rule’s fields (name, enabled, priority, match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. Member-level write; runs AS the calling user. The rule only RUNS once automatic processing is on for this mailbox. Returns the updated rule’s fields at the top level (id, mailbox_id, name, enabled, priority, match, actions, hit_count, last_hit_at, created_at, updated_at) plus processing and processing_note, or { status: \"not_found\", reason, processing, processing_note } when the rule is not in this workspace + mailbox.",
       "input_schema": {
         "type": "object",
         "properties": {
