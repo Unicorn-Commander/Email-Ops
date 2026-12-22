@@ -582,19 +582,31 @@ describe('adoptEngineAccount (integration, email_ops_app)', () => {
     (zone) => {
       const prevApp = () => app;
       let saved: PrismaService;
+      let savedAppUrl: string;
+      let savedAdminUrl: string;
       beforeAll(async () => {
-        await admin.$executeRawUnsafe(`ALTER ROLE CURRENT_USER SET timezone = '${zone}'`);
-        await admin.$executeRawUnsafe(`ALTER ROLE email_ops_app SET timezone = '${zone}'`);
+        // The zone rides on THESE connections alone, as the options startup
+        // parameter of each URL (both the app pool and its system pool):
+        // never on a role, so a suite running at the same time on this
+        // database server keeps its own sessions.
+        savedAppUrl = process.env.DATABASE_URL!;
+        savedAdminUrl = process.env.ADMIN_DATABASE_URL!;
+        const appUrl = new URL(savedAppUrl);
+        appUrl.searchParams.set('options', `-c timezone=${zone}`);
+        const adminUrl = new URL(savedAdminUrl);
+        adminUrl.searchParams.set('options', `-c timezone=${zone}`);
+        process.env.DATABASE_URL = appUrl.toString();
+        process.env.ADMIN_DATABASE_URL = adminUrl.toString();
         saved = prevApp();
-        // New connections pick up the role setting (the old pools keep theirs).
+        // New connections pick up the zone from their URL (the old pools keep theirs).
         app = new PrismaService();
         await app.$connect();
       });
       afterAll(async () => {
         await app.$disconnect();
         app = saved;
-        await admin.$executeRawUnsafe(`ALTER ROLE CURRENT_USER RESET timezone`);
-        await admin.$executeRawUnsafe(`ALTER ROLE email_ops_app RESET timezone`);
+        process.env.DATABASE_URL = savedAppUrl;
+        process.env.ADMIN_DATABASE_URL = savedAdminUrl;
       });
 
       it('the new connections really run in that zone', async () => {

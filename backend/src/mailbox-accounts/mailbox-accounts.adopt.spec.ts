@@ -288,6 +288,15 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
   const everything = (answer: unknown) =>
     JSON.stringify([logs, audits, answer, tx.mailboxAccount.create.mock.calls]);
 
+  // The whole answer of a failed rotation: tests assert the entire sentence,
+  // so a broken join of the start-over sentence cannot hide in a part of it.
+  const ROTATION_UNCONFIRMED_MESSAGE =
+    'The mail engine did not confirm the password change. The old credential may or ' +
+    'may not still work. The mailbox is registered but NOT active. ' +
+    'To resume, repeat the same request from this workspace with the credential ' +
+    'the source showed; if that is no longer accepted, delete this mailbox, release ' +
+    'it again on the source, then adopt again with the new one-time credential.';
+
   it('happy path: the engine and the row are touched in exactly the designed order', async () => {
     const view = await build().adoptEngineAccount(WS, OWNER_UID, input());
     expect(calls).toEqual([
@@ -538,8 +547,7 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
           code: 'adopt_rotation_unconfirmed',
           state: 'REGISTERED',
         });
-        expect(err.getResponse().message).toContain('may or may not still work');
-        expect(err.getResponse().message).toContain('release it again on the source');
+        expect(err.getResponse().message).toBe(ROTATION_UNCONFIRMED_MESSAGE);
         expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
         expect(rows[0]).toMatchObject({
           provisionState: 'REGISTERED',
@@ -937,7 +945,7 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       const err: any = await run();
       expect(err.getStatus()).toBe(503);
       expect(err.getResponse().message).not.toContain('no credential is needed');
-      expect(err.getResponse().message).toContain('release it again on the source');
+      expect(err.getResponse().message).toBe(ROTATION_UNCONFIRMED_MESSAGE);
       expect(rows[0].adoptRotatedAt).toBeNull();
     });
 
@@ -967,14 +975,50 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       expect(err.getStatus()).toBe(502);
       const body = err.getResponse();
       expect(body.code).toBe('adopt_rotated_unrecorded');
-      expect(body.message).toContain('WAS changed');
-      expect(body.message).toContain('Delete this mailbox, release it again on the source');
+      expect(body.message).toBe(
+        'The login was proven and its password WAS changed, to a new one that nobody holds, ' +
+          'this install included, but the record of that change could not be saved. The ' +
+          'one-time credential no longer works, so a repeat cannot succeed. ' +
+          'Delete this mailbox, release it again on the source, then adopt again with the ' +
+          'new one-time credential.',
+      );
       expect(body.message).not.toContain('no credential is needed');
       expect(body.message).not.toContain('Repeat the same request');
       expect(engine.grantJmapDelegation).not.toHaveBeenCalled();
       expect(rows[0].adoptRotatedAt).toBeNull();
       expect(audits[1]).toContain('detail=rotation_unrecorded');
       expect(everything(err)).not.toContain(CRED);
+    });
+
+    it('the repeat after an unrecorded rotation: the start-over answer, no second password change, the row stays not active', async () => {
+      // First call: the password WAS changed, the write of that fact failed.
+      updateManyHook = ({ data }) => {
+        if (data.adoptRotatedAt) throw new Error('conn reset');
+      };
+      const first: any = await run();
+      expect(first.getStatus()).toBe(502);
+      expect(first.getResponse().code).toBe('adopt_rotated_unrecorded');
+      // The person sends the same request again, once the claim has aged past
+      // the 120 second window. The rotation is unrecorded, so a fresh proof is
+      // needed; behind the changed password the one-time credential is dead.
+      updateManyHook = null;
+      dbNow += 200_000;
+      engine.verifyLogin.mockResolvedValue('invalid');
+      const second: any = await run();
+      expect(second).toBeInstanceOf(ForbiddenException);
+      expect(second.message).toBe(
+        'That credential was not accepted for this address. Delete this mailbox, ' +
+          'release it again on the source, then adopt again with the new one-time ' +
+          'credential.',
+      );
+      expect(engine.setPassword).toHaveBeenCalledTimes(1);
+      expect(rows[0]).toMatchObject({
+        provisionState: 'REGISTERED',
+        active: false,
+        adoptHoldReason: 'rotating',
+        adoptRotatedAt: null,
+      });
+      expect(audits.some((a) => a.includes('refused reason=bad_credential'))).toBe(true);
     });
 
     it('the fact write finds the claim gone: 409, no grant', async () => {
