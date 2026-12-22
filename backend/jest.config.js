@@ -114,6 +114,7 @@ const INTEGRATION_SPECS = [
   'unsubscribe/opt-out.cross-tenant.spec.ts',
   // EOREM-1..7: a removed member stays removed. Real PostgreSQL, runtime role,
   // three session time zones (every fence is SQL: a predicate, a lock, a clock).
+  'provisioning/member-add.integration.spec.ts',
   'provisioning/removed-member.removal.integration.spec.ts',
   // EO-REMOVAL-DEACTIVATE-1: the flag-gated mailbox deactivate on real rows.
   'provisioning/removed-member.mailbox-deactivate.integration.spec.ts',
