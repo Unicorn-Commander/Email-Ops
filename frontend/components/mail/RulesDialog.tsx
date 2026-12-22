@@ -748,13 +748,13 @@ export function RulesDialog({
         <EmptyState
           icon={<FunnelIcon className="h-5 w-5" />}
           title="No rules yet"
-           hint={
-             processing === 'off'
-               ? PROCESSING_OFF_TEXT
-               : processing === 'on'
-                 ? 'Rules automatically file, archive, or mark mail as it arrives — so your inbox sorts itself.'
-                 : 'Rules file, archive, or mark the mail that arrives in this mailbox.'
-           }
+          hint={
+            processing === 'off'
+              ? PROCESSING_OFF_TEXT
+              : processing === 'on'
+                ? 'Rules automatically file, archive, or mark mail as it arrives — so your inbox sorts itself.'
+                : 'Rules file, archive, or mark the mail that arrives in this mailbox.'
+          }
           action={
             <div className="flex flex-col items-center gap-2">
               <Button size="sm" leading={<PlusIcon className="h-3.5 w-3.5" />} onClick={openCreate}>
@@ -1126,15 +1126,15 @@ export function RulesDialog({
       open={open}
       onOpenChange={handleOpenChange}
       title={view === 'list' ? 'Rules' : editing ? 'Edit rule' : 'New rule'}
-       description={
-         processing === 'off'
-           ? PROCESSING_OFF_TEXT
-           : processing === 'on'
-             ? view === 'list'
-               ? `Automatically file, archive, or mark mail as it arrives in ${mailboxLabel}.`
-               : `Runs automatically on new mail in ${mailboxLabel}.`
-             : mailboxLabel
-       }
+      description={
+        processing === 'off'
+          ? PROCESSING_OFF_TEXT
+          : processing === 'on'
+            ? view === 'list'
+              ? `Automatically file, archive, or mark mail as it arrives in ${mailboxLabel}.`
+              : `Runs automatically on new mail in ${mailboxLabel}.`
+            : mailboxLabel
+      }
       count={view === 'list' && load === 'ready' ? rules.length : null}
       footer={view === 'list' ? listFooter : editorFooter}
     >
