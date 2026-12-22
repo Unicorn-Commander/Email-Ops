@@ -85,6 +85,29 @@ export abstract class MailEngineAdminPort {
   ): Promise<EngineProvisionResult>;
 
   /**
+   * Grant delegated engine access on `address` to `delegate` (the same grant
+   * ensureAccount issues inline: without it the mailbox is HALF-BOUND, invisible
+   * to the delegate's JMAP /session accounts map). Idempotent: an
+   * "already granted" answer counts as success. A failed grant reports
+   * `provisioned:false` (fail-closed for callers that gate on readability).
+   * EO-ADOPT-ENGINE-ACCOUNT-1: factored out of ensureAccount byte-for-byte;
+   * ensureAccount calls this and its behavior and failure strings are unchanged.
+   */
+  abstract grantJmapDelegation(address: string, delegate: string): Promise<EngineProvisionResult>;
+
+  /**
+   * Revoke `principal`'s delegated access on `address` (the exact inverse of
+   * grantJmapDelegation). Idempotent: a "not found" answer counts as already
+   * revoked (success). Any other failure fails CLOSED with the fixed error code
+   * `JMAP_DELEGATION_REVOKE_FAILED` (never engine response body text), so a
+   * caller never believes a stale delegation was removed when it was not.
+   * EO-ADOPT-ENGINE-ACCOUNT-1: no production caller yet (the adoption release
+   * path wires it later); revoke only when the principal differs from the
+   * serving install's own principal, per the design.
+   */
+  abstract revokeJmapDelegation(address: string, principal: string): Promise<EngineProvisionResult>;
+
+  /**
    * Force-overwrite the login password of an EXISTING account. Distinct from
    * ensureAccount, which does NOT change the password of an account that already
    * exists (Apache James 409s a plain `PUT /users/{addr}` on an existing user and
