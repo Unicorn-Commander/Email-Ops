@@ -130,6 +130,7 @@ export class MailRulesService {
         mailbox.provider,
         this.mailEngineName,
         mailbox.active,
+        mailbox.waiting,
       );
       return { rules, processing };
     });
@@ -149,7 +150,12 @@ export class MailRulesService {
   ): Promise<InboundProcessingState> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
       const mailbox = await this.assertMailbox(tx, workspaceId, ucUid, mailboxId);
-      return inboundProcessingForProvider(mailbox.provider, this.mailEngineName, mailbox.active);
+      return inboundProcessingForProvider(
+        mailbox.provider,
+        this.mailEngineName,
+        mailbox.active,
+        mailbox.waiting,
+      );
     });
   }
 
@@ -902,10 +908,17 @@ export class MailRulesService {
     ucUid: string | null,
     mailboxId: string,
     opts?: { requireActive?: boolean },
-  ): Promise<{ id: string; provider: string; active: boolean }> {
+  ): Promise<{ id: string; provider: string; active: boolean; waiting: boolean }> {
     const mailbox = await tx.mailboxAccount.findFirst({
       where: { id: mailboxId, workspaceId },
-      select: { id: true, ownerKind: true, ownerKey: true, provider: true, active: true },
+      select: {
+        id: true,
+        ownerKind: true,
+        ownerKey: true,
+        provider: true,
+        active: true,
+        needsReconnectAt: true,
+      },
     });
     if (!mailbox) throw new NotFoundException('Mailbox not found in this workspace.');
     await assertMailboxVisible(tx, workspaceId, ucUid, mailbox);
@@ -919,7 +932,14 @@ export class MailRulesService {
         'Mail rules run only on active mailboxes: this mailbox is inactive.',
       );
     }
-    return { id: mailbox.id, provider: mailbox.provider, active: mailbox.active };
+    return {
+      id: mailbox.id,
+      provider: mailbox.provider,
+      active: mailbox.active,
+      // waiting = the mailbox is stamped needsReconnectAt: the sweep skips it
+      // until the sign-in is repaired, so its rules do not run in that time.
+      waiting: mailbox.needsReconnectAt != null,
+    };
   }
 
   private normalizeName(raw: string): string {

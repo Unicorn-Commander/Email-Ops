@@ -129,14 +129,15 @@ export type InboundProcessingState = 'on' | 'off';
 
 /**
  * Resolve the automatic-processing state for ONE mailbox, from its provider,
- * the active sovereign mail engine, the mailbox's active flag and the two
- * watcher switches. This is the single source of truth for the "processing"
- * field the rule surfaces return, so the UI and the agent-facing tools always
- * tell the same truth:
+ * the active sovereign mail engine, the mailbox's active flag, whether the
+ * mailbox waits for a new sign-in (needsReconnectAt set), and the two watcher
+ * switches. This is the single source of truth for the "processing" field the
+ * rule surfaces return, so the UI and the agent-facing tools always tell the
+ * same truth:
  *
- *   - an INACTIVE mailbox is never polled (the watcher only picks up
- *     active: true mailboxes), so it is 'off' no matter what the switches and
- *     engine say;
+ *   - an INACTIVE mailbox, or one that WAITS FOR A NEW SIGN-IN (the sweep
+ *     skips a stamped mailbox until the sign-in is repaired), is 'off' no
+ *     matter what the switches and engine say;
  *   - the master switch INBOUND_WATCHER_ENABLED is off, or the provider is one
  *     the sweep never polls (external_imap, or any unknown value), so 'off';
  *   - a sovereign (stalwart) mailbox needs the master switch AND a polling
@@ -151,9 +152,10 @@ export function inboundProcessingForProvider(
   provider: string,
   engine: MailEngineName,
   active: boolean,
+  waitingForReconnect: boolean = false,
   getEnv: EnvGetter = defaultGetter,
 ): InboundProcessingState {
-  if (!active) return 'off';
+  if (!active || waitingForReconnect) return 'off';
   if (!inboundWatcherEnabled(getEnv)) return 'off';
   if (provider === 'stalwart') return engine === 'james' ? 'on' : 'off';
   if (provider === 'gmail' || provider === 'microsoft') {

@@ -298,6 +298,28 @@ describe('MailRulesService', () => {
       expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
       restoreEnv(saved);
     });
+
+    it('a mailbox waiting for a new sign-in is off, like an inactive one', async () => {
+      // The sweep skips a stamped mailbox until the sign-in is repaired, so
+      // its rules do not run in that time (james engine, master on, active).
+      const { service } = make({
+        tx: {
+          mailboxAccount: {
+            findFirst: jest.fn().mockResolvedValue({
+              ...mailbox,
+              needsReconnectAt: new Date('2026-12-20T00:00:00.000Z'),
+            }),
+            findMany: jest.fn().mockResolvedValue([]),
+          },
+          mailDomain: { findMany: jest.fn().mockResolvedValue([]) },
+          mailRule: { findMany: jest.fn().mockResolvedValue([]) },
+        },
+      } as any);
+      let saved = saveEnv();
+      setEnv('true', 'true');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      restoreEnv(saved);
+    });
   });
 
   describe('inboundProcessingForProvider (engine x provider, the pure resolution)', () => {
@@ -363,6 +385,19 @@ describe('MailRulesService', () => {
       for (const engine of ['james', 'stalwart', 'none'] as const) {
         expect(inboundProcessingForProvider('stalwart', engine, false)).toBe('off');
         expect(inboundProcessingForProvider('gmail', engine, false)).toBe('off');
+      }
+      restoreEnv(saved);
+    });
+
+    it('a mailbox waiting for a new sign-in is off for every provider and engine, switches on', () => {
+      // The sweep skips a stamped mailbox until the sign-in is repaired, so
+      // its rules do not run in that time.
+      const saved = saveEnv();
+      setEnv('true', 'true');
+      for (const engine of ['james', 'stalwart', 'none'] as const) {
+        expect(inboundProcessingForProvider('stalwart', engine, true, true)).toBe('off');
+        expect(inboundProcessingForProvider('gmail', engine, true, true)).toBe('off');
+        expect(inboundProcessingForProvider('microsoft', engine, true, true)).toBe('off');
       }
       restoreEnv(saved);
     });

@@ -63,11 +63,16 @@ describe('the sender-list sentences (one copy, two surfaces)', () => {
 });
 
 describe('SenderPolicyService.blockingProcessing (the workspace-wide state)', () => {
-  type Row = { id: string; provider: string; active?: boolean };
+  type Row = { id: string; provider: string; active?: boolean; waiting?: boolean };
 
   function make(rows: Row[], engine: 'james' | 'stalwart' = 'james') {
-    // Rows are active by default (an omitted flag reads true, like the schema).
-    const mailboxRows = rows.map((r) => ({ ...r, active: r.active ?? true }));
+    // Rows are active by default (an omitted flag reads true, like the schema);
+    // waiting stamps needsReconnectAt (the sweep skips such a mailbox).
+    const mailboxRows = rows.map((r) => ({
+      ...r,
+      active: r.active ?? true,
+      needsReconnectAt: r.waiting ? new Date('2026-12-20T00:00:00.000Z') : null,
+    }));
     // One double answers BOTH the scope resolver's id query and the service's
     // provider query: an `id: { in }` where narrows, otherwise every row.
     const findMany = jest.fn(async ({ where }: { where: Record<string, any> }) =>
@@ -166,6 +171,28 @@ describe('SenderPolicyService.blockingProcessing (the workspace-wide state)', ()
         { id: 'm2', provider: 'gmail', active: false },
       ]);
       expect(await onlyInactive.svc.blockingProcessing('ws-1', 'uc-1')).toBe('off');
+    } finally {
+      delete process.env.INBOUND_WATCHER_ENABLED;
+    }
+  });
+
+  it('a mailbox waiting for a new sign-in counts as off: it still receives mail the app is not reading', async () => {
+    process.env.INBOUND_WATCHER_ENABLED = 'true';
+    try {
+      // One running mailbox plus one stamped one: the stamped mailbox keeps
+      // the workspace 'partial' (it is not left out like an inactive one).
+      const mixed = make([
+        { id: 'm1', provider: 'stalwart' },
+        { id: 'm2', provider: 'gmail', waiting: true },
+      ]);
+      expect(await mixed.svc.blockingProcessing('ws-1', 'uc-1')).toBe('partial');
+
+      // A workspace whose mailboxes all wait for a sign-in reports 'off'.
+      const onlyWaiting = make([
+        { id: 'm1', provider: 'stalwart', waiting: true },
+        { id: 'm2', provider: 'gmail', waiting: true },
+      ]);
+      expect(await onlyWaiting.svc.blockingProcessing('ws-1', 'uc-1')).toBe('off');
     } finally {
       delete process.env.INBOUND_WATCHER_ENABLED;
     }

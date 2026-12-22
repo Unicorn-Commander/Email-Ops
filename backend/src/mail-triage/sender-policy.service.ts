@@ -105,8 +105,11 @@ export class SenderPolicyService {
    * Inactive mailboxes are left OUT of the count: the watcher never polls them
    * (it picks up active: true only), they receive nothing, so they must not
    * turn an 'on' workspace into 'partial'. A workspace whose mailboxes are all
-   * inactive therefore reports 'off'. The block/allow list is workspace-wide
-   * but only RUNS where the watcher polls, so this is the state the
+   * inactive therefore reports 'off'. A mailbox that WAITS FOR A NEW SIGN-IN
+   * is counted AS 'off' instead: it still receives mail (the provider stores
+   * it) that the app is not reading, so it keeps a mixed workspace 'partial'
+   * rather than let it read 'on'. The block/allow list is workspace-wide but
+   * only RUNS where the watcher polls, so this is the state the
    * sender-policy surface reports.
    */
   async blockingProcessing(
@@ -117,11 +120,18 @@ export class SenderPolicyService {
       const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
       const mailboxes = await tx.mailboxAccount.findMany({
         where: { workspaceId, ...(scope.governed ? { id: { in: scope.ids } } : {}) },
-        select: { provider: true, active: true },
+        select: { provider: true, active: true, needsReconnectAt: true },
       });
       const states = mailboxes
         .filter((m) => m.active)
-        .map((m) => inboundProcessingForProvider(m.provider, this.mailEngineName, m.active));
+        .map((m) =>
+          inboundProcessingForProvider(
+            m.provider,
+            this.mailEngineName,
+            m.active,
+            m.needsReconnectAt != null,
+          ),
+        );
       return aggregateInboundProcessing(states);
     });
   }
