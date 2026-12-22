@@ -143,7 +143,7 @@ function ProductChrome({ children }: { children: ReactNode }) {
 }
 
 
-function Topbar({
+export function Topbar({
   onToggleRail,
   railOpen,
   agentsPaused,
@@ -158,16 +158,23 @@ function Topbar({
   const activeMeta = providerMeta(activeProvider);
   const user = getStoredUser<EmailOpsUser>();
 
+  // EO-HEADER-OVERLAP-1: the bar measures the ROOM it has, not the window. The
+  // right rail and the icon rail steal width the old sm/lg/xl (window) queries
+  // could not see, so the picker spilled over the select and the brand wrapped.
+  // Give way in this order as the container narrows: the Cmd+K hint, then the
+  // "/ Command" suffix, then the brand name, then the picker's label (glyph
+  // only). The stop switch (Pause all agents) is visible wherever it was
+  // before; no control is removed, only hidden when there is no room.
   return (
     <header className="shrink-0 border-b border-subtle bg-surface-raised">
-      <div className="flex h-12 items-center gap-3 pl-3 pr-3.5">
+      <div className="@container flex h-12 items-center gap-3 pl-3 pr-3.5">
         {/* Brand mark — the icon rail is brand-less, so identity lives here (matches /mail). */}
-        <div className="flex items-center gap-2.5 pr-1">
+        <div className="flex shrink-0 items-center gap-2.5 pr-1">
           <div className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-[7px] bg-gradient-to-br from-accent to-[rgb(var(--accent-2))] text-sm font-bold text-white shadow-[0_2px_8px_-1px_rgb(var(--accent)/0.55)]">
             ◐
           </div>
-          <div className="hidden text-[14px] font-semibold tracking-[-0.01em] text-primary sm:block">
-            Email-Ops <span className="font-medium text-tertiary">/ Command</span>
+          <div className="hidden whitespace-nowrap text-[14px] font-semibold tracking-[-0.01em] text-primary @[58rem]:block">
+            Email-Ops <span className="hidden font-medium text-tertiary @[66rem]:inline">/ Command</span>
           </div>
         </div>
 
@@ -177,14 +184,14 @@ function Topbar({
         <div className="hidden min-w-0 items-center gap-2 sm:flex">
           <span
             className={cn(
-              'grid h-9 w-9 place-items-center rounded-full bg-gradient-to-br text-xs font-semibold text-primary ring-1 ring-border',
+              'grid h-9 w-9 shrink-0 place-items-center rounded-full bg-gradient-to-br text-xs font-semibold text-primary ring-1 ring-border',
               activeMeta.accentClass,
             )}
           >
             {activeMeta.initial}
           </span>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <p className="truncate text-sm font-medium text-primary">{activeMeta.mailboxLabel}</p>
               <SpaceSwitcher />
             </div>
@@ -194,7 +201,7 @@ function Topbar({
           </div>
         </div>
 
-        <div className="w-[150px] sm:w-[190px]">
+        <div className="w-[150px] shrink-0 sm:w-[190px]">
           <Select
             aria-label="Active mailbox"
             value={activeProvider}
@@ -215,7 +222,7 @@ function Topbar({
 
         <div className="ml-auto flex items-center gap-2">
           <Tooltip content="Command menu: jump anywhere, run any action (⌘K on the Mail page)">
-            <div className="hidden rounded-token border border-subtle bg-surface-raised px-2.5 py-1.5 text-xs text-tertiary lg:block">
+            <div className="hidden rounded-token border border-subtle bg-surface-raised px-2.5 py-1.5 text-xs text-tertiary @[58rem]:block">
               Cmd+K
             </div>
           </Tooltip>
@@ -241,7 +248,7 @@ function Topbar({
               size="sm"
               onClick={onTogglePause}
               className={cn(
-                'hidden sm:inline-flex',
+                'hidden @[34rem]:inline-flex',
                 agentsPaused && 'border-warning/30 bg-warning-subtle text-warning',
               )}
             >
