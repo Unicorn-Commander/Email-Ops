@@ -1730,8 +1730,8 @@ export class McpService {
           'List one mailbox’s inbound mail rules, priority ascending: each rule’s name, ' +
           'enabled state, priority, match tree, ordered actions, and hit stats. ' +
           'Read-only / member-level. Returns { rules, count, processing, processing_note }; ' +
-          'processing is "on" or "off" for THIS mailbox — "off" means the rules are saved ' +
-          'but automatic processing is switched off for it, so they are not running yet.',
+          'processing is "on" or "off" for THIS mailbox — "off" means the rules do not ' +
+          'run on new mail in this mailbox at the moment.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1751,11 +1751,10 @@ export class McpService {
           'NOTIFY, FORWARD_COPY, STOP). ' +
           'priority auto-assigns past the current max when omitted. The service validates ' +
           'match + actions exactly as on REST: a bad payload is refused, never stored ' +
-          'raw. Member-level write; runs AS the calling user. The rule is saved immediately ' +
-          'but only RUNS once automatic processing is on for this mailbox; the answer ' +
-          'carries processing + processing_note so you know whether it is active yet. ' +
-          'Returns the created rule’s fields at the top level (id, name and so on) plus ' +
-          'processing and processing_note.',
+          'raw. Member-level write; runs AS the calling user. The rule is saved immediately; ' +
+          'it runs on new mail only while processing for this mailbox is on. The answer ' +
+          'carries processing + processing_note. Returns the created rule’s fields at the ' +
+          'top level (id, name and so on) plus processing and processing_note.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),

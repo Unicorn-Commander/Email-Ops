@@ -144,7 +144,7 @@ describe('RulesDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     );
     const text = document.body.textContent ?? '';
     assert.match(text, /so your inbox sorts itself/);
-    assert.doesNotMatch(text, /automatic processing is switched off for this mailbox/);
+    assert.doesNotMatch(text, /They do not run on new mail in this mailbox at the moment./);
   });
 
   it('names the mailbox without promising either outcome when the state is unknown', async () => {
@@ -176,7 +176,7 @@ describe('RulesDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     );
     const text = document.body.textContent ?? '';
     assert.doesNotMatch(text, /so your inbox sorts itself/);
-    assert.doesNotMatch(text, /automatic processing is switched off for this mailbox/);
+    assert.doesNotMatch(text, /They do not run on new mail in this mailbox at the moment./);
     assert.doesNotMatch(text, /Automatically file, archive, or mark mail as it arrives in owner@example\.test\./);
   });
 });

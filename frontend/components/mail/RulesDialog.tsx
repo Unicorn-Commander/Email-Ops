@@ -55,7 +55,7 @@ const EXTERNAL_ACTION_NOTE = 'not available on connected mailboxes';
 // filing, when the mailbox's processing is actually switched off. Kept in one
 // place so the empty state and the list/editor descriptions never drift.
 export const PROCESSING_OFF_TEXT =
-  'Rules are saved but do not run yet: automatic processing is switched off for this mailbox.';
+  'Rules are saved. They do not run on new mail in this mailbox at the moment.';
 
 /** A folder the "Move to folder…" destination can target. */
 export interface RuleFolderOption {

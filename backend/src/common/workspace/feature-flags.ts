@@ -167,12 +167,14 @@ export function inboundProcessingForProvider(
 /**
  * The human-readable sentence a surface shows for a mailbox's processing state,
  * so the UI and the MCP tools cannot drift apart. When off it is the exact copy
- * the rules surface renders: the rules are saved but not running yet.
+ * the rules surface renders. The sentence names no reason (a mailbox can be off
+ * for several: a switch, the engine, its active flag, or a waiting sign-in), so
+ * it only states what is true at the moment.
  */
 export function inboundProcessingNote(state: InboundProcessingState): string {
   return state === 'on'
     ? 'Rules run automatically on new mail for this mailbox.'
-    : 'Rules are saved but do not run yet: automatic processing is switched off for this mailbox.';
+    : 'Rules are saved. They do not run on new mail in this mailbox at the moment.';
 }
 
 /**
@@ -214,10 +216,10 @@ export function aggregateInboundProcessing(
  */
 export function inboundWorkspaceProcessingNote(state: WorkspaceProcessingState): string {
   if (state === 'partial') {
-    return 'This list is saved. It does not run yet for some of the mailboxes you can see.';
+    return 'This list is saved. It does not run at the moment for some of the mailboxes you can see.';
   }
   if (state === 'off') {
-    return 'This list is saved but does not run yet: automatic processing is switched off for the mailboxes you can see.';
+    return 'This list is saved. It does not run at the moment for the mailboxes you can see.';
   }
   return '';
 }

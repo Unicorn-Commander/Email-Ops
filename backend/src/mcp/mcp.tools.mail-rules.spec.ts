@@ -203,7 +203,7 @@ describe('MailRulesTools', () => {
 
   it('attaches the off note when the mailbox does not process automatically', async () => {
     const OFF_NOTE =
-      'Rules are saved but do not run yet: automatic processing is switched off for this mailbox.';
+      'Rules are saved. They do not run on new mail in this mailbox at the moment.';
     (mailRules.processingFor as jest.Mock).mockResolvedValue('off');
     (mailRules.create as jest.Mock).mockResolvedValue(ruleView);
 

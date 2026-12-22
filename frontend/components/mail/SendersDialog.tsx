@@ -40,8 +40,8 @@ type Load = 'loading' | 'ready' | 'error';
 export function senderListNoticeText(state: SenderProcessingState | null): string | null {
   if (state !== 'off' && state !== 'partial') return null;
   return state === 'off'
-    ? 'This list is saved but does not run yet: automatic processing is switched off for the mailboxes you can see.'
-    : 'This list is saved. It does not run yet for some of the mailboxes you can see.';
+    ? 'This list is saved. It does not run at the moment for the mailboxes you can see.'
+    : 'This list is saved. It does not run at the moment for some of the mailboxes you can see.';
 }
 
 function messageOf(err: unknown, fallback: string): string {

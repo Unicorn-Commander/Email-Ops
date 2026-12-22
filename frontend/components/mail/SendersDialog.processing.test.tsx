@@ -69,10 +69,9 @@ let SendersDialog: typeof import('./SendersDialog').SendersDialog;
 
 // The exact copy the dialog must show, keyed by the workspace's processing
 // state: one pair of sentences for every list (blocked, trusted, or both).
-const OFF_LIST =
-  'This list is saved but does not run yet: automatic processing is switched off for the mailboxes you can see.';
+const OFF_LIST = 'This list is saved. It does not run at the moment for the mailboxes you can see.';
 const PARTIAL_LIST =
-  'This list is saved. It does not run yet for some of the mailboxes you can see.';
+  'This list is saved. It does not run at the moment for some of the mailboxes you can see.';
 
 type Processing = 'on' | 'off' | 'partial' | undefined;
 
@@ -170,7 +169,7 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
     );
     assert.doesNotMatch(
       document.body.textContent ?? '',
-      /does not run yet for some of the mailboxes/,
+      /does not run at the moment for some of the mailboxes/,
     );
   });
 
@@ -185,7 +184,10 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
       },
       { timeout: 5000 },
     );
-    assert.doesNotMatch(document.body.textContent ?? '', /automatic processing is switched off/);
+    assert.doesNotMatch(
+      document.body.textContent ?? '',
+      /does not run at the moment for the mailboxes you can see\./,
+    );
   });
 
   it('shows no notice for blocked senders while every mailbox processes', async () => {
@@ -200,7 +202,7 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
       },
       { timeout: 5000 },
     );
-    assert.doesNotMatch(document.body.textContent ?? '', /does not run yet/);
+    assert.doesNotMatch(document.body.textContent ?? '', /does not run at the moment/);
   });
 
   it('shows the same notice when only trusted senders are saved', async () => {
@@ -258,7 +260,7 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
       },
       { timeout: 5000 },
     );
-    assert.doesNotMatch(document.body.textContent ?? '', /does not run yet/);
+    assert.doesNotMatch(document.body.textContent ?? '', /does not run at the moment/);
   });
 
   it('claims nothing when the answer has no processing field', async () => {
@@ -273,6 +275,6 @@ describe('SendersDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
       },
       { timeout: 5000 },
     );
-    assert.doesNotMatch(document.body.textContent ?? '', /does not run yet/);
+    assert.doesNotMatch(document.body.textContent ?? '', /does not run at the moment/);
   });
 });

@@ -41,9 +41,10 @@ So:
 - A connected mailbox that is waiting for a new sign-in is not read until its
   owner signs in again, so its rules do not run in that time.
 
-When the state is off, the Rules dialog says the rules are saved but do not run
-yet. Nothing is lost: turn the switch on and the saved rules start acting on new
-mail without changing anything you have set up.
+When the state is off, the Rules dialog says the rules are saved and do not run
+on new mail in that mailbox at the moment. Nothing is lost: turn the switch on
+and the saved rules start acting on new mail without changing anything you have
+set up.
 
 ## What a rule holds
 

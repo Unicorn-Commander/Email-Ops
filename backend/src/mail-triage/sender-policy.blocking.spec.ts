@@ -31,10 +31,10 @@ describe('aggregateInboundProcessing (the pure aggregation)', () => {
 describe('inboundWorkspaceProcessingNote (the exact copy)', () => {
   it('off and partial carry their sentences; on is empty', () => {
     expect(inboundWorkspaceProcessingNote('off')).toBe(
-      'This list is saved but does not run yet: automatic processing is switched off for the mailboxes you can see.',
+      'This list is saved. It does not run at the moment for the mailboxes you can see.',
     );
     expect(inboundWorkspaceProcessingNote('partial')).toBe(
-      'This list is saved. It does not run yet for some of the mailboxes you can see.',
+      'This list is saved. It does not run at the moment for some of the mailboxes you can see.',
     );
     expect(inboundWorkspaceProcessingNote('on')).toBe('');
   });
