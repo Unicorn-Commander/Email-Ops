@@ -1,0 +1,124 @@
+import { PrismaService } from '../prisma/prisma.service';
+import { StalwartPort } from '../stalwart/stalwart.port';
+import {
+  aggregateInboundProcessing,
+  inboundWorkspaceProcessingNote,
+} from '../common/workspace/feature-flags';
+import { SenderPolicyService } from './sender-policy.service';
+
+/**
+ * The workspace-wide processing state the sender-policy surface reports:
+ * hermetic (no DB) — the pure aggregation, the exact off/partial copy, and the
+ * service's resolve-then-aggregate path over a fake transaction. The governed
+ * visibility itself is resolveMailboxScope's job (its own specs); here the
+ * ungoverned caller sees every mailbox of the workspace.
+ */
+describe('aggregateInboundProcessing (the pure aggregation)', () => {
+  it('no visible mailboxes is off', () => {
+    expect(aggregateInboundProcessing([])).toBe('off');
+  });
+
+  it('all on is on, all off is off, mixed is partial', () => {
+    expect(aggregateInboundProcessing(['on', 'on'])).toBe('on');
+    expect(aggregateInboundProcessing(['off', 'off'])).toBe('off');
+    expect(aggregateInboundProcessing(['on', 'off'])).toBe('partial');
+    expect(aggregateInboundProcessing(['off', 'on', 'off'])).toBe('partial');
+  });
+});
+
+describe('inboundWorkspaceProcessingNote (the exact copy)', () => {
+  it('off and partial carry their sentences; on is empty', () => {
+    expect(inboundWorkspaceProcessingNote('off')).toBe(
+      'Blocking is saved but does not run yet: automatic processing is switched off for this mailbox.',
+    );
+    expect(inboundWorkspaceProcessingNote('partial')).toBe(
+      'Blocking is saved. It does not run yet for some mailboxes of this workspace.',
+    );
+    expect(inboundWorkspaceProcessingNote('on')).toBe('');
+  });
+});
+
+describe('SenderPolicyService.blockingProcessing (the workspace-wide state)', () => {
+  type Row = { id: string; provider: string };
+
+  function make(rows: Row[], engine: 'james' | 'stalwart' = 'james') {
+    // One double answers BOTH the scope resolver's id query and the service's
+    // provider query: an `id: { in }` where narrows, otherwise every row.
+    const findMany = jest.fn(
+      async ({ where }: { where: Record<string, any> }) =>
+        where.id?.in
+          ? rows.filter((r) => (where.id.in as string[]).includes(r.id))
+          : rows,
+    );
+    const tx = { mailboxAccount: { findMany } };
+    // No membership/user on the double: the caller is ungoverned, so the
+    // scope covers every mailbox of the workspace.
+    const prisma = {
+      withWorkspace: jest.fn((_ws: string, _uc: string | null, fn: (t: unknown) => unknown) =>
+        fn(tx),
+      ),
+    } as unknown as PrismaService;
+    const stalwart = { name: engine } as unknown as StalwartPort;
+    const svc = new SenderPolicyService(prisma, stalwart);
+    return { svc, findMany };
+  }
+
+  it('James engine + master on: all-sovereign is on, a mixed workspace is partial', async () => {
+    process.env.INBOUND_WATCHER_ENABLED = 'true';
+    try {
+      const all = make([
+        { id: 'm1', provider: 'stalwart' },
+        { id: 'm2', provider: 'stalwart' },
+      ]);
+      expect(await all.svc.blockingProcessing('ws-1', 'uc-1')).toBe('on');
+
+      const mixed = make([
+        { id: 'm1', provider: 'stalwart' },
+        { id: 'm2', provider: 'external_imap' },
+      ]);
+      expect(await mixed.svc.blockingProcessing('ws-1', 'uc-1')).toBe('partial');
+    } finally {
+      delete process.env.INBOUND_WATCHER_ENABLED;
+    }
+  });
+
+  it('a sovereign workspace reads off under the legacy engine, and off with the master off', async () => {
+    process.env.INBOUND_WATCHER_ENABLED = 'true';
+    try {
+      // The legacy Stalwart engine has no inbound poll: only James polls.
+      const legacy = make([{ id: 'm1', provider: 'stalwart' }], 'stalwart');
+      expect(await legacy.svc.blockingProcessing('ws-1', 'uc-1')).toBe('off');
+    } finally {
+      delete process.env.INBOUND_WATCHER_ENABLED;
+    }
+
+    // Master switch off (the default): even on James nothing runs.
+    const dormant = make([{ id: 'm1', provider: 'stalwart' }]);
+    expect(await dormant.svc.blockingProcessing('ws-1', 'uc-1')).toBe('off');
+  });
+
+  it('an external OAuth mailbox still needs the external switch, on any engine', async () => {
+    const savedMaster = process.env.INBOUND_WATCHER_ENABLED;
+    const savedExternal = process.env.INBOUND_WATCHER_EXTERNAL_ENABLED;
+    try {
+      process.env.INBOUND_WATCHER_ENABLED = 'true';
+      process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = 'true';
+      const both = make([{ id: 'm1', provider: 'gmail' }]);
+      expect(await both.svc.blockingProcessing('ws-1', 'uc-1')).toBe('on');
+
+      process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = 'false';
+      const externalOff = make([{ id: 'm1', provider: 'gmail' }]);
+      expect(await externalOff.svc.blockingProcessing('ws-1', 'uc-1')).toBe('off');
+    } finally {
+      if (savedMaster === undefined) delete process.env.INBOUND_WATCHER_ENABLED;
+      else process.env.INBOUND_WATCHER_ENABLED = savedMaster;
+      if (savedExternal === undefined) delete process.env.INBOUND_WATCHER_EXTERNAL_ENABLED;
+      else process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = savedExternal;
+    }
+  });
+
+  it('a workspace with no visible mailboxes is off', async () => {
+    const empty = make([]);
+    expect(await empty.svc.blockingProcessing('ws-1', 'uc-1')).toBe('off');
+  });
+});

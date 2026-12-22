@@ -249,7 +249,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'set_sender_policy',
       description:
-        'Add/update a sender block (BLOCK) or trust (ALLOW) rule — an exact ADDRESS or a whole DOMAIN. Stored immediately, but the app enforces it on inbound triage only while automatic processing is running for the affected mailboxes (it is a saved rule until then); it also feeds the mail engine’s inbound spam filter once that engine is live (BLOCK → Spam; ALLOW → never-spam). Runs AS the calling user, member-level. Upserts on (scope, pattern).',
+        'Add/update a sender block (BLOCK) or trust (ALLOW) rule — an exact ADDRESS or a whole DOMAIN. Stored immediately, but the app enforces it on inbound triage only while automatic processing is running for the affected mailboxes (it is a saved rule until then); it also feeds the mail engine’s inbound spam filter once that engine is live (BLOCK → Spam; ALLOW → never-spam). Runs AS the calling user, member-level. Upserts on (scope, pattern). Returns { status, sender_policy, processing, processing_note }; processing is the workspace’s automatic-processing state as you can see it — "on" (every mailbox you can see processes), "off" (none do), or "partial" (some do, some don’t) — and processing_note is the human sentence for it (empty when on).',
       input_schema: {
         type: 'object',
         properties: {

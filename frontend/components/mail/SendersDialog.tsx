@@ -22,10 +22,21 @@ import {
   setSenderPolicy,
   type SenderKind,
   type SenderPolicyView,
+  type SenderProcessingState,
   type SenderScope,
 } from '@/lib/mailApi';
 
 type Load = 'loading' | 'ready' | 'error';
+
+/**
+ * The exact copy shown when blocked senders are saved but not running yet,
+ * keyed by the workspace's processing state. Kept in sync with the backend's
+ * inboundWorkspaceProcessingNote, so the UI and the agent tools cannot drift.
+ */
+export const BLOCKING_NOT_RUNNING_TEXT: Record<'off' | 'partial', string> = {
+  off: 'Blocking is saved but does not run yet: automatic processing is switched off for this mailbox.',
+  partial: 'Blocking is saved. It does not run yet for some mailboxes of this workspace.',
+};
 
 function messageOf(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.message;
@@ -46,6 +57,9 @@ export function SendersDialog({
   const [load, setLoad] = useState<Load>('loading');
   const [error, setError] = useState<string | null>(null);
   const [policies, setPolicies] = useState<SenderPolicyView[]>([]);
+  // The workspace's processing state (null until the list lands): blocked
+  // senders run only where the watcher polls, so 'off'/'partial' is shown.
+  const [processing, setProcessing] = useState<SenderProcessingState | null>(null);
 
   // Add-form state.
   const [scope, setScope] = useState<SenderScope>('ADDRESS');
@@ -61,6 +75,7 @@ export function SendersDialog({
   const refresh = useCallback(async () => {
     if (!workspaceId) {
       setPolicies([]);
+      setProcessing(null);
       setLoad('ready');
       return;
     }
@@ -68,6 +83,7 @@ export function SendersDialog({
     try {
       const res = await listSenderPolicies(workspaceId);
       setPolicies(res.items);
+      setProcessing(res.processing);
       setError(null);
       setLoad('ready');
     } catch (err) {
@@ -86,6 +102,7 @@ export function SendersDialog({
     setFormError(null);
     setAdding(false);
     setRemovingId(null);
+    setProcessing(null);
     void refresh();
   }, [open, refresh]);
 
@@ -247,6 +264,14 @@ export function SendersDialog({
           </div>
         ) : (
           <div className="space-y-4">
+            {blocked.length > 0 && processing !== null && processing !== 'on' ? (
+              <p
+                role="status"
+                className="rounded-token border border-subtle bg-surface-base/40 px-3 py-2.5 text-xs text-tertiary"
+              >
+                {BLOCKING_NOT_RUNNING_TEXT[processing]}
+              </p>
+            ) : null}
             <PolicyGroup
               title="Blocked"
               tone="danger"

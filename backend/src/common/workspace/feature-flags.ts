@@ -168,6 +168,47 @@ export function inboundProcessingNote(state: InboundProcessingState): string {
 }
 
 /**
+ * The workspace-wide automatic-processing state, aggregated from the states of
+ * the mailboxes the caller can see:
+ *
+ *   - 'on'      every visible mailbox processes automatically;
+ *   - 'partial' some do and some do not (mixed providers/switches in view);
+ *   - 'off'     none do — including a caller who can see no mailbox at all.
+ *
+ * Workspace-wide surfaces (the sender block/allow list) use it: their rules
+ * apply to the whole workspace but only RUN where the watcher polls.
+ */
+export type WorkspaceProcessingState = 'on' | 'off' | 'partial';
+
+/** Aggregate per-mailbox processing states into the workspace-wide state. */
+export function aggregateInboundProcessing(
+  states: InboundProcessingState[],
+): WorkspaceProcessingState {
+  if (states.length === 0) return 'off';
+  const onCount = states.filter((s) => s === 'on').length;
+  if (onCount === states.length) return 'on';
+  if (onCount === 0) return 'off';
+  return 'partial';
+}
+
+/**
+ * The human-readable sentence a workspace-wide surface shows for the
+ * workspace's processing state, so the UI and the MCP tools cannot drift
+ * apart. When on there is nothing to warn about, so the note is empty.
+ */
+export function inboundWorkspaceProcessingNote(
+  state: WorkspaceProcessingState,
+): string {
+  if (state === 'partial') {
+    return 'Blocking is saved. It does not run yet for some mailboxes of this workspace.';
+  }
+  if (state === 'off') {
+    return 'Blocking is saved but does not run yet: automatic processing is switched off for this mailbox.';
+  }
+  return '';
+}
+
+/**
  * The global switch for autonomous (agent-initiated) external sends (Wave 7).
  *
  * DEFAULT ON == today's behavior when the variable is unset. EO-CONFIG-2: the

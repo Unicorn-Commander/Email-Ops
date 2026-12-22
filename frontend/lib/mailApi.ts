@@ -251,9 +251,18 @@ export interface SenderPolicyBody {
   reason?: string;
 }
 
+/** The workspace's automatic-processing state (see the backend resolver). */
+export type SenderProcessingState = 'on' | 'off' | 'partial';
+
 export interface SenderPoliciesResponse {
   items: SenderPolicyView[];
   count: number;
+  /**
+   * 'on' when every mailbox you can see processes automatically, 'off' when
+   * none do, 'partial' when some do and some don't. Blocked senders run only
+   * where the watcher polls.
+   */
+  processing: SenderProcessingState;
 }
 
 export interface MailMailboxesResponse {

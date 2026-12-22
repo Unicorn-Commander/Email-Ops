@@ -13,12 +13,32 @@
 
 import { Injectable } from '@nestjs/common';
 import { SenderPolicy, SenderPolicyKind, SenderPolicyScope } from '@prisma/client';
+import { resolveMailboxScope } from '../common/mailbox/mailbox-scope';
+import {
+  MailEngineName,
+  WorkspaceProcessingState,
+  aggregateInboundProcessing,
+  inboundProcessingForProvider,
+} from '../common/workspace/feature-flags';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
+import { StalwartPort } from '../stalwart/stalwart.port';
 import { SenderPolicyView, SetSenderPolicyInput } from './mail-triage.types';
 
 @Injectable()
 export class SenderPolicyService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly stalwart: StalwartPort,
+  ) {}
+
+  /**
+   * The active sovereign engine as its log-safe name. The DI layer always
+   * resolves the port to the James or the legacy Stalwart client, so the name
+   * is exactly one of those two.
+   */
+  private get mailEngineName(): MailEngineName {
+    return this.stalwart.name === 'james' ? 'james' : 'stalwart';
+  }
 
   /** Normalize a raw match value for a scope (lowercase; strip a leading '@' on a domain). */
   normalize(scope: SenderPolicyScope, raw: string): string {
@@ -74,6 +94,31 @@ export class SenderPolicyService {
         take: 1000,
       });
       return rows.map((r) => this.toView(r));
+    });
+  }
+
+  /**
+   * The workspace's automatic-processing state as seen by the caller: each
+   * mailbox the caller can see (the same visibility as the mailbox list) is
+   * resolved with the single-source-of-truth provider+engine rule, then
+   * aggregated — 'on' when all run, 'off' when none do, 'partial' when mixed.
+   * The block/allow list is workspace-wide but only RUNS where the watcher
+   * polls, so this is the state the sender-policy surface reports.
+   */
+  async blockingProcessing(
+    workspaceId: string,
+    ucUid: string | null,
+  ): Promise<WorkspaceProcessingState> {
+    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      const scope = await resolveMailboxScope(tx, workspaceId, ucUid);
+      const mailboxes = await tx.mailboxAccount.findMany({
+        where: { workspaceId, ...(scope.governed ? { id: { in: scope.ids } } : {}) },
+        select: { provider: true },
+      });
+      const states = mailboxes.map((m) =>
+        inboundProcessingForProvider(m.provider, this.mailEngineName),
+      );
+      return aggregateInboundProcessing(states);
     });
   }
 

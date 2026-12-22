@@ -50,7 +50,9 @@ import { MembershipService } from '../common/workspace/membership.service';
 import { listMyWorkspaces, MyWorkspace } from '../common/workspace/list-my-workspaces';
 import {
   InboundProcessingState,
+  WorkspaceProcessingState,
   inboundProcessingNote,
+  inboundWorkspaceProcessingNote,
   tenancyEnabled,
 } from '../common/workspace/feature-flags';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
@@ -332,20 +334,35 @@ export class EmailOpsTools {
     return { status: 'ok', disposition: view };
   }
 
-  /** Block or allow (trust) a sender — exact address or whole domain. */
+  /**
+   * Block or allow (trust) a sender — exact address or whole domain. The
+   * workspace's processing state is read BEFORE the write, like the rule
+   * tools: if the read fails, the rule is not written either.
+   */
   async setSenderPolicy(
     user: User,
     args: { workspace_id?: string; scope?: string; pattern: string; kind: string; reason?: string },
-  ): Promise<{ status: string; sender_policy: unknown }> {
+  ): Promise<{
+    status: string;
+    sender_policy: unknown;
+    processing: WorkspaceProcessingState;
+    processing_note: string;
+  }> {
     const ucUid = ucUidOf(user as WithWorkspaceClaim);
     const workspaceId = await this.resolve(user, args.workspace_id);
+    const processing = await this.senderPolicy.blockingProcessing(workspaceId, ucUid);
     const rule = await this.senderPolicy.set(workspaceId, ucUid, {
       scope: (args.scope ?? 'ADDRESS') as SenderPolicyScope,
       pattern: args.pattern,
       kind: args.kind as SenderPolicyKind,
       reason: args.reason ?? null,
     });
-    return { status: 'ok', sender_policy: rule };
+    return {
+      status: 'ok',
+      sender_policy: rule,
+      processing,
+      processing_note: inboundWorkspaceProcessingNote(processing),
+    };
   }
 
   // ── Email-steward tools (observability for a Mail-Ops agent) ───────────
