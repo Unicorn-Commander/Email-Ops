@@ -55,18 +55,23 @@ export class MailRulesController {
 
   @Get()
   @ApiOperation({ summary: "List a mailbox's inbound mail rules (priority asc)." })
-  @ApiResponse({ status: 200, description: '{ rules: MailRuleView[] }' })
+  @ApiResponse({
+    status: 200,
+    description: '{ rules: MailRuleView[], processing: "on" | "off" }',
+  })
   async list(
     @ResolvedWorkspace() workspaceId: string,
     @CurrentUser() user: User,
     @Param('mailboxId') mailboxId: string,
   ) {
-    const rules = await this.rules.list(
+    // The service answers { rules, processing }: the mailbox's automatic
+    // processing state rides alongside the rules so the UI can say whether they
+    // actually run, without a second request.
+    return this.rules.list(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       mailboxId,
     );
-    return { rules };
   }
 
   @RequireWorkspaceRole(WorkspaceRole.MEMBER)

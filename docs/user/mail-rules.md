@@ -11,6 +11,36 @@ Rules are per mailbox. Each mailbox has its own list of rules, and a rule only
 ever acts on mail in the mailbox it belongs to.
 <!-- backend/prisma/schema.prisma:1134-1155 -->
 
+## Does it run automatically?
+
+A rule only runs when automatic processing is switched on for that mailbox.
+Email-Ops ships with it off, so a fresh install stores your rules but does not
+act on arriving mail until an operator turns it on. The current state is shown
+in the Rules dialog, and it rides along in the rule lists returned to you (a
+`processing` field) and to connected agents (a `processing_note` line), so
+nothing quietly promises to run.
+
+Two switches control it, both off by default:
+
+- **Master switch (`INBOUND_WATCHER_ENABLED`).** Turns the automatic sweep on
+  or off. While it is off, no mailbox's rules run.
+- **External switch (`INBOUND_WATCHER_EXTERNAL_ENABLED`).** Only matters for
+  connected Gmail and Microsoft mailboxes. A connected mailbox runs its rules
+  only when the master switch is on and this switch is on too.
+
+So:
+
+- A Stalwart mailbox (your own Email-Ops mail) runs its rules when the master
+  switch is on.
+- A connected Gmail or Microsoft mailbox needs both switches on.
+- A mailbox whose mail is only imported (external IMAP) never runs rules here,
+  so it is always shown as off.
+
+When the state is off, the Rules dialog says the rules are saved but do not run
+yet. Nothing is lost: turn the switch on and the saved rules start acting on new
+mail without changing anything you have set up.
+<!-- backend/src/common/workspace/feature-flags.ts:113-162; backend/src/mail-rules/mail-rules.service.ts:94-118; frontend/components/mail/RulesDialog.tsx:1124-1131 -->
+
 ## What a rule holds
 
 Every rule has these parts:

@@ -124,6 +124,44 @@ export function inboundWatcherExternalEnabled(getEnv: EnvGetter = defaultGetter)
   return truthy(getEnv('INBOUND_WATCHER_EXTERNAL_ENABLED'), false);
 }
 
+/** Whether arriving mail at a mailbox is processed automatically at all. */
+export type InboundProcessingState = 'on' | 'off';
+
+/**
+ * Resolve the automatic-processing state for ONE mailbox, from its provider
+ * and the two watcher switches. This is the single source of truth for the
+ * "processing" field the rule surfaces return, so the UI and the agent-facing
+ * tools always tell the same truth:
+ *
+ *   - the master switch INBOUND_WATCHER_ENABLED is off, or the provider is one
+ *     the sweep never polls (external_imap, or any unknown value), so 'off';
+ *   - a sovereign (stalwart) mailbox needs only the master switch, so 'on';
+ *   - an external OAuth mailbox (gmail / microsoft) needs BOTH switches, so
+ *     'on' only when the external switch is on too.
+ */
+export function inboundProcessingForProvider(
+  provider: string,
+  getEnv: EnvGetter = defaultGetter,
+): InboundProcessingState {
+  if (!inboundWatcherEnabled(getEnv)) return 'off';
+  if (provider === 'stalwart') return 'on';
+  if (provider === 'gmail' || provider === 'microsoft') {
+    return inboundWatcherExternalEnabled(getEnv) ? 'on' : 'off';
+  }
+  return 'off';
+}
+
+/**
+ * The human-readable sentence a surface shows for a mailbox's processing state,
+ * so the UI and the MCP tools cannot drift apart. When off it is the exact copy
+ * the rules surface renders: the rules are saved but not running yet.
+ */
+export function inboundProcessingNote(state: InboundProcessingState): string {
+  return state === 'on'
+    ? 'Rules run automatically on new mail for this mailbox.'
+    : 'Rules are saved but do not run yet: automatic processing is switched off for this mailbox.';
+}
+
 /**
  * The global switch for autonomous (agent-initiated) external sends (Wave 7).
  *
@@ -189,6 +227,8 @@ export type MailEngineName = 'james' | 'stalwart' | 'none';
  *   - mailEngine                the sovereign engine name: james | stalwart | none
  *   - cleanerEngineConfigured   CLEANER_ENGINE_URL set
  *   - production                NODE_ENV is production
+ *   - inboundWatcherOn          INBOUND_WATCHER_ENABLED   (default OFF)
+ *   - inboundWatcherExternalOn  INBOUND_WATCHER_EXTERNAL_ENABLED (default OFF)
  *
  * PURE: it reads only through `getEnv` and the passed `mailEngine` string, so a
  * unit test drives it with a fake getter + engine name and asserts the shape
@@ -203,6 +243,8 @@ export interface EmailOpsControls {
   mailEngine: MailEngineName;
   cleanerEngineConfigured: boolean;
   production: boolean;
+  inboundWatcherOn: boolean;
+  inboundWatcherExternalOn: boolean;
 }
 
 /**
@@ -224,5 +266,7 @@ export function buildEmailOpsControls(
     mailEngine,
     cleanerEngineConfigured: (getEnv('CLEANER_ENGINE_URL') ?? '').trim() !== '',
     production: (getEnv('NODE_ENV') ?? '').trim().toLowerCase() === 'production',
+    inboundWatcherOn: inboundWatcherEnabled(getEnv),
+    inboundWatcherExternalOn: inboundWatcherExternalEnabled(getEnv),
   };
 }

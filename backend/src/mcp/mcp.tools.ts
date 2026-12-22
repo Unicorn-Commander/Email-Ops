@@ -48,7 +48,11 @@ import {
 } from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
 import { listMyWorkspaces, MyWorkspace } from '../common/workspace/list-my-workspaces';
-import { tenancyEnabled } from '../common/workspace/feature-flags';
+import {
+  InboundProcessingState,
+  inboundProcessingNote,
+  tenancyEnabled,
+} from '../common/workspace/feature-flags';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { EmailService } from '../email/email.service';
 import { AttachmentView, MailFolder } from '../email/email.types';
@@ -2091,18 +2095,28 @@ export class MailRulesTools {
     private readonly mailRules: MailRulesService,
   ) {}
 
-  /** List one mailbox's inbound rules, priority ascending. */
+  /** List one mailbox's inbound rules, priority ascending, + its processing state. */
   async listMailRules(
     user: User,
     args: { workspace_id?: string; mailbox_id: string },
-  ): Promise<{ rules: MailRuleView[]; count: number }> {
+  ): Promise<{
+    rules: MailRuleView[];
+    count: number;
+    processing: InboundProcessingState;
+    processing_note: string;
+  }> {
     const workspaceId = await this.resolve(user, args.workspace_id);
-    const rules = await this.mailRules.list(
+    const { rules, processing } = await this.mailRules.list(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       args.mailbox_id,
     );
-    return { rules, count: rules.length };
+    return {
+      rules,
+      count: rules.length,
+      processing,
+      processing_note: inboundProcessingNote(processing),
+    };
   }
 
   /** Create a rule (the service validates name/match/actions + the per-mailbox cap). */
@@ -2117,9 +2131,9 @@ export class MailRulesTools {
       enabled?: boolean;
       priority?: number;
     },
-  ): Promise<MailRuleView> {
+  ): Promise<{ rule: MailRuleView; processing: InboundProcessingState; processing_note: string }> {
     const workspaceId = await this.resolve(user, args.workspace_id);
-    return this.mailRules.create(
+    const rule = await this.mailRules.create(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       args.mailbox_id,
@@ -2131,6 +2145,12 @@ export class MailRulesTools {
         actions: args.actions,
       },
     );
+    const { processing, processing_note } = await this.processingFor(
+      user,
+      workspaceId,
+      args.mailbox_id,
+    );
+    return { rule, processing, processing_note };
   }
 
   /** Update any subset of a rule's fields; provided fields re-validate as on create. */
@@ -2146,7 +2166,10 @@ export class MailRulesTools {
       enabled?: boolean;
       priority?: number;
     },
-  ): Promise<MailRuleView | { status: string; reason: string }> {
+  ): Promise<
+    | { rule: MailRuleView; processing: InboundProcessingState; processing_note: string }
+    | { status: string; reason: string; processing: InboundProcessingState; processing_note: string }
+  > {
     const workspaceId = await this.resolve(user, args.workspace_id);
     const view = await this.mailRules.update(
       workspaceId,
@@ -2161,14 +2184,26 @@ export class MailRulesTools {
         actions: args.actions,
       },
     );
-    return view ?? { status: 'not_found', reason: 'rule not found in this mailbox' };
+    const { processing, processing_note } = await this.processingFor(
+      user,
+      workspaceId,
+      args.mailbox_id,
+    );
+    return view
+      ? { rule: view, processing, processing_note }
+      : { status: 'not_found', reason: 'rule not found in this mailbox', processing, processing_note };
   }
 
   /** Delete a rule from one mailbox. */
   async deleteMailRule(
     user: User,
     args: { workspace_id?: string; mailbox_id: string; rule_id: string },
-  ): Promise<{ ok: boolean; reason?: string }> {
+  ): Promise<{
+    ok: boolean;
+    reason?: string;
+    processing: InboundProcessingState;
+    processing_note: string;
+  }> {
     const workspaceId = await this.resolve(user, args.workspace_id);
     const removed = await this.mailRules.remove(
       workspaceId,
@@ -2176,12 +2211,32 @@ export class MailRulesTools {
       args.mailbox_id,
       args.rule_id,
     );
-    if (!removed) return { ok: false, reason: 'rule not found in this mailbox' };
-    return { ok: true };
+    const { processing, processing_note } = await this.processingFor(
+      user,
+      workspaceId,
+      args.mailbox_id,
+    );
+    if (!removed)
+      return { ok: false, reason: 'rule not found in this mailbox', processing, processing_note };
+    return { ok: true, processing, processing_note };
   }
 
   private async resolve(user: User, requested?: string): Promise<string> {
     return this.membership.resolveAndAuthorize(user, requested ?? null);
+  }
+
+  /** The mailbox's automatic-processing state + its human sentence (the note). */
+  private async processingFor(
+    user: User,
+    workspaceId: string,
+    mailboxId: string,
+  ): Promise<{ processing: InboundProcessingState; processing_note: string }> {
+    const processing = await this.mailRules.processingFor(
+      workspaceId,
+      ucUidOf(user as WithWorkspaceClaim),
+      mailboxId,
+    );
+    return { processing, processing_note: inboundProcessingNote(processing) };
   }
 }
 

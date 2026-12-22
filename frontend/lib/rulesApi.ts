@@ -96,8 +96,17 @@ export interface CreateMailRuleBody {
 /** Partial body for updating a rule — send only the fields being changed. */
 export type UpdateMailRuleBody = Partial<CreateMailRuleBody>;
 
+/**
+ * Whether arriving mail at a mailbox is processed automatically. `'off'` means
+ * the rules are saved but not running (automatic processing is switched off for
+ * this mailbox), so the UI must not promise that new mail is filed as it arrives.
+ */
+export type InboundProcessingState = 'on' | 'off';
+
 export interface MailRulesResponse {
   rules: MailRuleView[];
+  /** The mailbox's automatic-processing state (a property of the mailbox, not a rule). */
+  processing: InboundProcessingState;
 }
 
 /* Server-enforced limits, mirrored here so forms can validate inline. */

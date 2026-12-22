@@ -63,11 +63,12 @@ describe('MailRulesController', () => {
     expect(guards).toEqual([JwtAuthGuard, WorkspaceMembershipGuard]);
   });
 
-  it('GET returns { rules } and delegates with the resolved workspace + sub', async () => {
-    const list = jest.fn().mockResolvedValue([view]);
+  it('GET returns { rules, processing } and delegates with the resolved workspace + sub', async () => {
+    const list = jest.fn().mockResolvedValue({ rules: [view], processing: 'on' });
     const out = await make({ list }).list(WS, user(), 'mb-1');
     expect(list).toHaveBeenCalledWith(WS, 'kc-aaron', 'mb-1');
-    expect(out).toEqual({ rules: [view] });
+    // The controller passes the service's { rules, processing } through untouched.
+    expect(out).toEqual({ rules: [view], processing: 'on' });
   });
 
   it('POST delegates the body fields and returns the created view unwrapped', async () => {

@@ -171,16 +171,21 @@ describe('MailRulesService', () => {
 
   // ---------------------------------------------------------------- CRUD
 
-  it('lists rules for one mailbox ordered by priority asc (snake_case views)', async () => {
+  it('lists rules for one mailbox ordered by priority asc (snake_case views) + the mailbox processing state', async () => {
     const { service, tx } = make();
+    // The fixture mailbox is a sovereign (stalwart) one; with the master
+    // switch on it processes automatically, so the list reports 'on'.
+    process.env.INBOUND_WATCHER_ENABLED = 'true';
     const out = await service.list(WS, UC, 'mb-1');
+    delete process.env.INBOUND_WATCHER_ENABLED;
 
     expect(tx.mailRule.findMany).toHaveBeenCalledWith({
       where: { workspaceId: WS, mailboxId: 'mb-1' },
       orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }],
     });
-    expect(out).toHaveLength(1);
-    expect(out[0]).toMatchObject({
+    expect(out.rules).toHaveLength(1);
+    expect(out.processing).toBe('on');
+    expect(out.rules[0]).toMatchObject({
       id: 'rule-1',
       mailbox_id: 'mb-1',
       name: 'Newsletters to folder',
@@ -189,10 +194,81 @@ describe('MailRulesService', () => {
       hit_count: 0,
       last_hit_at: null,
     });
-    expect(out[0].match).toEqual({
+    expect(out.rules[0].match).toEqual({
       all: [{ field: 'fromDomain', op: 'equals', value: 'news.test' }],
     });
-    expect(out[0].actions).toEqual([{ type: 'MOVE_TO_FOLDER', value: 'fld-9' }]);
+    expect(out.rules[0].actions).toEqual([{ type: 'MOVE_TO_FOLDER', value: 'fld-9' }]);
+  });
+
+  describe('list processing state (provider x the two watcher switches)', () => {
+    const saveEnv = () => ({
+      master: process.env.INBOUND_WATCHER_ENABLED,
+      external: process.env.INBOUND_WATCHER_EXTERNAL_ENABLED,
+    });
+    const setEnv = (master: string, external: string) => {
+      process.env.INBOUND_WATCHER_ENABLED = master;
+      process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = external;
+    };
+    const restoreEnv = (saved: { master: string; external: string }) => {
+      if (saved.master === undefined) delete process.env.INBOUND_WATCHER_ENABLED;
+      else process.env.INBOUND_WATCHER_ENABLED = saved.master;
+      if (saved.external === undefined) delete process.env.INBOUND_WATCHER_EXTERNAL_ENABLED;
+      else process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = saved.external;
+    };
+
+    const makeFor = (provider: string) => {
+      const { service } = make({
+        tx: {
+          mailboxAccount: {
+            findFirst: jest.fn().mockResolvedValue({ ...mailbox, provider }),
+            findMany: jest.fn().mockResolvedValue([]),
+          },
+          mailDomain: { findMany: jest.fn().mockResolvedValue([]) },
+          mailRule: { findMany: jest.fn().mockResolvedValue([]) },
+        },
+      } as any);
+      return service;
+    };
+
+    it('sovereign (stalwart): on with the master switch on, off with it off', async () => {
+      const service = makeFor('stalwart');
+      let saved = saveEnv();
+      setEnv('true', 'false');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('on');
+      setEnv('false', 'true');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      restoreEnv(saved);
+    });
+
+    it('external OAuth (gmail): needs BOTH switches, off if either is off', async () => {
+      const service = makeFor('gmail');
+      let saved = saveEnv();
+      setEnv('true', 'false');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      setEnv('false', 'true');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      setEnv('true', 'true');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('on');
+      restoreEnv(saved);
+    });
+
+    it('microsoft behaves exactly like gmail (both switches required)', async () => {
+      const service = makeFor('microsoft');
+      let saved = saveEnv();
+      setEnv('true', 'true');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('on');
+      setEnv('true', 'false');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      restoreEnv(saved);
+    });
+
+    it('external_imap is never polled: off no matter what the switches say', async () => {
+      const service = makeFor('external_imap');
+      let saved = saveEnv();
+      setEnv('true', 'true');
+      expect((await service.list(WS, UC, 'mb-1')).processing).toBe('off');
+      restoreEnv(saved);
+    });
   });
 
   it('creates a rule with auto-assigned priority = max + 10 and sanitized JSON', async () => {
@@ -589,7 +665,8 @@ describe('MailRulesService', () => {
       ...mailbox,
       provider: 'gmail',
     });
-    await expect(service.list(WS, UC, 'mb-1')).resolves.toHaveLength(1);
+    const listOut = await service.list(WS, UC, 'mb-1');
+    expect(listOut.rules).toHaveLength(1);
     await expect(
       service.update(WS, UC, 'mb-1', 'rule-1', { enabled: false }),
     ).resolves.not.toBeNull();

@@ -416,9 +416,11 @@ export class McpService {
         title: 'Block or trust a sender',
         description:
           'Add/update a sender block (BLOCK) or trust (ALLOW) rule — an exact ADDRESS or ' +
-          'a whole DOMAIN. The app enforces it on triage today and feeds it to the mail ' +
-          'engine’s inbound spam filter once live (BLOCK → Spam; ALLOW → never-spam). ' +
-          'Runs AS the calling user, member-level. Upserts on (scope, pattern).',
+          'a whole DOMAIN. Stored immediately, but the app enforces it on inbound triage ' +
+          'only while automatic processing is running for the affected mailboxes (it is a ' +
+          'saved rule until then); it also feeds the mail engine’s inbound spam filter once ' +
+          'that engine is live (BLOCK → Spam; ALLOW → never-spam). Runs AS the calling ' +
+          'user, member-level. Upserts on (scope, pattern).',
         inputSchema: {
           workspace_id: z.string().optional(),
           scope: z.enum(['ADDRESS', 'DOMAIN']).optional(),
@@ -1727,7 +1729,9 @@ export class McpService {
         description:
           'List one mailbox’s inbound mail rules, priority ascending: each rule’s name, ' +
           'enabled state, priority, match tree, ordered actions, and hit stats. ' +
-          'Read-only / member-level. Returns { rules, count }.',
+          'Read-only / member-level. Returns { rules, count, processing, processing_note }; ' +
+          'processing is "on" or "off" for THIS mailbox — "off" means the rules are saved ' +
+          'but automatic processing is switched off for it, so they are not running yet.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1747,7 +1751,10 @@ export class McpService {
           'NOTIFY, FORWARD_COPY, STOP). ' +
           'priority auto-assigns past the current max when omitted. The service validates ' +
           'match + actions exactly as on REST: a bad payload is refused, never stored ' +
-          'raw. Member-level write; runs AS the calling user. Returns the created rule.',
+          'raw. Member-level write; runs AS the calling user. The rule is saved immediately ' +
+          'but only RUNS once automatic processing is on for this mailbox; the answer ' +
+          'carries processing + processing_note so you know whether it is active yet. ' +
+          'Returns { rule, processing, processing_note }.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1772,8 +1779,10 @@ export class McpService {
           'Update any subset of an inbound rule’s fields (name, enabled, priority, ' +
           'match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, ' +
           'NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. ' +
-          'Member-level write; runs AS the calling user. Returns the updated rule, or ' +
-          '{ status:"not_found" } when the rule is not in this workspace + mailbox.',
+          'Member-level write; runs AS the calling user. The rule only RUNS once automatic ' +
+          'processing is on for this mailbox. Returns { rule, processing, processing_note }, ' +
+          'or { status:"not_found", reason, processing, processing_note } when the rule is ' +
+          'not in this workspace + mailbox.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1794,8 +1803,9 @@ export class McpService {
         title: 'Delete a mail rule',
         description:
           'Delete an inbound rule from one mailbox. Member-level write; runs AS the ' +
-          'calling user. Returns { ok:true }, or { ok:false, reason } when the rule is ' +
-          'not in this workspace + mailbox.',
+          'calling user. Returns { ok:true, processing, processing_note }, or ' +
+          '{ ok:false, reason, processing, processing_note } when the rule is not in this ' +
+          'workspace + mailbox.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),

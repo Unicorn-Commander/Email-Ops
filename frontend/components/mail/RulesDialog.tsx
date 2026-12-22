@@ -34,6 +34,7 @@ import {
   flattenSimpleMatch,
   listMailRules,
   updateMailRule,
+  type InboundProcessingState,
   type MailRuleView,
   type MatchNode,
   type RuleAction,
@@ -50,6 +51,11 @@ type Destination = 'inbox' | 'move' | 'archive' | 'trash';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const EXTERNAL_ACTION_NOTE = 'not available on connected mailboxes';
+// The exact copy shown wherever the dialog would otherwise promise automatic
+// filing, when the mailbox's processing is actually switched off. Kept in one
+// place so the empty state and the list/editor descriptions never drift.
+export const PROCESSING_OFF_TEXT =
+  'Rules are saved but do not run yet: automatic processing is switched off for this mailbox.';
 
 /** A folder the "Move to folder…" destination can target. */
 export interface RuleFolderOption {
@@ -344,6 +350,10 @@ export function RulesDialog({
   const [view, setView] = useState<View>('list');
   const [load, setLoad] = useState<Load>('loading');
   const [rules, setRules] = useState<MailRuleView[]>([]);
+  // The mailbox's automatic-processing state, so the dialog never promises mail
+  // is filed as it arrives when processing is actually switched off. Defaults to
+  // 'off' (the safe truth) until the list answer proves otherwise.
+  const [processing, setProcessing] = useState<InboundProcessingState>('off');
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -394,6 +404,7 @@ export function RulesDialog({
       setView('list');
       setLoad('loading');
       setRules([]);
+      setProcessing('off');
       setError(null);
       setBusyId(null);
       setEditing(null);
@@ -423,6 +434,7 @@ export function RulesDialog({
         const res = await listMailRules(workspaceId, mailboxId);
         if (!alive) return;
         setRules(res.rules); // already sorted by priority — render as returned
+        setProcessing(res.processing);
         setLoad('ready');
       } catch (err) {
         if (!alive) return;
@@ -733,7 +745,11 @@ export function RulesDialog({
         <EmptyState
           icon={<FunnelIcon className="h-5 w-5" />}
           title="No rules yet"
-          hint="Rules automatically file, archive, or mark mail as it arrives — so your inbox sorts itself."
+          hint={
+            processing === 'off'
+              ? PROCESSING_OFF_TEXT
+              : 'Rules automatically file, archive, or mark mail as it arrives — so your inbox sorts itself.'
+          }
           action={
             <div className="flex flex-col items-center gap-2">
               <Button size="sm" leading={<PlusIcon className="h-3.5 w-3.5" />} onClick={openCreate}>
@@ -1106,9 +1122,11 @@ export function RulesDialog({
       onOpenChange={handleOpenChange}
       title={view === 'list' ? 'Rules' : editing ? 'Edit rule' : 'New rule'}
       description={
-        view === 'list'
-          ? `Automatically file, archive, or mark mail as it arrives in ${mailboxLabel}.`
-          : `Runs automatically on new mail in ${mailboxLabel}.`
+        processing === 'off'
+          ? PROCESSING_OFF_TEXT
+          : view === 'list'
+            ? `Automatically file, archive, or mark mail as it arrives in ${mailboxLabel}.`
+            : `Runs automatically on new mail in ${mailboxLabel}.`
       }
       count={view === 'list' && load === 'ready' ? rules.length : null}
       footer={view === 'list' ? listFooter : editorFooter}

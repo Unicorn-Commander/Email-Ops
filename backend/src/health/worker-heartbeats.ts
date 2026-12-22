@@ -10,6 +10,10 @@ import { Global, Injectable, Module } from '@nestjs/common';
  * interval, or it never completed one (dormant workers read as stale, which
  * is the truth). This NEVER feeds the HTTP status: whether a stale sweep
  * should fail /health is an operator decision, not a code default.
+ *
+ * A worker that is deliberately SWITCHED OFF (a feature flag read false at
+ * boot) is `off: true` and never `stale`: it is not failing, it is not
+ * running by design, so the /health block must not read it as a broken sweep.
  */
 
 /** A worker is stale once its last success is older than N × its interval. */
@@ -26,23 +30,38 @@ export interface WorkerHeartbeatView {
   lastSweepOkAt: string | null;
   intervalMs: number;
   stale: boolean;
+  /** True when the worker is deliberately switched off by a feature flag. */
+  off: boolean;
 }
 
 @Injectable()
 export class WorkerHeartbeatRegistry {
-  private readonly workers = new Map<string, { intervalMs: number; lastOkAt: Date | null }>();
+  private readonly workers = new Map<
+    string,
+    { intervalMs: number; lastOkAt: Date | null; off: boolean }
+  >();
 
   /** Declare a worker (and (re)state its interval). Idempotent. */
   register(name: string, intervalMs: number): void {
     const existing = this.workers.get(name);
     if (existing) existing.intervalMs = intervalMs;
-    else this.workers.set(name, { intervalMs, lastOkAt: null });
+    else this.workers.set(name, { intervalMs, lastOkAt: null, off: false });
   }
 
   /** Stamp one successful pass. Unknown names are ignored (register first). */
   markOk(name: string, at: Date = new Date()): void {
     const worker = this.workers.get(name);
     if (worker) worker.lastOkAt = at;
+  }
+
+  /**
+   * Mark a worker as deliberately switched off (or back on) by a feature flag.
+   * An off worker never reads as stale, whatever its lastSweepOkAt. Unknown
+   * names are ignored (register first).
+   */
+  setOff(name: string, off: boolean): void {
+    const worker = this.workers.get(name);
+    if (worker) worker.off = off;
   }
 
   /** The informational /health view. `now` is injectable for deterministic tests. */
@@ -52,10 +71,13 @@ export class WorkerHeartbeatRegistry {
       out[name] = {
         lastSweepOkAt: worker.lastOkAt ? worker.lastOkAt.toISOString() : null,
         intervalMs: worker.intervalMs,
-        stale:
-          !worker.lastOkAt ||
-          now.getTime() - worker.lastOkAt.getTime() >
-            WORKER_STALE_AFTER_INTERVALS * worker.intervalMs,
+        // A switched-off worker is not a failing sweep, so it is never stale.
+        stale: worker.off
+          ? false
+          : !worker.lastOkAt ||
+            now.getTime() - worker.lastOkAt.getTime() >
+              WORKER_STALE_AFTER_INTERVALS * worker.intervalMs,
+        off: worker.off,
       };
     }
     return out;

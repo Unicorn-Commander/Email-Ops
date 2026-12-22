@@ -249,7 +249,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'set_sender_policy',
       description:
-        'Add/update a sender block (BLOCK) or trust (ALLOW) rule — an exact ADDRESS or a whole DOMAIN. The app enforces it on triage today and feeds it to the mail engine’s inbound spam filter once live (BLOCK → Spam; ALLOW → never-spam). Runs AS the calling user, member-level. Upserts on (scope, pattern).',
+        'Add/update a sender block (BLOCK) or trust (ALLOW) rule — an exact ADDRESS or a whole DOMAIN. Stored immediately, but the app enforces it on inbound triage only while automatic processing is running for the affected mailboxes (it is a saved rule until then); it also feeds the mail engine’s inbound spam filter once that engine is live (BLOCK → Spam; ALLOW → never-spam). Runs AS the calling user, member-level. Upserts on (scope, pattern).',
       input_schema: {
         type: 'object',
         properties: {
@@ -2088,7 +2088,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'list_mail_rules',
       description:
-        "List one mailbox's inbound mail rules, priority ascending: each rule's name, enabled state, priority, match tree, ordered actions, and hit stats. Read-only / member-level. Returns { rules, count }.",
+        'List one mailbox’s inbound mail rules, priority ascending: each rule’s name, enabled state, priority, match tree, ordered actions, and hit stats. Read-only / member-level. Returns { rules, count, processing, processing_note }; processing is "on" or "off" for THIS mailbox — "off" means the rules are saved but automatic processing is switched off for it, so they are not running yet.',
       input_schema: {
         type: 'object',
         properties: {
@@ -2111,7 +2111,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'create_mail_rule',
       description:
-        'Create an inbound rule on one mailbox: a name, a match tree ({ all / any } groups of { field, op, value } conditions over from/to/subject/fromDomain), and an ordered actions list (MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, STOP). priority auto-assigns past the current max when omitted. The service validates match + actions exactly as on REST - a bad payload is refused, never stored raw. Member-level write; runs AS the calling user. Returns the created rule.',
+        'Create an inbound rule on one mailbox: a name, a match tree ({ all / any } groups of { field, op, value } conditions over from/to/subject/fromDomain), and an ordered actions list (MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, STOP). priority auto-assigns past the current max when omitted. The service validates match + actions exactly as on REST — a bad payload is refused, never stored raw. Member-level write; runs AS the calling user. The rule is saved immediately but only RUNS once automatic processing is on for this mailbox; the answer carries processing + processing_note so you know whether it is active yet. Returns { rule, processing, processing_note }.',
       input_schema: {
         type: 'object',
         properties: {
@@ -2153,7 +2153,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'update_mail_rule',
       description:
-        "Update any subset of an inbound rule's fields (name, enabled, priority, match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. Member-level write; runs AS the calling user. Returns the updated rule, or { status: not_found } when the rule is not in this workspace + mailbox.",
+        'Update any subset of an inbound rule’s fields (name, enabled, priority, match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. Member-level write; runs AS the calling user. The rule only RUNS once automatic processing is on for this mailbox. Returns { rule, processing, processing_note }, or { status: "not_found", reason, processing, processing_note } when the rule is not in this workspace + mailbox.',
       input_schema: {
         type: 'object',
         properties: {
@@ -2199,7 +2199,7 @@ export const MCP_MANIFEST_CATALOG: Record<string, any> = {
     {
       name: 'delete_mail_rule',
       description:
-        'Delete an inbound rule from one mailbox. Member-level write; runs AS the calling user. Returns { ok:true }, or { ok:false, reason } when the rule is not in this workspace + mailbox.',
+        'Delete an inbound rule from one mailbox. Member-level write; runs AS the calling user. Returns { ok:true, processing, processing_note }, or { ok:false, reason, processing, processing_note } when the rule is not in this workspace + mailbox.',
       input_schema: {
         type: 'object',
         properties: {
