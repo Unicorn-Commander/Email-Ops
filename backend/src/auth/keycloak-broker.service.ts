@@ -883,7 +883,11 @@ export class KeycloakBrokerService {
           const token = this.extractString(payload, ['access_token', 'token', 'accessToken']);
           return token ? { status: 'token', token } : { status: 'not-linked', cause: 'not_linked' };
         } catch {
-          return { status: 'not-linked', cause: 'not_linked' };
+          // H3: a 200 whose body does not parse is not an answer about the
+          // owner: report it like the transient statuses, unavailable with
+          // the same warn. An empty or tokenless 200 stays not_linked.
+          this.logger.warn(`Keycloak broker token fetch failed with HTTP ${res.status}`);
+          return { status: 'unavailable' };
         }
       }
 

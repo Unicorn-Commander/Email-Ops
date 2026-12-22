@@ -476,6 +476,21 @@ describe('KeycloakBrokerService', () => {
       logs.restore();
     });
 
+    it('a 200 whose body does not parse is not an answer about the owner: unavailable (H3)', async () => {
+      const logs = collectLogs();
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(okTextResponse('{"access_token": broken'));
+
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      expect(logs.warn).toHaveBeenCalledWith('Keycloak broker token fetch failed with HTTP 200');
+      expect(logs.debug).not.toHaveBeenCalled();
+      logs.restore();
+    });
+
     it('a broker HTTP 503 reports unavailable and logs at warn', async () => {
       const logs = collectLogs();
       (global.fetch as jest.Mock)
