@@ -423,7 +423,10 @@ export class JamesAdminClient extends MailEngineAdminPort {
         ? 'valid'
         : 'invalid';
     } catch {
-      return 'invalid';
+      // A 200 whose body cannot be read says nothing about the login: the
+      // engine could not answer, so this is unavailable (503), not invalid (403).
+      this.logger.warn('James JMAP login check: unreadable session answer');
+      return 'unavailable';
     }
   }
 

@@ -480,6 +480,17 @@ describe('JamesAdminClient.verifyLogin (JMAP session as that login)', () => {
     expect(await client().verifyLogin(ADDR, PW)).toBe('invalid');
   });
 
+  it('a 200 whose body cannot be read is unavailable (503), not invalid (403)', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      json: async () => {
+        throw new SyntaxError('Unexpected token < in JSON');
+      },
+    }) as any;
+    expect(await client().verifyLogin(ADDR, PW)).toBe('unavailable');
+  });
+
   it('5xx, transport error and an unconfigured engine are unavailable (not invalid)', async () => {
     global.fetch = jest.fn().mockResolvedValue(statusResponse(503)) as any;
     expect(await client().verifyLogin(ADDR, PW)).toBe('unavailable');
