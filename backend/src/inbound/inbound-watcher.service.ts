@@ -380,6 +380,11 @@ export class InboundWatcherService {
   ): Promise<void> {
     const stamp = new Date();
     if (mb.needsReconnectAt == null) {
+      // The opposite sign-in race also heals itself: if the owner signed in
+      // just BEFORE this stamp (their clear ran first), the stamp outlives a
+      // FRESH session. That is bounded: the F2 recheck window polls this
+      // mailbox once more after NEEDS_RECONNECT_RECHECK_MS, that poll uses the
+      // new refresh token, and a real result clears both columns (clearNeedsReconnect).
       const stamped = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
         tx.mailboxAccount.updateMany({
           where: { id: mb.id, needsReconnectAt: null },
