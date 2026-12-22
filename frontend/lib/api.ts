@@ -1460,16 +1460,24 @@ export async function getEmailHealth(
 
 export type ConnectedProvider = 'gmail' | 'microsoft';
 
+/**
+ * EO-REFRESH-RECONNECT-2 (send-back P1-1): the closed repair word the server
+ * answers for a stamped mailbox. 'sign_in' = a fresh sign-in can help;
+ * 'relink' = the provider link itself is gone and the mailbox has to be
+ * connected again.
+ */
+export type NeedsReconnectWord = 'sign_in' | 'relink';
+
 export interface LinkedAccountView {
   provider: ConnectedProvider;
   linked: boolean;
   /**
-   * EO-REFRESH-RECONNECT-2: true when the signed-in person owns at least one
-   * active mailbox of this provider whose stored sign-in is gone, so its
-   * inbound poll has stopped. Optional: false, null (the server read failed)
-   * and a missing field all render the page exactly as today.
+   * EO-REFRESH-RECONNECT-2: the closed repair word when the signed-in person
+   * owns at least one active mailbox of this provider whose stored sign-in is
+   * gone, so its inbound poll has stopped. Optional: false, null (the server
+   * read failed) and a missing field all render the page exactly as today.
    */
-  needsReconnect?: boolean | null;
+  needsReconnect?: NeedsReconnectWord | boolean | null;
 }
 
 export interface ConnectedAccountsListResponse {

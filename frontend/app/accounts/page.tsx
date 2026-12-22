@@ -30,7 +30,7 @@ import {
 } from '@/lib/mailApi';
 import { useActiveWorkspace } from '@/components/ActiveWorkspaceProvider';
 import { DisconnectControl } from './DisconnectControl';
-import { NeedsReconnectNotice, showsNeedsReconnectNotice } from './NeedsReconnectNotice';
+import { NeedsReconnectNotice, needsReconnectModeOf } from './NeedsReconnectNotice';
 
 export default function AccountsPage() {
   const { accounts, loading, error, refreshAccounts } = useConnectedAccounts();
@@ -646,6 +646,9 @@ function AccountCard({
   const meta = providerMeta(account.provider);
   const { load, stats, unavailableReason, error } = useInboxStats(account.provider, account.linked);
   const percent = storagePercent(stats);
+  // EO-REFRESH-RECONNECT-2 (send-back P1-1): the closed word decides the notice
+  // mode; false, null (read failed) and a missing field keep the card as today.
+  const reconnectMode = needsReconnectModeOf(account);
   const [linking, setLinking] = useState(false);
   const [linkErr, setLinkErr] = useState<string | null>(null);
   const [add, setAdd] = useState<AddState>({ kind: 'idle' });
@@ -712,9 +715,14 @@ function AccountCard({
       </div>
 
       <div className="space-y-5 border-t border-subtle p-5">
-        {/* EO-REFRESH-RECONNECT-2: only true shows the notice; false, null
-            (the server read failed) and a missing field render as today. */}
-        {showsNeedsReconnectNotice(account) && <NeedsReconnectNotice />}
+        {/* EO-REFRESH-RECONNECT-2 (send-back P1-1): sign_in shows the sign-in
+            notice; relink says the mailbox must be connected again and its
+            button runs the SAME connect flow the card's Connect button uses.
+            false, null (the server read failed) and a missing field render
+            as today. */}
+        {reconnectMode && (
+          <NeedsReconnectNotice mode={reconnectMode} reconnect={() => void connect()} />
+        )}
 
         <section>
           <div className="flex items-center justify-between gap-3">
