@@ -96,6 +96,12 @@ describe('Topbar header-overlap guards (EO-HEADER-OVERLAP-1)', () => {
     assert.match(badge.className, /shrink-0/);
   });
 
+  it('names the picker with the active space even when its text gives way', async () => {
+    const { getByRole } = await renderTopbar(true);
+    const picker = getByRole('button', { name: /Switch space: All inboxes/ });
+    assert.ok(picker.className.includes('max-w-[170px]'));
+  });
+
   for (const railOpen of [true, false]) {
     it(`renders the Pause all agents stop switch with the rail ${railOpen ? 'open' : 'closed'}`, async () => {
       const { getByRole } = await renderTopbar(railOpen);

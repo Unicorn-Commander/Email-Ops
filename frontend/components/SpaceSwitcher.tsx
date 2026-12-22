@@ -100,6 +100,9 @@ export function SpaceSwitcher() {
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
         title="Switch space"
+        // EO-HEADER-OVERLAP-1: the visible label truncates away on a narrow bar;
+        // the accessible name still carries the active space's name.
+        aria-label={`Switch space: ${label}`}
         className={cn(
           // EO-HEADER-OVERLAP-1: the picker stands beside the label and never
           // spills over the mailbox select. When the top bar runs out of room
