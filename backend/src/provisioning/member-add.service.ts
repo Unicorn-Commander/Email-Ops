@@ -40,6 +40,11 @@ function conflict(code: string, message: string): ConflictException {
  * - A row that is not REVOKED is answered as it is; its role is NOT changed
  *   (the answer carries the row's role so the caller can compare). Repeating
  *   the call is therefore safe: the second answer equals the first.
+ * - A SUSPENDED row under ANY key of the person is the workspace's pause
+ *   (EO-MEMBER-ADD-2): nothing is written beside it. The answer is the one a
+ *   pause under the asked key gives today: 200 with status `suspended` and
+ *   the paused row's role, never the role of the request. The audit row
+ *   (`workspace_paused`) says it was refused and why.
  * - It creates no mailbox, no grant, no token and sends no mail. What stays
  *   dead after a return stays dead: nothing here touches personal tokens,
  *   device keys, approval sessions, invitations or stored sign-in tokens, and
@@ -82,8 +87,17 @@ export class MemberAddService {
       const own = before.find((row) => row.userKey === subject);
 
       let result: string;
+      let pausedRole: WorkspaceRole | undefined;
+      const paused = before.find((row) => row.status === MembershipStatus.SUSPENDED);
       if (own && own.status !== MembershipStatus.REVOKED) {
         result = 'unchanged';
+      } else if (paused) {
+        // EO-MEMBER-ADD-2: a pause is the workspace's decision. A SUSPENDED
+        // row under ANY key of the person refuses this add; nothing is
+        // written. (No new SUSPENDED row can appear after this read: the
+        // person's rows are locked and a create writes ACTIVE only.)
+        result = 'workspace_paused';
+        pausedRole = paused.role;
       } else {
         // The first workspace of a person is their default, as at sign-in.
         const hasActive = await tx.membership.findFirst({
@@ -130,13 +144,26 @@ export class MemberAddService {
       }
 
       await recordControlPlaneAudit(tx, { workspaceId, action: 'ADD', result, subject });
-      const row = await tx.membership.findUnique({
-        where: { userKey_workspaceId: { userKey: subject, workspaceId } },
-        select: { role: true, status: true },
-      });
-      return { result, row };
+      const row =
+        result === 'workspace_paused'
+          ? null
+          : await tx.membership.findUnique({
+              where: { userKey_workspaceId: { userKey: subject, workspaceId } },
+              select: { role: true, status: true },
+            });
+      return { result, row, pausedRole };
     });
 
+    if (outcome.result === 'workspace_paused') {
+      // Nothing was written: the answer of a pause under the asked key, with
+      // the paused row's role, never the role of the request.
+      return {
+        workspace_id: workspaceId,
+        subject,
+        role: roleToWire(outcome.pausedRole as WorkspaceRole),
+        status: statusToWire(MembershipStatus.SUSPENDED),
+      };
+    }
     if (outcome.result === 'workspace_removed') {
       throw conflict('workspace_removed', 'This person was removed here and cannot be added.');
     }
