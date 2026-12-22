@@ -2,7 +2,7 @@ import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
-import { MailProviderPort } from '../mail-provider/mail-provider.port';
+import { MailProviderNeedsReconnect, MailProviderPort } from '../mail-provider/mail-provider.port';
 import { InboundPollResult, InboundMessageRef } from '../stalwart/stalwart.types';
 import { MailTriageService } from '../mail-triage/mail-triage.service';
 import { MailRulesService } from '../mail-rules/mail-rules.service';
@@ -127,8 +127,13 @@ export class InboundWatcherService {
     // External (Gmail/M365) polling is gated separately + default-off, so this
     // deploys inert on a ring where the watcher already runs on sovereign mail.
     const includeExternal = inboundWatcherExternalEnabled();
+    // EO-REFRESH-RECONNECT-1: mailboxes whose owner's sign-in session is gone
+    // are stamped (needsReconnectAt) and skipped here until the owner signs in
+    // again — no more once-a-minute re-attempt of a dead token.
     const mailboxes = await this.prisma.systemClient.mailboxAccount.findMany({
-      where: includeExternal ? { active: true } : { active: true, provider: 'stalwart' },
+      where: includeExternal
+        ? { active: true, needsReconnectAt: null }
+        : { active: true, provider: 'stalwart', needsReconnectAt: null },
       take: 500,
       orderBy: { updatedAt: 'asc' },
     });
@@ -287,10 +292,18 @@ export class InboundWatcherService {
   private async pollOne(mb: MailboxAccount, mailboxRules?: MailRuleRow[]): Promise<number> {
     // Route the delta-poll by mailbox kind: external (Gmail/M365) via the
     // provider port, sovereign via James. Both return the same InboundPollResult.
-    const result: InboundPollResult | null = this.mailProvider.handles(mb)
-      ? await this.mailProvider.pollInbound(mb, mb.inboundCursor)
-      : await this.stalwart.pollInbound(mb.emailAddress, mb.inboundCursor);
+    const result: InboundPollResult | MailProviderNeedsReconnect | null =
+      this.mailProvider.handles(mb)
+        ? await this.mailProvider.pollInbound(mb, mb.inboundCursor)
+        : await this.stalwart.pollInbound(mb.emailAddress, mb.inboundCursor);
     if (!result) return 0; // engine dormant / degrade-clean
+    // EO-REFRESH-RECONNECT-1: the owner's sign-in session is gone. Stamp the
+    // mailbox ONCE (conditional on needsReconnectAt being null) so later
+    // sweeps skip it, and log exactly one line (mailbox id + reason code).
+    if ('needsReconnect' in result) {
+      await this.markNeedsReconnect(mb, result.reason);
+      return 0;
+    }
 
     let processed = 0;
     let stoppedAt: InboundMessageRef | null = null;
@@ -326,6 +339,28 @@ export class InboundWatcherService {
       );
     }
     return processed;
+  }
+
+  /**
+   * EO-REFRESH-RECONNECT-1: stamp the needs-reconnect state exactly once. The
+   * write is conditional on needsReconnectAt still being null (fenced through
+   * withWorkspace), so a re-verdict on an already-stamped row — or a race with
+   * a sign-in that just cleared it — is a no-op. The one WARN line carries the
+   * mailbox id and the reason code ONLY: never an email address, never a token.
+   */
+  private async markNeedsReconnect(
+    mb: MailboxAccount,
+    reason: MailProviderNeedsReconnect['reason'],
+  ): Promise<void> {
+    const stamped = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+      tx.mailboxAccount.updateMany({
+        where: { id: mb.id, needsReconnectAt: null },
+        data: { needsReconnectAt: new Date(), needsReconnectReason: reason },
+      }),
+    );
+    if (stamped.count === 1) {
+      this.logger.warn(`inbound mailbox ${mb.id} needs reconnect: ${reason}`);
+    }
   }
 
   /** One message: claim, classify, rules, agent draft, finish. */
