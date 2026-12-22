@@ -12,13 +12,24 @@
 -- "the workspace did". The way out for such a person is the one that exists
 -- today: an in-app invitation or an admin re-add, which opens any row.
 --
+-- THE INVARIANT LIVES IN THE DATABASE: a row that is not REVOKED carries no
+-- mark. A BEFORE INSERT OR UPDATE trigger on memberships sets "revokedSource"
+-- to NULL whenever the new status is not REVOKED, so the previous image (which
+-- does not know the column) can reopen a CONTROL_PLANE row and the mark still
+-- cannot survive on an ACTIVE row. The application also clears the mark
+-- itself; the trigger only closes the gap a forgotten step could leave.
+--
 -- The way back is safe in both directions:
 --   * the previous image on this schema works: it never names the column, so
---     its inserts and updates leave it alone (an in-app removal by the old
---     image over a CONTROL_PLANE row leaves that mark in place; the new code
---     writes the mark again on the next removal);
---   * dropping the column by hand is safe: nothing references it and no
---     constraint or index depends on it:
+--     its inserts and updates leave it alone, and the trigger clears the mark
+--     whenever such a statement leaves the row not REVOKED. One case is
+--     ACCEPTED: the old image removes again a row that is ALREADY REVOKED and
+--     CONTROL_PLANE; the row stays REVOKED with CONTROL_PLANE, so a later
+--     control-plane add could open it. The new code writes the mark on its
+--     next removal;
+--   * dropping by hand is safe, in this order (nothing else depends on them):
+--       DROP TRIGGER "memberships_clear_revoked_source" ON "memberships";
+--       DROP FUNCTION "memberships_clear_revoked_source"();
 --       ALTER TABLE "memberships" DROP COLUMN "revokedSource";
 --       DROP TYPE "MembershipRevokedSource";
 --
@@ -29,6 +40,21 @@
 CREATE TYPE "MembershipRevokedSource" AS ENUM ('CONTROL_PLANE', 'WORKSPACE');
 
 ALTER TABLE "memberships" ADD COLUMN "revokedSource" "MembershipRevokedSource";
+
+-- Nothing but the one assignment: no lookup, no other column, no exception.
+-- It runs with the privileges of the caller and needs no grant.
+CREATE FUNCTION "memberships_clear_revoked_source"() RETURNS trigger AS $fn$
+BEGIN
+  IF NEW."status" IS DISTINCT FROM 'REVOKED' THEN
+    NEW."revokedSource" := NULL;
+  END IF;
+  RETURN NEW;
+END
+$fn$ LANGUAGE plpgsql;
+
+CREATE TRIGGER "memberships_clear_revoked_source"
+  BEFORE INSERT OR UPDATE ON "memberships"
+  FOR EACH ROW EXECUTE FUNCTION "memberships_clear_revoked_source"();
 
 CREATE TABLE "membership_control_plane_audits" (
   "id" TEXT NOT NULL,
