@@ -160,18 +160,32 @@ export interface EngineInboxStats {
   [key: string]: unknown;
 }
 
+/**
+ * EO-REFRESH-RECONNECT-2 (send-back P1-1): the closed repair word for a stamped
+ * mailbox. 'sign_in' = a fresh sign-in can help (reasons no_session /
+ * grant_denied, or any reason the sweep could not name); 'relink' = the
+ * provider link itself is gone (reason not_linked), so the mailbox has to be
+ * connected again and a plain sign-in cannot heal it.
+ */
+export type NeedsReconnectWord = 'sign_in' | 'relink';
+
 export interface LinkedAccountView {
   provider: ConnectedProvider;
   linked: boolean;
   /**
-   * EO-REFRESH-RECONNECT-2: true when the CALLER owns at least one ACTIVE
-   * mailbox of this provider whose stored sign-in is gone (needsReconnectAt
-   * stamped by the inbound sweep). Matched by owner key only, exactly like
-   * AuthService.clearNeedsReconnectForUser: a boolean per provider leaves the
-   * server, never a reason code, mailbox id, address or workspace name.
-   * null means this read failed; the rest of the answer stays as today.
+   * EO-REFRESH-RECONNECT-2: repair word when the CALLER owns at least one
+   * ACTIVE mailbox of this provider whose stored sign-in is gone
+   * (needsReconnectAt stamped by the inbound sweep), in a workspace where the
+   * CALLER is an ACTIVE member (send-back P3-3). Matched by owner key only,
+   * exactly like AuthService.clearNeedsReconnectForUser: one closed word per
+   * provider leaves the server, never a raw reason code, mailbox id, address
+   * or workspace name. false = nothing stamped (or the broker now answers this
+   * provider live: the link finished, the stamp was cleared at once, the row
+   * is healthy immediately). null means this read failed; the rest of the
+   * answer stays as today. Nothing on main returned this field before the
+   * word, so the word is its first shipped form (no boolean client exists).
    */
-  needsReconnect: boolean | null;
+  needsReconnect: NeedsReconnectWord | false | null;
 }
 
 export interface ConnectedAccountsListResult {
