@@ -6,6 +6,7 @@ import { CalendarBridgeClient } from '../calendar/calendar-bridge.client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   carryRemovals,
+  DB_NOW,
   issueInvitation,
   readDbNow,
   reviveAt,
@@ -13,6 +14,7 @@ import {
   writeRevoked,
   writeRevokedIfStatus,
 } from '../common/workspace/membership-revocation';
+import { erasePerson } from '../ops/person-erasure';
 import { Harness, openHarness, ZONES } from '../../test/removed-member-harness';
 import { MemberAddService } from './member-add.service';
 import { MemberRemovalService } from './member-removal.service';
@@ -167,6 +169,96 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
       // A repeat keeps it (CONTROL_PLANE stays CONTROL_PLANE).
       await viaControlPlane(ws, key);
       expect(await raw(ws, key)).toMatchObject({ source: 'CONTROL_PLANE' });
+    });
+
+    // EO-MEMBER-ADD-1 review: the statements the PREVIOUS image ran (taken from
+    // main before this lane): they never name "revokedSource".
+    const oldReopen = (ws: string, key: string) =>
+      prisma.withWorkspace(ws, null, (tx) =>
+        tx.$executeRaw`UPDATE "memberships" AS m
+          SET "status" = 'ACTIVE', "revokedAt" = NULL
+          WHERE m."workspaceId" = ${ws} AND m."userKey" = ${key}`,
+      );
+    const oldRemove = (ws: string, key: string) =>
+      prisma.withWorkspace(ws, null, (tx) =>
+        tx.$executeRaw`INSERT INTO "memberships" AS m
+            ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt")
+          VALUES (${key}, ${ws}, 'VIEWER', 'REVOKED', false, ${DB_NOW}, GREATEST(${DB_NOW}, NULL::timestamp))
+          ON CONFLICT ("userKey", "workspaceId") DO UPDATE
+            SET "status" = 'REVOKED', "isDefault" = false,
+                "revokedAt" = GREATEST(m."revokedAt", NULL::timestamp, ${DB_NOW},
+                  CASE WHEN m."revokedAt" <= ${DB_NOW} THEN m."revokedAt" + interval '1 millisecond' END)`,
+      );
+
+    it('the trigger: the OLD image reopens a CONTROL_PLANE row, the mark is NULL; its in-app removal leaves REVOKED + NULL; an ADD is then 409 and changes nothing', async () => {
+      const { ws, key } = await org();
+      await viaControlPlane(ws, key);
+      expect(await raw(ws, key)).toMatchObject({ source: 'CONTROL_PLANE' });
+      await oldReopen(ws, key);
+      expect(await raw(ws, key)).toMatchObject({ status: 'ACTIVE', source: null });
+      await oldRemove(ws, key);
+      const before = await raw(ws, key);
+      expect(before).toMatchObject({ status: 'REVOKED', source: null });
+      await expect(adder.add(ws, key, WorkspaceRole.MEMBER, await later())).rejects.toMatchObject({
+        response: { code: 'workspace_removed' },
+      });
+      expect(await raw(ws, key)).toEqual(before);
+    });
+
+    it('the trigger: INSERT ... ON CONFLICT DO UPDATE and a plain INSERT go through it', async () => {
+      const { ws, key } = await org();
+      await viaControlPlane(ws, key);
+      await h.admin.$executeRaw`INSERT INTO "memberships" AS m ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt")
+        VALUES (${key}, ${ws}, 'MEMBER', 'ACTIVE', false, now())
+        ON CONFLICT ("userKey", "workspaceId") DO UPDATE SET "status" = 'ACTIVE',
+          "revokedSource" = 'CONTROL_PLANE'`;
+      expect(await raw(ws, key)).toMatchObject({ status: 'ACTIVE', source: null });
+      const other = `kc-${h.tag}-ins-${randomUUID().slice(0, 8)}`;
+      await h.admin.$executeRaw`INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedSource")
+        VALUES (${other}, ${ws}, 'MEMBER', 'SUSPENDED', false, now(), 'WORKSPACE')`;
+      expect(await raw(ws, other)).toMatchObject({ status: 'SUSPENDED', source: null });
+    });
+
+    it('a control-plane removal of a SUSPENDED row writes WORKSPACE, and an ADD is 409', async () => {
+      const ws = await h.workspace();
+      const owner = await h.user('owner');
+      const paused = await h.user('paused');
+      await h.member(ws, owner.keycloakId!, WorkspaceRole.OWNER);
+      await h.member(ws, paused.keycloakId!, WorkspaceRole.MEMBER, MembershipStatus.SUSPENDED);
+      const key = paused.keycloakId!;
+      await viaControlPlane(ws, key);
+      const before = await raw(ws, key);
+      expect(before).toMatchObject({ status: 'REVOKED', source: 'WORKSPACE' });
+      await expect(adder.add(ws, key, WorkspaceRole.MEMBER, await later())).rejects.toMatchObject({
+        response: { code: 'workspace_removed' },
+      });
+      expect(await raw(ws, key)).toEqual(before);
+    });
+
+    it('an erasure writes WORKSPACE, and an ADD after it is 409 with the row unchanged', async () => {
+      const { ws, ada, key } = await org(WorkspaceRole.MEMBER);
+      // The erasure is serializable and takes a global advisory lock: when another
+      // suite erases at the same moment it may be refused. Retry, never skip.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await erasePerson(h.admin, {
+            user: ada.id,
+            workspace: ws,
+            apply: true,
+            holdCheck: 'none-found',
+          });
+          break;
+        } catch (error) {
+          if (attempt >= 6) throw error;
+          await sleep(200 * attempt);
+        }
+      }
+      const before = await raw(ws, key);
+      expect(before).toMatchObject({ status: 'REVOKED', source: 'WORKSPACE' });
+      await expect(adder.add(ws, key, WorkspaceRole.MEMBER, await later())).rejects.toMatchObject({
+        response: { code: 'workspace_removed' },
+      });
+      expect(await raw(ws, key)).toEqual(before);
     });
 
     it('ADD twice: the same answer; an existing ACTIVE row keeps its role and the answer carries it', async () => {
