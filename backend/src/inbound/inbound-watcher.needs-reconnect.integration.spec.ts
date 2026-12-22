@@ -22,11 +22,14 @@ import { InboundWatcherService } from './inbound-watcher.service';
  *      workspaces and leaves another owner's stamp alone.
  *
  * runSweep enumerates EVERY active mailbox in the shared verify DB (other
- * integration specs run in parallel against the same database), so the
- * provider stub answers ONLY for this spec's mailboxes (handles() gates on
- * their ids) and the sovereign stub is dormant (null) for everything else:
- * the sweep still exercises its real skip/recheck WHERE clause for the
- * fixtures while foreign rows stay inert.
+ * integration specs run in parallel against the same database), so the sweep
+ * is fenced to this spec's rows while it runs (the way the neighbour specs
+ * drive only their own mailbox): the provider stub answers ONLY for this
+ * spec's mailboxes (handles() gates on their ids), the sovereign stub is
+ * dormant (null) for everything else, and the parked-draft half
+ * (retryPendingDrafts) is gated to the fixtures, so a parallel spec's AGENT
+ * mailbox with due pending drafts is never leased or drafted by it. The
+ * sweep still exercises its real skip/recheck WHERE clause for the fixtures.
  */
 describe('inbound sweep needs-reconnect stamps (integration)', () => {
   const wsA = randomUUID();
@@ -117,7 +120,11 @@ describe('inbound sweep needs-reconnect stamps (integration)', () => {
 
     // The provider port answers ONLY for this spec's fixtures (handles()
     // gates on their ids); everything else in the shared DB routes to the
-    // sovereign port, which is dormant (null) and therefore inert.
+    // sovereign port, which is dormant (null). The parked-draft half of a
+    // sweep (retryPendingDrafts) is fenced the same way (H4): a parallel
+    // spec's AGENT mailbox may hold due pending drafts in the shared DB, and
+    // this sweep must not lease or draft them while it runs. Only this
+    // spec's own rows are eligible.
     const fixtures = new Set([mbA1, mbB1, mbA2]);
     pollInbound = jest.fn(async (mb: { id: string }) => pollBehavior(mb.id));
     pollBehavior = () => ({ needsReconnect: true, reason: 'no_session' });
@@ -129,6 +136,12 @@ describe('inbound sweep needs-reconnect stamps (integration)', () => {
       {} as never,
       {} as never,
     );
+    const protoRetry = (InboundWatcherService.prototype as unknown as {
+      retryPendingDrafts: (mb: { id: string }) => Promise<void>;
+    }).retryPendingDrafts;
+    (svc as unknown as { retryPendingDrafts: unknown }).retryPendingDrafts = (
+      mb: { id: string },
+    ): Promise<void> => (fixtures.has(mb.id) ? protoRetry.call(svc, mb) : Promise.resolve());
   });
 
   afterAll(async () => {
