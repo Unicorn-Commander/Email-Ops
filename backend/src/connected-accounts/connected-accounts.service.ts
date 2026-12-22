@@ -145,12 +145,22 @@ export class ConnectedAccountsService {
   async listConnectedAccounts(user: User): Promise<ConnectedAccountsListResult> {
     const providers: ConnectedProvider[] = ['gmail', 'microsoft'];
     const accounts: LinkedAccountView[] = [];
+    // EO-REFRESH-RECONNECT-3: the caller's ACTIVE membership workspaces are
+    // read ONCE per list read, not once per provider; null = that read
+    // failed, which every provider's word then answers.
+    const activeWorkspaceIds =
+      this.ownerKeysOf(user).length > 0 ? await this.safeActiveWorkspaceIds(user) : [];
     for (const provider of providers) {
       const accessToken = await this.safeBrokerToken(user, provider);
       accounts.push({
         provider,
         linked: accessToken !== null,
-        needsReconnect: await this.safeNeedsReconnect(user, provider, accessToken !== null),
+        needsReconnect: await this.safeNeedsReconnect(
+          user,
+          provider,
+          accessToken !== null,
+          activeWorkspaceIds,
+        ),
       });
     }
     return { accounts };
@@ -169,34 +179,49 @@ export class ConnectedAccountsService {
    * touched. Cross-workspace enumeration uses the sanctioned systemClient
    * (BYPASSRLS, the list route has no workspace GUC); only the closed word
    * leaves the server, never a raw reason code, mailbox id, address or
-   * workspace name. Word map: reason not_linked gives 'relink' (a sign-in
-   * cannot heal a gone provider link; the page runs its existing connect
-   * flow), reasons no_session and grant_denied give 'sign_in', and any reason
-   * the sweep could not name gives 'sign_in' (the broader repair). When the
-   * broker NOW answers this provider with a live token, the account link that
-   * finished IS this list read (the connect round-trip returns to
-   * /accounts?linked=<provider>, the page refreshes, and this is the first
-   * request where the broker sees the link again): the stamp of the caller's
-   * own rows of THIS provider is stale by definition and is cleared here at
-   * once, fenced per row exactly like clearNeedsReconnectForUser, and only
-   * those rows, so another person's stamp stays, and the row answers healthy.
-   * A failed read answers null for THIS provider with one log line (no
-   * address), and the rest of the list stays exactly as today.
+   * workspace name. Word map (EO-REFRESH-RECONNECT-3: a mixed set answers the
+   * broader repair, because linking needs a stored sign-in): 'relink' (a
+   * sign-in cannot heal a gone provider link; the page runs its existing
+   * connect flow) ONLY when EVERY stamped row says not_linked; if ANY row
+   * says no_session, grant_denied or a reason the sweep could not name the
+   * word is 'sign_in'. When the broker NOW answers this provider with a live
+   * token, the account link that finished IS this list read (the connect
+   * round-trip returns to /accounts?linked=<provider>, the page refreshes,
+   * and this is the first request where the broker sees the link again): the
+   * stamp of the caller's own rows of THIS provider is stale by definition
+   * and is cleared here at once, fenced per row on the EXACT stamp value this
+   * read returned (EO-REFRESH-RECONNECT-3, like the inbound watcher's
+   * clearNeedsReconnect), and only those rows, so a mark set in between and
+   * another person's stamp both stay, and the row answers healthy. A failed
+   * read answers null for THIS provider with one log line (no address), and
+   * the rest of the list stays exactly as today.
    */
-  private async safeNeedsReconnect(
-    user: User,
-    provider: ConnectedProvider,
-    linkLive: boolean,
-  ): Promise<NeedsReconnectWord | false | null> {
-    const ownerKeys = this.ownerKeysOf(user);
-    if (ownerKeys.length === 0) return false;
+  private async safeActiveWorkspaceIds(user: User): Promise<string[] | null> {
     try {
-      const activeWorkspaceIds = [
+      return [
         ...new Set(
           (await this.membership.listActiveMemberships(user)).map((row) => row.workspaceId),
         ),
       ];
-      if (activeWorkspaceIds.length === 0) return false;
+    } catch (err) {
+      this.logger.warn(
+        `needs-reconnect membership read failed for user ${user.id}: ${(err as Error).name}`,
+      );
+      return null;
+    }
+  }
+
+  private async safeNeedsReconnect(
+    user: User,
+    provider: ConnectedProvider,
+    linkLive: boolean,
+    activeWorkspaceIds: string[] | null,
+  ): Promise<NeedsReconnectWord | false | null> {
+    const ownerKeys = this.ownerKeysOf(user);
+    if (ownerKeys.length === 0) return false;
+    if (activeWorkspaceIds === null) return null;
+    if (activeWorkspaceIds.length === 0) return false;
+    try {
       const stampedRows = await this.prisma.systemClient.mailboxAccount.findMany({
         where: {
           provider,
@@ -205,21 +230,26 @@ export class ConnectedAccountsService {
           ownerKey: { in: ownerKeys },
           workspaceId: { in: activeWorkspaceIds },
         },
-        select: { id: true, workspaceId: true, needsReconnectReason: true },
+        select: {
+          id: true,
+          workspaceId: true,
+          needsReconnectAt: true,
+          needsReconnectReason: true,
+        },
       });
       if (stampedRows.length === 0) return false;
       if (linkLive) {
         for (const row of stampedRows) {
-          await this.prisma.withWorkspace(row.workspaceId, user.keycloakId ?? user.id, (tx) =>
+          await this.prisma.withWorkspace(row.workspaceId, ucUidOf(user), (tx) =>
             tx.mailboxAccount.updateMany({
-              where: { id: row.id, needsReconnectAt: { not: null } },
+              where: { id: row.id, needsReconnectAt: row.needsReconnectAt },
               data: { needsReconnectAt: null, needsReconnectReason: null },
             }),
           );
         }
         return false;
       }
-      return stampedRows.some((row) => row.needsReconnectReason === 'not_linked')
+      return stampedRows.every((row) => row.needsReconnectReason === 'not_linked')
         ? 'relink'
         : 'sign_in';
     } catch (err) {
