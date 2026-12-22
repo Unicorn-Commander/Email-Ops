@@ -61,6 +61,15 @@ export function rulesApplyBackoffMs(attempts: number): number {
 export const INBOUND_SWEEP_INTERVAL_MS = 60_000;
 
 /**
+ * EO-REFRESH-RECONNECT-1 (F2): a stamped mailbox is re-polled once its stamp
+ * is older than this. Relinking Google/Microsoft from the accounts page (and
+ * a later owner assignment) does NOT go through storeKcRefreshToken, so the
+ * stamp would otherwise stay until the owner signs in again. A re-verdict
+ * moves the stamp forward (next recheck an hour out); a good poll clears it.
+ */
+export const NEEDS_RECONNECT_RECHECK_MS = 60 * 60_000;
+
+/**
  * The inbound half of the agent-email fabric: a per-mailbox JMAP delta poll that
  * turns a message ARRIVING at a sovereign James mailbox into (a) an app-layer
  * classification (sender-policy + SpamPort → disposition — this is the single
@@ -128,12 +137,18 @@ export class InboundWatcherService {
     // deploys inert on a ring where the watcher already runs on sovereign mail.
     const includeExternal = inboundWatcherExternalEnabled();
     // EO-REFRESH-RECONNECT-1: mailboxes whose owner's sign-in session is gone
-    // are stamped (needsReconnectAt) and skipped here until the owner signs in
-    // again — no more once-a-minute re-attempt of a dead token.
+    // are stamped (needsReconnectAt) and skipped here — no more once-a-minute
+    // re-attempt of a dead token. F2: a stamp older than the recheck window is
+    // polled once more (a relink from the accounts page does not clear it);
+    // that recheck is an hour apart, not a minute.
+    const recheckBefore = new Date(Date.now() - NEEDS_RECONNECT_RECHECK_MS);
+    const reconnectWhere = {
+      OR: [{ needsReconnectAt: null }, { needsReconnectAt: { lt: recheckBefore } }],
+    };
     const mailboxes = await this.prisma.systemClient.mailboxAccount.findMany({
       where: includeExternal
-        ? { active: true, needsReconnectAt: null }
-        : { active: true, provider: 'stalwart', needsReconnectAt: null },
+        ? { active: true, ...reconnectWhere }
+        : { active: true, provider: 'stalwart', ...reconnectWhere },
       take: 500,
       orderBy: { updatedAt: 'asc' },
     });
@@ -299,11 +314,19 @@ export class InboundWatcherService {
       : await this.stalwart.pollInbound(mb.emailAddress, mb.inboundCursor);
     if (!result) return 0; // engine dormant / degrade-clean
     // EO-REFRESH-RECONNECT-1: the owner's sign-in session is gone. Stamp the
-    // mailbox ONCE (conditional on needsReconnectAt being null) so later
-    // sweeps skip it, and log exactly one line (mailbox id + reason code).
+    // mailbox ONCE (conditional write) and log exactly one line (mailbox id +
+    // reason code); a re-verdict after the recheck window only moves the stamp
+    // forward and logs nothing.
     if ('needsReconnect' in result) {
-      await this.markNeedsReconnect(mb, result.reason);
+      await this.recordNeedsReconnect(mb, result.reason);
       return 0;
+    }
+    // F2: a stamped mailbox polled again after the recheck window and got a
+    // REAL poll result: the state is stale, clear both columns (fenced,
+    // conditional on the stamp we read) and let the mailbox re-enter the
+    // ordinary pool.
+    if (mb.needsReconnectAt != null) {
+      await this.clearNeedsReconnect(mb);
     }
 
     let processed = 0;
@@ -343,25 +366,51 @@ export class InboundWatcherService {
   }
 
   /**
-   * EO-REFRESH-RECONNECT-1: stamp the needs-reconnect state exactly once. The
-   * write is conditional on needsReconnectAt still being null (fenced through
-   * withWorkspace), so a re-verdict on an already-stamped row — or a race with
-   * a sign-in that just cleared it — is a no-op. The one WARN line carries the
-   * mailbox id and the reason code ONLY: never an email address, never a token.
+   * EO-REFRESH-RECONNECT-1: record a needs-reconnect verdict. A FIRST verdict
+   * stamps the mailbox once (conditional on needsReconnectAt still being null,
+   * fenced through withWorkspace, so a race with a sign-in that just cleared
+   * it is a no-op) and logs exactly one line: the mailbox id and the reason
+   * code ONLY, never an email address, never a token. A RE-verdict on an
+   * already-stamped row (the F2 recheck window) moves the stamp forward,
+   * conditional on the stamp we read, and logs nothing.
    */
-  private async markNeedsReconnect(
+  private async recordNeedsReconnect(
     mb: MailboxAccount,
     reason: MailProviderNeedsReconnect['reason'],
   ): Promise<void> {
-    const stamped = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+    const stamp = new Date();
+    if (mb.needsReconnectAt == null) {
+      const stamped = await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+        tx.mailboxAccount.updateMany({
+          where: { id: mb.id, needsReconnectAt: null },
+          data: { needsReconnectAt: stamp, needsReconnectReason: reason },
+        }),
+      );
+      if (stamped.count === 1) {
+        this.logger.warn(`inbound mailbox ${mb.id} needs reconnect: ${reason}`);
+      }
+      return;
+    }
+    await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
       tx.mailboxAccount.updateMany({
-        where: { id: mb.id, needsReconnectAt: null },
-        data: { needsReconnectAt: new Date(), needsReconnectReason: reason },
+        where: { id: mb.id, needsReconnectAt: mb.needsReconnectAt },
+        data: { needsReconnectAt: stamp, needsReconnectReason: reason },
       }),
     );
-    if (stamped.count === 1) {
-      this.logger.warn(`inbound mailbox ${mb.id} needs reconnect: ${reason}`);
-    }
+  }
+
+  /**
+   * F2: clear the needs-reconnect state after a successful recheck poll.
+   * Conditional on the stamp we read (a concurrent re-stamp or a sign-in
+   * clear wins), so this can never clobber a newer verdict.
+   */
+  private async clearNeedsReconnect(mb: MailboxAccount): Promise<void> {
+    await this.prisma.withWorkspace(mb.workspaceId, 'inbound-watcher', (tx) =>
+      tx.mailboxAccount.updateMany({
+        where: { id: mb.id, needsReconnectAt: mb.needsReconnectAt },
+        data: { needsReconnectAt: null, needsReconnectReason: null },
+      }),
+    );
   }
 
   /** One message: claim, classify, rules, agent draft, finish. */
