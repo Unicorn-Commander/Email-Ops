@@ -75,6 +75,11 @@ describe('ConnectedAccountsService', () => {
     user: {
       update: jest.fn().mockResolvedValue({ id: 'u1' }),
     },
+    systemClient: {
+      mailboxAccount: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+    },
     withWorkspace: jest.fn(async (_ws: string, _uc: string | null, fn: any) => fn(tx)),
     cleanupBatch: {
       findFirst: jest.fn(async () => {
@@ -120,9 +125,147 @@ describe('ConnectedAccountsService', () => {
   it('lists linked providers without leaking credentials', async () => {
     const res = await service().listConnectedAccounts(user);
     expect(res.accounts).toEqual([
-      { provider: 'gmail', linked: true },
-      { provider: 'microsoft', linked: true },
+      { provider: 'gmail', linked: true, needsReconnect: false },
+      { provider: 'microsoft', linked: true, needsReconnect: false },
     ]);
+  });
+
+  // EO-REFRESH-RECONNECT-2: needsReconnect on the account list. Owner match is
+  // exactly clearNeedsReconnectForUser: only rows whose ownerKey is one of the
+  // caller's own two keys, active rows of the SAME provider, needsReconnectAt
+  // set. A boolean per provider is all that leaves the server.
+  describe('EO-REFRESH-RECONNECT-2: needsReconnect on the account list', () => {
+    type Row = {
+      id: string;
+      workspaceId: string;
+      provider: string;
+      ownerKey: string | null;
+      active: boolean;
+      needsReconnectAt: Date | null;
+    };
+    const stamped = new Date('2026-12-20T10:00:00.000Z');
+    let rows: Row[];
+
+    beforeEach(() => {
+      rows = [];
+      (prisma.systemClient.mailboxAccount.findFirst as jest.Mock).mockImplementation(
+        async ({ where }) =>
+          rows.find(
+            (row) =>
+              row.provider === where.provider &&
+              row.active === true &&
+              row.needsReconnectAt != null &&
+              (where.ownerKey?.in ?? []).includes(row.ownerKey),
+          ) ?? null,
+      );
+    });
+
+    // The file-level beforeEach only clears call lists; an implementation set
+    // here (including the failing-read case below) would outlive this block,
+    // so restore the default "nothing stamped" answer on the way out.
+    afterEach(() => {
+      (prisma.systemClient.mailboxAccount.findFirst as jest.Mock)
+        .mockReset()
+        .mockResolvedValue(null);
+    });
+
+    function findFirstWheres() {
+      return (prisma.systemClient.mailboxAccount.findFirst as jest.Mock).mock.calls.map(
+        (call) => call[0],
+      );
+    }
+
+    it('answers true for the provider of the caller OWN stamped active mailbox only', async () => {
+      rows.push({
+        id: 'mb-own-gmail',
+        workspaceId: 'ws-1',
+        provider: 'gmail',
+        ownerKey: 'kc-sub-user',
+        active: true,
+        needsReconnectAt: stamped,
+      });
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts).toEqual([
+        { provider: 'gmail', linked: true, needsReconnect: true },
+        { provider: 'microsoft', linked: true, needsReconnect: false },
+      ]);
+      // Owner match uses the caller's own two keys only (Keycloak sub + local id).
+      for (const arg of findFirstWheres()) {
+        expect(arg.where.ownerKey.in.sort()).toEqual(['kc-sub-user', 'u1']);
+        expect(arg.where.active).toBe(true);
+        expect(arg.where.needsReconnectAt).toEqual({ not: null });
+        expect(arg.select).toEqual({ id: true });
+      }
+    });
+
+    it('matches a mailbox keyed by the caller local user id too', async () => {
+      rows.push({
+        id: 'mb-own-ms',
+        workspaceId: 'ws-9',
+        provider: 'microsoft',
+        ownerKey: 'u1',
+        active: true,
+        needsReconnectAt: stamped,
+      });
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts).toEqual([
+        { provider: 'gmail', linked: true, needsReconnect: false },
+        { provider: 'microsoft', linked: true, needsReconnect: true },
+      ]);
+    });
+
+    it('is false for another person in the same workspace stamped mailbox', async () => {
+      rows.push({
+        id: 'mb-other',
+        workspaceId: 'ws-1',
+        provider: 'gmail',
+        ownerKey: 'kc-coworker',
+        active: true,
+        needsReconnectAt: stamped,
+      });
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts).toEqual([
+        { provider: 'gmail', linked: true, needsReconnect: false },
+        { provider: 'microsoft', linked: true, needsReconnect: false },
+      ]);
+    });
+
+    it('is false for an INACTIVE stamped mailbox of the caller', async () => {
+      rows.push({
+        id: 'mb-inactive',
+        workspaceId: 'ws-1',
+        provider: 'gmail',
+        ownerKey: 'kc-sub-user',
+        active: false,
+        needsReconnectAt: stamped,
+      });
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts).toEqual([
+        { provider: 'gmail', linked: true, needsReconnect: false },
+        { provider: 'microsoft', linked: true, needsReconnect: false },
+      ]);
+    });
+
+    it('answers needsReconnect:null when the read fails and the list still answers', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      (prisma.systemClient.mailboxAccount.findFirst as jest.Mock).mockRejectedValue(
+        new Error('db down at secret-host.example.com'),
+      );
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts).toEqual([
+        { provider: 'gmail', linked: true, needsReconnect: null },
+        { provider: 'microsoft', linked: true, needsReconnect: null },
+      ]);
+      // One line per provider, never the address, host or raw error text.
+      expect(warn).toHaveBeenCalledTimes(2);
+      for (const [line] of warn.mock.calls) {
+        expect(String(line)).toContain('needs-reconnect read');
+        expect(String(line)).not.toContain('@');
+        expect(String(line)).not.toContain('secret-host');
+        expect(String(line)).not.toContain('db down');
+      }
+      warn.mockRestore();
+    });
   });
 
   // EO-ERRMASK-FIX-1c: a Keycloak/broker OUTAGE used to read as "not linked"
@@ -143,8 +286,8 @@ describe('ConnectedAccountsService', () => {
     });
     const res = await service().listConnectedAccounts(user);
     expect(res.accounts).toEqual([
-      { provider: 'gmail', linked: false },
-      { provider: 'microsoft', linked: false },
+      { provider: 'gmail', linked: false, needsReconnect: false },
+      { provider: 'microsoft', linked: false, needsReconnect: false },
     ]);
     (broker.getProviderAccessTokenOutcome as jest.Mock).mockResolvedValue({
       status: 'token',
