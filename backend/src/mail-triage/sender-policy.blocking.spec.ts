@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
 import {
   aggregateInboundProcessing,
+  inboundProcessingNote,
   inboundWorkspaceProcessingNote,
 } from '../common/workspace/feature-flags';
 import { SenderPolicyService } from './sender-policy.service';
@@ -40,25 +41,44 @@ describe('inboundWorkspaceProcessingNote (the exact copy)', () => {
   });
 });
 
-describe('the sender-list sentences (one copy, two surfaces)', () => {
-  // The dialog's copy lives in a TSX file this project does not compile, so
-  // the drift guard reads it as text: both surfaces must carry the byte-
-  // identical off and partial sentences the backend note answers.
-  const featureFlagsSrc = readFileSync(
-    path.join(__dirname, '../common/workspace/feature-flags.ts'),
+describe('the three processing sentences (one copy, backend plus both dialogs)', () => {
+  // The dialogs' copies live in TSX files this project does not compile, so
+  // the drift guard reads them as text and takes ONLY the string each surface
+  // really returns or assigns (not any other text in the file): the string
+  // assigned to PROCESSING_OFF_TEXT in RulesDialog.tsx, and the two branches
+  // senderListNoticeText returns in SendersDialog.tsx.
+  const rulesDialogSrc = readFileSync(
+    path.join(__dirname, '../../../frontend/components/mail/RulesDialog.tsx'),
     'utf8',
   );
-  const dialogSrc = readFileSync(
+  const sendersDialogSrc = readFileSync(
     path.join(__dirname, '../../../frontend/components/mail/SendersDialog.tsx'),
     'utf8',
   );
 
-  it('the dialog copy is byte-identical to the backend note', () => {
-    for (const state of ['off', 'partial'] as const) {
-      const sentence = inboundWorkspaceProcessingNote(state);
-      expect(featureFlagsSrc).toContain(sentence);
-      expect(dialogSrc).toContain(sentence);
-    }
+  /** The string literal assigned to `export const <name>` in the source. */
+  function assignedTo(src: string, constName: string): string {
+    const m = src.match(new RegExp(`export const ${constName}\\s*=\\s*'([^']*)'`));
+    if (!m) throw new Error(`no string assigned to ${constName}`);
+    return m[1];
+  }
+
+  /** The two string literals the `return state === 'off' ? A : B` in the function returns. */
+  function returnedBranches(src: string, fnName: string): [string, string] {
+    const m = src.match(
+      new RegExp(
+        `export function ${fnName}\\([\\s\\S]*?return state === 'off'\\s*\\?\\s*'([^']*)'\\s*:\\s*'([^']*)'`,
+      ),
+    );
+    if (!m) throw new Error(`no returned sentences found in ${fnName}`);
+    return [m[1], m[2]];
+  }
+
+  it('the dialog copies are byte-identical to the backend notes (all three sentences)', () => {
+    expect(assignedTo(rulesDialogSrc, 'PROCESSING_OFF_TEXT')).toBe(inboundProcessingNote('off'));
+    const [offCopy, partialCopy] = returnedBranches(sendersDialogSrc, 'senderListNoticeText');
+    expect(offCopy).toBe(inboundWorkspaceProcessingNote('off'));
+    expect(partialCopy).toBe(inboundWorkspaceProcessingNote('partial'));
   });
 });
 
