@@ -1,6 +1,6 @@
 # EO-ATTACH-PUBLIC-REF-DESIGN-1: a public attachment reference instead of the engine part id
 
-Status: design proposal. Docs only. No code, migration, CI or setting changes.
+Status: APPROVED for build, option (b), by the launch seat (CLFT-1217A-449 item 5, 12-21). Docs only. No code, migration, CI or setting changes.
 Task: 68494426. Origin: backlog 95dd5b04 (seat CLFT-1217A-361 item 1; Codex Astra's review of Email-Ops #235), filed by Kit (FINISHER-458), 12-21.
 All file:line references were re-verified on `main` at 9ff0e4d. Paths are under `backend/` unless noted.
 Example people are fictional: Mira (member of workspace W1, mira@example.com) and Sam (member of workspace W2, sam@example.com).
@@ -56,8 +56,8 @@ What the download route checks before fetching bytes, in order:
 
 Every phase is additive until step 3, and step 3 is a one-commit revert: the ref carries no server-side state, so deleting or restoring ref logic can strand no data, and the engine part id stays derivable from the message structure (`james.client.ts:1006-1017`) at any point. Rollback inside phase 2: clients pin the old route while the server keeps it. No migration, no backfill, nothing to un-release.
 
-## Open questions for Aaron
+## Decisions (launch seat CLFT-1217A-449, 12-21)
 
-1. Ref wire shape: a string `ref` field, or a full server-built download URL per attachment? Recommend the string ref; the client composes the URL with `workspaceId + mailboxId` as it does today (`mailApi.ts:645-659`).
-2. MCP `getAttachment` during the overlap: accept both `blob_id` and `attachment_ref`, or ref-only from the first client release? Recommend both for exactly one release, then drop `blob_id` from the schema (`mcp-manifest.catalog.ts:536`).
-3. Old blob route at phase 3: delete, or keep scoped to outbound upload refs only? Recommend keep-only-if-the-upload-lane-needs-it, else delete; decide after one release of usage logs.
+1. Ref wire shape: a string `ref` field, not a server-built URL; the client composes the download URL with `workspaceId + mailboxId` as it does today (`mailApi.ts:645-659`). MCP `getAttachment` accepts both `blob_id` and `attachment_ref` for exactly one release, then `blob_id` drops from the schema (`mcp-manifest.catalog.ts:536`). The old blob route at phase 3 (delete vs. keep scoped to outbound upload refs) is decided after one release of usage logs.
+2. The build must show two things above all else: the explicit "message is in this mailbox" check before any bytes are fetched (section 2, step 3), and the nonempty-projection test (section 4, first bullet, `attachments.length > 0` load-bearing).
+3. Class B: the build PR is read by the seat before merge.
