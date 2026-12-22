@@ -728,6 +728,30 @@ describe('EmailOpsTools', () => {
       expect(res.processing).toBe('partial');
       expect(res.processing_note).toBe(inboundWorkspaceProcessingNote('partial'));
     });
+
+    it('BLOCK and ALLOW answer the same note, with no word for the kind and no workspace claim', async () => {
+      const noteFor = async (kind: 'BLOCK' | 'ALLOW') => {
+        const senderPolicy: Partial<SenderPolicyService> = {
+          blockingProcessing: jest.fn().mockResolvedValue('off' as WorkspaceProcessingState),
+          set: jest.fn().mockResolvedValue({ scope: 'ADDRESS', pattern: 'x@example.com', kind }),
+        };
+        const t = toolsWith(senderPolicy);
+        const res = await t.setSenderPolicy({} as any, {
+          workspace_id: 'ws-1',
+          pattern: 'x@example.com',
+          kind,
+        });
+        expect(res.status).toBe('ok');
+        expect(res.processing).toBe('off');
+        return res.processing_note;
+      };
+      const blockNote = await noteFor('BLOCK');
+      const allowNote = await noteFor('ALLOW');
+      expect(blockNote).toBe(allowNote);
+      expect(blockNote).toBe(inboundWorkspaceProcessingNote('off'));
+      expect(blockNote).not.toContain('Blocking');
+      expect(blockNote).not.toContain('in this workspace');
+    });
   });
 
   describe('EO-COST-2a: sweep_hard_bounces since_days cap via the MCP tool path', () => {
