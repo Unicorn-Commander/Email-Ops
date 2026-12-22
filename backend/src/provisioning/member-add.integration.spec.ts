@@ -174,14 +174,20 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
     // EO-MEMBER-ADD-1 review: the statements the PREVIOUS image ran (taken from
     // main before this lane): they never name "revokedSource".
     const oldReopen = (ws: string, key: string) =>
-      prisma.withWorkspace(ws, null, (tx) =>
-        tx.$executeRaw`UPDATE "memberships" AS m
+      prisma.withWorkspace(
+        ws,
+        null,
+        (tx) =>
+          tx.$executeRaw`UPDATE "memberships" AS m
           SET "status" = 'ACTIVE', "revokedAt" = NULL
           WHERE m."workspaceId" = ${ws} AND m."userKey" = ${key}`,
       );
     const oldRemove = (ws: string, key: string) =>
-      prisma.withWorkspace(ws, null, (tx) =>
-        tx.$executeRaw`INSERT INTO "memberships" AS m
+      prisma.withWorkspace(
+        ws,
+        null,
+        (tx) =>
+          tx.$executeRaw`INSERT INTO "memberships" AS m
             ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt")
           VALUES (${key}, ${ws}, 'VIEWER', 'REVOKED', false, ${DB_NOW}, GREATEST(${DB_NOW}, NULL::timestamp))
           ON CONFLICT ("userKey", "workspaceId") DO UPDATE
@@ -208,13 +214,15 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
     it('the trigger: INSERT ... ON CONFLICT DO UPDATE and a plain INSERT go through it', async () => {
       const { ws, key } = await org();
       await viaControlPlane(ws, key);
-      await h.admin.$executeRaw`INSERT INTO "memberships" AS m ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt")
+      await h.admin
+        .$executeRaw`INSERT INTO "memberships" AS m ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt")
         VALUES (${key}, ${ws}, 'MEMBER', 'ACTIVE', false, now())
         ON CONFLICT ("userKey", "workspaceId") DO UPDATE SET "status" = 'ACTIVE',
           "revokedSource" = 'CONTROL_PLANE'`;
       expect(await raw(ws, key)).toMatchObject({ status: 'ACTIVE', source: null });
       const other = `kc-${h.tag}-ins-${randomUUID().slice(0, 8)}`;
-      await h.admin.$executeRaw`INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedSource")
+      await h.admin
+        .$executeRaw`INSERT INTO "memberships" ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedSource")
         VALUES (${other}, ${ws}, 'MEMBER', 'SUSPENDED', false, now(), 'WORKSPACE')`;
       expect(await raw(ws, other)).toMatchObject({ status: 'SUSPENDED', source: null });
     });
@@ -347,6 +355,127 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
         response: { code: 'workspace_removed' },
       });
       expect(await raw(ws3, sub)).toMatchObject({ status: 'REVOKED', source: 'CONTROL_PLANE' });
+    });
+
+    // EO-MEMBER-ADD-2: a pause (SUSPENDED) is the workspace's decision. Any
+    // SUSPENDED row of the person in the workspace, under ANY key, refuses
+    // the add: nothing is written, and the answer is the one a pause under
+    // the asked key gives today (200, status suspended, the paused role).
+    /** One person under two keys: the Keycloak subject and the local id. */
+    async function twoKeys(tag: string): Promise<{ local: { id: string }; sub: string }> {
+      const local = await h.user(tag);
+      const sub = `kc-${h.tag}-${tag}-${randomUUID().slice(0, 8)}`;
+      await h.admin.user.update({ where: { id: local.id }, data: { keycloakId: sub } });
+      return { local, sub };
+    }
+
+    it('a SUSPENDED row under the other key and no row under the asked key: nothing written, answer suspended', async () => {
+      const ws = await h.workspace();
+      const { local, sub } = await twoKeys('pauseA');
+      await h.member(ws, sub, WorkspaceRole.MANAGER, MembershipStatus.SUSPENDED);
+      const before = await raw(ws, sub);
+      const answer = await adder.add(ws, local.id, WorkspaceRole.ADMIN, await later());
+      expect(answer).toEqual({
+        workspace_id: ws,
+        subject: local.id,
+        role: 'manager', // the paused row's role, never the requested one
+        status: 'suspended',
+      });
+      expect(await raw(ws, local.id)).toBeNull();
+      expect(await raw(ws, sub)).toEqual(before);
+      expect((await audits(ws)).map((r) => [r.action, r.result])).toEqual([
+        ['ADD', 'workspace_paused'],
+      ]);
+    });
+
+    it('a SUSPENDED row under the other key refuses the OPEN of a CONTROL_PLANE row under the asked key', async () => {
+      const ws = await h.workspace();
+      const { local, sub } = await twoKeys('pauseB');
+      await h.member(ws, sub, WorkspaceRole.MEMBER);
+      await h.member(ws, local.id, WorkspaceRole.MEMBER);
+      await viaControlPlane(ws, local.id); // Both rows: REVOKED, CONTROL_PLANE.
+      await h.admin.$executeRaw`UPDATE "memberships" SET "status" = 'SUSPENDED'
+        WHERE "workspaceId" = ${ws} AND "userKey" = ${sub}`; // The trigger clears the mark.
+      const beforeA = await raw(ws, sub);
+      const beforeB = await raw(ws, local.id);
+      expect(beforeB).toMatchObject({ status: 'REVOKED', source: 'CONTROL_PLANE' });
+      const answer = await adder.add(ws, local.id, WorkspaceRole.VIEWER, await later());
+      expect(answer).toEqual({
+        workspace_id: ws,
+        subject: local.id,
+        role: 'member',
+        status: 'suspended',
+      });
+      expect(await raw(ws, sub)).toEqual(beforeA);
+      expect(await raw(ws, local.id)).toEqual(beforeB); // Not opened beside the pause.
+      expect((await audits(ws)).map((r) => r.result)).toContain('workspace_paused');
+    });
+
+    it('a SUSPENDED row under the other key beside an ACTIVE row under the asked key: the ACTIVE answer stands (200 active, nothing written)', async () => {
+      const ws = await h.workspace();
+      const { local, sub } = await twoKeys('pauseC');
+      await h.member(ws, sub, WorkspaceRole.MEMBER, MembershipStatus.SUSPENDED);
+      await h.member(ws, local.id, WorkspaceRole.MANAGER);
+      const beforeA = await raw(ws, sub);
+      const beforeB = await raw(ws, local.id);
+      const answer = await adder.add(ws, local.id, WorkspaceRole.OWNER, await later());
+      // Today's answer for a row that is not REVOKED: the row as it is.
+      expect(answer).toEqual({
+        workspace_id: ws,
+        subject: local.id,
+        role: 'manager',
+        status: 'active',
+      });
+      expect(await raw(ws, local.id)).toEqual(beforeB);
+      expect(await raw(ws, sub)).toEqual(beforeA);
+    });
+
+    it('a pause under the asked key itself is answered as today: 200 suspended, the role kept', async () => {
+      const ws = await h.workspace();
+      const person = await h.user('pauseD');
+      const key = person.keycloakId!;
+      await h.member(ws, key, WorkspaceRole.MEMBER, MembershipStatus.SUSPENDED);
+      const before = await raw(ws, key);
+      const answer = await adder.add(ws, key, WorkspaceRole.ADMIN, await later());
+      expect(answer).toEqual({
+        workspace_id: ws,
+        subject: key,
+        role: 'member',
+        status: 'suspended',
+      });
+      expect(await raw(ws, key)).toEqual(before);
+    });
+
+    it('an ADD under one key and a pause under the other at the same time: the pause is never lost, a refused add writes nothing', async () => {
+      const ws = await h.workspace();
+      let refused = 0;
+      for (let round = 0; round < 25; round += 1) {
+        const { local, sub } = await twoKeys(`pauseE${round}`);
+        await h.member(ws, sub, WorkspaceRole.MEMBER); // ACTIVE under key A, no row under key B.
+        const [added, paused] = await Promise.allSettled([
+          adder.add(ws, local.id, WorkspaceRole.MEMBER, await later()),
+          prisma.$transaction(
+            (tx) => tx.$executeRaw`UPDATE "memberships"
+            SET "status" = 'SUSPENDED'
+            WHERE "workspaceId" = ${ws} AND "userKey" = ${sub} AND "status" = 'ACTIVE'`,
+          ),
+        ]);
+        expect(paused.status).toBe('fulfilled');
+        if (added.status === 'rejected') throw added.reason;
+        const answer = added.value; // A refusal by a pause is the suspended answer, never a throw.
+        expect(await raw(ws, sub)).toMatchObject({ status: 'SUSPENDED' }); // The pause stands.
+        const rowB = await raw(ws, local.id);
+        if (answer.status === 'suspended') {
+          refused += 1;
+          expect(rowB).toBeNull(); // The pause committed first: nothing was written beside it.
+        } else {
+          expect(rowB).toMatchObject({ status: 'ACTIVE' }); // The add committed before the pause.
+        }
+      }
+      // The pause wins the race often (it only waits for the add's row lock),
+      // and every time it wins the add must say suspended. Without the rule
+      // no round ever answers suspended: the add writes its row and smiles.
+      expect(refused).toBeGreaterThan(0);
     });
 
     it('an ADD and an in-app removal at the same time, many rounds: never ACTIVE at the end', async () => {
@@ -613,7 +742,8 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
         const b = `kc-${h.tag}-kb-${randomUUID().slice(0, 8)}`;
         for (const [i, key] of [a, b].entries()) {
           await h.member(ws, key, WorkspaceRole.MEMBER);
-          await h.admin.$executeRaw`UPDATE "memberships" SET "status" = ${rows[i].status ?? 'REVOKED'}::"MembershipStatus",
+          await h.admin
+            .$executeRaw`UPDATE "memberships" SET "status" = ${rows[i].status ?? 'REVOKED'}::"MembershipStatus",
             "revokedAt" = ${rows[i].at}::timestamp, "revokedSource" = ${rows[i].mark}::"MembershipRevokedSource"
             WHERE "workspaceId" = ${ws} AND "userKey" = ${key}`;
         }
@@ -659,7 +789,9 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
       ])) {
         expect(row).toMatchObject({ source: 'CONTROL_PLANE' });
       }
-      // Same moment: WORKSPACE wins, then NULL, never a tie broken toward opening.
+      // The mark is chosen over ALL the person's rows there, never from the
+      // row whose moment wins: WORKSPACE first, then NULL, else CONTROL_PLANE,
+      // whatever the moments are (equal here), never broken toward opening.
       for (const row of await link([
         { at: late, mark: 'CONTROL_PLANE' },
         { at: late, mark: 'WORKSPACE' },
@@ -681,7 +813,9 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
       await h.member(ws, a, WorkspaceRole.MEMBER);
       await h.member(ws, b, WorkspaceRole.MEMBER);
       await prisma.withWorkspace(ws, null, (tx) => writeRevoked(tx, ws, a));
-      await prisma.withWorkspace(ws, null, (tx) => writeRevoked(tx, ws, b, undefined, 'CONTROL_PLANE'));
+      await prisma.withWorkspace(ws, null, (tx) =>
+        writeRevoked(tx, ws, b, undefined, 'CONTROL_PLANE'),
+      );
       await prisma.$transaction((tx) => carryRemovals(tx, [a, b]));
       const before = [await raw(ws, a), await raw(ws, b)];
       for (const r of before) expect(r).toMatchObject({ status: 'REVOKED', source: 'WORKSPACE' });
