@@ -1754,7 +1754,8 @@ export class McpService {
           'raw. Member-level write; runs AS the calling user. The rule is saved immediately ' +
           'but only RUNS once automatic processing is on for this mailbox; the answer ' +
           'carries processing + processing_note so you know whether it is active yet. ' +
-          'Returns { rule, processing, processing_note }.',
+          'Returns the created rule’s fields at the top level (id, name and so on) plus ' +
+          'processing and processing_note.',
         inputSchema: {
           workspace_id: z.string().optional(),
           mailbox_id: z.string().min(1),
@@ -1780,8 +1781,8 @@ export class McpService {
           'match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, ' +
           'NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. ' +
           'Member-level write; runs AS the calling user. The rule only RUNS once automatic ' +
-          'processing is on for this mailbox. Returns { rule, processing, processing_note }, ' +
-          'or { status:"not_found", reason, processing, processing_note } when the rule is ' +
+          'processing is on for this mailbox. Returns the updated rule’s fields at the top level ' +
+          'plus processing and processing_note, or { status:"not_found", reason, processing, processing_note } when the rule is ' +
           'not in this workspace + mailbox.',
         inputSchema: {
           workspace_id: z.string().optional(),
