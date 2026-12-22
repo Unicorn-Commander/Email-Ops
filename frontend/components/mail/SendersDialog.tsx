@@ -57,8 +57,9 @@ export function SendersDialog({
   const [load, setLoad] = useState<Load>('loading');
   const [error, setError] = useState<string | null>(null);
   const [policies, setPolicies] = useState<SenderPolicyView[]>([]);
-  // The workspace's processing state (null until the list lands): blocked
-  // senders run only where the watcher polls, so 'off'/'partial' is shown.
+  // The workspace's processing state (null until the list lands, and null
+  // when an older server omits the field): the notice shows only for the
+  // exact 'off' and 'partial' words, so an unknown state claims nothing.
   const [processing, setProcessing] = useState<SenderProcessingState | null>(null);
 
   // Add-form state.
@@ -83,7 +84,7 @@ export function SendersDialog({
     try {
       const res = await listSenderPolicies(workspaceId);
       setPolicies(res.items);
-      setProcessing(res.processing);
+      setProcessing(res.processing ?? null);
       setError(null);
       setLoad('ready');
     } catch (err) {
@@ -264,7 +265,7 @@ export function SendersDialog({
           </div>
         ) : (
           <div className="space-y-4">
-            {blocked.length > 0 && processing !== null && processing !== 'on' ? (
+            {blocked.length > 0 && (processing === 'off' || processing === 'partial') ? (
               <p
                 role="status"
                 className="rounded-token border border-subtle bg-surface-base/40 px-3 py-2.5 text-xs text-tertiary"

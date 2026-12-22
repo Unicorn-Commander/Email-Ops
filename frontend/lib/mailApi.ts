@@ -260,9 +260,10 @@ export interface SenderPoliciesResponse {
   /**
    * 'on' when every mailbox you can see processes automatically, 'off' when
    * none do, 'partial' when some do and some don't. Blocked senders run only
-   * where the watcher polls.
+   * where the watcher polls. Optional: an older server during a release
+   * answers without the field; its absence is unknown, not on.
    */
-  processing: SenderProcessingState;
+  processing?: SenderProcessingState;
 }
 
 export interface MailMailboxesResponse {
