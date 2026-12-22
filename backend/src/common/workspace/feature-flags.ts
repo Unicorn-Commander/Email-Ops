@@ -213,7 +213,7 @@ export function inboundWorkspaceProcessingNote(
     return 'Blocking is saved. It does not run yet for some mailboxes of this workspace.';
   }
   if (state === 'off') {
-    return 'Blocking is saved but does not run yet: automatic processing is switched off for this mailbox.';
+    return 'Blocking is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.';
   }
   return '';
 }

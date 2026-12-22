@@ -29,7 +29,7 @@ describe('aggregateInboundProcessing (the pure aggregation)', () => {
 describe('inboundWorkspaceProcessingNote (the exact copy)', () => {
   it('off and partial carry their sentences; on is empty', () => {
     expect(inboundWorkspaceProcessingNote('off')).toBe(
-      'Blocking is saved but does not run yet: automatic processing is switched off for this mailbox.',
+      'Blocking is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.',
     );
     expect(inboundWorkspaceProcessingNote('partial')).toBe(
       'Blocking is saved. It does not run yet for some mailboxes of this workspace.',

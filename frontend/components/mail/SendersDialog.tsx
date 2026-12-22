@@ -34,7 +34,7 @@ type Load = 'loading' | 'ready' | 'error';
  * inboundWorkspaceProcessingNote, so the UI and the agent tools cannot drift.
  */
 export const BLOCKING_NOT_RUNNING_TEXT: Record<'off' | 'partial', string> = {
-  off: 'Blocking is saved but does not run yet: automatic processing is switched off for this mailbox.',
+  off: 'Blocking is saved but does not run yet: automatic processing is switched off for the mailboxes in this workspace.',
   partial: 'Blocking is saved. It does not run yet for some mailboxes of this workspace.',
 };
 
