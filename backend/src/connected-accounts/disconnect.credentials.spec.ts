@@ -43,7 +43,7 @@ describe('mailbox Disconnect credential wipe (#82)', () => {
     prisma: {
       withWorkspace: jest.Mock;
       user: { update: jest.Mock };
-      systemClient: { mailboxAccount: { findFirst: jest.Mock } };
+      systemClient: { mailboxAccount: { findMany: jest.Mock } };
     };
     broker: {
       getProviderAccessToken: jest.Mock;
@@ -117,19 +117,21 @@ describe('mailbox Disconnect credential wipe (#82)', () => {
         workspaceCalls.push(workspaceId);
         return fn(tx);
       }),
-      // EO-REFRESH-RECONNECT-2: the list read (listConnectedAccounts ->
-      // needsReconnect) runs outside any workspace GUC on the sanctioned
-      // systemClient, fenced only by the caller's own owner keys.
+      // EO-REFRESH-RECONNECT-2 (send-back P1-1, P3-3): the list read
+      // (listConnectedAccounts -> needsReconnect) runs outside any workspace
+      // GUC on the sanctioned systemClient, fenced only by the caller's own
+      // owner keys and by the caller's ACTIVE membership workspace ids.
       systemClient: {
         mailboxAccount: {
-          findFirst: jest.fn(async ({ where }: any) =>
-            rows.find(
+          findMany: jest.fn(async ({ where }: any) =>
+            rows.filter(
               (row) =>
                 row.provider === where.provider &&
                 row.active === true &&
                 (row as { needsReconnectAt?: Date | null }).needsReconnectAt != null &&
-                (where.ownerKey?.in ?? []).includes(row.ownerKey),
-            ) ?? null,
+                (where.ownerKey?.in ?? []).includes(row.ownerKey) &&
+                (where.workspaceId?.in ?? []).includes(row.workspaceId),
+            ),
           ),
         },
       },
@@ -245,15 +247,15 @@ describe('mailbox Disconnect credential wipe (#82)', () => {
           // read returns nothing and the mailbox lists as unlinked.
           expect(h.links.has(alias)).toBe(false);
           await expect(h.broker.getProviderAccessToken(ada, alias)).resolves.toBeNull();
-           await expect(h.service.listConnectedAccounts(ada)).resolves.toMatchObject({
-             accounts: expect.arrayContaining([
-               expect.objectContaining({ provider, linked: false }),
-               expect.objectContaining({
-                 provider: provider === 'gmail' ? 'microsoft' : 'gmail',
-                 linked: false,
-               }),
-             ]),
-           });
+          await expect(h.service.listConnectedAccounts(ada)).resolves.toMatchObject({
+            accounts: expect.arrayContaining([
+              expect.objectContaining({ provider, linked: false }),
+              expect.objectContaining({
+                provider: provider === 'gmail' ? 'microsoft' : 'gmail',
+                linked: false,
+              }),
+            ]),
+          });
           // Refresh token (the encrypted secret column): nulled, and a later
           // read of the row shows none.
           expect(h.users.find((u) => u.id === ada.id)?.kcRefreshTokenEnc).toBeNull();

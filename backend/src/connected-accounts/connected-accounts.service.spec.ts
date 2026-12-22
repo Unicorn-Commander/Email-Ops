@@ -77,7 +77,7 @@ describe('ConnectedAccountsService', () => {
     },
     systemClient: {
       mailboxAccount: {
-        findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
       },
     },
     withWorkspace: jest.fn(async (_ws: string, _uc: string | null, fn: any) => fn(tx)),
@@ -130,11 +130,13 @@ describe('ConnectedAccountsService', () => {
     ]);
   });
 
-  // EO-REFRESH-RECONNECT-2: needsReconnect on the account list. Owner match is
-  // exactly clearNeedsReconnectForUser: only rows whose ownerKey is one of the
-  // caller's own two keys, active rows of the SAME provider, needsReconnectAt
-  // set. A boolean per provider is all that leaves the server.
-  describe('EO-REFRESH-RECONNECT-2: needsReconnect on the account list', () => {
+  // EO-REFRESH-RECONNECT-2 (send-back P1-1, P3-3): needsReconnect on the
+  // account list is a closed repair word, not a boolean. Owner match is
+  // exactly clearNeedsReconnectForUser (only rows whose ownerKey is one of
+  // the caller's own two keys, active rows of the SAME provider, stamped),
+  // counted ONLY in workspaces where the caller has an ACTIVE membership.
+  // One closed word per provider is all that leaves the server.
+  describe('EO-REFRESH-RECONNECT-2: needsReconnect word on the account list', () => {
     type Row = {
       id: string;
       workspaceId: string;
@@ -142,113 +144,201 @@ describe('ConnectedAccountsService', () => {
       ownerKey: string | null;
       active: boolean;
       needsReconnectAt: Date | null;
+      needsReconnectReason: string | null;
     };
     const stamped = new Date('2026-12-20T10:00:00.000Z');
     let rows: Row[];
 
+    function ownRow(
+      id: string,
+      provider: string,
+      reason: string | null,
+      extra?: Partial<Row>,
+    ): Row {
+      return {
+        id,
+        workspaceId: 'ws-1',
+        provider,
+        ownerKey: 'kc-sub-user',
+        active: true,
+        needsReconnectAt: stamped,
+        needsReconnectReason: reason,
+        ...extra,
+      };
+    }
+
+    // A stamped mailbox is a mailbox whose broker session the sweep found gone,
+    // so the word tests run with the broker answering not-linked (the honest
+    // state); the link-live tests below keep the file default 'token'.
     beforeEach(() => {
       rows = [];
-      (prisma.systemClient.mailboxAccount.findFirst as jest.Mock).mockImplementation(
+      (membership.listActiveMemberships as jest.Mock).mockResolvedValue([
+        { workspaceId: 'ws-1' },
+        { workspaceId: 'ws-9' },
+      ]);
+      (prisma.systemClient.mailboxAccount.findMany as jest.Mock).mockImplementation(
         async ({ where }) =>
-          rows.find(
+          rows.filter(
             (row) =>
               row.provider === where.provider &&
               row.active === true &&
               row.needsReconnectAt != null &&
-              (where.ownerKey?.in ?? []).includes(row.ownerKey),
-          ) ?? null,
+              (where.ownerKey?.in ?? []).includes(row.ownerKey) &&
+              (where.workspaceId?.in ?? []).includes(row.workspaceId),
+          ),
+      );
+      (tx.mailboxAccount.updateMany as jest.Mock).mockImplementation(
+        async ({ where, data }: any) => {
+          const row = rows.find(
+            (item) =>
+              item.id === where.id &&
+              (where.needsReconnectAt?.not === null ? item.needsReconnectAt != null : true),
+          );
+          if (!row) return { count: 0 };
+          Object.assign(row, data);
+          return { count: 1 };
+        },
       );
     });
 
-    // The file-level beforeEach only clears call lists; an implementation set
-    // here (including the failing-read case below) would outlive this block,
-    // so restore the default "nothing stamped" answer on the way out.
+    // The file-level beforeEach only clears call lists; implementations set
+    // here would outlive this block, so restore the defaults on the way out.
     afterEach(() => {
-      (prisma.systemClient.mailboxAccount.findFirst as jest.Mock)
+      (prisma.systemClient.mailboxAccount.findMany as jest.Mock).mockReset().mockResolvedValue([]);
+      (membership.listActiveMemberships as jest.Mock).mockReset().mockResolvedValue([]);
+      (tx.mailboxAccount.updateMany as jest.Mock).mockReset().mockResolvedValue({ count: 0 });
+      (broker.getProviderAccessTokenOutcome as jest.Mock)
         .mockReset()
-        .mockResolvedValue(null);
+        .mockResolvedValue({ status: 'token', token: 'broker-token' });
     });
 
-    function findFirstWheres() {
-      return (prisma.systemClient.mailboxAccount.findFirst as jest.Mock).mock.calls.map(
+    function answerWheres() {
+      return (prisma.systemClient.mailboxAccount.findMany as jest.Mock).mock.calls.map(
         (call) => call[0],
       );
     }
 
-    it('answers true for the provider of the caller OWN stamped active mailbox only', async () => {
-      rows.push({
-        id: 'mb-own-gmail',
-        workspaceId: 'ws-1',
-        provider: 'gmail',
-        ownerKey: 'kc-sub-user',
-        active: true,
-        needsReconnectAt: stamped,
+    async function listWithDeadLink() {
+      (broker.getProviderAccessTokenOutcome as jest.Mock).mockResolvedValue({
+        status: 'not-linked',
       });
-      const res = await service().listConnectedAccounts(user);
+      return service().listConnectedAccounts(user);
+    }
+
+    it('answers the provider of the caller OWN stamped active mailbox only', async () => {
+      rows.push(ownRow('mb-own-gmail', 'gmail', 'no_session'));
+      const res = await listWithDeadLink();
       expect(res.accounts).toEqual([
-        { provider: 'gmail', linked: true, needsReconnect: true },
-        { provider: 'microsoft', linked: true, needsReconnect: false },
+        { provider: 'gmail', linked: false, needsReconnect: 'sign_in' },
+        { provider: 'microsoft', linked: false, needsReconnect: false },
       ]);
-      // Owner match uses the caller's own two keys only (Keycloak sub + local id).
-      for (const arg of findFirstWheres()) {
+      // Owner match uses the caller's own two keys only (Keycloak sub + local
+      // id) and the caller's ACTIVE membership workspaces only (P3-3).
+      for (const arg of answerWheres()) {
         expect(arg.where.ownerKey.in.sort()).toEqual(['kc-sub-user', 'u1']);
+        expect(arg.where.workspaceId.in.sort()).toEqual(['ws-1', 'ws-9']);
         expect(arg.where.active).toBe(true);
         expect(arg.where.needsReconnectAt).toEqual({ not: null });
-        expect(arg.select).toEqual({ id: true });
       }
     });
 
+    it('maps each stamped reason to its closed word', async () => {
+      const cases: Array<[string | null, string]> = [
+        ['no_session', 'sign_in'],
+        ['grant_denied', 'sign_in'],
+        ['not_linked', 'relink'],
+        ['no_owner', 'sign_in'],
+        ['no_user', 'sign_in'],
+        [null, 'sign_in'],
+        ['a-reason-tomorrow', 'sign_in'],
+      ];
+      for (const [reason, word] of cases) {
+        rows = [ownRow('mb-word', 'gmail', reason)];
+        const res = await listWithDeadLink();
+        expect(res.accounts[0]?.needsReconnect).toBe(word);
+      }
+    });
+
+    it('answers relink when any own stamped mailbox lost the provider link', async () => {
+      rows.push(
+        ownRow('mb-session', 'gmail', 'no_session'),
+        ownRow('mb-unlinked', 'gmail', 'not_linked'),
+      );
+      const res = await listWithDeadLink();
+      expect(res.accounts[0]?.needsReconnect).toBe('relink');
+    });
+
     it('matches a mailbox keyed by the caller local user id too', async () => {
-      rows.push({
-        id: 'mb-own-ms',
-        workspaceId: 'ws-9',
-        provider: 'microsoft',
-        ownerKey: 'u1',
-        active: true,
-        needsReconnectAt: stamped,
-      });
-      const res = await service().listConnectedAccounts(user);
+      rows.push(
+        ownRow('mb-own-ms', 'microsoft', 'grant_denied', { workspaceId: 'ws-9', ownerKey: 'u1' }),
+      );
+      const res = await listWithDeadLink();
       expect(res.accounts).toEqual([
-        { provider: 'gmail', linked: true, needsReconnect: false },
-        { provider: 'microsoft', linked: true, needsReconnect: true },
+        { provider: 'gmail', linked: false, needsReconnect: false },
+        { provider: 'microsoft', linked: false, needsReconnect: 'sign_in' },
       ]);
     });
 
     it('is false for another person in the same workspace stamped mailbox', async () => {
-      rows.push({
-        id: 'mb-other',
-        workspaceId: 'ws-1',
-        provider: 'gmail',
-        ownerKey: 'kc-coworker',
-        active: true,
-        needsReconnectAt: stamped,
-      });
-      const res = await service().listConnectedAccounts(user);
-      expect(res.accounts).toEqual([
-        { provider: 'gmail', linked: true, needsReconnect: false },
-        { provider: 'microsoft', linked: true, needsReconnect: false },
-      ]);
+      rows.push(
+        ownRow('mb-other', 'gmail', 'no_session', { ownerKey: 'kc-coworker' }),
+        ownRow('mb-other-unlinked', 'gmail', 'not_linked', { ownerKey: 'kc-coworker' }),
+      );
+      const res = await listWithDeadLink();
+      expect(res.accounts[0]?.needsReconnect).toBe(false);
     });
 
     it('is false for an INACTIVE stamped mailbox of the caller', async () => {
-      rows.push({
-        id: 'mb-inactive',
-        workspaceId: 'ws-1',
-        provider: 'gmail',
-        ownerKey: 'kc-sub-user',
-        active: false,
-        needsReconnectAt: stamped,
-      });
+      rows.push(ownRow('mb-inactive', 'gmail', 'not_linked', { active: false }));
+      const res = await listWithDeadLink();
+      expect(res.accounts[0]?.needsReconnect).toBe(false);
+    });
+
+    it('counts only workspaces where the caller is an ACTIVE member (P3-3)', async () => {
+      // ws-5 is NOT in the caller's ACTIVE membership list (revoked, suspended
+      // or never joined): the stamped mailbox there never counts.
+      rows.push(ownRow('mb-left-ws', 'gmail', 'not_linked', { workspaceId: 'ws-5' }));
+      const res = await listWithDeadLink();
+      expect(res.accounts[0]?.needsReconnect).toBe(false);
+      (membership.listActiveMemberships as jest.Mock).mockResolvedValue([]);
+      const none = await listWithDeadLink();
+      expect(none.accounts[0]?.needsReconnect).toBe(false);
+    });
+
+    it('clears the own stamp at once when the connect finished (link live) and stays healthy', async () => {
+      // The connect round-trip is over: the broker answers this provider with
+      // a live token again. The caller's own stamped rows of THIS provider are
+      // cleared here (not after the recheck window) and the row answers false.
+      rows.push(ownRow('mb-own-gmail', 'gmail', 'not_linked'));
       const res = await service().listConnectedAccounts(user);
       expect(res.accounts).toEqual([
         { provider: 'gmail', linked: true, needsReconnect: false },
         { provider: 'microsoft', linked: true, needsReconnect: false },
       ]);
+      const own = rows.find((row) => row.id === 'mb-own-gmail')!;
+      expect(own.needsReconnectAt).toBeNull();
+      expect(own.needsReconnectReason).toBeNull();
+    });
+
+    it('leaves another person stamped row untouched when clearing at link completion', async () => {
+      rows.push(
+        ownRow('mb-own-gmail', 'gmail', 'no_session'),
+        ownRow('mb-coworker-gmail', 'gmail', 'no_session', { ownerKey: 'kc-coworker' }),
+      );
+      const res = await service().listConnectedAccounts(user);
+      expect(res.accounts[0]?.needsReconnect).toBe(false);
+      expect(rows.find((row) => row.id === 'mb-own-gmail')!.needsReconnectAt).toBeNull();
+      // The coworker keeps its stamp: only the caller's own rows are cleared.
+      expect(rows.find((row) => row.id === 'mb-coworker-gmail')!.needsReconnectAt).toEqual(stamped);
+      const clearedIds = (tx.mailboxAccount.updateMany as jest.Mock).mock.calls.map(
+        (call) => call[0].where.id,
+      );
+      expect(clearedIds).toEqual(['mb-own-gmail']);
     });
 
     it('answers needsReconnect:null when the read fails and the list still answers', async () => {
       const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-      (prisma.systemClient.mailboxAccount.findFirst as jest.Mock).mockRejectedValue(
+      (prisma.systemClient.mailboxAccount.findMany as jest.Mock).mockRejectedValue(
         new Error('db down at secret-host.example.com'),
       );
       const res = await service().listConnectedAccounts(user);
@@ -444,14 +534,21 @@ describe('ConnectedAccountsService', () => {
       next_token: null,
     });
     (engine.archiveCreate as jest.Mock).mockResolvedValue({
-      bucket: 'archives', key: 'workspaces/ws-1/archives/gmail/batch.eml.zip',
-      total_messages: 1, bytes: 100, sha256: 'sha', created_at: '2026-06-05T00:00:00.000Z',
+      bucket: 'archives',
+      key: 'workspaces/ws-1/archives/gmail/batch.eml.zip',
+      total_messages: 1,
+      bytes: 100,
+      sha256: 'sha',
+      created_at: '2026-06-05T00:00:00.000Z',
     });
     (engine.archiveVerify as jest.Mock).mockResolvedValue({ success: false, message: sentinel });
     const plan = await service().planCleanup(user, 'gmail', { query: 'category:promotions' });
     const error = await service()
       .executeCleanup(user, 'gmail', plan, 'delete', { confirm: true })
-      .then(() => null, (failure: unknown) => failure);
+      .then(
+        () => null,
+        (failure: unknown) => failure,
+      );
     expect(error).toBeInstanceOf(ForbiddenException);
     const message = (error as ForbiddenException).message;
     expect(message).toMatch(/^Archive verification failed\. \(ref [a-f0-9]{12}\)$/);
@@ -520,10 +617,14 @@ describe('ConnectedAccountsService', () => {
 
   it('does not delete Microsoft mail when MIME archive creation rejects a redirect', async () => {
     (engine.listMessages as jest.Mock).mockResolvedValue({
-      messages: [{ id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100, is_starred: false }],
+      messages: [
+        { id: 'm-1', sender: 'Promo <promo@example.com>', size_bytes: 100, is_starred: false },
+      ],
       next_token: null,
     });
-    (engine.archiveCreate as jest.Mock).mockRejectedValue(new Error('Graph redirect refused (status 302)'));
+    (engine.archiveCreate as jest.Mock).mockRejectedValue(
+      new Error('Graph redirect refused (status 302)'),
+    );
 
     const plan = await service().planCleanup(user, 'microsoft', { query: 'category:promotions' });
     await expect(
@@ -607,11 +708,7 @@ describe('ConnectedAccountsService', () => {
     expect((engine.archiveCreate as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
       (engine.batchTrash as jest.Mock).mock.invocationCallOrder[0],
     );
-    expect(engine.batchTrash).toHaveBeenCalledWith(
-      'gmail',
-      { token: 'broker-token' },
-      ['m-1'],
-    );
+    expect(engine.batchTrash).toHaveBeenCalledWith('gmail', { token: 'broker-token' }, ['m-1']);
     expect(engine.batchDelete).not.toHaveBeenCalled();
     expect(result?.action).toBe('trash');
     expect(result?.status).toBe('completed');
@@ -853,7 +950,10 @@ describe('ConnectedAccountsService', () => {
       return { restored: 1, failed: [] };
     });
 
-    const calls = [service().undoBatch(user, 'gmail', 'batch-1'), service().undoBatch(user, 'gmail', 'batch-1')];
+    const calls = [
+      service().undoBatch(user, 'gmail', 'batch-1'),
+      service().undoBatch(user, 'gmail', 'batch-1'),
+    ];
     await entered; // the winner is inside the external restore
     const loser = await Promise.race(calls);
     // The loser never touches the provider: the same honest "not undoable
