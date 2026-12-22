@@ -452,3 +452,167 @@ describe('InboundWatcherService needs-reconnect alarm (F6)', () => {
     expect(alarms[0]).toContain('502');
   });
 });
+
+/**
+ * EO-REFRESH-RECONNECT-1 (G1): a stored sign-in token that CANNOT be
+ * decrypted (a missing, changed or wrong key, damaged text) is a fault on OUR
+ * side. The sweep must stamp NOTHING for it (the owner's session may be fine;
+ * signing in again cannot fix our key), keep the retryable warn + retry, and
+ * raise at most ONE "stored sign-in token unreadable" alarm line per process
+ * per hour with no id, no token and no crypto error text.
+ */
+describe('InboundWatcherService needs-reconnect unreadable token (G1)', () => {
+  const KEY = Buffer.alloc(32, 23).toString('base64');
+  const FOREIGN_KEY = Buffer.alloc(32, 77).toString('base64');
+  const DAMAGED_TEXT = Buffer.from(
+    'this is definitely not a valid aes-gcm ciphertext blob',
+    'utf8',
+  ).toString('base64');
+  const prev: Record<string, string | undefined> = {};
+  const ENV = [
+    'CONNECTED_ACCOUNT_ENC_KEY',
+    'KEYCLOAK_URL',
+    'KEYCLOAK_REALM',
+    'KEYCLOAK_CLIENT_ID',
+    'KEYCLOAK_CLIENT_SECRET',
+    'KEYCLOAK_TIMEOUT_MS',
+    'INBOUND_WATCHER_ENABLED',
+    'INBOUND_WATCHER_EXTERNAL_ENABLED',
+  ];
+
+  let warn: jest.SpyInstance;
+  let error: jest.SpyInstance;
+
+  beforeEach(() => {
+    for (const key of ENV) prev[key] = process.env[key];
+    process.env.CONNECTED_ACCOUNT_ENC_KEY = KEY;
+    process.env.KEYCLOAK_URL = 'https://auth.example.test';
+    process.env.KEYCLOAK_REALM = 'uchub';
+    process.env.KEYCLOAK_CLIENT_ID = 'email-ops';
+    process.env.KEYCLOAK_CLIENT_SECRET = 'client-secret';
+    process.env.KEYCLOAK_TIMEOUT_MS = '1000';
+    process.env.INBOUND_WATCHER_ENABLED = 'true';
+    process.env.INBOUND_WATCHER_EXTERNAL_ENABLED = 'true';
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    global.fetch = jest.fn();
+  });
+
+  afterEach(() => {
+    warn.mockRestore();
+    error.mockRestore();
+    for (const key of ENV) {
+      if (prev[key] === undefined) delete process.env[key];
+      else process.env[key] = prev[key];
+    }
+  });
+
+  const config = {
+    get: (key: string, fallback?: string) => {
+      const value = process.env[key];
+      return value === undefined ? fallback : value;
+    },
+  } as unknown as ConfigService;
+
+  function runUnreadableSweep(kcRefreshTokenEnc: string) {
+    const rows = ['mb-a', 'mb-b', 'mb-c'].map((id, i) => ({
+      id,
+      workspaceId: 'ws1',
+      emailAddress: `owner${i}@example.com`,
+      provider: 'gmail',
+      ownerKind: 'HUMAN',
+      ownerKey: `kc-${i}`,
+      active: true,
+      inboundCursor: null,
+      needsReconnectAt: null,
+      needsReconnectReason: null,
+      updatedAt: new Date(),
+    }));
+    const updateMany = jest.fn(async () => ({ count: 0 }));
+    const update = jest.fn().mockResolvedValue({});
+    const findMany = jest.fn(async () => rows.map((r) => ({ ...r })));
+    const prisma = {
+      systemClient: {
+        mailboxAccount: { findMany },
+        mailRule: { findMany: jest.fn().mockResolvedValue([]) },
+      },
+      withWorkspace: jest.fn((_ws: string, _uc: string, cb: any) =>
+        cb({ mailboxAccount: { updateMany, update } }),
+      ),
+    };
+    const userPrisma = {
+      user: {
+        findFirst: jest.fn(async ({ where }: any) => {
+          const ucUid: string = where.OR[0].keycloakId;
+          const i = Number(ucUid.split('-')[1]);
+          return {
+            id: `u-${i}`,
+            keycloakId: `kc-${i}`,
+            kcRefreshTokenEnc,
+          };
+        }),
+      },
+    } as unknown as PrismaService;
+    const authService = {
+      storeKcRefreshToken: jest.fn().mockResolvedValue(undefined),
+    } as unknown as AuthService;
+    const broker = new KeycloakBrokerService(config, authService);
+    const engine = {
+      isConfigured: jest.fn().mockReturnValue(true),
+      pollInbound: jest.fn().mockResolvedValue(null),
+    } as unknown as ConnectedAccountsEnginePort;
+    const provider = new EngineMailProvider(engine, broker, userPrisma);
+    const svc = new InboundWatcherService(
+      prisma as any,
+      { pollInbound: jest.fn().mockResolvedValue(null) } as any,
+      provider as any,
+      { classifyInbound: jest.fn() } as any,
+      { applyInbound: jest.fn() } as any,
+      { draftReplyOutcome: jest.fn() } as any,
+    );
+
+    return { svc, rows, updateMany, engine };
+  }
+
+  function expectZeroStampsAndOneAlarm(fixtures: {
+    rows: { needsReconnectAt: unknown; needsReconnectReason: unknown }[];
+    updateMany: jest.Mock;
+    engine: { pollInbound: jest.Mock };
+  }) {
+    // A fault on OUR side stamps NOTHING on any of the three mailboxes...
+    expect(fixtures.updateMany).not.toHaveBeenCalled();
+    expect(
+      fixtures.rows.every((r) => r.needsReconnectAt === null && r.needsReconnectReason === null),
+    ).toBe(true);
+    expect(
+      warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('needs reconnect')),
+    ).toHaveLength(0);
+    // ...the engine is never reached...
+    expect(fixtures.engine.pollInbound).not.toHaveBeenCalled();
+    // ...and exactly ONE alarm line: fixed words, no id, no token, no
+    // crypto error text.
+    const alarms = error.mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.includes('stored sign-in token unreadable'));
+    expect(alarms).toEqual(['stored sign-in token unreadable']);
+  }
+
+  it('a sweep over 3 mailboxes whose token was encrypted under a wrong key stamps none and alarms once', async () => {
+    // The token was encrypted under a key the process does not have.
+    process.env.CONNECTED_ACCOUNT_ENC_KEY = FOREIGN_KEY;
+    const token = encrypt({ refresh_token: 'rt-0' });
+    process.env.CONNECTED_ACCOUNT_ENC_KEY = KEY;
+
+    const fixtures = runUnreadableSweep(token);
+    expect(await fixtures.svc.runSweep()).toBe(0);
+    expect(global.fetch).not.toHaveBeenCalled(); // the decrypt fails before Keycloak
+    expectZeroStampsAndOneAlarm(fixtures);
+  });
+
+  it('a sweep over 3 mailboxes with damaged ciphertext stamps none and alarms once', async () => {
+    const fixtures = runUnreadableSweep(DAMAGED_TEXT);
+    expect(await fixtures.svc.runSweep()).toBe(0);
+    expect(global.fetch).not.toHaveBeenCalled(); // the decrypt fails before Keycloak
+    expectZeroStampsAndOneAlarm(fixtures);
+  });
+});

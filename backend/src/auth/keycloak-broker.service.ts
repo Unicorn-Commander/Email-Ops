@@ -230,20 +230,33 @@ export class KeycloakBrokerService {
     }
   }
 
-  private loadRefreshToken(encrypted?: string | null): string | null {
+  /**
+   * EO-REFRESH-RECONNECT-1 (G1): the stored-token read keeps the two negatives
+   * apart. `unreadable: false` with a null token is "no token stored" (the
+   * owner's own state, the no_session verdict). `unreadable: true` is a token
+   * that IS stored but cannot be decrypted (a missing, changed or wrong key,
+   * damaged text): a fault on OUR side, never a session verdict. The crypto
+   * library's error text is never kept or logged here.
+   */
+  private loadRefreshToken(encrypted?: string | null): {
+    token: string | null;
+    unreadable: boolean;
+  } {
     const raw = encrypted?.trim();
     if (!raw) {
-      return null;
+      return { token: null, unreadable: false };
     }
     try {
       const parsed = decrypt<{ refresh_token?: string; refreshToken?: string; token?: string }>(
         raw,
       );
       const token = parsed.refresh_token ?? parsed.refreshToken ?? parsed.token;
-      return typeof token === 'string' && token.trim() ? token.trim() : null;
+      return {
+        token: typeof token === 'string' && token.trim() ? token.trim() : null,
+        unreadable: false,
+      };
     } catch {
-      this.logger.warn('Failed to decrypt Keycloak refresh token');
-      return null;
+      return { token: null, unreadable: true };
     }
   }
 
@@ -271,9 +284,16 @@ export class KeycloakBrokerService {
         return { ok: false, reason: 'broker_down' };
       }
     }
-    const refreshToken = this.loadRefreshToken(user.kcRefreshTokenEnc);
-    if (!refreshToken) return { ok: false, reason: 'no_session' };
-    const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken, this.timeoutMs);
+    const loaded = this.loadRefreshToken(user.kcRefreshTokenEnc);
+    // G1: a stored token we cannot decrypt is a fault on OUR side: retryable
+    // broker_down, never the no_session verdict (signing in again cannot fix
+    // our key), plus the rate-limited alarm.
+    if (loaded.unreadable) {
+      this.alarmStoredTokenUnreadable();
+      return { ok: false, reason: 'broker_down' };
+    }
+    if (!loaded.token) return { ok: false, reason: 'no_session' };
+    const refreshed = await this.refreshKeycloakAccessTokenDetailed(loaded.token, this.timeoutMs);
     if (!refreshed.ok) return refreshed;
     if (refreshed.refreshToken) {
       await this.authService.storeKcRefreshToken(user, refreshed.refreshToken);
@@ -339,9 +359,18 @@ export class KeycloakBrokerService {
         throw new CalendarIdentityError(401, 'calendar_reauthentication_required', 'no_session');
       for (let attempt = 0; attempt < 2; attempt++) {
         const ciphertext = observed.kcRefreshTokenEnc;
-        const refreshToken = this.loadRefreshToken(ciphertext);
-        if (!refreshToken)
+        const loaded = this.loadRefreshToken(ciphertext);
+        // G1: a stored token we cannot decrypt is a fault on OUR side (a
+        // missing, changed or wrong key, damaged text): the retryable 503,
+        // never the 401 "sign in again" — signing in again cannot fix our
+        // key — plus the rate-limited alarm. The sweep stamps NOTHING for it.
+        if (loaded.unreadable) {
+          this.alarmStoredTokenUnreadable();
+          throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
+        }
+        if (!loaded.token)
           throw new CalendarIdentityError(401, 'calendar_reauthentication_required', 'no_session');
+        const refreshToken = loaded.token;
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new CalendarIdentityError(503, 'calendar_identity_unavailable');
         const refreshed = await this.refreshKeycloakAccessTokenDetailed(refreshToken, remaining);
@@ -719,6 +748,26 @@ export class KeycloakBrokerService {
    */
   private static readonly CLIENT_REJECTED_ALARM_INTERVAL_MS = 60 * 60 * 1000;
   private clientRejectedAlarmAt = 0;
+  private static readonly STORED_TOKEN_UNREADABLE_ALARM_INTERVAL_MS = 60 * 60 * 1000;
+  private storedTokenUnreadableAlarmAt = 0;
+
+  /**
+   * G1: ONE alarm per hour per process when a stored sign-in token cannot be
+   * decrypted (a missing, changed or wrong key, damaged text — a fault on OUR
+   * side). Fixed words only: never an id, never the ciphertext, never the
+   * crypto library's error text. The sweep stamps NOTHING for this; the
+   * calendar routes answer the retryable 503.
+   */
+  private alarmStoredTokenUnreadable(): void {
+    const now = Date.now();
+    if (
+      now - this.storedTokenUnreadableAlarmAt <
+      KeycloakBrokerService.STORED_TOKEN_UNREADABLE_ALARM_INTERVAL_MS
+    )
+      return;
+    this.storedTokenUnreadableAlarmAt = now;
+    this.logger.error('stored sign-in token unreadable');
+  }
 
   private alarmKeycloakClientRejected(status: number | null, errorCode: string | null): void {
     const now = Date.now();

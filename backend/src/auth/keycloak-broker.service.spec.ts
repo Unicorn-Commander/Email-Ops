@@ -603,4 +603,98 @@ describe('KeycloakBrokerService', () => {
       });
     });
   });
+
+  /**
+   * EO-REFRESH-RECONNECT-1 (G1): loadRefreshToken used to return null both for
+   * "no token stored" and for "stored but cannot be decrypted" (a missing,
+   * changed or wrong key, damaged text). A decrypt failure is a fault on OUR
+   * side: it is unavailable (the retryable 503 path), never the no_session
+   * verdict, and it raises the rate-limited "stored sign-in token unreadable"
+   * alarm with no id, no token and no crypto error text.
+   */
+  describe('KeycloakBrokerService unreadable stored token (G1)', () => {
+    const FOREIGN_KEY = Buffer.alloc(32, 77).toString('base64');
+    const DAMAGED_TEXT = Buffer.from(
+      'this is definitely not a valid aes-gcm ciphertext blob',
+      'utf8',
+    ).toString('base64');
+
+    function serviceForUser(user: User) {
+      const appAuth = {
+        readKcRefreshState: jest.fn().mockResolvedValue(user),
+        rotateKcRefreshToken: jest.fn().mockResolvedValue(false),
+        storeKcRefreshToken: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuthService;
+      return new KeycloakBrokerService(config, appAuth);
+    }
+
+    it('a stored token encrypted under a different key reports unavailable (never no_session)', async () => {
+      const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      const previousKey = process.env.CONNECTED_ACCOUNT_ENC_KEY;
+      process.env.CONNECTED_ACCOUNT_ENC_KEY = FOREIGN_KEY;
+      const user = {
+        id: 'u1',
+        kcRefreshTokenEnc: encrypt({ refresh_token: 'kc-refresh-token' }),
+      } as User;
+      process.env.CONNECTED_ACCOUNT_ENC_KEY = previousKey;
+
+      const svc = serviceForUser(user);
+      await expect(svc.getProviderAccessTokenOutcome(user, 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      // No token-endpoint call: the read failed before Keycloak was asked.
+      expect(global.fetch).not.toHaveBeenCalled();
+      // The alarm: fixed words only, once, no id, no token, no crypto text.
+      expect(error.mock.calls.map((c) => String(c[0]))).toEqual([
+        'stored sign-in token unreadable',
+      ]);
+      error.mockRestore();
+    });
+
+    it('a stored token with damaged text reports unavailable (never no_session)', async () => {
+      const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      const user = { id: 'u1', kcRefreshTokenEnc: DAMAGED_TEXT } as User;
+
+      const svc = serviceForUser(user);
+      await expect(svc.getProviderAccessTokenOutcome(user, 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(error.mock.calls.map((c) => String(c[0]))).toEqual([
+        'stored sign-in token unreadable',
+      ]);
+      error.mockRestore();
+    });
+
+    it('a second unreadable read in the same hour raises no second alarm (rate-limited)', async () => {
+      const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      const user = { id: 'u1', kcRefreshTokenEnc: DAMAGED_TEXT } as User;
+      const svc = serviceForUser(user);
+
+      await svc.getProviderAccessTokenOutcome(user, 'google');
+      await svc.getProviderAccessTokenOutcome(user, 'google');
+      expect(error.mock.calls.map((c) => String(c[0]))).toEqual([
+        'stored sign-in token unreadable',
+      ]);
+      error.mockRestore();
+    });
+
+    it('the compatibility branch (no readKcRefreshState) maps an unreadable token to broker_down', async () => {
+      const svc = new KeycloakBrokerService(config, authService);
+      await expect(
+        svc.getProviderAccessTokenOutcome({ id: 'u1', kcRefreshTokenEnc: DAMAGED_TEXT } as User, 'google'),
+      ).resolves.toEqual({ status: 'unavailable' });
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it('no stored token at all still reports the definitive no_session (G1 keeps the split)', async () => {
+      const user = { id: 'u1', kcRefreshTokenEnc: null } as User;
+      const svc = serviceForUser(user);
+      await expect(svc.getProviderAccessTokenOutcome(user, 'google')).resolves.toEqual({
+        status: 'not-linked',
+        cause: 'no_session',
+      });
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+  });
 });
