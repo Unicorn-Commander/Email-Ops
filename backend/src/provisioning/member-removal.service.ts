@@ -339,7 +339,7 @@ export class MemberRemovalService {
         // polled. Same write `deactivateOwnedMailboxes` makes, same ownership
         // rule; history kept; never `disconnectProvider` (it would unlink the
         // broker identity, which is per-person, not per-workspace).
-        const mailboxesDeactivated = await this.deactivateOwnedMailboxes(
+        await this.deactivateOwnedMailboxes(
           tx,
           workspaceId,
           subject,
