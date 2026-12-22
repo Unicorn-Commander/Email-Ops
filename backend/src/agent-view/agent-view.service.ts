@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { AgentInboxState, MailboxAccessLevel, User } from '@prisma/client';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { EmailService } from '../email/email.service';
-import { AgentInboxView, MailboxCountsView, ThreadView } from '../email/email.types';
+import { MailboxCountsView, ThreadView } from '../email/email.types';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import {
   agentInboxVisibleWhere,
