@@ -729,10 +729,10 @@ describe('EmailOpsTools', () => {
       expect(res.processing_note).toBe(inboundWorkspaceProcessingNote('partial'));
     });
 
-    it('BLOCK and ALLOW answer the same note, with no word for the kind and no workspace claim', async () => {
-      const noteFor = async (kind: 'BLOCK' | 'ALLOW') => {
+    it('BLOCK and ALLOW answer the same note for off and partial, naming no kind and no workspace', async () => {
+      const noteFor = async (kind: 'BLOCK' | 'ALLOW', state: 'off' | 'partial') => {
         const senderPolicy: Partial<SenderPolicyService> = {
-          blockingProcessing: jest.fn().mockResolvedValue('off' as WorkspaceProcessingState),
+          blockingProcessing: jest.fn().mockResolvedValue(state as WorkspaceProcessingState),
           set: jest.fn().mockResolvedValue({ scope: 'ADDRESS', pattern: 'x@example.com', kind }),
         };
         const t = toolsWith(senderPolicy);
@@ -742,15 +742,20 @@ describe('EmailOpsTools', () => {
           kind,
         });
         expect(res.status).toBe('ok');
-        expect(res.processing).toBe('off');
+        expect(res.processing).toBe(state);
         return res.processing_note;
       };
-      const blockNote = await noteFor('BLOCK');
-      const allowNote = await noteFor('ALLOW');
-      expect(blockNote).toBe(allowNote);
-      expect(blockNote).toBe(inboundWorkspaceProcessingNote('off'));
-      expect(blockNote).not.toContain('Blocking');
-      expect(blockNote).not.toContain('in this workspace');
+      for (const state of ['off', 'partial'] as const) {
+        const blockNote = await noteFor('BLOCK', state);
+        const allowNote = await noteFor('ALLOW', state);
+        expect(blockNote).toBe(allowNote);
+        expect(blockNote).toBe(inboundWorkspaceProcessingNote(state));
+        const lower = blockNote.toLowerCase();
+        for (const word of ['block', 'blocked', 'blocking', 'trust', 'trusted']) {
+          expect(lower).not.toContain(word);
+        }
+        expect(blockNote).not.toContain('in this workspace');
+      }
     });
   });
 
