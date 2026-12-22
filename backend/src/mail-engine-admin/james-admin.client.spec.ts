@@ -1,7 +1,10 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JamesAdminClient } from './james-admin.client';
-import { DEFAULT_MAILBOX_QUOTA_BYTES } from './mail-engine-admin.constants';
+import {
+  DEFAULT_MAILBOX_QUOTA_BYTES,
+  JMAP_DELEGATION_REVOKE_FAILED,
+} from './mail-engine-admin.constants';
 
 /**
  * JamesAdminClient is the degrade-clean mail-engine ADMIN adapter (James
@@ -333,6 +336,107 @@ describe('JamesAdminClient', () => {
         provisioned: true,
       });
       expect(fetchSpy.mock.calls.some((c) => /authorizedUsers/.test(c[0] as string))).toBe(false);
+    });
+  });
+
+  // EO-ADOPT-ENGINE-ACCOUNT-1: the delegation grant/revoke primitives, factored
+  // out of / added alongside ensureAccount. NO behavior change: the grant is the
+  // exact PUT ensureAccount always sent; the revoke is its inverse with a 404
+  // counting as already revoked and every other failure failing closed with the
+  // fixed code (never engine response body text).
+  describe('JMAP delegation grant/revoke primitives (EO-ADOPT-ENGINE-ACCOUNT-1)', () => {
+    const CONFIGURED = {
+      JAMES_WEBADMIN_URL: 'http://james.test:8000',
+      JAMES_JMAP_BASIC: 'hq@suite.test:s3cret',
+    };
+    const DELEGATION_URL =
+      'http://james.test:8000/users/alice%40acme.test/authorizedUsers/hq%40suite.test';
+
+    it('ensureAccount still grants through the factored primitive (same PUT as before)', async () => {
+      const fetchSpy = jest.fn().mockResolvedValue(statusResponse(204));
+      global.fetch = fetchSpy as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      await expect(client.ensureAccount('alice@acme.test')).resolves.toMatchObject({
+        provisioned: true,
+      });
+      const grantCall = fetchSpy.mock.calls.find((c) => c[0] === DELEGATION_URL);
+      expect(grantCall).toBeDefined();
+      expect((grantCall![1] as RequestInit).method).toBe('PUT');
+    });
+
+    it('grantJmapDelegation sends exactly the PUT and nothing else', async () => {
+      const fetchSpy = jest.fn().mockResolvedValue(statusResponse(204));
+      global.fetch = fetchSpy as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      await expect(client.grantJmapDelegation('alice@acme.test', 'hq@suite.test')).resolves.toEqual(
+        { provisioned: true, reason: null },
+      );
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchSpy.mock.calls[0];
+      expect(url).toBe(DELEGATION_URL);
+      expect((init as RequestInit).method).toBe('PUT');
+    });
+
+    it('grantJmapDelegation fails closed with the same reason string ensureAccount used', async () => {
+      global.fetch = jest.fn().mockResolvedValue(statusResponse(500, { error: 'boom body' })) as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      const r = await client.grantJmapDelegation('alice@acme.test', 'hq@suite.test');
+      expect(r).toEqual({
+        provisioned: false,
+        reason: 'grantJmapDelegation(alice@acme.test -> hq@suite.test) → HTTP 500',
+      });
+    });
+
+    it('revokeJmapDelegation sends exactly the DELETE', async () => {
+      const fetchSpy = jest.fn().mockResolvedValue(statusResponse(204));
+      global.fetch = fetchSpy as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      await expect(
+        client.revokeJmapDelegation('alice@acme.test', 'hq@suite.test'),
+      ).resolves.toEqual({ provisioned: true, reason: null });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchSpy.mock.calls[0];
+      expect(url).toBe(DELEGATION_URL);
+      expect((init as RequestInit).method).toBe('DELETE');
+    });
+
+    it('revokeJmapDelegation counts a 404 as already revoked (success)', async () => {
+      global.fetch = jest.fn().mockResolvedValue(statusResponse(404)) as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      await expect(
+        client.revokeJmapDelegation('alice@acme.test', 'hq@suite.test'),
+      ).resolves.toEqual({ provisioned: true, reason: null });
+    });
+
+    it('revokeJmapDelegation fails closed on 500 with the fixed code, never body text', async () => {
+      global.fetch = jest
+        .fn()
+        .mockResolvedValue(statusResponse(500, { error: 'secret engine detail' })) as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      const r = await client.revokeJmapDelegation('alice@acme.test', 'hq@suite.test');
+      expect(r).toEqual({ provisioned: false, reason: JMAP_DELEGATION_REVOKE_FAILED });
+      expect(JSON.stringify(r)).not.toMatch(/secret engine detail/i);
+    });
+
+    it('revokeJmapDelegation fails closed on a transport error too (never throws)', async () => {
+      global.fetch = jest.fn().mockRejectedValue(new Error('ECONNREFUSED')) as any;
+      const client = new JamesAdminClient(makeConfig(CONFIGURED));
+      await expect(
+        client.revokeJmapDelegation('alice@acme.test', 'hq@suite.test'),
+      ).resolves.toEqual({ provisioned: false, reason: JMAP_DELEGATION_REVOKE_FAILED });
+    });
+
+    it('both primitives are degrade-clean when the engine is not configured', async () => {
+      const fetchSpy = jest.fn();
+      global.fetch = fetchSpy as any;
+      const client = new JamesAdminClient(makeConfig({}));
+      await expect(client.grantJmapDelegation('a@x.test', 'p@x.test')).resolves.toMatchObject({
+        provisioned: false,
+      });
+      await expect(client.revokeJmapDelegation('a@x.test', 'p@x.test')).resolves.toMatchObject({
+        provisioned: false,
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
   });
 });
