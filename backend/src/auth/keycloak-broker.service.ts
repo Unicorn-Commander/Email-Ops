@@ -714,12 +714,14 @@ export class KeycloakBrokerService {
         }
         // Every other fault is on OUR side (a changed client secret, an
         // unauthorized client, a 5xx): a retryable 'rejected'/'broker_down',
-        // never a session verdict, plus the one rate-limited alarm (F6).
+        // never a session verdict. G3: the alarm slot is reserved for
+        // rejections of 400/401/403 (F6); a 5xx keeps its warn line above
+        // and never uses the slot, so a short outage cannot hide a real
+        // rejection for an hour.
         if (res.status === 400 || res.status === 401 || res.status === 403) {
           this.alarmKeycloakClientRejected(res.status, this.oauthErrorCode(res.text));
           return { ok: false, reason: 'rejected' };
         }
-        this.alarmKeycloakClientRejected(res.status, null);
         return { ok: false, reason: 'broker_down' };
       }
 
@@ -733,21 +735,24 @@ export class KeycloakBrokerService {
         accessToken,
         refreshToken: this.extractString(payload, ['refresh_token', 'refreshToken']),
       };
-    } catch (err) {
+    } catch {
+      // G3: a network/timeout fault is on OUR side: retryable. It keeps its
+      // warn line but never uses the alarm slot, so a short network error
+      // cannot hide a real rejection for an hour.
       this.logger.warn('Keycloak refresh token exchange failed');
-      // F6: a network/timeout fault is on OUR side: retryable, and the one
-      // rate-limited alarm (no address, token, or body).
-      this.alarmKeycloakClientRejected(null, null);
       return { ok: false, reason: 'broker_down' };
     }
   }
 
   /**
-   * F6: ONE alarm per hour per process for a fault on OUR side (a rejected
-   * client, a 5xx, the network). The sweep stamps NOTHING for these: only a
-   * definitive session verdict (no_session / grant_denied) does. The line is
-   * logger.error with the fixed words, the HTTP status and the OAuth error
-   * code — never an address, a token, or a body.
+   * F6 + G3: ONE alarm per hour per process, and ONLY for a rejection of
+   * 400, 401 or 403 on the token endpoint (our client or our token refused).
+   * A 5xx or a network error keeps its warn line and never uses this slot,
+   * so a short outage cannot hide a real rejection for an hour. The sweep
+   * stamps NOTHING for any of these: only a definitive session verdict
+   * (no_session / grant_denied) does. The line is logger.error with the
+   * fixed words, the HTTP status and the OAuth error code — never an
+   * address, a token, or a body.
    */
   private static readonly CLIENT_REJECTED_ALARM_INTERVAL_MS = 60 * 60 * 1000;
   private clientRejectedAlarmAt = 0;

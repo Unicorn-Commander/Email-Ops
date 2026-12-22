@@ -414,11 +414,11 @@ describe('InboundWatcherService needs-reconnect alarm (F6)', () => {
     expect(alarms[0]).not.toContain('rt-0');
   });
 
-  it('a second alarm within the hour is suppressed (rate-limited per process)', async () => {
+  it('a second rejection within the hour is suppressed (rate-limited per process)', async () => {
     (global.fetch as jest.Mock).mockResolvedValue({
       ok: false,
-      status: 502,
-      text: async () => 'upstream bad gateway',
+      status: 401,
+      text: async () => JSON.stringify({ error: 'invalid_client' }),
     } as any);
     const userPrisma = {
       user: {
@@ -449,7 +449,91 @@ describe('InboundWatcherService needs-reconnect alarm (F6)', () => {
       .map((c) => String(c[0]))
       .filter((l) => l.includes('keycloak client rejected'));
     expect(alarms).toHaveLength(1);
-    expect(alarms[0]).toContain('502');
+    expect(alarms[0]).toContain('invalid_client');
+  });
+
+  it('a 5xx keeps its warn and never uses the alarm slot (G3)', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: false,
+      status: 502,
+      text: async () => 'upstream bad gateway',
+    } as any);
+    const userPrisma = {
+      user: {
+        findFirst: jest.fn(async () => ({
+          id: 'u-0',
+          keycloakId: 'kc-0',
+          kcRefreshTokenEnc: encrypt({ refresh_token: 'rt-0' }),
+        })),
+      },
+    } as unknown as PrismaService;
+    const authService = {
+      storeKcRefreshToken: jest.fn().mockResolvedValue(undefined),
+    } as unknown as AuthService;
+    const broker = new KeycloakBrokerService(config, authService);
+    const engine = {
+      isConfigured: jest.fn().mockReturnValue(true),
+      pollInbound: jest.fn().mockResolvedValue(null),
+    } as unknown as ConnectedAccountsEnginePort;
+    const provider = new EngineMailProvider(engine, broker, userPrisma);
+    const mb = { id: 'mb-a', ownerKey: 'kc-0', provider: 'gmail' } as any;
+
+    // A 5xx is a retryable outage: the retryable 503 is thrown, the warn is
+    // logged, and the alarm slot stays free (G3: a short outage must not
+    // hide a real rejection for an hour).
+    await expect(provider.pollInbound(mb, null)).rejects.toThrow(ServiceUnavailableException);
+    const alarms = error.mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.includes('keycloak client rejected'));
+    expect(alarms).toHaveLength(0);
+    expect(warn.mock.calls.map((c) => String(c[0]))).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('Keycloak refresh token exchange failed with HTTP 502'),
+      ]),
+    );
+  });
+
+  it('a network error then an invalid_client in the same hour gives exactly one error line (G3)', async () => {
+    (global.fetch as jest.Mock)
+      .mockRejectedValueOnce(new Error('socket hang up'))
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        text: async () => JSON.stringify({ error: 'invalid_client' }),
+      } as any);
+    const userPrisma = {
+      user: {
+        findFirst: jest.fn(async () => ({
+          id: 'u-0',
+          keycloakId: 'kc-0',
+          kcRefreshTokenEnc: encrypt({ refresh_token: 'rt-0' }),
+        })),
+      },
+    } as unknown as PrismaService;
+    const authService = {
+      storeKcRefreshToken: jest.fn().mockResolvedValue(undefined),
+    } as unknown as AuthService;
+    const broker = new KeycloakBrokerService(config, authService);
+    const engine = {
+      isConfigured: jest.fn().mockReturnValue(true),
+      pollInbound: jest.fn().mockResolvedValue(null),
+    } as unknown as ConnectedAccountsEnginePort;
+    const provider = new EngineMailProvider(engine, broker, userPrisma);
+    const mb = { id: 'mb-a', ownerKey: 'kc-0', provider: 'gmail' } as any;
+
+    await expect(provider.pollInbound(mb, null)).rejects.toThrow(ServiceUnavailableException);
+    await expect(provider.pollInbound(mb, null)).rejects.toThrow(ServiceUnavailableException);
+
+    // Exactly ONE error line, and it is the invalid_client rejection: the
+    // network error kept its warn and never touched the alarm slot.
+    const alarms = error.mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.includes('keycloak client rejected'));
+    expect(alarms).toHaveLength(1);
+    expect(alarms[0]).toContain('invalid_client');
+    expect(warn.mock.calls.map((c) => String(c[0]))).toEqual(
+      expect.arrayContaining([expect.stringContaining('Keycloak refresh token exchange failed')]),
+    );
   });
 });
 
