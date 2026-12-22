@@ -80,12 +80,16 @@ export type RevokedSource = 'CONTROL_PLANE' | 'WORKSPACE';
  * the row being revoked, as it is BEFORE this statement. A workspace removal
  * always ends WORKSPACE. A control-plane removal of a row that is already
  * REVOKED keeps what is stored (WORKSPACE stays WORKSPACE, NULL stays NULL);
+ * of a SUSPENDED row it writes WORKSPACE (a pause is the workspace's decision);
  * of any other row it writes CONTROL_PLANE.
  */
 function revokedSourceAfter(source: RevokedSource, row: string): Prisma.Sql {
   if (source === 'WORKSPACE') return Prisma.sql`'WORKSPACE'::"MembershipRevokedSource"`;
   const r = Prisma.raw(row);
+  // A pause (SUSPENDED) is the workspace's own decision: removing a paused
+  // person leaves WORKSPACE, so a later ADD cannot turn them active.
   return Prisma.sql`CASE WHEN ${r}."status" = 'REVOKED' THEN ${r}."revokedSource"
+        WHEN ${r}."status" = 'SUSPENDED' THEN 'WORKSPACE'::"MembershipRevokedSource"
         ELSE 'CONTROL_PLANE'::"MembershipRevokedSource" END`;
 }
 
@@ -231,7 +235,7 @@ export async function writeRevoked(
       ("userKey", "workspaceId", "role", "status", "isDefault", "createdAt", "revokedAt", "revokedSource")
     VALUES
       (${userKey}, ${workspaceId}, 'VIEWER', 'REVOKED', false, ${DB_NOW}, GREATEST(${DB_NOW}, ${event}),
-       ${Prisma.raw(`'${source}'`)}::"MembershipRevokedSource")
+       ${source}::"MembershipRevokedSource")
     ON CONFLICT ("userKey", "workspaceId") DO UPDATE
       SET "revokedSource" = ${revokedSourceAfter(source, 'm')},
           "status" = 'REVOKED',
