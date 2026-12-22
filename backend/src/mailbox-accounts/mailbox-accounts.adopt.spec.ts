@@ -990,6 +990,37 @@ describe('MailboxAccountsService.adoptEngineAccount (L3)', () => {
       expect(everything(err)).not.toContain(CRED);
     });
 
+    it('the repeat after an unrecorded rotation: the start-over answer, no second password change, the row stays not active', async () => {
+      // First call: the password WAS changed, the write of that fact failed.
+      updateManyHook = ({ data }) => {
+        if (data.adoptRotatedAt) throw new Error('conn reset');
+      };
+      const first: any = await run();
+      expect(first.getStatus()).toBe(502);
+      expect(first.getResponse().code).toBe('adopt_rotated_unrecorded');
+      // The person sends the same request again, once the claim has aged past
+      // the 120 second window. The rotation is unrecorded, so a fresh proof is
+      // needed; behind the changed password the one-time credential is dead.
+      updateManyHook = null;
+      dbNow += 200_000;
+      engine.verifyLogin.mockResolvedValue('invalid');
+      const second: any = await run();
+      expect(second).toBeInstanceOf(ForbiddenException);
+      expect(second.message).toBe(
+        'That credential was not accepted for this address. Delete this mailbox, ' +
+          'release it again on the source, then adopt again with the new one-time ' +
+          'credential.',
+      );
+      expect(engine.setPassword).toHaveBeenCalledTimes(1);
+      expect(rows[0]).toMatchObject({
+        provisionState: 'REGISTERED',
+        active: false,
+        adoptHoldReason: 'rotating',
+        adoptRotatedAt: null,
+      });
+      expect(audits.some((a) => a.includes('refused reason=bad_credential'))).toBe(true);
+    });
+
     it('the fact write finds the claim gone: 409, no grant', async () => {
       updateManyHook = ({ data }) => {
         if (data.adoptRotatedAt) rows[0].adoptRunId = 'run-new';
