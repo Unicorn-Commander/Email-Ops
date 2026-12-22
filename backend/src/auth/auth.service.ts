@@ -1117,6 +1117,13 @@ export class AuthService implements OnModuleInit {
    * Store the user's Keycloak refresh token encrypted at rest. This is a
    * degrade-clean side-effect: if the token is empty or the encryption key is
    * unset, the call is a no-op.
+   *
+   * EO-REFRESH-RECONNECT-1: a stored refresh token means the owner's sign-in
+   * just re-established the Keycloak session, so any needs-reconnect state the
+   * inbound sweep stamped on this user's external mailboxes is stale: clear it
+   * (fenced per row) so the next sweep polls them again. Degrade-clean: a
+   * failure here never fails the sign-in — the state is simply re-cleared on
+   * the next sign-in.
    */
   async storeKcRefreshToken(user: User, refreshToken?: string | null): Promise<void> {
     const token = refreshToken?.trim();
@@ -1138,6 +1145,44 @@ export class AuthService implements OnModuleInit {
         kcRefreshUpdatedAt: new Date(),
       },
     });
+
+    try {
+      await this.clearNeedsReconnectForUser(user);
+    } catch (err) {
+      this.logger.warn(
+        `needs-reconnect clear after sign-in failed for user ${user.id}: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  /**
+   * EO-REFRESH-RECONNECT-1: clear needsReconnectAt/needsReconnectReason on
+   * every external (gmail/microsoft) mailbox owned by this user (ownerKey is a
+   * soft reference stamped as either the uchub sub or the local User.id, so
+   * both flavors match). Cross-workspace enumeration uses the sanctioned
+   * systemClient (BYPASSRLS — no workspace GUC exists at sign-in time); every
+   * per-row mutation stays fenced through withWorkspace.
+   */
+  private async clearNeedsReconnectForUser(user: User): Promise<void> {
+    const ownerKeys = [user.keycloakId, user.id].filter(
+      (key): key is string => typeof key === 'string' && key.trim().length > 0,
+    );
+    const stale = await this.prisma.systemClient.mailboxAccount.findMany({
+      where: {
+        provider: { in: ['gmail', 'microsoft'] },
+        needsReconnectAt: { not: null },
+        ownerKey: { in: ownerKeys },
+      },
+      select: { id: true, workspaceId: true },
+    });
+    for (const mailbox of stale) {
+      await this.prisma.withWorkspace(mailbox.workspaceId, user.keycloakId, (tx) =>
+        tx.mailboxAccount.updateMany({
+          where: { id: mailbox.id, needsReconnectAt: { not: null } },
+          data: { needsReconnectAt: null, needsReconnectReason: null },
+        }),
+      );
+    }
   }
 
   /** A rotation may replace only the exact credential read before the provider call. */
