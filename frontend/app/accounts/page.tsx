@@ -30,6 +30,7 @@ import {
 } from '@/lib/mailApi';
 import { useActiveWorkspace } from '@/components/ActiveWorkspaceProvider';
 import { DisconnectControl } from './DisconnectControl';
+import { NeedsReconnectNotice, showsNeedsReconnectNotice } from './NeedsReconnectNotice';
 
 export default function AccountsPage() {
   const { accounts, loading, error, refreshAccounts } = useConnectedAccounts();
@@ -711,6 +712,10 @@ function AccountCard({
       </div>
 
       <div className="space-y-5 border-t border-subtle p-5">
+        {/* EO-REFRESH-RECONNECT-2: only true shows the notice; false, null
+            (the server read failed) and a missing field render as today. */}
+        {showsNeedsReconnectNotice(account) && <NeedsReconnectNotice />}
+
         <section>
           <div className="flex items-center justify-between gap-3">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-tertiary">

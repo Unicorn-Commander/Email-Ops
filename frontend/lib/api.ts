@@ -1453,6 +1453,13 @@ export type ConnectedProvider = 'gmail' | 'microsoft';
 export interface LinkedAccountView {
   provider: ConnectedProvider;
   linked: boolean;
+  /**
+   * EO-REFRESH-RECONNECT-2: true when the signed-in person owns at least one
+   * active mailbox of this provider whose stored sign-in is gone, so its
+   * inbound poll has stopped. Optional: false, null (the server read failed)
+   * and a missing field all render the page exactly as today.
+   */
+  needsReconnect?: boolean | null;
 }
 
 export interface ConnectedAccountsListResponse {
