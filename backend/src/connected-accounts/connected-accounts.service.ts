@@ -148,9 +148,48 @@ export class ConnectedAccountsService {
       accounts.push({
         provider,
         linked: (await this.safeBrokerToken(user, provider)) !== null,
+        needsReconnect: await this.safeNeedsReconnect(user, provider),
       });
     }
     return { accounts };
+  }
+
+  /**
+   * EO-REFRESH-RECONNECT-2: does the CALLER own at least one ACTIVE mailbox
+   * of this provider whose stored sign-in is gone (needsReconnectAt stamped by
+   * the inbound sweep, EO-REFRESH-RECONNECT-1)? Read-only, and the owner match
+   * is exactly AuthService.clearNeedsReconnectForUser: rows whose ownerKey is
+   * one of the caller's own two keys (Keycloak sub or local User.id), so a
+   * mailbox owned by anyone else, even in the caller's workspace, never
+   * counts. Cross-workspace enumeration uses the sanctioned systemClient
+   * (BYPASSRLS, the list route has no workspace GUC); only the boolean leaves
+   * the server, never a reason code, mailbox id, address or workspace name.
+   * A failed read answers null for THIS provider with one log line (no
+   * address), and the rest of the list stays exactly as today.
+   */
+  private async safeNeedsReconnect(
+    user: User,
+    provider: ConnectedProvider,
+  ): Promise<boolean | null> {
+    const ownerKeys = this.ownerKeysOf(user);
+    if (ownerKeys.length === 0) return false;
+    try {
+      const stamped = await this.prisma.systemClient.mailboxAccount.findFirst({
+        where: {
+          provider,
+          active: true,
+          needsReconnectAt: { not: null },
+          ownerKey: { in: ownerKeys },
+        },
+        select: { id: true },
+      });
+      return stamped !== null;
+    } catch (err) {
+      this.logger.warn(
+        `needs-reconnect read for ${provider} failed for user ${user.id}: ${(err as Error).name}`,
+      );
+      return null;
+    }
   }
 
   /**

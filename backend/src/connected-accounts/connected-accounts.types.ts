@@ -163,6 +163,15 @@ export interface EngineInboxStats {
 export interface LinkedAccountView {
   provider: ConnectedProvider;
   linked: boolean;
+  /**
+   * EO-REFRESH-RECONNECT-2: true when the CALLER owns at least one ACTIVE
+   * mailbox of this provider whose stored sign-in is gone (needsReconnectAt
+   * stamped by the inbound sweep). Matched by owner key only, exactly like
+   * AuthService.clearNeedsReconnectForUser: a boolean per provider leaves the
+   * server, never a reason code, mailbox id, address or workspace name.
+   * null means this read failed; the rest of the answer stays as today.
+   */
+  needsReconnect: boolean | null;
 }
 
 export interface ConnectedAccountsListResult {
