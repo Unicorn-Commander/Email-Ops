@@ -33,8 +33,11 @@ export type BrokerNotLinkedCause = 'no_session' | 'grant_denied' | 'not_linked';
  * EO-ERRMASK-FIX-1c: the three-way verdict of a provider-token read. A
  * Keycloak OUTAGE ('unavailable') must never be answered as 'not-linked' —
  * a linked user was told to sign in again while the broker was simply down.
- * 'not-linked' stays reserved for the real negative (no stored session /
- * the alias is genuinely not linked) and carries its cause.
+ * G2: a refusal of OUR broker token (401) or OUR client (403) on the broker
+ * token endpoint reports unavailable too: it says nothing about the owner's
+ * link. 'not-linked' stays reserved for the real negative (no stored session /
+ * the alias genuinely refused or missing: 400, 404, empty or tokenless 200)
+ * and carries its cause.
  */
 export type BrokerTokenOutcome =
   | { status: 'token'; token: string }
@@ -837,11 +840,22 @@ export class KeycloakBrokerService {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (!res.ok) {
-        // EO-BROKER-WARN-1: a 4xx is Keycloak's ordinary "not linked" answer
-        // for this alias, not a fault; a 5xx is an outage worth a WARN.
+        // EO-BROKER-WARN-1: a 5xx is an outage worth a WARN.
         // F4: 408 (timeout) and 429 (rate limited) are NOT an answer about
         // the link either — they are transient, so they report unavailable.
-        if (res.status >= 500 || res.status === 408 || res.status === 429) {
+        // G2: 401 (our broker token refused/expired) and 403 (our client
+        // refused) are about OUR token or OUR client, not about the owner's
+        // link: the owner may be linked fine, so neither may report
+        // not-linked. Both report unavailable with the same warn as the
+        // transient statuses. not_linked stays for 400 (alias refused),
+        // 404, and an empty or tokenless 200.
+        if (
+          res.status >= 500 ||
+          res.status === 408 ||
+          res.status === 429 ||
+          res.status === 401 ||
+          res.status === 403
+        ) {
           this.logger.warn(`Keycloak broker token fetch failed with HTTP ${res.status}`);
           return { status: 'unavailable' };
         }

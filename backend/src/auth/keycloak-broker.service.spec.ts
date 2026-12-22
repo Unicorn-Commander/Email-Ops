@@ -339,14 +339,45 @@ describe('KeycloakBrokerService', () => {
       });
     });
 
-    it('a broker HTTP 4xx (alias refused / not linked) reports not-linked, unchanged behavior', async () => {
+    it('a broker HTTP 400 (alias refused) reports not-linked, unchanged behavior', async () => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(failResponse(400));
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'not-linked',
+        cause: 'not_linked',
+      });
+    });
+
+    it('a broker HTTP 404 reports not-linked', async () => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(failResponse(404));
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'not-linked',
+        cause: 'not_linked',
+      });
+    });
+
+    it('a broker HTTP 401 is about OUR broker token: unavailable, never not-linked (G2)', async () => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(failResponse(401));
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+    });
+
+    it('a broker HTTP 403 is about OUR client: unavailable, never not-linked (G2)', async () => {
       (global.fetch as jest.Mock)
         .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
         .mockResolvedValueOnce(failResponse(403));
       const svc = makeService();
       await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
-        status: 'not-linked',
-        cause: 'not_linked',
+        status: 'unavailable',
       });
     });
 
@@ -379,12 +410,12 @@ describe('KeycloakBrokerService', () => {
   });
 
   /**
-   * EO-BROKER-WARN-1: Keycloak answers the broker token endpoint with a 4xx
-   * when the user has no link for that alias. That is the ordinary
-   * "not linked" answer, not a fault, so it logs at debug; the outage paths
-   * (5xx, thrown fetch) keep their warn. Outcomes are unchanged.
+   * EO-BROKER-WARN-1 + G2: a 400/404 on the broker token endpoint is the
+   * ordinary "not linked" answer, so it logs at debug; a refusal of OUR
+   * token or client (401/403), like the outage paths (5xx, 408, 429, thrown
+   * fetch), reports unavailable and keeps the warn.
    */
-  describe('KeycloakBrokerService broker token log levels (EO-BROKER-WARN-1)', () => {
+  describe('KeycloakBrokerService broker token log levels (EO-BROKER-WARN-1 + G2)', () => {
     it('a broker HTTP 400 reports not-linked and logs at debug, not warn', async () => {
       const logs = collectLogs();
       (global.fetch as jest.Mock)
@@ -412,6 +443,36 @@ describe('KeycloakBrokerService', () => {
         status: 'unavailable',
       });
       expect(logs.warn).toHaveBeenCalledWith('Keycloak broker token fetch failed with HTTP 429');
+      logs.restore();
+    });
+
+    it('a broker HTTP 401 (our broker token refused) reports unavailable with the existing warn (G2)', async () => {
+      const logs = collectLogs();
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(statusResponse(401));
+
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      expect(logs.warn).toHaveBeenCalledWith('Keycloak broker token fetch failed with HTTP 401');
+      expect(logs.debug).not.toHaveBeenCalled();
+      logs.restore();
+    });
+
+    it('a broker HTTP 403 (our client refused) reports unavailable with the existing warn (G2)', async () => {
+      const logs = collectLogs();
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(refreshResponse({ access_token: 'kc-access' }))
+        .mockResolvedValueOnce(statusResponse(403));
+
+      const svc = makeService();
+      await expect(svc.getProviderAccessTokenOutcome(makeUser(), 'google')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      expect(logs.warn).toHaveBeenCalledWith('Keycloak broker token fetch failed with HTTP 403');
+      expect(logs.debug).not.toHaveBeenCalled();
       logs.restore();
     });
 
