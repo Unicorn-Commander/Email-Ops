@@ -2119,7 +2119,12 @@ export class MailRulesTools {
     };
   }
 
-  /** Create a rule (the service validates name/match/actions + the per-mailbox cap). */
+  /**
+   * Create a rule (the service validates name/match/actions + the per-mailbox
+   * cap). The mailbox's processing state is read BEFORE the write: if that
+   * read fails, the rule is not written either (a tool that threw after the
+   * write would leave a rule behind whose state it could not verify).
+   */
   async createMailRule(
     user: User,
     args: {
@@ -2133,6 +2138,11 @@ export class MailRulesTools {
     },
   ): Promise<{ rule: MailRuleView; processing: InboundProcessingState; processing_note: string }> {
     const workspaceId = await this.resolve(user, args.workspace_id);
+    const { processing, processing_note } = await this.processingFor(
+      user,
+      workspaceId,
+      args.mailbox_id,
+    );
     const rule = await this.mailRules.create(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
@@ -2144,11 +2154,6 @@ export class MailRulesTools {
         match: args.match,
         actions: args.actions,
       },
-    );
-    const { processing, processing_note } = await this.processingFor(
-      user,
-      workspaceId,
-      args.mailbox_id,
     );
     return { rule, processing, processing_note };
   }
@@ -2170,7 +2175,13 @@ export class MailRulesTools {
     | { rule: MailRuleView; processing: InboundProcessingState; processing_note: string }
     | { status: string; reason: string; processing: InboundProcessingState; processing_note: string }
   > {
+    // State read BEFORE the write, like create: a failed read updates nothing.
     const workspaceId = await this.resolve(user, args.workspace_id);
+    const { processing, processing_note } = await this.processingFor(
+      user,
+      workspaceId,
+      args.mailbox_id,
+    );
     const view = await this.mailRules.update(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
@@ -2183,11 +2194,6 @@ export class MailRulesTools {
         match: args.match,
         actions: args.actions,
       },
-    );
-    const { processing, processing_note } = await this.processingFor(
-      user,
-      workspaceId,
-      args.mailbox_id,
     );
     return view
       ? { rule: view, processing, processing_note }
@@ -2204,17 +2210,18 @@ export class MailRulesTools {
     processing: InboundProcessingState;
     processing_note: string;
   }> {
+    // State read BEFORE the write, like create: a failed read deletes nothing.
     const workspaceId = await this.resolve(user, args.workspace_id);
+    const { processing, processing_note } = await this.processingFor(
+      user,
+      workspaceId,
+      args.mailbox_id,
+    );
     const removed = await this.mailRules.remove(
       workspaceId,
       ucUidOf(user as WithWorkspaceClaim),
       args.mailbox_id,
       args.rule_id,
-    );
-    const { processing, processing_note } = await this.processingFor(
-      user,
-      workspaceId,
-      args.mailbox_id,
     );
     if (!removed)
       return { ok: false, reason: 'rule not found in this mailbox', processing, processing_note };

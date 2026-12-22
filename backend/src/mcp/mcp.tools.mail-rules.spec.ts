@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { User } from '@prisma/client';
 import { MembershipService } from '../common/workspace/membership.service';
 import { MailRulesService } from '../mail-rules/mail-rules.service';
@@ -98,8 +98,54 @@ describe('MailRulesTools', () => {
       match: { all: [{ field: 'fromDomain', op: 'equals', value: 'news.test' }] },
       actions: [{ type: 'ARCHIVE' }],
     });
-    // The tool also resolves the mailbox's processing state to attach the note.
+    // The tool also resolves the mailbox's processing state to attach the note,
+    // and it does so BEFORE the write (a failed read must not leave a rule
+    // behind it could not verify).
     expect(mailRules.processingFor).toHaveBeenCalledWith('ws-1', 'uc-user-1', 'mb-1');
+    expect((mailRules.processingFor as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
+      (mailRules.create as jest.Mock).mock.invocationCallOrder[0],
+    );
+  });
+
+  it('create: a failed state read throws and writes nothing', async () => {
+    (mailRules.processingFor as jest.Mock).mockRejectedValue(
+      new NotFoundException('mailbox not found in this workspace'),
+    );
+    (mailRules.create as jest.Mock).mockResolvedValue(ruleView);
+
+    await expect(
+      tools().createMailRule(user, {
+        mailbox_id: 'mb-1',
+        name: 'Newsletters to archive',
+        match: { all: [{ field: 'fromDomain', op: 'equals', value: 'news.test' }] },
+        actions: [{ type: 'ARCHIVE' }],
+      }),
+    ).rejects.toThrow(NotFoundException);
+    expect(mailRules.create).not.toHaveBeenCalled();
+  });
+
+  it('update: a failed state read throws and updates nothing', async () => {
+    (mailRules.processingFor as jest.Mock).mockRejectedValue(
+      new NotFoundException('mailbox not found in this workspace'),
+    );
+    (mailRules.update as jest.Mock).mockResolvedValue(ruleView);
+
+    await expect(
+      tools().updateMailRule(user, { mailbox_id: 'mb-1', rule_id: 'rule-1', enabled: false }),
+    ).rejects.toThrow(NotFoundException);
+    expect(mailRules.update).not.toHaveBeenCalled();
+  });
+
+  it('delete: a failed state read throws and deletes nothing', async () => {
+    (mailRules.processingFor as jest.Mock).mockRejectedValue(
+      new NotFoundException('mailbox not found in this workspace'),
+    );
+    (mailRules.remove as jest.Mock).mockResolvedValue(true);
+
+    await expect(
+      tools().deleteMailRule(user, { mailbox_id: 'mb-1', rule_id: 'rule-1' }),
+    ).rejects.toThrow(NotFoundException);
+    expect(mailRules.remove).not.toHaveBeenCalled();
   });
 
   it('passes NOTIFY and FORWARD_COPY actions through unchanged', async () => {
