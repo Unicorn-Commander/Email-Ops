@@ -10,6 +10,8 @@ import {
   ThrottlerStorage,
 } from '@nestjs/throttler';
 import { createHash } from 'crypto';
+import { ADOPT_ROUTE_KEY } from '../mailbox-accounts/adopt-switch.guard';
+import { adoptEngineAccountEnabled } from '../common/workspace/feature-flags';
 import { isMcpRequest } from './oauth-discovery/mcp-auth-header';
 
 export type ThrottlePrincipalKind = 'session' | 'pat' | 'mcp' | 'anonymous';
@@ -59,7 +61,8 @@ export const DEFAULT_THROTTLE_IP_PER_MIN = 200;
 /**
  * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): the adopt route's own tight profile. Every
  * attempt counts (a wrong credential is a guess at someone's login), so the cap
- * is per signed-in principal: 3 a minute, 10 an hour. ProfiledThrottlerGuard
+ * is counted per session or token (the tracker's key), not per person: 3 a
+ * minute, 10 an hour. ProfiledThrottlerGuard
  * takes the lower of this and the credential profile, so it can only tighten.
  */
 export const ADOPT_THROTTLE = {
@@ -225,8 +228,16 @@ export class ProfiledThrottlerGuard extends ThrottlerGuard {
   }
 
   protected async handleRequest(requestProps: ThrottlerRequest): Promise<boolean> {
-    const { context, limit, throttler } = requestProps;
+    const { context, throttler } = requestProps;
     const { req } = this.getRequestResponse(context);
+    // EO-ADOPT-ENGINE-ACCOUNT-1 (L3): with the switch OFF the adopt route must
+    // answer exactly as an unknown route, 429 included. Its tight route cap is
+    // ignored then, so the min() below leaves only the credential profile an
+    // unknown path gets.
+    const adoptOff =
+      !!this.reflector.get<boolean>(ADOPT_ROUTE_KEY, context.getHandler()) &&
+      !adoptEngineAccountEnabled();
+    const limit = adoptOff ? Number.MAX_SAFE_INTEGER : requestProps.limit;
     const profile = throttleProfile(req);
     const profileLimit =
       throttler.name === 'short'
