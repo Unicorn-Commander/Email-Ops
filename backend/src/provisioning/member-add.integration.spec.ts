@@ -606,14 +606,14 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
       expect(await raw(ws, key)).toMatchObject({ status: 'ACTIVE', source: null });
     });
 
-    it('the identity link keeps the mark of the row whose moment it keeps; WORKSPACE wins a tie', async () => {
-      const link = async (rows: Array<{ at: string; mark: string | null }>) => {
+    it('the identity link chooses the mark over all rows and never opens a closed one', async () => {
+      const link = async (rows: Array<{ at: string; mark: string | null; status?: string }>) => {
         const ws = await h.workspace();
         const a = `kc-${h.tag}-ka-${randomUUID().slice(0, 8)}`;
         const b = `kc-${h.tag}-kb-${randomUUID().slice(0, 8)}`;
         for (const [i, key] of [a, b].entries()) {
           await h.member(ws, key, WorkspaceRole.MEMBER);
-          await h.admin.$executeRaw`UPDATE "memberships" SET "status" = 'REVOKED',
+          await h.admin.$executeRaw`UPDATE "memberships" SET "status" = ${rows[i].status ?? 'REVOKED'}::"MembershipStatus",
             "revokedAt" = ${rows[i].at}::timestamp, "revokedSource" = ${rows[i].mark}::"MembershipRevokedSource"
             WHERE "workspaceId" = ${ws} AND "userKey" = ${key}`;
         }
@@ -622,18 +622,42 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
       };
       const early = '2026-01-01 00:00:00';
       const late = '2026-01-02 00:00:00';
-      // The later moment is kept with ITS mark, on both rows.
+      // The moment is the latest, the mark is chosen over all rows: never opens.
       for (const row of await link([
         { at: early, mark: 'WORKSPACE' },
         { at: late, mark: 'CONTROL_PLANE' },
       ])) {
-        expect(row).toMatchObject({ source: 'CONTROL_PLANE' });
+        expect(row).toMatchObject({ source: 'WORKSPACE' });
       }
       for (const row of await link([
-        { at: late, mark: 'WORKSPACE' },
-        { at: early, mark: 'CONTROL_PLANE' },
+        { at: late, mark: 'CONTROL_PLANE' },
+        { at: early, mark: 'WORKSPACE' },
       ])) {
         expect(row).toMatchObject({ source: 'WORKSPACE' });
+      }
+      for (const row of await link([
+        { at: early, mark: null },
+        { at: late, mark: 'CONTROL_PLANE' },
+      ])) {
+        expect(row).toMatchObject({ source: null });
+      }
+      for (const row of await link([
+        { at: late, mark: 'CONTROL_PLANE' },
+        { at: early, mark: null },
+      ])) {
+        expect(row).toMatchObject({ source: null });
+      }
+      for (const row of await link([
+        { at: late, mark: 'CONTROL_PLANE' },
+        { at: early, mark: null, status: 'SUSPENDED' },
+      ])) {
+        expect(row).toMatchObject({ source: 'WORKSPACE' });
+      }
+      for (const row of await link([
+        { at: late, mark: 'CONTROL_PLANE' },
+        { at: late, mark: 'CONTROL_PLANE' },
+      ])) {
+        expect(row).toMatchObject({ source: 'CONTROL_PLANE' });
       }
       // Same moment: WORKSPACE wins, then NULL, never a tie broken toward opening.
       for (const row of await link([
@@ -648,6 +672,23 @@ describe('the control-plane member ADD and the removal mark (EO-MEMBER-ADD-1)', 
       ])) {
         expect(row).toMatchObject({ source: null });
       }
+    });
+
+    it('end to end: in-app removal under key 1, control-plane removal under key 2, link, add is 409', async () => {
+      const ws = await h.workspace();
+      const a = `kc-${h.tag}-ea-${randomUUID().slice(0, 8)}`;
+      const b = `kc-${h.tag}-eb-${randomUUID().slice(0, 8)}`;
+      await h.member(ws, a, WorkspaceRole.MEMBER);
+      await h.member(ws, b, WorkspaceRole.MEMBER);
+      await prisma.withWorkspace(ws, null, (tx) => writeRevoked(tx, ws, a));
+      await prisma.withWorkspace(ws, null, (tx) => writeRevoked(tx, ws, b, undefined, 'CONTROL_PLANE'));
+      await prisma.$transaction((tx) => carryRemovals(tx, [a, b]));
+      const before = [await raw(ws, a), await raw(ws, b)];
+      for (const r of before) expect(r).toMatchObject({ status: 'REVOKED', source: 'WORKSPACE' });
+      await expect(adder.add(ws, b, WorkspaceRole.MEMBER, await later())).rejects.toMatchObject({
+        response: { code: 'workspace_removed' },
+      });
+      expect([await raw(ws, a), await raw(ws, b)]).toEqual(before);
     });
 
     it('the writers that are not the control plane write WORKSPACE (writeRevoked default, prune)', async () => {

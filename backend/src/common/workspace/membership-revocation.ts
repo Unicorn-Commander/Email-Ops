@@ -290,23 +290,23 @@ export async function carryRemovals(tx: RawClient, keys: string[]): Promise<void
   await tx.$queryRaw(Prisma.sql`
     SELECT 1 FROM "memberships" WHERE "userKey" IN (${Prisma.join(all)})
     ORDER BY "workspaceId", "userKey" FOR UPDATE`);
-  // The row set keeps the mark of the row(s) whose moment it keeps (the latest;
-  // an unknown moment outranks any known one). Where several rows carry that
-  // same moment, WORKSPACE wins, then NULL, so a tie never opens a way back.
+  // The moment is the latest one (unknown outranks known). The MARK is chosen
+  // over ALL the person's rows there, never from the row whose moment wins:
+  // WORKSPACE if any REVOKED row is WORKSPACE or any row is SUSPENDED (a pause
+  // is the workspace's decision), else NULL if any REVOKED row is NULL, else
+  // CONTROL_PLANE. A merge never opens a closed mark.
   await tx.$executeRaw(Prisma.sql`
     UPDATE "memberships" AS m
     SET "status" = 'REVOKED', "isDefault" = false, "revokedAt" = date_trunc('milliseconds', removed."at"),
         "revokedSource" = removed."src"
     FROM (
       SELECT g."workspaceId", g."at",
-        (SELECT CASE WHEN bool_or(k."revokedSource" = 'WORKSPACE') THEN 'WORKSPACE'
-                     WHEN bool_or(k."revokedSource" IS NULL) THEN NULL
+        (SELECT CASE WHEN bool_or(k."status" = 'SUSPENDED')
+                       OR bool_or(k."status" = 'REVOKED' AND k."revokedSource" = 'WORKSPACE') THEN 'WORKSPACE'
+                     WHEN bool_or(k."status" = 'REVOKED' AND k."revokedSource" IS NULL) THEN NULL
                      ELSE 'CONTROL_PLANE' END::"MembershipRevokedSource"
            FROM "memberships" AS k
-           WHERE k."workspaceId" = g."workspaceId" AND k."userKey" IN (${Prisma.join(all)})
-             AND k."status" = 'REVOKED'
-             AND ((g."at" IS NULL AND k."revokedAt" IS NULL)
-               OR (g."at" IS NOT NULL AND k."revokedAt" = g."at"))) AS "src"
+           WHERE k."workspaceId" = g."workspaceId" AND k."userKey" IN (${Prisma.join(all)})) AS "src"
       FROM (
         SELECT r."workspaceId",
                CASE WHEN bool_or(r."revokedAt" IS NULL) THEN NULL ELSE max(r."revokedAt") END AS "at"
