@@ -116,6 +116,26 @@ export abstract class MailEngineAdminPort {
    */
   abstract setPassword(address: string, password: string): Promise<EngineProvisionResult>;
 
+  /**
+   * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): the proof of control. Authenticates AS
+   * `address` with `password` against the engine's JMAP session resource.
+   * 'valid' only when the engine accepts the login and the session names that
+   * very address; 'invalid' when the engine refuses it (401/403 or another
+   * principal); 'unavailable' when the engine could not answer (not
+   * configured, timeout, transport, 5xx). Never throws; the password is never
+   * logged and never part of any returned text.
+   */
+  abstract verifyLogin(
+    address: string,
+    password: string,
+  ): Promise<'valid' | 'invalid' | 'unavailable'>;
+
+  /**
+   * The suite's own JMAP principal (the delegate every grant names), or null
+   * when it is unknowable. Adoption fails closed on null: no grant, no read.
+   */
+  abstract jmapPrincipal(): string | null;
+
   /** Remove an engine account (idempotent). */
   abstract removeAccount(address: string): Promise<EngineProvisionResult>;
 

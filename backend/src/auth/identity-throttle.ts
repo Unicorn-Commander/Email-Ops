@@ -56,6 +56,17 @@ export const DEFAULT_THROTTLE_IP_PER_MIN = 200;
  * (v5: a missing name is still enforced). Use SKIP_ALL_THROTTLERS.
  */
 
+/**
+ * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): the adopt route's own tight profile. Every
+ * attempt counts (a wrong credential is a guess at someone's login), so the cap
+ * is per signed-in principal: 3 a minute, 10 an hour. ProfiledThrottlerGuard
+ * takes the lower of this and the credential profile, so it can only tighten.
+ */
+export const ADOPT_THROTTLE = {
+  short: { ttl: 60_000, limit: 3 },
+  long: { ttl: 3_600_000, limit: 10 },
+} as const;
+
 export const SKIP_ALL_THROTTLERS = { short: true, long: true, ip: true } as const;
 
 function positiveEnvInt(name: string, fallback: number): number {

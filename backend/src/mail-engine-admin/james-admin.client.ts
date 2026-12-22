@@ -380,6 +380,53 @@ export class JamesAdminClient extends MailEngineAdminPort {
     return this.result(res, `setPassword(${address})`, false);
   }
 
+  jmapPrincipal(): string | null {
+    return this.jmapPrimaryPrincipal;
+  }
+
+  /**
+   * EO-ADOPT-ENGINE-ACCOUNT-1 (L3): GET {JAMES_JMAP_URL}/session as `address`.
+   * The same auth path the data plane uses (Basic). Redirects are refused so
+   * the credential can never be replayed to another host. Nothing from the
+   * request (header, address, password) or the response body is logged.
+   */
+  async verifyLogin(
+    address: string,
+    password: string,
+  ): Promise<'valid' | 'invalid' | 'unavailable'> {
+    const raw = this.config.get<string>('JAMES_JMAP_URL');
+    const base = raw && raw.trim() ? raw.trim().replace(/\/$/, '') : null;
+    if (!base) return 'unavailable';
+    // A Basic user id cannot carry a colon; such an address cannot be a login here.
+    if (!address || address.includes(':') || !password) return 'invalid';
+    const auth = Buffer.from(`${address}:${password}`, 'utf8').toString('base64');
+    let res: Response;
+    try {
+      res = await this.fetchWithTimeout(`${base}/session`, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { Authorization: `Basic ${auth}`, Accept: 'application/json' },
+      });
+    } catch {
+      this.logger.warn('James JMAP login check: transport error');
+      return 'unavailable';
+    }
+    if (res.status === 401 || res.status === 403) return 'invalid';
+    if (!res.ok) {
+      this.logger.warn(`James JMAP login check: HTTP ${res.status}`);
+      return 'unavailable';
+    }
+    try {
+      const s = (await res.json()) as { username?: unknown };
+      return typeof s?.username === 'string' &&
+        s.username.trim().toLowerCase() === address.trim().toLowerCase()
+        ? 'valid'
+        : 'invalid';
+    } catch {
+      return 'invalid';
+    }
+  }
+
   async removeAccount(address: string): Promise<EngineProvisionResult> {
     if (!this.isConfigured()) return { provisioned: false, reason: 'james admin not configured' };
     const res = await this.req('DELETE', `/users/${this.seg(address)}`);

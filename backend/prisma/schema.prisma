@@ -712,6 +712,9 @@ model MailboxAccount {
    // External (gmail/microsoft) rows only; always NULL on sovereign rows.
   needsReconnectAt     DateTime?
   needsReconnectReason String?
+  // EO-ADOPT-ENGINE-ACCOUNT-1 L3: why an ADOPTED row is held at REGISTERED
+  // (a fixed code, never a secret). NULL on every other row.
+  adoptHoldReason String?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
