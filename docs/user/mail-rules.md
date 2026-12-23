@@ -42,9 +42,9 @@ So:
   owner signs in again, so its rules do not run in that time.
 
 When the state is off, the Rules dialog says, "Rules are saved. They do not run
-on new mail in this mailbox at the moment." Nothing is lost: turn the switch on
-and the saved rules start acting on new mail without changing anything you have
-set up.
+on new mail in this mailbox at the moment." Nothing is lost: once an operator
+turns it on, the saved rules start acting on new mail without changing anything
+you have set up.
 
 ## What a rule holds
 
