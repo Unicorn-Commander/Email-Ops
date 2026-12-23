@@ -234,17 +234,21 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
   }
 
   const inactiveUsers = new Set<string>();
+  let lookupFails = false;
   const fakePrisma = {
     user: {
-      findUnique: async ({ where }: { where: { id: string } }) =>
-        where.id.startsWith('user-')
+      findUnique: async ({ where }: { where: { id: string } }) => {
+        if (lookupFails) throw new Error('db down');
+        return where.id.startsWith('user-')
           ? { id: where.id, isActive: !inactiveUsers.has(where.id), keycloakId: where.id.slice(5) }
-          : null,
+          : null;
+      },
     },
   } as unknown as PrismaService;
 
   function build(values?: Record<string, string | undefined>) {
     inactiveUsers.clear();
+    lookupFails = false;
     const link = new AccountLinkService(configFor(values), fakePrisma);
     const guard = new KeycloakAuthGuard(link);
     const authService = tripwire('authService');
@@ -475,6 +479,31 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       const done = await callback(parts, browser, kc.authorize(url, ALICE));
       expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=not_logged_in`);
       expect(kc.tokenCalls).toBe(0);
+    });
+
+    it('leg a: a database fault in the session lookup is failed, not not_logged_in', async () => {
+      const parts = build();
+      const browser = new Browser();
+      const url = start(parts, browser);
+      lookupFails = true;
+      const done = await callback(parts, browser, kc.authorize(url, ALICE));
+      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
+      expect(kc.tokenCalls).toBe(0);
+    });
+
+    it('leg b: a database fault in the session lookup is unconfirmed', async () => {
+      const parts = build();
+      const browser = new Browser();
+      const { answer } = await legA(parts, browser, ALICE);
+      lookupFails = true;
+      const before = kc.tokenCalls;
+      const done = await callback(
+        parts,
+        browser,
+        kc.authorize(answer.redirect as string, ALICE, { kc_action_status: 'success' }),
+      );
+      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
+      expect(kc.tokenCalls).toBe(before);
     });
 
     it('no session of ours at all in leg a: not_logged_in, no exchange', async () => {

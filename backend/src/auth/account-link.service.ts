@@ -32,13 +32,16 @@ import { PrismaService } from '../prisma/prisma.service';
 
 const PROVIDER_OF_ALIAS: Record<LinkAlias, string> = { google: 'gmail', microsoft: 'microsoft' };
 
+const LOOKUP_FAILED = Symbol('session lookup failed');
+
 /** The closed list of values the accounts page gets in link_error. */
 export type LinkErrorWord =
   | 'other_person'
   | 'cancelled'
   | 'failed'
   | 'not_logged_in'
-  | 'unconfirmed';
+  | 'unconfirmed'
+  | 'expired';
 
 @Injectable()
 export class AccountLinkService {
@@ -152,7 +155,7 @@ export class AccountLinkService {
   /** A late answer, an older tab or a forged prefix: only a redirect, nothing is touched. */
   expired(res: any): void {
     this.logger.warn('account link answer with no live attempt (expired)');
-    return res.redirect(`${this.frontendBase}/accounts?link_error=expired`);
+    return res.redirect(`${this.frontendBase}/accounts?link_error=${'expired' satisfies LinkErrorWord}`);
   }
 
   /** Finish one leg. Always ends in a redirect to the accounts page. */
@@ -186,6 +189,10 @@ export class AccountLinkService {
     }
 
     const session = await this.sessionSubject(req);
+    if (session === LOOKUP_FAILED) {
+      // a database fault is not a verdict on the person's session
+      return this.refuse(leg, leg === 'do' ? 'unconfirmed' : 'failed', 'session lookup failed');
+    }
     if (!session)
       return this.refuse(leg, leg === 'do' ? 'unconfirmed' : 'not_logged_in', 'no session'); // check:no-session
     if (session !== claim.k)
@@ -226,7 +233,7 @@ export class AccountLinkService {
    * Subject of our own session: the HttpOnly access_token cookie, a session
    * token we signed ourselves (HS256, JWT_SECRET), carries uc_uid = keycloakId.
    */
-  private async sessionSubject(req: any): Promise<string | null> {
+  private async sessionSubject(req: any): Promise<string | null | typeof LOOKUP_FAILED> {
     const secret = this.config.get<string>('JWT_SECRET');
     const raw = readRawCookie(req?.headers?.cookie, 'access_token');
     if (!secret || !raw) return null;
@@ -244,7 +251,12 @@ export class AccountLinkService {
       if (typeof payload.uc_uid !== 'string' || !payload.uc_uid) return null;
       if (typeof payload.sub !== 'string' || !payload.sub || !this.prisma) return null;
       // the person must still exist, be active and own this Keycloak subject
-      const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+      let user: { isActive?: boolean; keycloakId?: string | null } | null;
+      try {
+        user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+      } catch {
+        return LOOKUP_FAILED;
+      }
       return user?.isActive && user.keycloakId === payload.login_sub ? payload.uc_uid : null;
     } catch {
       return null;

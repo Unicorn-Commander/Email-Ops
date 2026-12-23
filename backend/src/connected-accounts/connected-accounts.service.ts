@@ -281,7 +281,7 @@ export class ConnectedAccountsService {
   ): Promise<{ url: string }> {
     const url = this.accountLink?.start(user, this.aliasFor(provider), res) ?? null;
     if (!url) {
-      this.logger.warn('account link could not start: no usable session or sign-in settings');
+      this.logger.warn('account link could not start: no keycloakId, no address or no sign-in settings');
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',
