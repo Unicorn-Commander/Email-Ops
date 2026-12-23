@@ -103,8 +103,7 @@ export class MemberAddService {
       // A removal by the workspace outranks a pause, as `carryRemovals` does
       // it: the mark is read FIRST, over every key of the person.
       const removedByWorkspace = before.some(
-        (row) =>
-          row.status === MembershipStatus.REVOKED && row.revokedSource !== 'CONTROL_PLANE',
+        (row) => row.status === MembershipStatus.REVOKED && row.revokedSource !== 'CONTROL_PLANE',
       );
       if (own && own.status !== MembershipStatus.REVOKED) {
         result = 'unchanged';
