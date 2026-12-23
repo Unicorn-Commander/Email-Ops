@@ -30,14 +30,8 @@ import {
 } from '@/lib/mailApi';
 import { useActiveWorkspace } from '@/components/ActiveWorkspaceProvider';
 import { DisconnectControl } from './DisconnectControl';
-import { NeedsReconnectNotice, needsReconnectModeOf, signInAgainWithExistingFlow } from './NeedsReconnectNotice';
-import {
-  LinkReturnNotice,
-  clearConnectIntentKeys,
-  readLinkReturn,
-  saveConnectIntent,
-  type LinkNotice,
-} from './LinkReturnNotice';
+import { NeedsReconnectNotice, needsReconnectModeOf } from './NeedsReconnectNotice';
+import { linkNoticeWords, readLinkReturn, type LinkNotice } from './LinkReturnNotice';
 
 export default function AccountsPage() {
   const { accounts, loading, error, refreshAccounts } = useConnectedAccounts();
@@ -71,39 +65,41 @@ export default function AccountsPage() {
   // EO-CONNECT-SAYS-1: the ONE connect path for every button on this page. A
   // refusal from link-url (403, 5xx, network) is shown to the person, never
   // lost in a void call; the button is disabled while the call runs.
+  // Send-back P2-3: the fault keeps its provider, so it shows in the card
+  // whose button was pressed; a refusal of the header button shows under the
+  // header, in the same single status region as the words of a return (P3-3).
   const [linkingProvider, setLinkingProvider] = useState<ConnectedProvider | null>(null);
-  const [connectFault, setConnectFault] = useState<string | null>(null);
+  const [connectFault, setConnectFault] = useState<{
+    provider: ConnectedProvider;
+    inHeader: boolean;
+    message: string;
+  } | null>(null);
   const [linkNotice, setLinkNotice] = useState<LinkNotice | null>(null);
 
-  const connect = useCallback(async (provider: ConnectedProvider) => {
+  const connect = useCallback(async (provider: ConnectedProvider, inHeader: boolean) => {
     setLinkNotice(null);
     setConnectFault(null);
     setLinkingProvider(provider);
     try {
       await startProviderLink(provider);
     } catch (e) {
-      setConnectFault(e instanceof Error ? e.message : 'Could not start connecting. Try again.');
+      setConnectFault({
+        provider,
+        inHeader,
+        message: e instanceof Error ? e.message : 'Could not start connecting. Try again.',
+      });
       setLinkingProvider(null);
     }
   }, []);
 
-  // A deliberate click is an act: pending intent and markers go with it.
-  const manualConnect = useCallback(
-    (provider: ConnectedProvider) => {
-      if (typeof window !== 'undefined') clearConnectIntentKeys(window.sessionStorage);
-      void connect(provider);
-    },
-    [connect],
-  );
-
   // Returning from a Keycloak account-link round-trip. EO-CONNECT-SAYS-1: read
   // link_error as well as linked; an error is never treated as a success. The
   // query is cleaned afterwards; the words stay in state until the person
-  // acts. A plain arrival may carry a connect intent left by the sign-in
-  // retry: it is consumed once (and before use), so no loop is possible.
+  // acts. Nothing is read from or written to any storage on this path
+  // (send-back P1-1 / P2-2): the page opens even when sessionStorage throws.
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const { outcome, hadReturnParams } = readLinkReturn(window.location.search, window.sessionStorage);
+    const { outcome, hadReturnParams } = readLinkReturn(window.location.search);
     if (hadReturnParams) window.history.replaceState({}, '', '/accounts');
     if (outcome.kind === 'success') {
       void refreshAccounts();
@@ -112,17 +108,8 @@ export default function AccountsPage() {
     if (outcome.kind === 'notice') {
       void refreshAccounts();
       setLinkNotice(outcome.notice);
-      return;
     }
-    if (outcome.kind === 'resume') {
-      void connect(outcome.provider);
-    }
-  }, [refreshAccounts, connect]);
-
-  const retrySignInForProvider = useCallback((provider: ConnectedProvider) => {
-    saveConnectIntent(provider, window.sessionStorage);
-    signInAgainWithExistingFlow();
-  }, []);
+  }, [refreshAccounts]);
 
   const firstUnlinked = accounts.find((a) => !a.linked)?.provider;
 
@@ -146,7 +133,7 @@ export default function AccountsPage() {
             Refresh accounts
           </Button>
           <Button
-            onClick={() => firstUnlinked && manualConnect(firstUnlinked)}
+            onClick={() => firstUnlinked && void connect(firstUnlinked, true)}
             disabled={!firstUnlinked || linkingProvider !== null}
             title={firstUnlinked ? undefined : 'All providers are connected'}
           >
@@ -159,26 +146,22 @@ export default function AccountsPage() {
         </div>
       </header>
 
-      {/* EO-CONNECT-SAYS-1: one announced place for every connect fault: the
-          link_error words from a failed round-trip and a refused link-url call
-          all show here. role="status" is a live region for screen readers. */}
-      {linkNotice && (
-        <LinkReturnNotice
-          notice={linkNotice}
-          onSignInAgain={
-            linkNotice.kind === 'not_logged_in' && linkNotice.provider
-              ? () => {
-                  const provider = linkNotice.provider;
-                  if (provider) retrySignInForProvider(provider);
-                }
-              : undefined
-          }
-        />
-      )}
-      {connectFault && (
-        <p role="status" className="rounded-token border border-warning/30 bg-warning-subtle px-3 py-2.5 text-sm leading-6 text-secondary">
-          {connectFault}
-        </p>
+      {/* EO-CONNECT-SAYS-1 (send-back P2-3, P3-3): ONE announced status region
+          under the header, never two. It carries the words of a failed link
+          return and the refusal of the HEADER button (a refused call for a
+          card button shows inside that card instead). role="status" is a live
+          region, so a screen reader announces the words as they appear. */}
+      {(linkNotice || (connectFault && connectFault.inHeader)) && (
+        <div
+          role="status"
+          className="rounded-token border border-warning/30 bg-warning-subtle px-3 py-2.5 text-sm leading-6 text-secondary"
+        >
+          {linkNotice
+            ? linkNoticeWords(linkNotice)
+            : connectFault && connectFault.inHeader
+              ? connectFault.message
+              : null}
+        </div>
       )}
 
       <Card padded>
@@ -223,7 +206,12 @@ export default function AccountsPage() {
               selfEmail={selfEmail}
               onDisconnected={() => void refreshAccounts()}
               isLinking={linkingProvider === account.provider}
-              onConnect={manualConnect}
+              linkFault={
+                connectFault && !connectFault.inHeader && connectFault.provider === account.provider
+                  ? connectFault.message
+                  : null
+              }
+              onConnect={(provider) => void connect(provider, false)}
             />
           ))}
         </div>
@@ -719,6 +707,7 @@ function AccountCard({
   selfEmail,
   onDisconnected,
   isLinking,
+  linkFault,
   onConnect,
 }: {
   account: LinkedAccountView;
@@ -728,6 +717,9 @@ function AccountCard({
   /** EO-CONNECT-SAYS-1: the shared connect runs at page level; this card's
    *  buttons show its in-flight state. */
   isLinking: boolean;
+  /** EO-CONNECT-SAYS-1 (send-back P2-3): a refused link-url call keeps its
+   *  provider, so the words show in the card whose button was pressed. */
+  linkFault: string | null;
   onConnect: (provider: ConnectedProvider) => void;
 }) {
   const meta = providerMeta(account.provider);
@@ -863,6 +855,14 @@ function AccountCard({
             onDisconnected={onDisconnected}
           />
         </div>
+
+        {/* EO-CONNECT-SAYS-1 (send-back P2-3): a refused link-url call for a
+            card button shows here, in this card, announced. */}
+        {linkFault && (
+          <p role="status" className="rounded-token border border-warning/30 bg-warning-subtle px-3 py-2.5 text-sm leading-6 text-secondary">
+            {linkFault}
+          </p>
+        )}
 
         {/* Unified inbox: register this connected account as a /mail mailbox. */}
         {account.linked && (
