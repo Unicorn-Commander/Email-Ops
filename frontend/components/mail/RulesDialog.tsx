@@ -753,7 +753,7 @@ export function RulesDialog({
               ? PROCESSING_OFF_TEXT
               : processing === 'on'
                 ? 'Rules automatically file, archive, or mark mail as it arrives — so your inbox sorts itself.'
-                : 'Rules file, archive, or mark the mail that arrives in this mailbox.'
+                : 'Rules can file, archive, or mark the mail that arrives in this mailbox.'
           }
           action={
             <div className="flex flex-col items-center gap-2">

@@ -178,7 +178,7 @@ describe('RulesDialog processing honesty (EO-WATCHER-WORDS-1)', () => {
       () => {
         assert.match(
           document.body.textContent ?? '',
-          /Rules file, archive, or mark the mail that arrives in this mailbox\./,
+          /Rules can file, archive, or mark the mail that arrives in this mailbox\./,
         );
       },
       { timeout: 5000 },
