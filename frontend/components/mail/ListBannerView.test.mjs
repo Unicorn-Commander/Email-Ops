@@ -20,7 +20,10 @@ const mocks = vi.hoisted(() => {
   });
   return { getProviderLinkUrl, startProviderLink, apiGet: vi.fn(), apiPost: vi.fn() };
 });
-vi.mock('../../lib/api', () => mocks);
+vi.mock('../../lib/api', async (importOriginal) => ({
+  ...(await importOriginal()),
+  ...mocks,
+}));
 vi.mock('../ActiveWorkspaceProvider', () => ({ useActiveWorkspace: () => ({ activeWorkspaceId: null }) }));
 
 // The app's tsconfig preserves JSX for Next. Supply React for Vitest's classic

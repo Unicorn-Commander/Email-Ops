@@ -489,6 +489,23 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       const done = await callback(parts, browser, kc.authorize(url, ALICE));
       expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
       expect(kc.tokenCalls).toBe(0);
+      expect(logged.join('\n')).toContain('session lookup failed');
+    });
+
+    it('leg a: a session whose sub has no user row is not_logged_in', async () => {
+      const parts = build();
+      const browser = new Browser();
+      const url = start(parts, browser);
+      browser.jar.set(
+        'access_token',
+        jsonwebtoken.sign({ sub: 'ghost', uc_uid: ALICE, login_sub: ALICE, login_iss: Browser.issuer }, JWT_SECRET, {
+          algorithm: 'HS256',
+          expiresIn: 3600,
+        }),
+      );
+      const done = await callback(parts, browser, kc.authorize(url, ALICE));
+      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=not_logged_in`);
+      expect(kc.tokenCalls).toBe(0);
     });
 
     it('leg b: a database fault in the session lookup is unconfirmed', async () => {
@@ -504,6 +521,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       );
       expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
       expect(kc.tokenCalls).toBe(before);
+      expect(logged.join('\n')).toContain('session lookup failed');
     });
 
     it('no session of ours at all in leg a: not_logged_in, no exchange', async () => {
