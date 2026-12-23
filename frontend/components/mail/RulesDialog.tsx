@@ -52,7 +52,7 @@ type Destination = 'inbox' | 'move' | 'archive' | 'trash';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const EXTERNAL_ACTION_NOTE = 'not available on connected mailboxes';
 // The exact copy shown wherever the dialog would otherwise promise automatic
-// filing, when the mailbox's processing is actually switched off. Kept in one
+// filing, when the mailbox's processing is off at the moment. Kept in one
 // place so the empty state and the list/editor descriptions never drift.
 export const PROCESSING_OFF_TEXT =
   'Rules are saved. They do not run on new mail in this mailbox at the moment.';
@@ -351,7 +351,7 @@ export function RulesDialog({
   const [load, setLoad] = useState<Load>('loading');
   const [rules, setRules] = useState<MailRuleView[]>([]);
   // The mailbox's automatic-processing state, so the dialog never promises mail
-  // is filed as it arrives when processing is actually switched off. 'unknown'
+  // is filed as it arrives when processing is off at the moment. 'unknown'
   // until the list answer says otherwise: while unknown the dialog names the
   // mailbox without claiming either outcome.
   const [processing, setProcessing] = useState<InboundProcessingState | 'unknown'>('unknown');

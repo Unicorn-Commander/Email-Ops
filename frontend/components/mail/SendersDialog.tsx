@@ -29,13 +29,13 @@ import {
 type Load = 'loading' | 'ready' | 'error';
 
 /**
- * The exact copy shown when the sender list is saved but not running yet,
- * keyed by the workspace's processing state only: one pair of sentences for
- * every list (blocked, trusted, or both) over the mailboxes the caller can
- * see. Returns null when the list runs on every mailbox, or when the state
- * is unknown (null, e.g. a response without the field). Kept in sync with the
- * backend's inboundWorkspaceProcessingNote, so the UI and the agent tools
- * cannot drift.
+ * The exact copy shown when the sender list is saved but not running at the
+ * moment, keyed by the workspace's processing state only: one pair of
+ * sentences for every list (blocked, trusted, or both) over the mailboxes the
+ * caller can see. Returns null when the list runs on every mailbox, or when
+ * the state is unknown (null, e.g. a response without the field). Kept in
+ * sync with the backend's inboundWorkspaceProcessingNote, so the UI and the
+ * agent tools cannot drift.
  */
 export function senderListNoticeText(state: SenderProcessingState | null): string | null {
   if (state !== 'off' && state !== 'partial') return null;

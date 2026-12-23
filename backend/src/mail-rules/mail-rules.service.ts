@@ -109,8 +109,8 @@ export class MailRulesService {
    * The mailbox's rules, priority ascending, plus the automatic-processing
    * state of THAT mailbox. `processing` tells the UI and the agent tools the
    * truth up front: 'on' means new mail is filed/marked as it arrives, 'off'
-   * means the rules are saved but not running (the watcher is switched off for
-   * this mailbox's provider, or the mailbox is inactive). Never a per-rule
+   * means the rules are saved but not running at the moment (the watcher does
+   * not poll this mailbox's provider, or the mailbox is inactive). Never a per-rule
    * field — it is a property of the mailbox + the two watcher switches, so it
    * rides on the list, not each rule.
    */

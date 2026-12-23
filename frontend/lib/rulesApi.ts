@@ -98,8 +98,8 @@ export type UpdateMailRuleBody = Partial<CreateMailRuleBody>;
 
 /**
  * Whether arriving mail at a mailbox is processed automatically. `'off'` means
- * the rules are saved but not running (automatic processing is switched off for
- * this mailbox), so the UI must not promise that new mail is filed as it arrives.
+ * the rules are saved but not running at the moment, so the UI must not promise
+ * that new mail is filed as it arrives.
  */
 export type InboundProcessingState = 'on' | 'off';
 
