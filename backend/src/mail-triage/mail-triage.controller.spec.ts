@@ -94,10 +94,12 @@ describe('MailTriageController (delegation)', () => {
     expect(set).not.toHaveBeenCalled();
   });
 
-  it('GET sender-policies wraps items + count; DELETE maps a miss to 404', async () => {
+  it('GET sender-policies wraps items + count + the workspace processing state; DELETE maps a miss to 404', async () => {
     const list = jest.fn().mockResolvedValue([{ id: 'r1' }, { id: 'r2' }]);
-    const wrapped = await make({}, { list }).listSenderPolicies(WS, user());
-    expect(wrapped).toEqual({ items: [{ id: 'r1' }, { id: 'r2' }], count: 2 });
+    const blockingProcessing = jest.fn().mockResolvedValue('off');
+    const wrapped = await make({}, { list, blockingProcessing }).listSenderPolicies(WS, user());
+    expect(blockingProcessing).toHaveBeenCalledWith(WS, 'kc-aaron');
+    expect(wrapped).toEqual({ items: [{ id: 'r1' }, { id: 'r2' }], count: 2, processing: 'off' });
 
     const remove = jest.fn().mockResolvedValue(false);
     await expect(make({}, { remove }).removeSenderPolicy(WS, user(), 'nope')).rejects.toBeInstanceOf(

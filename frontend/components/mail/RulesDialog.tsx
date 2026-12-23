@@ -34,6 +34,7 @@ import {
   flattenSimpleMatch,
   listMailRules,
   updateMailRule,
+  type InboundProcessingState,
   type MailRuleView,
   type MatchNode,
   type RuleAction,
@@ -50,6 +51,11 @@ type Destination = 'inbox' | 'move' | 'archive' | 'trash';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const EXTERNAL_ACTION_NOTE = 'not available on connected mailboxes';
+// The exact copy shown wherever the dialog would otherwise promise automatic
+// filing, when the mailbox's processing is off at the moment. Kept in one
+// place so the empty state and the list/editor descriptions never drift.
+export const PROCESSING_OFF_TEXT =
+  'Rules are saved. They do not run on new mail in this mailbox at the moment.';
 
 /** A folder the "Move to folder…" destination can target. */
 export interface RuleFolderOption {
@@ -344,6 +350,11 @@ export function RulesDialog({
   const [view, setView] = useState<View>('list');
   const [load, setLoad] = useState<Load>('loading');
   const [rules, setRules] = useState<MailRuleView[]>([]);
+  // The mailbox's automatic-processing state, so the dialog never promises mail
+  // is filed as it arrives when processing is off at the moment. 'unknown'
+  // until the list answer says otherwise: while unknown the dialog names the
+  // mailbox without claiming either outcome.
+  const [processing, setProcessing] = useState<InboundProcessingState | 'unknown'>('unknown');
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -394,6 +405,7 @@ export function RulesDialog({
       setView('list');
       setLoad('loading');
       setRules([]);
+      setProcessing('unknown');
       setError(null);
       setBusyId(null);
       setEditing(null);
@@ -423,11 +435,14 @@ export function RulesDialog({
         const res = await listMailRules(workspaceId, mailboxId);
         if (!alive) return;
         setRules(res.rules); // already sorted by priority — render as returned
+        // A missing/stale field stays 'unknown': we refuse to guess either way.
+        setProcessing(res.processing === 'on' || res.processing === 'off' ? res.processing : 'unknown');
         setLoad('ready');
       } catch (err) {
         if (!alive) return;
         if (guard401(err)) return;
         setError(messageOf(err, 'Could not load rules.'));
+        setProcessing('unknown');
         setLoad('error');
       }
     })();
@@ -733,7 +748,13 @@ export function RulesDialog({
         <EmptyState
           icon={<FunnelIcon className="h-5 w-5" />}
           title="No rules yet"
-          hint="Rules automatically file, archive, or mark mail as it arrives — so your inbox sorts itself."
+          hint={
+            processing === 'off'
+              ? PROCESSING_OFF_TEXT
+              : processing === 'on'
+                ? 'Rules automatically file, archive, or mark mail as it arrives — so your inbox sorts itself.'
+                : 'Rules can file, archive, or mark the mail that arrives in this mailbox.'
+          }
           action={
             <div className="flex flex-col items-center gap-2">
               <Button size="sm" leading={<PlusIcon className="h-3.5 w-3.5" />} onClick={openCreate}>
@@ -1106,9 +1127,13 @@ export function RulesDialog({
       onOpenChange={handleOpenChange}
       title={view === 'list' ? 'Rules' : editing ? 'Edit rule' : 'New rule'}
       description={
-        view === 'list'
-          ? `Automatically file, archive, or mark mail as it arrives in ${mailboxLabel}.`
-          : `Runs automatically on new mail in ${mailboxLabel}.`
+        processing === 'off'
+          ? PROCESSING_OFF_TEXT
+          : processing === 'on'
+            ? view === 'list'
+              ? `Automatically file, archive, or mark mail as it arrives in ${mailboxLabel}.`
+              : `Runs automatically on new mail in ${mailboxLabel}.`
+            : mailboxLabel
       }
       count={view === 'list' && load === 'ready' ? rules.length : null}
       footer={view === 'list' ? listFooter : editorFooter}

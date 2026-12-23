@@ -1,5 +1,6 @@
 import { SenderPolicyKind, SenderPolicyScope } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { StalwartPort } from '../stalwart/stalwart.port';
 import { TEST_DATABASE_URL } from '../../test/test-db';
 import { SenderPolicyService } from './sender-policy.service';
 
@@ -30,7 +31,9 @@ describe('SenderPolicyService (integration)', () => {
     ]) {
       await prisma.workspace.upsert({ where: { id }, update: {}, create: { id, slug, displayName: slug } });
     }
-    svc = new SenderPolicyService(prisma);
+    // These tests never touch blockingProcessing, so the engine double only
+    // needs its name (the James engine, the one that polls).
+    svc = new SenderPolicyService(prisma, { name: 'james' } as unknown as StalwartPort);
   });
 
   afterAll(async () => {

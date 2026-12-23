@@ -23,7 +23,7 @@ describe('WorkerHeartbeatRegistry (unit)', () => {
     const registry = new WorkerHeartbeatRegistry();
     registry.register(WORKER_HEARTBEAT_NAMES.scheduling, 30_000);
     expect(registry.snapshot(NOW)).toEqual({
-      scheduling: { lastSweepOkAt: null, intervalMs: 30_000, stale: true },
+      scheduling: { lastSweepOkAt: null, intervalMs: 30_000, stale: true, off: false },
     });
   });
 
@@ -36,6 +36,7 @@ describe('WorkerHeartbeatRegistry (unit)', () => {
       lastSweepOkAt: NOW.toISOString(),
       intervalMs: 60_000,
       stale: false,
+      off: false,
     });
     // Exactly at the 3-interval boundary is not yet stale; past it is.
     const atBoundary = new Date(NOW.getTime() + WORKER_STALE_AFTER_INTERVALS * 60_000);
@@ -47,6 +48,43 @@ describe('WorkerHeartbeatRegistry (unit)', () => {
   it('markOk for an unregistered name is ignored (register first)', () => {
     const registry = new WorkerHeartbeatRegistry();
     registry.markOk('ghost', NOW);
+    expect(registry.snapshot(NOW)).toEqual({});
+  });
+
+  it('a switched-off worker is never stale and reports off: true', () => {
+    const registry = new WorkerHeartbeatRegistry();
+    registry.register(WORKER_HEARTBEAT_NAMES.inboundWatcher, 60_000);
+    registry.setOff(WORKER_HEARTBEAT_NAMES.inboundWatcher, true);
+
+    // Never swept, yet a long way past the 3-interval boundary: a dormant
+    // worker would read stale, but a switched-off one does not.
+    const farPast = new Date(NOW.getTime() + WORKER_STALE_AFTER_INTERVALS * 60_000 + 1);
+    expect(registry.snapshot(farPast)[WORKER_HEARTBEAT_NAMES.inboundWatcher]).toEqual({
+      lastSweepOkAt: null,
+      intervalMs: 60_000,
+      stale: false,
+      off: true,
+    });
+  });
+
+  it('setOff(false) returns the worker to normal stale accounting', () => {
+    const registry = new WorkerHeartbeatRegistry();
+    registry.register(WORKER_HEARTBEAT_NAMES.inboundWatcher, 60_000);
+    registry.setOff(WORKER_HEARTBEAT_NAMES.inboundWatcher, true);
+    registry.setOff(WORKER_HEARTBEAT_NAMES.inboundWatcher, false);
+
+    // Back on and still never swept: the dormant-stale truth resumes.
+    expect(registry.snapshot(NOW)[WORKER_HEARTBEAT_NAMES.inboundWatcher]).toEqual({
+      lastSweepOkAt: null,
+      intervalMs: 60_000,
+      stale: true,
+      off: false,
+    });
+  });
+
+  it('setOff for an unregistered name is ignored (register first)', () => {
+    const registry = new WorkerHeartbeatRegistry();
+    registry.setOff('ghost', true);
     expect(registry.snapshot(NOW)).toEqual({});
   });
 });
@@ -97,6 +135,7 @@ describe('HealthController workers block (unit)', () => {
       lastSweepOkAt: null,
       intervalMs: 3_600_000,
       stale: true,
+      off: false,
     });
   });
 

@@ -124,6 +124,106 @@ export function inboundWatcherExternalEnabled(getEnv: EnvGetter = defaultGetter)
   return truthy(getEnv('INBOUND_WATCHER_EXTERNAL_ENABLED'), false);
 }
 
+/** Whether arriving mail at a mailbox is processed automatically at all. */
+export type InboundProcessingState = 'on' | 'off';
+
+/**
+ * Resolve the automatic-processing state for ONE mailbox, from its provider,
+ * the active sovereign mail engine, the mailbox's active flag, whether the
+ * mailbox waits for a new sign-in (needsReconnectAt set), and the two watcher
+ * switches. This is the single source of truth for the "processing" field the
+ * rule surfaces return, so the UI and the agent-facing tools always tell the
+ * same truth:
+ *
+ *   - an INACTIVE mailbox, or one that WAITS FOR A NEW SIGN-IN (the sweep
+ *     skips a stamped mailbox until the sign-in is repaired), is 'off' no
+ *     matter what the switches and engine say;
+ *   - the master switch INBOUND_WATCHER_ENABLED is off, or the provider is one
+ *     the sweep never polls (external_imap, or any unknown value), so 'off';
+ *   - a sovereign (stalwart) mailbox needs the master switch AND a polling
+ *     engine: the watcher polls sovereign inboxes through the engine's
+ *     pollInbound, and only the James engine polls (the legacy Stalwart engine
+ *     has no inbound poll), so 'on' only when the engine is 'james';
+ *   - an external OAuth mailbox (gmail / microsoft) is polled by the
+ *     connected-account engine, not the sovereign one, so it needs BOTH
+ *     switches and is 'on' only when the external switch is on too.
+ */
+export function inboundProcessingForProvider(
+  provider: string,
+  engine: MailEngineName,
+  active: boolean,
+  waitingForReconnect: boolean = false,
+  getEnv: EnvGetter = defaultGetter,
+): InboundProcessingState {
+  if (!active || waitingForReconnect) return 'off';
+  if (!inboundWatcherEnabled(getEnv)) return 'off';
+  if (provider === 'stalwart') return engine === 'james' ? 'on' : 'off';
+  if (provider === 'gmail' || provider === 'microsoft') {
+    return inboundWatcherExternalEnabled(getEnv) ? 'on' : 'off';
+  }
+  return 'off';
+}
+
+/**
+ * The human-readable sentence a surface shows for a mailbox's processing state,
+ * so the UI and the MCP tools cannot drift apart. When off it is the exact copy
+ * the rules surface renders. The sentence names no reason (a mailbox can be off
+ * for several: a switch, the engine, its active flag, or a waiting sign-in), so
+ * it only states what is true at the moment.
+ */
+export function inboundProcessingNote(state: InboundProcessingState): string {
+  return state === 'on'
+    ? 'Rules run automatically on new mail for this mailbox.'
+    : 'Rules are saved. They do not run on new mail in this mailbox at the moment.';
+}
+
+/**
+ * The workspace-wide automatic-processing state, aggregated from the states of
+ * the mailboxes the caller can see:
+ *
+ *   - 'on'      every visible mailbox processes automatically;
+ *   - 'partial' some do and some do not (mixed providers/switches in view);
+ *   - 'off'     none do — including a caller who can see no mailbox at all.
+ *
+ * Callers hand over the states of the mailboxes that RECEIVE mail (the active
+ * ones): an inactive mailbox receives nothing, so it is left OUT of the count
+ * rather than passed as an 'off' that would turn 'on' into 'partial'.
+ *
+ * Workspace-wide surfaces (the sender block/allow list) use it: their rules
+ * apply to the whole workspace but only RUN where the watcher polls.
+ */
+export type WorkspaceProcessingState = 'on' | 'off' | 'partial';
+
+/** Aggregate per-mailbox processing states into the workspace-wide state. */
+export function aggregateInboundProcessing(
+  states: InboundProcessingState[],
+): WorkspaceProcessingState {
+  if (states.length === 0) return 'off';
+  const onCount = states.filter((s) => s === 'on').length;
+  if (onCount === states.length) return 'on';
+  if (onCount === 0) return 'off';
+  return 'partial';
+}
+
+/**
+ * The human-readable sentence a workspace-wide surface shows for the
+ * workspace's processing state, so the UI and the MCP tools cannot drift
+ * apart. ONE pair of sentences for every kind of saved rule (blocked,
+ * trusted, or both) and every visible set of mailboxes: the state is
+ * computed over the mailboxes the caller CAN SEE, so the sentence says "the
+ * mailboxes you can see" and names no kind of rule. When on there is nothing
+ * to warn about, so the note is empty.
+ */
+export function inboundWorkspaceProcessingNote(state: WorkspaceProcessingState): string {
+  if (state === 'partial') {
+    return 'This list is saved. It does not run at the moment for some of the mailboxes you can see.';
+  }
+  if (state === 'off') {
+    return 'This list is saved. It does not run at the moment for the mailboxes you can see.';
+  }
+  return '';
+}
+
 /**
  * The global switch for autonomous (agent-initiated) external sends (Wave 7).
  *
@@ -189,6 +289,8 @@ export type MailEngineName = 'james' | 'stalwart' | 'none';
  *   - mailEngine                the sovereign engine name: james | stalwart | none
  *   - cleanerEngineConfigured   CLEANER_ENGINE_URL set
  *   - production                NODE_ENV is production
+ *   - inboundWatcherOn          INBOUND_WATCHER_ENABLED   (default OFF)
+ *   - inboundWatcherExternalOn  INBOUND_WATCHER_EXTERNAL_ENABLED (default OFF)
  *
  * PURE: it reads only through `getEnv` and the passed `mailEngine` string, so a
  * unit test drives it with a fake getter + engine name and asserts the shape
@@ -203,6 +305,8 @@ export interface EmailOpsControls {
   mailEngine: MailEngineName;
   cleanerEngineConfigured: boolean;
   production: boolean;
+  inboundWatcherOn: boolean;
+  inboundWatcherExternalOn: boolean;
 }
 
 /**
@@ -224,5 +328,7 @@ export function buildEmailOpsControls(
     mailEngine,
     cleanerEngineConfigured: (getEnv('CLEANER_ENGINE_URL') ?? '').trim() !== '',
     production: (getEnv('NODE_ENV') ?? '').trim().toLowerCase() === 'production',
+    inboundWatcherOn: inboundWatcherEnabled(getEnv),
+    inboundWatcherExternalOn: inboundWatcherExternalEnabled(getEnv),
   };
 }

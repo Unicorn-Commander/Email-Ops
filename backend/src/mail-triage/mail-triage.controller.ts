@@ -106,8 +106,12 @@ export class MailTriageController {
   @Get('sender-policies')
   @ApiOperation({ summary: 'List the workspace sender block/allow rules.' })
   async listSenderPolicies(@ResolvedWorkspace() workspaceId: string, @CurrentUser() user: User) {
-    const items = await this.senderPolicy.list(workspaceId, ucUidOf(user as WithWorkspaceClaim));
-    return { items, count: items.length };
+    const ucUid = ucUidOf(user as WithWorkspaceClaim);
+    const items = await this.senderPolicy.list(workspaceId, ucUid);
+    // The workspace-wide processing state (on/off/partial over the caller's
+    // visible mailboxes): the rules run only where the watcher polls.
+    const processing = await this.senderPolicy.blockingProcessing(workspaceId, ucUid);
+    return { items, count: items.length, processing };
   }
 
   @RequireWorkspaceRole(WorkspaceRole.MEMBER)

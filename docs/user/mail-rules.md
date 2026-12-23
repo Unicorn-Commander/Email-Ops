@@ -11,6 +11,41 @@ Rules are per mailbox. Each mailbox has its own list of rules, and a rule only
 ever acts on mail in the mailbox it belongs to.
 <!-- backend/prisma/schema.prisma:1134-1155 -->
 
+## Does it run automatically?
+
+A rule only runs when automatic processing is switched on for that mailbox.
+Email-Ops ships with it off, so a fresh install stores your rules but does not
+act on arriving mail until an operator turns it on. The current state is shown
+in the Rules dialog, and it rides along in the rule lists returned to you (a
+`processing` field) and to connected agents (a `processing_note` line), so
+nothing quietly promises to run.
+
+Two switches control it, both off by default:
+
+- **Master switch (`INBOUND_WATCHER_ENABLED`).** Turns the automatic sweep on
+  or off. While it is off, no mailbox's rules run.
+- **External switch (`INBOUND_WATCHER_EXTERNAL_ENABLED`).** Only matters for
+  connected Gmail and Microsoft mailboxes. A connected mailbox runs its rules
+  only when the master switch is on and this switch is on too.
+
+So:
+
+- A Stalwart mailbox (your own Email-Ops mail) runs its rules when the master
+  switch is on and Email-Ops runs the James mail engine, the engine that polls
+  inbound mail (the legacy Stalwart engine has no inbound poll, so under it the
+  mailbox is shown as off).
+- A connected Gmail or Microsoft mailbox needs both switches on; it is polled
+  by the connected-account engine, so the sovereign engine does not matter.
+- A mailbox whose mail is only imported (external IMAP) never runs rules here,
+  so it is always shown as off.
+- A connected mailbox that is waiting for a new sign-in is not read until its
+  owner signs in again, so its rules do not run in that time.
+
+When the state is off, the Rules dialog says, "Rules are saved. They do not run
+on new mail in this mailbox at the moment." Nothing is lost: once an operator
+turns it on, the saved rules start acting on new mail without changing anything
+you have set up.
+
 ## What a rule holds
 
 Every rule has these parts:

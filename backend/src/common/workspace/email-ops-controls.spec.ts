@@ -22,6 +22,8 @@ describe('buildEmailOpsControls (the email_ops_controls boot summary)', () => {
         SMS_WEBHOOKS_ENABLED: 'true',
         BRIGADE_TRUSTED_ISSUERS: 'https://brigade.example.test',
         CLEANER_ENGINE_URL: 'https://cleaner.example.test',
+        INBOUND_WATCHER_ENABLED: 'true',
+        INBOUND_WATCHER_EXTERNAL_ENABLED: 'true',
         NODE_ENV: 'production',
       }),
       'james',
@@ -31,6 +33,8 @@ describe('buildEmailOpsControls (the email_ops_controls boot summary)', () => {
       'autonomousSendOn',
       'brigadeFederationConfigured',
       'cleanerEngineConfigured',
+      'inboundWatcherExternalOn',
+      'inboundWatcherOn',
       'mailEngine',
       'production',
       'tenancyEnabled',
@@ -45,6 +49,8 @@ describe('buildEmailOpsControls (the email_ops_controls boot summary)', () => {
       mailEngine: 'james',
       cleanerEngineConfigured: true,
       production: true,
+      inboundWatcherOn: true,
+      inboundWatcherExternalOn: true,
     });
   });
 
@@ -61,6 +67,8 @@ describe('buildEmailOpsControls (the email_ops_controls boot summary)', () => {
       mailEngine: 'stalwart',
       cleanerEngineConfigured: false,
       production: false,
+      inboundWatcherOn: false,
+      inboundWatcherExternalOn: false,
     });
     // Postmark on but Twilio off: the combined webhooks flag stays OFF.
     const partial = buildEmailOpsControls(

@@ -1,11 +1,12 @@
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
-import { MembershipStatus, WorkspaceRole } from '@prisma/client';
+import { MembershipStatus, Prisma, WorkspaceRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   eventAtIsTooFarAhead,
   insertActiveMembership,
   lockMemberRows,
   lockPersonKeys,
+  removedUnderAnyKey,
   reviveAt,
 } from '../common/workspace/membership-revocation';
 import { roleToWire, statusToWire } from '../workspaces/workspaces.types';
@@ -35,11 +36,26 @@ function conflict(code: string, message: string): ConflictException {
  *   with the role of the request, never the old one.
  * - A row marked WORKSPACE or NULL, or any removal by the workspace under any
  *   key, answers 409 `workspace_removed` and writes nothing. The answer says
- *   nothing about who removed the person. A stale eventAt keeps its own code
- *   (`stale_membership_event`, as the in-app re-add answers).
+ *   nothing about who removed the person. This check is answered BEFORE the
+ *   pause: a removal by the workspace outranks a pause, the same way
+ *   `carryRemovals` ends a merged row WORKSPACE whenever a removal is in play.
+ * - Then the existing eventAt rule: a stale eventAt answers 409
+ *   `stale_membership_event` (as the in-app re-add answers), and it outranks
+ *   the pause too. The check is the ONE fence the write itself carries
+ *   (`removedUnderAnyKey` at the request's moment, control-plane marks): it is
+ *   consulted here only to say the code before deciding, nothing is written.
  * - A row that is not REVOKED is answered as it is; its role is NOT changed
  *   (the answer carries the row's role so the caller can compare). Repeating
  *   the call is therefore safe: the second answer equals the first.
+ * - Only when nothing above holds, a SUSPENDED row under ANY key of the person
+ *   is the workspace's pause (EO-MEMBER-ADD-2): nothing is written beside it.
+ *   The answer is the one a pause under the asked key gives today: 200 with
+ *   status `suspended` and the paused row's role, never the role of the
+ *   request. An own REVOKED row marked CONTROL_PLANE does NOT open beside a
+ *   pause: the pause is the workspace's word and it stands, and nobody removed
+ *   this person here (a control-plane removal alone was openable; the pause is
+ *   the later workspace decision). The audit row (`workspace_paused`) says it
+ *   was refused and why.
  * - It creates no mailbox, no grant, no token and sends no mail. What stays
  *   dead after a return stays dead: nothing here touches personal tokens,
  *   device keys, approval sessions, invitations or stored sign-in tokens, and
@@ -82,8 +98,34 @@ export class MemberAddService {
       const own = before.find((row) => row.userKey === subject);
 
       let result: string;
+      let pausedRole: WorkspaceRole | undefined;
+      const paused = before.find((row) => row.status === MembershipStatus.SUSPENDED);
+      // A removal by the workspace outranks a pause, as `carryRemovals` does
+      // it: the mark is read FIRST, over every key of the person.
+      const removedByWorkspace = before.some(
+        (row) => row.status === MembershipStatus.REVOKED && row.revokedSource !== 'CONTROL_PLANE',
+      );
       if (own && own.status !== MembershipStatus.REVOKED) {
         result = 'unchanged';
+      } else if (removedByWorkspace) {
+        result = 'workspace_removed';
+      } else if (
+        before.some((row) => row.status === MembershipStatus.REVOKED) &&
+        (await this.closedAtOrAfter(tx, workspaceId, keys, decidedAt))
+      ) {
+        // The stale eventAt is answered next, before the pause, by the ONE
+        // fence the write itself carries (`removedUnderAnyKey` at the
+        // request's moment, control-plane marks). Nothing is written here.
+        result = 'stale_membership_event';
+      } else if (paused) {
+        // EO-MEMBER-ADD-2: a pause is the workspace's decision. A SUSPENDED
+        // row under ANY key of the person refuses this add; nothing is
+        // written. (No new SUSPENDED row can appear after this read: the add
+        // holds the person's rows FOR UPDATE, and every writer that makes a
+        // row SUSPENDED UPDATES such a row, so it waits for this lock; a
+        // create writes ACTIVE only.)
+        result = 'workspace_paused';
+        pausedRole = paused.role;
       } else {
         // The first workspace of a person is their default, as at sign-in.
         const hasActive = await tx.membership.findFirst({
@@ -130,13 +172,26 @@ export class MemberAddService {
       }
 
       await recordControlPlaneAudit(tx, { workspaceId, action: 'ADD', result, subject });
-      const row = await tx.membership.findUnique({
-        where: { userKey_workspaceId: { userKey: subject, workspaceId } },
-        select: { role: true, status: true },
-      });
-      return { result, row };
+      const row =
+        result === 'workspace_paused'
+          ? null
+          : await tx.membership.findUnique({
+              where: { userKey_workspaceId: { userKey: subject, workspaceId } },
+              select: { role: true, status: true },
+            });
+      return { result, row, pausedRole };
     });
 
+    if (outcome.result === 'workspace_paused') {
+      // Nothing was written: the answer of a pause under the asked key, with
+      // the paused row's role, never the role of the request.
+      return {
+        workspace_id: workspaceId,
+        subject,
+        role: roleToWire(outcome.pausedRole as WorkspaceRole),
+        status: statusToWire(MembershipStatus.SUSPENDED),
+      };
+    }
     if (outcome.result === 'workspace_removed') {
       throw conflict('workspace_removed', 'This person was removed here and cannot be added.');
     }
@@ -156,5 +211,34 @@ export class MemberAddService {
       role: roleToWire(outcome.row.role),
       status: statusToWire(outcome.row.status),
     };
+  }
+
+  /**
+   * True when every chance the request still has is closed by the moment rule
+   * alone: some REVOKED row of the person in this workspace, under any key,
+   * carries an unknown moment or one that is not strictly before `decidedAt`.
+   * This is the ONE fence the write itself carries (the same
+   * `removedUnderAnyKey` inside `reviveAt` and `insertActiveMembership`), so
+   * a stale `eventAt` can name itself before a pause is consulted, without
+   * the predicate ever drifting from the write's. Read-only: nothing is
+   * written; the person's rows are held, so the answer cannot move. Only
+   * rows marked CONTROL_PLANE can reach this (the WORKSPACE and NULL marks
+   * were answered as `workspace_removed` before it).
+   */
+  private async closedAtOrAfter(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    keys: string[],
+    decidedAt: string,
+  ): Promise<boolean> {
+    const [row] = await tx.$queryRaw<{ closed: boolean }[]>(
+      Prisma.sql`SELECT ${removedUnderAnyKey(
+        Prisma.sql`${workspaceId}`,
+        keys,
+        Prisma.sql`date_trunc('milliseconds', ${decidedAt}::timestamp)`,
+        { controlPlane: true },
+      )} AS "closed"`,
+    );
+    return row?.closed === true;
   }
 }

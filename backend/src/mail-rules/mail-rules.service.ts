@@ -16,6 +16,11 @@ import {
   isSendCapLockTimeoutError,
   isWorkspaceSendCapError,
 } from '../email/workspace-send-cap';
+import {
+  InboundProcessingState,
+  inboundProcessingForProvider,
+  MailEngineName,
+} from '../common/workspace/feature-flags';
 import { SuppressionService } from '../unsubscribe/suppression.service';
 import { PrismaService, WorkspaceTxClient } from '../prisma/prisma.service';
 import { StalwartPort } from '../stalwart/stalwart.port';
@@ -91,18 +96,66 @@ export class MailRulesService {
     private readonly membership: MembershipService,
   ) {}
 
+  /**
+   * The active sovereign engine as its log-safe name. The DI layer always
+   * resolves the port to the James or the legacy Stalwart client, so the name
+   * is exactly one of those two.
+   */
+  private get mailEngineName(): MailEngineName {
+    return this.stalwart.name === 'james' ? 'james' : 'stalwart';
+  }
+
+  /**
+   * The mailbox's rules, priority ascending, plus the automatic-processing
+   * state of THAT mailbox. `processing` tells the UI and the agent tools the
+   * truth up front: 'on' means new mail is filed/marked as it arrives, 'off'
+   * means the rules are saved but not running at the moment (the watcher does
+   * not poll this mailbox's provider, or the mailbox is inactive). Never a per-rule
+   * field — it is a property of the mailbox + the two watcher switches, so it
+   * rides on the list, not each rule.
+   */
   async list(
     workspaceId: string,
     ucUid: string | null,
     mailboxId: string,
-  ): Promise<MailRuleView[]> {
+  ): Promise<{ rules: MailRuleView[]; processing: InboundProcessingState }> {
     return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
-      await this.assertMailbox(tx, workspaceId, ucUid, mailboxId);
+      const mailbox = await this.assertMailbox(tx, workspaceId, ucUid, mailboxId);
       const rows = await tx.mailRule.findMany({
         where: { workspaceId, mailboxId },
         orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }],
       });
-      return rows.map((row) => this.view(row));
+      const rules = rows.map((row) => this.view(row));
+      const processing = inboundProcessingForProvider(
+        mailbox.provider,
+        this.mailEngineName,
+        mailbox.active,
+        mailbox.waiting,
+      );
+      return { rules, processing };
+    });
+  }
+
+  /**
+   * The automatic-processing state for one mailbox (its provider, its active
+   * flag, the engine and the two watcher switches). Exposed so the agent tools
+   * can attach the same truth to a create/update/delete answer without
+   * re-listing the rules. 404s like the rest of this service when the mailbox
+   * is not in the caller's workspace.
+   */
+  async processingFor(
+    workspaceId: string,
+    ucUid: string | null,
+    mailboxId: string,
+  ): Promise<InboundProcessingState> {
+    return this.prisma.withWorkspace(workspaceId, ucUid, async (tx) => {
+      const mailbox = await this.assertMailbox(tx, workspaceId, ucUid, mailboxId);
+      return inboundProcessingForProvider(
+        mailbox.provider,
+        this.mailEngineName,
+        mailbox.active,
+        mailbox.waiting,
+      );
     });
   }
 
@@ -855,10 +908,17 @@ export class MailRulesService {
     ucUid: string | null,
     mailboxId: string,
     opts?: { requireActive?: boolean },
-  ): Promise<{ id: string; provider: string; active: boolean }> {
+  ): Promise<{ id: string; provider: string; active: boolean; waiting: boolean }> {
     const mailbox = await tx.mailboxAccount.findFirst({
       where: { id: mailboxId, workspaceId },
-      select: { id: true, ownerKind: true, ownerKey: true, provider: true, active: true },
+      select: {
+        id: true,
+        ownerKind: true,
+        ownerKey: true,
+        provider: true,
+        active: true,
+        needsReconnectAt: true,
+      },
     });
     if (!mailbox) throw new NotFoundException('Mailbox not found in this workspace.');
     await assertMailboxVisible(tx, workspaceId, ucUid, mailbox);
@@ -872,7 +932,14 @@ export class MailRulesService {
         'Mail rules run only on active mailboxes: this mailbox is inactive.',
       );
     }
-    return { id: mailbox.id, provider: mailbox.provider, active: mailbox.active };
+    return {
+      id: mailbox.id,
+      provider: mailbox.provider,
+      active: mailbox.active,
+      // waiting = the mailbox is stamped needsReconnectAt: the sweep skips it
+      // until the sign-in is repaired, so its rules do not run in that time.
+      waiting: mailbox.needsReconnectAt != null,
+    };
   }
 
   private normalizeName(raw: string): string {
