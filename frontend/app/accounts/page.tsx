@@ -152,7 +152,7 @@ export default function AccountsPage() {
           >
             {firstUnlinked
               ? linkingProvider === firstUnlinked
-                ? 'Opening...'
+                ? 'Opening…'
                 : `Connect ${providerMeta(firstUnlinked).shortLabel}`
               : 'All connected'}
           </Button>
