@@ -101,6 +101,8 @@ export class ApiError extends Error {
     public readonly status: number,
     message: string,
     public readonly code?: string,
+    /** True when `message` came from the server's answer, not from our fallback. */
+    public readonly fromServer: boolean = false,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -108,13 +110,17 @@ export class ApiError extends Error {
 }
 
 /** Best-effort extraction of a backend error ({ message, code } | string). */
-async function errorDetails(res: Response, fallback: string): Promise<{ message: string; code?: string }> {
+async function errorDetails(
+  res: Response,
+  fallback: string,
+): Promise<{ message: string; code?: string; fromServer?: boolean }> {
   try {
     const data = await res.json();
     const code = typeof data?.code === 'string' ? data.code : undefined;
-    if (typeof data?.message === 'string') return { message: data.message, code };
-    if (Array.isArray(data?.message)) return { message: data.message.join(', '), code };
-    if (typeof data === 'string') return { message: data };
+    if (typeof data?.message === 'string') return { message: data.message, code, fromServer: true };
+    if (Array.isArray(data?.message))
+      return { message: data.message.join(', '), code, fromServer: true };
+    if (typeof data === 'string') return { message: data, fromServer: true };
   } catch {
     /* non-JSON body */
   }
@@ -130,7 +136,7 @@ export async function apiGet<T = unknown>(path: string, token?: string): Promise
   });
   if (!res.ok) {
     const error = await errorDetails(res, `GET ${path} failed: ${res.status}`);
-    throw new ApiError(res.status, error.message, error.code);
+    throw new ApiError(res.status, error.message, error.code, error.fromServer === true);
   }
   return (await res.json()) as T;
 }
@@ -1618,6 +1624,41 @@ export async function getProviderLinkUrl(
     `/connected-accounts/${encodeURIComponent(provider)}/link-url`,
     token,
   );
+}
+
+/**
+ * EO-CONNECT-SAYS-1: the ONE function every Connect button runs (the Accounts
+ * header button, the per-card Connect / Reconnect / Connect again buttons and
+ * the two /mail empty-state buttons). It mints the link URL and sends the
+ * browser there. A refusal (403, 5xx, network) THROWS with the server's plain
+ * message so every caller shows it instead of losing it in a void call.
+ * `navigate` is a test seam; production uses window.location.href.
+ */
+export const CONNECT_COULD_NOT_START =
+  'Connecting could not start. Nothing was changed. Try again in a moment.';
+
+/** The own `code` of the one link-url answer we wrote for a person ourselves. */
+const LINK_UNAVAILABLE_CODE = 'link_unavailable';
+
+export async function startProviderLink(
+  provider: ConnectedProvider,
+  navigate: (url: string) => void = (url) => {
+    window.location.href = url;
+  },
+  token?: string,
+): Promise<void> {
+  let url: string | undefined;
+  try {
+    ({ url } = await getProviderLinkUrl(provider, token));
+  } catch (err) {
+    // No raw technical text reaches a person. The server's sentence is kept
+    // only for the answer carrying our own code (the 403 we wrote); a network failure or a 502
+    // page becomes the plain sentence.
+    if (err instanceof ApiError && err.code === LINK_UNAVAILABLE_CODE && err.message.trim()) throw err;
+    throw new Error(CONNECT_COULD_NOT_START);
+  }
+  if (!url) throw new Error(CONNECT_COULD_NOT_START);
+  navigate(url);
 }
 
 export interface DisconnectProviderResponse {

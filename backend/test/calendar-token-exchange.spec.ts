@@ -493,9 +493,6 @@ describe('calendar person exchange', () => {
     await expect(broker.getProviderAccessToken(x.user, 'google')).resolves.toBe(
       'fictional-provider-access',
     );
-    await expect(
-      broker.buildAccountLinkUrl(x.user, 'google', 'https://email.example.com/callback'),
-    ).resolves.toMatch(/^http:\/\/auth\.example\.com\/realms\/test\/broker\/google\/link\?/);
     await expect(broker.unlinkBrokerIdentity(x.user, 'google')).resolves.toMatchObject({
       ok: true,
     });
@@ -505,7 +502,7 @@ describe('calendar person exchange', () => {
       (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
         url.endsWith('/protocol/openid-connect/token'),
       ),
-    ).toHaveLength(4);
+    ).toHaveLength(3);
     (global.fetch as jest.Mock).mockClear();
     await expect(broker.refreshCalendarPerson(x.user.id, async () => x.user)).rejects.toMatchObject(
       { status: 503, code: 'calendar_identity_unavailable' },

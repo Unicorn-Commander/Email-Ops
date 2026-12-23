@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import DOMPurify from 'dompurify';
 import { Button, Badge, Card, Skeleton, cn } from '@/components/ui';
@@ -10,8 +10,9 @@ import { useInboxStats } from '@/components/useInboxStats';
 import { RichTextEditor } from '@/components/mail/RichTextEditor';
 import { formatBytes, providerMeta, providerName, storagePercent } from '@/lib/cleaner-model';
 import {
+  CONNECT_COULD_NOT_START,
   fetchProfile,
-  getProviderLinkUrl,
+  startProviderLink,
   type ConnectedProvider,
   type LinkedAccountView,
 } from '@/lib/api';
@@ -31,6 +32,7 @@ import {
 import { useActiveWorkspace } from '@/components/ActiveWorkspaceProvider';
 import { DisconnectControl } from './DisconnectControl';
 import { NeedsReconnectNotice, needsReconnectModeOf } from './NeedsReconnectNotice';
+import { linkNoticeWords, readLinkReturn, type LinkNotice } from './LinkReturnNotice';
 
 export default function AccountsPage() {
   const { accounts, loading, error, refreshAccounts } = useConnectedAccounts();
@@ -61,13 +63,66 @@ export default function AccountsPage() {
     };
   }, []);
 
-  // Returning from a Keycloak account-link round-trip (/accounts?linked=google):
-  // refresh link status and clean the URL.
+  // EO-CONNECT-SAYS-1: the ONE connect path for every button on this page. A
+  // refusal from link-url (403, 5xx, network) is shown to the person, never
+  // lost in a void call; the button is disabled while the call runs.
+  // Send-back P2-3: the fault keeps its provider, so it shows in the card
+  // whose button was pressed; a refusal of the header button shows under the
+  // header, in the same single status region as the words of a return (P3-3).
+  const [linkingProvider, setLinkingProvider] = useState<ConnectedProvider | null>(null);
+  // Which button was pressed: "Opening..." shows only there, while EVERY
+  // connect button stays disabled until the call is over.
+  const [linkingInHeader, setLinkingInHeader] = useState(false);
+  const [connectFault, setConnectFault] = useState<{
+    provider: ConnectedProvider;
+    inHeader: boolean;
+    message: string;
+  } | null>(null);
+  const [linkNotice, setLinkNotice] = useState<LinkNotice | null>(null);
+
+  const connect = useCallback(async (provider: ConnectedProvider, inHeader: boolean) => {
+    setLinkNotice(null);
+    setConnectFault(null);
+    setLinkingProvider(provider);
+    setLinkingInHeader(inHeader);
+    try {
+      await startProviderLink(provider);
+    } catch (e) {
+      setConnectFault({
+        provider,
+        inHeader,
+        message: e instanceof Error ? e.message : CONNECT_COULD_NOT_START,
+      });
+      setLinkingProvider(null);
+    }
+  }, []);
+
+  // A page that comes back from the browser's back/forward cache keeps its
+  // state: a button left on "Opening..." must not stay disabled.
+  useEffect(() => {
+    const reset = (event: PageTransitionEvent) => {
+      if (event.persisted) setLinkingProvider(null);
+    };
+    window.addEventListener('pageshow', reset);
+    return () => window.removeEventListener('pageshow', reset);
+  }, []);
+
+  // Returning from a Keycloak account-link round-trip. EO-CONNECT-SAYS-1: read
+  // link_error as well as linked; an error is never treated as a success. The
+  // query is cleaned afterwards; the words stay in state until the person
+  // acts. Nothing is read from or written to any storage on this path
+  // (send-back P1-1 / P2-2): the page opens even when sessionStorage throws.
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if (new URLSearchParams(window.location.search).get('linked')) {
+    const { outcome, hadReturnParams } = readLinkReturn(window.location.search);
+    if (hadReturnParams) window.history.replaceState({}, '', '/accounts');
+    if (outcome.kind === 'success') {
       void refreshAccounts();
-      window.history.replaceState({}, '', '/accounts');
+      return;
+    }
+    if (outcome.kind === 'notice') {
+      void refreshAccounts();
+      setLinkNotice(outcome.notice);
     }
   }, [refreshAccounts]);
 
@@ -93,14 +148,36 @@ export default function AccountsPage() {
             Refresh accounts
           </Button>
           <Button
-            onClick={() => firstUnlinked && void linkProvider(firstUnlinked)}
-            disabled={!firstUnlinked}
+            onClick={() => firstUnlinked && void connect(firstUnlinked, true)}
+            disabled={!firstUnlinked || linkingProvider !== null}
             title={firstUnlinked ? undefined : 'All providers are connected'}
           >
-            {firstUnlinked ? `Connect ${providerMeta(firstUnlinked).shortLabel}` : 'All connected'}
+            {firstUnlinked
+              ? linkingProvider !== null && linkingInHeader
+                ? 'Opening…'
+                : `Connect ${providerMeta(firstUnlinked).shortLabel}`
+              : 'All connected'}
           </Button>
         </div>
       </header>
+
+      {/* EO-CONNECT-SAYS-1 (send-back P2-3, P3-3): ONE announced status region
+          under the header, never two. It carries the words of a failed link
+          return and the refusal of the HEADER button (a refused call for a
+          card button shows inside that card instead). role="status" is a live
+          region, so a screen reader announces the words as they appear. */}
+      {(linkNotice || (connectFault && connectFault.inHeader)) && (
+        <div
+          role="status"
+          className="rounded-token border border-warning/30 bg-warning-subtle px-3 py-2.5 text-sm leading-6 text-secondary"
+        >
+          {linkNotice
+            ? linkNoticeWords(linkNotice)
+            : connectFault && connectFault.inHeader
+              ? connectFault.message
+              : null}
+        </div>
+      )}
 
       <Card padded>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -143,6 +220,14 @@ export default function AccountsPage() {
               workspaceId={workspaceId}
               selfEmail={selfEmail}
               onDisconnected={() => void refreshAccounts()}
+              isLinking={linkingProvider === account.provider && !linkingInHeader}
+              linkBusy={linkingProvider !== null}
+              linkFault={
+                connectFault && !connectFault.inHeader && connectFault.provider === account.provider
+                  ? connectFault.message
+                  : null
+              }
+              onConnect={(provider) => void connect(provider, false)}
             />
           ))}
         </div>
@@ -637,11 +722,24 @@ function AccountCard({
   workspaceId,
   selfEmail,
   onDisconnected,
+  isLinking,
+  linkBusy,
+  linkFault,
+  onConnect,
 }: {
   account: LinkedAccountView;
   workspaceId: string | null;
   selfEmail: string | null;
   onDisconnected: () => void;
+  /** EO-CONNECT-SAYS-1: the shared connect runs at page level; this card's
+   *  buttons show its in-flight state. */
+  isLinking: boolean;
+  /** Any connect call runs, in any card or the header: every connect button waits. */
+  linkBusy: boolean;
+  /** EO-CONNECT-SAYS-1 (send-back P2-3): a refused link-url call keeps its
+   *  provider, so the words show in the card whose button was pressed. */
+  linkFault: string | null;
+  onConnect: (provider: ConnectedProvider) => void;
 }) {
   const meta = providerMeta(account.provider);
   const { load, stats, unavailableReason, error } = useInboxStats(account.provider, account.linked);
@@ -649,20 +747,7 @@ function AccountCard({
   // EO-REFRESH-RECONNECT-2 (send-back P1-1): the closed word decides the notice
   // mode; false, null (read failed) and a missing field keep the card as today.
   const reconnectMode = needsReconnectModeOf(account);
-  const [linking, setLinking] = useState(false);
-  const [linkErr, setLinkErr] = useState<string | null>(null);
   const [add, setAdd] = useState<AddState>({ kind: 'idle' });
-
-  const connect = async () => {
-    setLinkErr(null);
-    setLinking(true);
-    try {
-      await linkProvider(account.provider);
-    } catch (e) {
-      setLinkErr(e instanceof Error ? e.message : 'Could not start linking.');
-      setLinking(false);
-    }
-  };
 
   // Register this connected account as a workspace mailbox so it shows in /mail.
   // Idempotent server-side, so a re-click just re-confirms the same address.
@@ -725,8 +810,8 @@ function AccountCard({
         {reconnectMode && (
           <NeedsReconnectNotice
             mode={reconnectMode}
-            reconnect={() => void connect()}
-            reconnectDisabled={linking}
+            reconnect={() => onConnect(account.provider)}
+            reconnectDisabled={linkBusy}
           />
         )}
 
@@ -773,10 +858,10 @@ function AccountCard({
           >
             <Button
               variant={account.linked ? 'secondary' : 'primary'}
-              onClick={() => void connect()}
-              disabled={linking}
+              onClick={() => onConnect(account.provider)}
+              disabled={linkBusy}
             >
-              {linking
+              {isLinking
                 ? 'Opening…'
                 : account.linked
                   ? `Reconnect ${meta.shortLabel}`
@@ -789,6 +874,14 @@ function AccountCard({
             onDisconnected={onDisconnected}
           />
         </div>
+
+        {/* EO-CONNECT-SAYS-1 (send-back P2-3): a refused link-url call for a
+            card button shows here, in this card, announced. */}
+        {linkFault && (
+          <p role="status" className="rounded-token border border-warning/30 bg-warning-subtle px-3 py-2.5 text-sm leading-6 text-secondary">
+            {linkFault}
+          </p>
+        )}
 
         {/* Unified inbox: register this connected account as a /mail mailbox. */}
         {account.linked && (
@@ -840,8 +933,6 @@ function AccountCard({
           </div>
         )}
 
-        {linkErr && <p className="text-xs leading-5 text-danger">{linkErr}</p>}
-
         <p className="text-xs leading-5 text-tertiary">
           Connecting links {meta.label} to your account via Magic Unicorn SSO. Disconnecting only
           removes access. It deletes no mail. The cleanup engine is read-only from this screen.
@@ -880,10 +971,3 @@ function ScopeChip({ label, state }: { label: string; state: 'on' | 'off' | 'loc
   );
 }
 
-/** Fetch a Keycloak account-link URL for the provider and send the browser there.
- *  The browser carries its KC SSO session cookie, links the IdP (granting the
- *  gmail.modify / Mail.ReadWrite consent), and returns to /accounts?linked=<provider>. */
-async function linkProvider(provider: ConnectedProvider): Promise<void> {
-  const { url } = await getProviderLinkUrl(provider);
-  window.location.href = url;
-}

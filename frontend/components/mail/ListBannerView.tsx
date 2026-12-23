@@ -1,10 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Button, cn } from '../ui';
 import { MailIcon } from './icons';
-import { getProviderLinkUrl, type ConnectedProvider } from '../../lib/api';
+import { CONNECT_COULD_NOT_START, startProviderLink, type ConnectedProvider } from '../../lib/api';
 import { ExternalImapConnect } from './ExternalImapConnect';
 
 export type ListBanner = 'no-workspace' | 'error' | 'loading' | 'no-mailboxes' | 'no-space';
@@ -23,14 +23,26 @@ export function ListBannerView({
   const [linking, setLinking] = useState<ConnectedProvider | null>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
 
+  // A page that comes back from the browser's back/forward cache keeps its
+  // state: a button left on "Opening..." must not stay disabled.
+  useEffect(() => {
+    const reset = (event: PageTransitionEvent) => {
+      if (event.persisted) setLinking(null);
+    };
+    window.addEventListener('pageshow', reset);
+    return () => window.removeEventListener('pageshow', reset);
+  }, []);
+
+  // EO-CONNECT-SAYS-1: the same ONE function the Accounts page buttons run.
+  // Both buttons stay disabled while the call runs and a refusal (403, 5xx,
+  // network) is shown here instead of being lost.
   async function connect(provider: ConnectedProvider) {
     setLinkError(null);
     setLinking(provider);
     try {
-      const { url } = await getProviderLinkUrl(provider);
-      window.location.href = url;
+      await startProviderLink(provider);
     } catch (err) {
-      setLinkError(err instanceof Error ? err.message : 'Could not start account linking. Try again.');
+      setLinkError(err instanceof Error ? err.message : CONNECT_COULD_NOT_START);
       setLinking(null);
     }
   }
