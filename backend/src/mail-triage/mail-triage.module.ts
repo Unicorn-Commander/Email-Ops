@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { WorkspaceModule } from '../common/workspace/workspace.module';
 import { EmailModule } from '../email/email.module';
+import { StalwartModule } from '../stalwart/stalwart.module';
 import { DispositionService } from './disposition.service';
 import { SenderPolicyService } from './sender-policy.service';
 import { MailTriageService } from './mail-triage.service';
@@ -16,7 +17,9 @@ import { DormantSpamPort, SpamPort } from './spam.port';
  * Services are exported so the MCP tools (agent-driven triage) reuse them.
  */
 @Module({
-  imports: [AuthModule, WorkspaceModule, EmailModule],
+  // StalwartModule for the StalwartPort: SenderPolicyService.blockingProcessing
+  // resolves the workspace's processing state with the active mail engine.
+  imports: [AuthModule, WorkspaceModule, EmailModule, StalwartModule],
   controllers: [MailTriageController],
   providers: [
     DispositionService,

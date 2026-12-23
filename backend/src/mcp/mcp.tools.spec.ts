@@ -16,6 +16,10 @@ import { DispositionService } from '../mail-triage/disposition.service';
 import { SenderPolicyService } from '../mail-triage/sender-policy.service';
 import { MailEngineAdminPort } from '../mail-engine-admin/mail-engine-admin.port';
 import { MailDomainService } from '../mail-engine-admin/mail-domain.service';
+import {
+  WorkspaceProcessingState,
+  inboundWorkspaceProcessingNote,
+} from '../common/workspace/feature-flags';
 
 describe('EmailOpsTools', () => {
   let tools: EmailOpsTools;
@@ -670,6 +674,88 @@ describe('EmailOpsTools', () => {
       });
       expect(res.failed).toEqual([]);
       expect(res.succeeded).toHaveLength(BULK_DISPOSITION_MAX_THREADS);
+    });
+  });
+
+  describe('set_sender_policy — the state read happens BEFORE the write', () => {
+    function toolsWith(senderPolicy: Partial<SenderPolicyService>): EmailOpsTools {
+      const m = { resolveAndAuthorize: jest.fn().mockResolvedValue('ws-1') } as any;
+      return new EmailOpsTools(
+        m,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        senderPolicy as any,
+        {} as any,
+        {} as any,
+      );
+    }
+
+    it('a failed state read writes NO rule (the write never runs)', async () => {
+      const senderPolicy: Partial<SenderPolicyService> = {
+        blockingProcessing: jest.fn().mockRejectedValue(new Error('db down')),
+        set: jest.fn().mockResolvedValue({ scope: 'ADDRESS', pattern: 'spam@example.com' }),
+      };
+      const t = toolsWith(senderPolicy);
+      await expect(
+        t.setSenderPolicy({} as any, {
+          workspace_id: 'ws-1',
+          pattern: 'spam@example.com',
+          kind: 'BLOCK',
+        }),
+      ).rejects.toThrow('db down');
+      expect(senderPolicy.set).not.toHaveBeenCalled();
+    });
+
+    it('the happy path writes once; the answer carries processing + processing_note', async () => {
+      const rule = { scope: 'ADDRESS', pattern: 'spam@example.com', kind: 'BLOCK' };
+      const senderPolicy: Partial<SenderPolicyService> = {
+        blockingProcessing: jest.fn().mockResolvedValue('partial' as WorkspaceProcessingState),
+        set: jest.fn().mockResolvedValue(rule),
+      };
+      const t = toolsWith(senderPolicy);
+      const res = await t.setSenderPolicy({} as any, {
+        workspace_id: 'ws-1',
+        pattern: 'spam@example.com',
+        kind: 'BLOCK',
+      });
+      expect(senderPolicy.set).toHaveBeenCalledTimes(1);
+      expect(res.status).toBe('ok');
+      expect(res.sender_policy).toBe(rule);
+      expect(res.processing).toBe('partial');
+      expect(res.processing_note).toBe(inboundWorkspaceProcessingNote('partial'));
+    });
+
+    it('BLOCK and ALLOW answer the same note for off and partial, naming no kind and no workspace', async () => {
+      const noteFor = async (kind: 'BLOCK' | 'ALLOW', state: 'off' | 'partial') => {
+        const senderPolicy: Partial<SenderPolicyService> = {
+          blockingProcessing: jest.fn().mockResolvedValue(state as WorkspaceProcessingState),
+          set: jest.fn().mockResolvedValue({ scope: 'ADDRESS', pattern: 'x@example.com', kind }),
+        };
+        const t = toolsWith(senderPolicy);
+        const res = await t.setSenderPolicy({} as any, {
+          workspace_id: 'ws-1',
+          pattern: 'x@example.com',
+          kind,
+        });
+        expect(res.status).toBe('ok');
+        expect(res.processing).toBe(state);
+        return res.processing_note;
+      };
+      for (const state of ['off', 'partial'] as const) {
+        const blockNote = await noteFor('BLOCK', state);
+        const allowNote = await noteFor('ALLOW', state);
+        expect(blockNote).toBe(allowNote);
+        expect(blockNote).toBe(inboundWorkspaceProcessingNote(state));
+        const lower = blockNote.toLowerCase();
+        for (const word of ['block', 'blocked', 'blocking', 'trust', 'trusted']) {
+          expect(lower).not.toContain(word);
+        }
+        expect(blockNote).not.toContain('in this workspace');
+      }
     });
   });
 

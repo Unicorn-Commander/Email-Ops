@@ -7,6 +7,7 @@ import {
   rulesApplyBackoffMs,
 } from './inbound-watcher.service';
 import { BUSINESS_TIME_ZONE } from '../common/business-time';
+import { WORKER_HEARTBEAT_NAMES, WorkerHeartbeatRegistry } from '../health/worker-heartbeats';
 
 /**
  * Pure-unit coverage (no DB): flag-gating, per-message classify, cursor advance
@@ -20,6 +21,37 @@ describe('InboundWatcherService', () => {
     ) as { timeZone?: string };
 
     expect(options.timeZone).toBe(BUSINESS_TIME_ZONE);
+  });
+
+  it('marks the heartbeat off by default and on when the flag is on (boot honesty)', () => {
+    const saved = process.env.INBOUND_WATCHER_ENABLED;
+    const registryFor = (flag: string | undefined): WorkerHeartbeatRegistry => {
+      if (flag === undefined) delete process.env.INBOUND_WATCHER_ENABLED;
+      else process.env.INBOUND_WATCHER_ENABLED = flag;
+      const registry = new WorkerHeartbeatRegistry();
+      // Only the registry is exercised here; the first six deps are unused.
+      new InboundWatcherService(
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        registry,
+      );
+      return registry;
+    };
+    try {
+      const off = registryFor(undefined).snapshot()[WORKER_HEARTBEAT_NAMES.inboundWatcher];
+      expect(off.off).toBe(true);
+      expect(off.stale).toBe(false); // not a broken sweep, just switched off
+
+      const on = registryFor('true').snapshot()[WORKER_HEARTBEAT_NAMES.inboundWatcher];
+      expect(on.off).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.INBOUND_WATCHER_ENABLED;
+      else process.env.INBOUND_WATCHER_ENABLED = saved;
+    }
   });
 
   /** In-memory inbound_processed_messages (the real-PG spec covers the SQL). */

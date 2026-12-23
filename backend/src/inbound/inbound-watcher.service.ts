@@ -105,8 +105,11 @@ export class InboundWatcherService {
     // EO-SILENT-F5: optional (last) so the positional unit specs stay valid.
     @Optional() private readonly heartbeats?: WorkerHeartbeatRegistry,
   ) {
-    // Declared even when the watcher is dormant, so /health lists it (stale).
+    // Declared even when the watcher is dormant, so /health lists it. When the
+    // watcher is switched OFF by INBOUND_WATCHER_ENABLED it is not a broken
+    // sweep, so it is marked off (never stale) instead of reading as stale.
     this.heartbeats?.register(WORKER_HEARTBEAT_NAMES.inboundWatcher, INBOUND_SWEEP_INTERVAL_MS);
+    this.heartbeats?.setOff(WORKER_HEARTBEAT_NAMES.inboundWatcher, !inboundWatcherEnabled());
   }
 
   @Cron(CronExpression.EVERY_MINUTE, { timeZone: BUSINESS_TIME_ZONE })

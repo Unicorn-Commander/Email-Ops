@@ -61,6 +61,8 @@ async function bootstrap() {
       `brigade_federation=${controls.brigadeFederationConfigured} ` +
       `mail_engine=${controls.mailEngine} ` +
       `cleaner_engine=${controls.cleanerEngineConfigured} ` +
+      `inbound_watcher=${controls.inboundWatcherOn} ` +
+      `inbound_watcher_external=${controls.inboundWatcherExternalOn} ` +
       `production=${controls.production}`,
   );
 

@@ -22,10 +22,27 @@ import {
   setSenderPolicy,
   type SenderKind,
   type SenderPolicyView,
+  type SenderProcessingState,
   type SenderScope,
 } from '@/lib/mailApi';
 
 type Load = 'loading' | 'ready' | 'error';
+
+/**
+ * The exact copy shown when the sender list is saved but not running at the
+ * moment, keyed by the workspace's processing state only: one pair of
+ * sentences for every list (blocked, trusted, or both) over the mailboxes the
+ * caller can see. Returns null when the list runs on every mailbox, or when
+ * the state is unknown (null, e.g. a response without the field). Kept in
+ * sync with the backend's inboundWorkspaceProcessingNote, so the UI and the
+ * agent tools cannot drift.
+ */
+export function senderListNoticeText(state: SenderProcessingState | null): string | null {
+  if (state !== 'off' && state !== 'partial') return null;
+  return state === 'off'
+    ? 'This list is saved. It does not run at the moment for the mailboxes you can see.'
+    : 'This list is saved. It does not run at the moment for some of the mailboxes you can see.';
+}
 
 function messageOf(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.message;
@@ -46,6 +63,10 @@ export function SendersDialog({
   const [load, setLoad] = useState<Load>('loading');
   const [error, setError] = useState<string | null>(null);
   const [policies, setPolicies] = useState<SenderPolicyView[]>([]);
+  // The workspace's processing state (null until the list lands, and null
+  // when an older server omits the field): the notice shows only for the
+  // exact 'off' and 'partial' words, so an unknown state claims nothing.
+  const [processing, setProcessing] = useState<SenderProcessingState | null>(null);
 
   // Add-form state.
   const [scope, setScope] = useState<SenderScope>('ADDRESS');
@@ -61,6 +82,7 @@ export function SendersDialog({
   const refresh = useCallback(async () => {
     if (!workspaceId) {
       setPolicies([]);
+      setProcessing(null);
       setLoad('ready');
       return;
     }
@@ -68,6 +90,7 @@ export function SendersDialog({
     try {
       const res = await listSenderPolicies(workspaceId);
       setPolicies(res.items);
+      setProcessing(res.processing ?? null);
       setError(null);
       setLoad('ready');
     } catch (err) {
@@ -86,6 +109,7 @@ export function SendersDialog({
     setFormError(null);
     setAdding(false);
     setRemovingId(null);
+    setProcessing(null);
     void refresh();
   }, [open, refresh]);
 
@@ -145,13 +169,16 @@ export function SendersDialog({
 
   const blocked = policies.filter((p) => p.kind === 'BLOCK');
   const trusted = policies.filter((p) => p.kind === 'ALLOW');
+  // The saved-but-not-running notice: shown while the list holds ANY rule
+  // (blocked or trusted) and the state is the exact 'off' or 'partial' word.
+  const notice = policies.length > 0 ? senderListNoticeText(processing) : null;
 
   return (
     <Dialog
       open={open}
       onOpenChange={handleOpenChange}
       title="Blocked & trusted senders"
-      description="Block a sender to keep their mail out, or trust one so it never lands in spam."
+      description="Block a sender or trust one. Your list is saved for this workspace."
       className="max-w-lg"
       footer={
         <Button variant="secondary" size="sm" onClick={() => handleOpenChange(false)}>
@@ -247,6 +274,14 @@ export function SendersDialog({
           </div>
         ) : (
           <div className="space-y-4">
+            {notice ? (
+              <p
+                role="status"
+                className="rounded-token border border-subtle bg-surface-base/40 px-3 py-2.5 text-xs text-tertiary"
+              >
+                {notice}
+              </p>
+            ) : null}
             <PolicyGroup
               title="Blocked"
               tone="danger"
