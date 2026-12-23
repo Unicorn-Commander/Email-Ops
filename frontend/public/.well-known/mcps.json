@@ -270,7 +270,7 @@
     },
     {
       "name": "set_sender_policy",
-      "description": "Add/update a sender block (BLOCK) or trust (ALLOW) rule — an exact ADDRESS or a whole DOMAIN. Stored immediately; it runs on inbound triage only while processing is on for the affected mailboxes. It also feeds the mail engine’s inbound spam filter once that engine is live (BLOCK → Spam; ALLOW → never-spam). Runs AS the calling user, member-level. Upserts on (scope, pattern). Returns { status, sender_policy, processing, processing_note }; processing is the workspace’s automatic-processing state as you can see it — \"on\" (every mailbox you can see processes), \"off\" (none do), or \"partial\" (some do, some don’t) — and processing_note is the human sentence for it (empty when on).",
+      "description": "Add/update a sender block (BLOCK) or trust (ALLOW) rule — an exact ADDRESS or a whole DOMAIN. Stored immediately; it runs on inbound triage only while processing is on for the affected mailboxes. Runs AS the calling user, member-level. Upserts on (scope, pattern). Returns { status, sender_policy, processing, processing_note }; processing is the workspace’s automatic-processing state as you can see it — \"on\" (every mailbox you can see processes), \"off\" (none do), or \"partial\" (some do, some don’t) — and processing_note is the human sentence for it (empty when on).",
       "input_schema": {
         "type": "object",
         "properties": {

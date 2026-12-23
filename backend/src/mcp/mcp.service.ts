@@ -417,9 +417,8 @@ export class McpService {
         description:
           'Add/update a sender block (BLOCK) or trust (ALLOW) rule — an exact ADDRESS or ' +
           'a whole DOMAIN. Stored immediately; it runs on inbound triage only while ' +
-          'processing is on for the affected mailboxes. It also feeds the mail engine’s ' +
-          'inbound spam filter once that engine is live (BLOCK → Spam; ALLOW → ' +
-          'never-spam). Runs AS the calling user, member-level. Upserts on (scope, pattern).',
+          'processing is on for the affected mailboxes. Runs AS the calling user, ' +
+          'member-level. Upserts on (scope, pattern).',
         inputSchema: {
           workspace_id: z.string().optional(),
           scope: z.enum(['ADDRESS', 'DOMAIN']).optional(),

@@ -1,11 +1,11 @@
 /**
  * SenderPolicyService — the per-workspace sender block/allow list.
  *
- * The app enforces this on triage + display today and FEEDS it to the mail
- * engine's inbound filter once live (the engine is the real gate; this is the
- * policy the app teaches it). A BLOCK routes a sender to Spam; an ALLOW marks it
- * trusted (never-spam, overriding the engine score). Scope is an exact ADDRESS or
- * a whole DOMAIN — `evaluate` checks the exact address first, then the domain.
+ * The app enforces this in inbound triage today: a BLOCK routes a sender to
+ * Spam, an ALLOW marks it trusted (never-spam, overriding the engine score).
+ * Triage runs inside the watcher's sweep, so the list acts only where the
+ * mailbox's automatic processing is on. Scope is an exact ADDRESS or a whole
+ * DOMAIN; `evaluate` checks the exact address first, then the domain.
  *
  * Every method is workspace-scoped (explicit predicate + withWorkspace) — RLS is
  * inert under today's owner role, so the predicate is the real fence.
