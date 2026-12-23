@@ -118,6 +118,7 @@ export class ConnectedAccountsController {
     return this.connectedAccounts.listConnectedAccounts(user);
   }
 
+  @HumanSessionOnly()
   @Get(':provider/link-url')
   @ApiOperation({
     summary: 'Mint an in-app Keycloak account-link URL to connect this provider to the caller.',

@@ -22,7 +22,6 @@ const REFUSED_TO_PATS: string[] = [
   `GET ${WS}/calendar/devices`,
   `GET ${WS}/calendar/enrollment-sessions`,
   `GET ${WS}/calendar/feed-links`,
-  'GET connected-accounts/:provider/link-url',
   `GET ${WS}/external-imap/capabilities`,
   `POST ${WS}/external-imap/test`,
   'GET home-summary',

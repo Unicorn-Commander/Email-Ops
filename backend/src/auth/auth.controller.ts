@@ -72,6 +72,9 @@ export class AuthController {
     // EO-CONNECT-LINK-2: told apart by the sealed purpose (see KeycloakAuthGuard).
     // A link answer never reaches the sign-in code below: no user is upserted,
     // no session cookie is set and no refresh token is stored.
+    if (req.accountLinkExpired && this.accountLink) {
+      return this.accountLink.expired(res);
+    }
     if (req.accountLinkClaim && this.accountLink) {
       return this.accountLink.complete(req, res, req.accountLinkClaim);
     }

@@ -17,6 +17,18 @@ import { OAUTH_STATE_TTL_MS, readRawCookie } from './strategies/oauth-state-cook
  * button and the provider alias.
  */
 
+/**
+ * Fixed prefix of the state handle of a link leg. Recognising it may only ever
+ * lead to the "expired" redirect (see KeycloakAuthGuard): never to an exchange,
+ * a link or a sign-in.
+ */
+// The dot is not in the base64url alphabet of a sign-in handle: no sign-in state can carry it.
+export const LINK_STATE_PREFIX = 'eolk.';
+
+export function hasLinkStatePrefix(state: unknown): boolean {
+  return typeof state === 'string' && state.startsWith(LINK_STATE_PREFIX);
+}
+
 export type LinkPurpose = 'who' | 'do';
 export type LinkAlias = 'google' | 'microsoft';
 
@@ -72,7 +84,7 @@ export class AccountLinkStateStore {
   /** Fresh handle, verifier and nonce for one leg. */
   static fresh(): { h: string; v: string; n: string } {
     return {
-      h: randomBytes(24).toString('base64url'),
+      h: LINK_STATE_PREFIX + randomBytes(24).toString('base64url'),
       v: randomBytes(32).toString('base64url'),
       n: randomBytes(24).toString('base64url'),
     };

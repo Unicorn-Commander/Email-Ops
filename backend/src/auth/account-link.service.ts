@@ -32,7 +32,12 @@ import { readRawCookie } from './strategies/oauth-state-cookie.store';
 const PROVIDER_OF_ALIAS: Record<LinkAlias, string> = { google: 'gmail', microsoft: 'microsoft' };
 
 /** The closed list of values the accounts page gets in link_error. */
-export type LinkErrorWord = 'other_person' | 'cancelled' | 'failed' | 'not_logged_in';
+export type LinkErrorWord =
+  | 'other_person'
+  | 'cancelled'
+  | 'failed'
+  | 'not_logged_in'
+  | 'unconfirmed';
 
 @Injectable()
 export class AccountLinkService {
@@ -140,6 +145,12 @@ export class AccountLinkService {
     return this.store.peek(req, req?.query?.state);
   }
 
+  /** A late answer, an older tab or a forged prefix: only a redirect, nothing is touched. */
+  expired(res: any): void {
+    this.logger.warn('account link answer with no live attempt (expired)');
+    return res.redirect(`${this.frontendBase}/accounts?link_error=expired`);
+  }
+
   /** Finish one leg. Always ends in a redirect to the accounts page. */
   async complete(req: any, res: any, claim: LinkPayload): Promise<void> {
     this.store.spend(res, claim);
@@ -157,38 +168,49 @@ export class AccountLinkService {
     res: any,
   ): Promise<{ next?: string; error?: LinkErrorWord }> {
     const leg = claim.p;
-    const session = this.sessionSubject(req);
-    if (!session) return this.refuse(leg, 'not_logged_in', 'no session'); // check:no-session
-    if (session !== claim.k) return this.refuse(leg, 'other_person', 'session changed'); // check:session
+    const q = req?.query ?? {};
+    const status = typeof q.kc_action_status === 'string' ? q.kc_action_status : '';
+    const hasError = (typeof q.error === 'string' && q.error !== '') || status === 'error';
 
-    const code = this.answerCode(req);
-    if (!code) return this.refuse(leg, 'failed', 'no usable answer'); // check:code-param
+    // F1: after leg b the link may exist already. Only two answers say that
+    // nothing changed: an explicit cancel, and an explicit error of Keycloak
+    // without success. Everything else on that leg is "unconfirmed".
+    const doubt: LinkErrorWord = leg === 'do' ? 'unconfirmed' : 'failed';
+    if (leg === 'do') {
+      if (status === 'cancelled') return this.refuse(leg, 'cancelled', 'cancelled');
+      if (hasError && status !== 'success') return this.refuse(leg, 'failed', 'keycloak error');
+    }
+
+    const session = this.sessionSubject(req);
+    if (!session)
+      return this.refuse(leg, leg === 'do' ? 'unconfirmed' : 'not_logged_in', 'no session'); // check:no-session
+    if (session !== claim.k)
+      return this.refuse(leg, leg === 'do' ? 'unconfirmed' : 'other_person', 'session changed'); // check:session
+
+    if (hasError) return this.refuse(leg, doubt, 'keycloak error'); // check:error-param
+    const code = typeof q.code === 'string' && q.code ? q.code : null;
+    if (!code) return this.refuse(leg, doubt, 'no code'); // check:code-param
 
     const claims = await this.idTokenClaims(code, claim);
-    if (!claims) return this.refuse(leg, 'failed', 'no verified ID token'); // check:id-token
-    if (claims.sub !== claim.k) return this.refuse(leg, 'other_person', 'subject differs'); // check:subject
+    if (!claims) return this.refuse(leg, doubt, 'no verified ID token'); // check:id-token
+    if (claims.sub !== claim.k) {
+      // leg b: the link may belong to somebody else now; say so in the line.
+      const why = leg === 'do' ? 'subject of leg b differs from the person' : 'subject differs';
+      return this.refuse(leg, leg === 'do' ? 'unconfirmed' : 'other_person', why); // check:subject
+    }
 
     if (leg === 'who') {
       const next = this.issueLeg(res, 'do', claim.k, claim.a, this.loginHintOf(claims));
       return next ? { next } : this.refuse(leg, 'failed', 'next leg not issued');
     }
 
-    const status = req?.query?.kc_action_status;
-    if (status === 'cancelled') return this.refuse(leg, 'cancelled', 'cancelled');
-    if (status !== 'success') return this.refuse(leg, 'failed', 'status not success'); // check:status
+    if (status !== 'success') return this.refuse(leg, 'unconfirmed', 'status not success'); // check:status
     return {};
   }
 
   private refuse(leg: string, error: LinkErrorWord, why: string): { error: LinkErrorWord } {
-    this.logger.warn(`account link (${leg}) not completed: ${why}`);
+    this.logger.warn(`account link (${leg}) not completed (${error}): ${why}`);
     return { error };
-  }
-
-  /** The code of a clean answer; null when Keycloak answered with an error. */
-  private answerCode(req: any): string | null {
-    const q = req?.query ?? {};
-    if (typeof q.error === 'string' && q.error) return null; // check:error-param
-    return typeof q.code === 'string' ? q.code : null;
   }
 
   /** The email for the second leg's login_hint is the one in the ID token. */
@@ -210,6 +232,10 @@ export class AccountLinkService {
         string,
         unknown
       >;
+      // the same predicate as AuthService.calendarSessionUser: a human session
+      if (payload.act !== undefined) return null;
+      if (typeof payload.sub === 'string' && payload.sub.startsWith('agent:')) return null;
+      if (!payload.login_sub || payload.login_sub !== payload.uc_uid) return null;
       return typeof payload.uc_uid === 'string' && payload.uc_uid ? payload.uc_uid : null;
     } catch {
       return null;

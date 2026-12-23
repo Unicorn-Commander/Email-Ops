@@ -158,10 +158,14 @@ class Browser {
 
   constructor(sessionSub: string | null = ALICE) {
     this.session = sessionSub
-      ? jsonwebtoken.sign({ sub: 'local-user', uc_uid: sessionSub }, JWT_SECRET, {
-          algorithm: 'HS256',
-          expiresIn: 3600,
-        })
+      ? jsonwebtoken.sign(
+          { sub: 'local-user', uc_uid: sessionSub, login_sub: sessionSub },
+          JWT_SECRET,
+          {
+            algorithm: 'HS256',
+            expiresIn: 3600,
+          },
+        )
       : null;
     if (this.session) this.jar.set('access_token', this.session);
   }
@@ -335,7 +339,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
     expect(a.searchParams.get('code_challenge_method')).toBe('S256');
     expect(a.searchParams.get('response_type')).toBe('code');
     expect(a.searchParams.get('redirect_uri')).toBe(CALLBACK);
-    expect(a.searchParams.get('state')).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    expect(a.searchParams.get('state')).toMatch(/^eolk\.[A-Za-z0-9_-]{32}$/);
     expect(browser.setCookies).toEqual([COOKIE]);
     expect(browser.jar.get(COOKIE)).not.toContain(a.searchParams.get('state') as string);
 
@@ -385,7 +389,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       expect(browser.setCookies).toEqual([COOKIE]); // only the start; leg b never issued
     });
 
-    it('in b: the person changed between the legs; nothing is linked', async () => {
+    it('in b: the person changed between the legs; unconfirmed, with its own WARN line', async () => {
       const parts = build();
       const browser = new Browser();
       const { answer } = await legA(parts, browser, ALICE);
@@ -394,7 +398,9 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
         browser,
         kc.authorize(answer.redirect as string, BOB, { kc_action_status: 'success' }),
       );
-      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=other_person`);
+      // F1: after leg b the link may exist already, so this never says "nothing changed"
+      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
+      expect(logged.join('\n')).toContain('subject of leg b differs');
     });
 
     it('our own session is another person in leg a: other_person, no exchange', async () => {
@@ -407,7 +413,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       expect(kc.tokenCalls).toBe(0);
     });
 
-    it('our own session is another person in leg b: other_person, no exchange', async () => {
+    it('our own session is another person in leg b: unconfirmed, no exchange', async () => {
       const parts = build();
       const browser = new Browser();
       const { answer } = await legA(parts, browser, ALICE);
@@ -418,11 +424,26 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
         browser,
         kc.authorize(answer.redirect as string, ALICE, { kc_action_status: 'success' }),
       );
-      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=other_person`);
+      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
       expect(kc.tokenCalls).toBe(before);
     });
 
-    it('no session of ours at all: not_logged_in, no exchange', async () => {
+    it('our session ended before leg b: unconfirmed, not "not_logged_in"', async () => {
+      const parts = build();
+      const browser = new Browser();
+      const { answer } = await legA(parts, browser, ALICE);
+      browser.jar.delete('access_token');
+      const before = kc.tokenCalls;
+      const done = await callback(
+        parts,
+        browser,
+        kc.authorize(answer.redirect as string, ALICE, { kc_action_status: 'success' }),
+      );
+      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
+      expect(kc.tokenCalls).toBe(before);
+    });
+
+    it('no session of ours at all in leg a: not_logged_in, no exchange', async () => {
       const parts = build();
       const browser = new Browser();
       const url = start(parts, browser);
@@ -444,11 +465,12 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       const replay = { ...browser, header: () => keep } as unknown as Browser;
       replay.res = browser.res.bind(browser);
       const again = await callback(parts, replay, { ...query, code: 'replayed' });
-      expect(again.deferredToSignIn).toBe(true);
+      expect(again.deferredToSignIn).toBe(false);
+      expect(again.redirect).toBe(`${FRONTEND}/accounts?link_error=expired`);
       expect(kc.tokenCalls).toBe(1);
     });
 
-    it('an old state (cookie expired) goes to the sign-in guard, links nothing', async () => {
+    it('an old state (cookie expired) ends at expired, links nothing', async () => {
       const parts = build();
       const browser = new Browser();
       const url = start(parts, browser);
@@ -464,7 +486,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       });
       browser.jar.set(COOKIE, expired as string);
       const r = await callback(parts, browser, kc.authorize(url, ALICE));
-      expect(r.deferredToSignIn).toBe(true);
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=expired`);
       expect(kc.tokenCalls).toBe(0);
     });
 
@@ -474,8 +496,9 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       start(parts, mine);
       const other = new Browser();
       const otherUrl = start(parts, other);
+      // an older tab: the state has the link prefix, no live cookie claims it
       const r = await callback(parts, mine, kc.authorize(otherUrl, ALICE));
-      expect(r.deferredToSignIn).toBe(true);
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=expired`);
       const guess = await callback(parts, mine, { code: 'x', state: 'guessed-state' });
       expect(guess.deferredToSignIn).toBe(true);
       const none = await callback(parts, mine, { code: 'x' });
@@ -490,7 +513,44 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       const value = browser.jar.get(COOKIE) as string;
       browser.jar.set(COOKIE, `${value.slice(0, -2)}AA`);
       const r = await callback(parts, browser, kc.authorize(url, ALICE));
-      expect(r.deferredToSignIn).toBe(true);
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=expired`);
+      expect(kc.tokenCalls).toBe(0);
+    });
+
+    it('a late answer (nothing in the browser at all) ends at expired, never a bare 400', async () => {
+      const parts = build();
+      const browser = new Browser();
+      const url = start(parts, browser);
+      browser.jar.delete(COOKIE);
+      const r = await callback(parts, browser, kc.authorize(url, ALICE));
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=expired`);
+      expect(kc.tokenCalls).toBe(0);
+    });
+
+    it('a forged prefix leads only to the expired redirect and spares a sign-in beside it', async () => {
+      const parts = build();
+      const browser = new Browser();
+      const si = (() => {
+        const store = new OAuthStateCookieStore({ secret: () => JWT_SECRET, secure: () => true });
+        let value = '';
+        store.store(
+          { res: { cookie: (_n: string, v: string) => (value = v) } } as any,
+          'v',
+          null,
+          null,
+          () => undefined,
+        );
+        return value;
+      })();
+      browser.jar.set('__Host-eo_oauth_state', si);
+      const r = await callback(parts, browser, {
+        code: 'forged',
+        state: 'eolk.forged-by-somebody',
+      });
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=expired`);
+      expect(kc.tokenCalls).toBe(0);
+      expect(browser.jar.get('__Host-eo_oauth_state')).toBe(si); // the sign-in cookie is untouched
+      expect(browser.jar.has('access_token')).toBe(true);
     });
   });
 
@@ -560,7 +620,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       });
       browser.jar.set(COOKIE, forged as string);
       const r = await callback(parts, browser, kc.authorize(url, ALICE));
-      expect(r.deferredToSignIn).toBe(true);
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=expired`);
     });
   });
 
@@ -579,7 +639,9 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
         browser,
         kc.authorize(target, ALICE, { kc_action_status: 'success' }),
       );
-      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
+      expect(r.redirect).toBe(
+        `${FRONTEND}/accounts?link_error=${leg === 'b' ? 'unconfirmed' : 'failed'}`,
+      );
     });
 
     const bad: Array<[string, () => void]> = [
@@ -615,7 +677,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
         browser,
         kc.authorize(answer.redirect as string, ALICE, { kc_action_status: 'success' }),
       );
-      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
     });
   });
 
@@ -639,18 +701,28 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       const { r } = await inB({ kc_action_status: 'error' });
       expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
     });
-    it('no status at all is not a success', async () => {
+    it('no status at all is not a success and not a certain failure: unconfirmed', async () => {
       const { r } = await inB({});
-      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
     });
-    it('an error answer is failed and the code is not exchanged', async () => {
-      const { r, exchanged } = await inB({ kc_action_status: 'success', error: 'access_denied' });
+    it('cancelled without a code says cancelled', async () => {
+      const { r, exchanged } = await inB({ kc_action_status: 'cancelled' }, ['code']);
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=cancelled`);
+      expect(exchanged).toBe(0);
+    });
+    it('an error without a code says failed', async () => {
+      const { r, exchanged } = await inB({ error: 'server_error' }, ['code']);
       expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
       expect(exchanged).toBe(0);
     });
-    it('an answer without a code is failed and nothing is exchanged', async () => {
-      const { r, exchanged } = await inB({ kc_action_status: 'success' }, ['code']);
+    it('an error answer is failed and the code is not exchanged', async () => {
+      const { r, exchanged } = await inB({ error: 'access_denied' });
       expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
+      expect(exchanged).toBe(0);
+    });
+    it('success without a code is unconfirmed and nothing is exchanged', async () => {
+      const { r, exchanged } = await inB({ kc_action_status: 'success' }, ['code']);
+      expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
       expect(exchanged).toBe(0);
     });
   });
@@ -696,7 +768,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
           browser,
           kc.authorize(answer.redirect as string, ALICE, { kc_action_status: 'success' }),
         );
-        expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=failed`);
+        expect(r.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
       },
     );
 

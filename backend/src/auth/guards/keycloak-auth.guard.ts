@@ -1,6 +1,7 @@
 import { BadRequestException, ExecutionContext, Injectable, Optional } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { AccountLinkService } from '../account-link.service';
+import { hasLinkStatePrefix } from '../account-link.state';
 import { OAUTH_STATE_FAILURE } from '../strategies/oauth-state-cookie.store';
 
 /**
@@ -26,6 +27,14 @@ export class KeycloakAuthGuard extends AuthGuard('keycloak') {
     const claim = this.accountLink?.claims(req) ?? null;
     if (claim) {
       req.accountLinkClaim = claim;
+      return true;
+    }
+    // EO-CONNECT-LINK-2 (F2): a state with the link prefix that no live cookie
+    // claims is a late answer, an older tab or a forgery. It may only lead to
+    // the "expired" redirect: no exchange, no link, no sign-in, and no cookie
+    // is touched (a sign-in running beside it keeps its own).
+    if (this.accountLink && hasLinkStatePrefix(req?.query?.state)) {
+      req.accountLinkExpired = true;
       return true;
     }
     return super.canActivate(context);
