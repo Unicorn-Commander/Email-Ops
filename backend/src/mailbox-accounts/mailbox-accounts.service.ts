@@ -1208,8 +1208,7 @@ export class MailboxAccountsService {
                 'request from an owner of this workspace within 24 hours; no credential is needed.'
               : 'To resume, repeat the same request from this workspace with the credential ' +
                 'the source showed; if that is no longer accepted,' +
-                MailboxAccountsService.ADOPT_START_OVER.charAt(0).toLowerCase() +
-                MailboxAccountsService.ADOPT_START_OVER.slice(2)),
+                MailboxAccountsService.ADOPT_START_OVER.replace(/^ D/, ' d')),
         }),
       );
     }
@@ -1536,6 +1535,8 @@ export class MailboxAccountsService {
     }
   }
 
+  // Starts with a space: every use appends it right after text that does not
+  // end in a space, so the join always has exactly one space.
   private static readonly ADOPT_START_OVER =
     ' Delete this mailbox, release it again on the source, then adopt again with the new ' +
     'one-time credential.';

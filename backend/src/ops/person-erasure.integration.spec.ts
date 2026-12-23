@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { erasePerson, personHash } from './person-erasure';
+import { isSerializationConflict } from './erase-person';
 import { identifier } from './person-erasure.rules';
 import { visibleMailboxIds } from '../common/mailbox/mailbox-scope';
 import { AgentControlsService } from '../agent-controls/agent-controls.service';
@@ -29,6 +30,25 @@ let people: {
 
 function options(extra: Record<string, unknown> = {}) {
   return { user: people[0].id, workspace, holdCheck: 'none-found', ...extra };
+}
+
+// EO-ERASE-40001-FLAKE-1: these integration files run in parallel against ONE database, so
+// PostgreSQL may break any one of them with SQLSTATE 40001. Asking again is the documented
+// answer: the conflict rolls the whole transaction back, so a rerun starts clean. This helper
+// repeats on 40001 ONLY, at most 5 times with a short pause; every other error, refusals and
+// read-back failures included, goes to the test untouched. Product code never reruns an erasure.
+async function erasePersonRetrying(
+  client: PrismaClient = db,
+  extra: Record<string, unknown> = {},
+): Promise<Awaited<ReturnType<typeof erasePerson>>> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await erasePerson(client, options(extra));
+    } catch (error) {
+      if (attempt > 5 || !isSerializationConflict(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
+    }
+  }
 }
 
 async function snapshot() {
@@ -597,7 +617,7 @@ afterEach(async () => {
 describe('EO-ERASE-1 real PostgreSQL fences', () => {
   it('dry-run reports every table and writes nothing', async () => {
     const before = await snapshot();
-    const plan = await erasePerson(db, options({ holdCheck: undefined }));
+    const plan = await erasePersonRetrying(db, { holdCheck: undefined });
     expect(plan.mode).toBe('dry-run');
     expect(plan.counts).toMatchObject({
       users: 1,
@@ -617,14 +637,14 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
     const injected = wrappedTransaction(undefined, async (tx) => {
       await tx.user.update({ where: { id: people[1].id }, data: { firstName: 'Unwanted write' } });
     });
-    await expect(erasePerson(injected, options())).rejects.toThrow(/read.only/i);
+    await expect(erasePersonRetrying(injected)).rejects.toThrow(/read.only/i);
     expect(await snapshot()).toEqual(before);
   });
 
   it('apply changes exactly the planned rows, preserving the second person and correspondence', async () => {
     const before = await snapshot();
-    const plan = await erasePerson(db, options());
-    const applied = await erasePerson(db, options({ apply: true }));
+    const plan = await erasePersonRetrying(db);
+    const applied = await erasePersonRetrying(db, { apply: true });
     expect(applied.counts).toEqual(plan.counts);
     const after = await snapshot();
     expect(bystanderRows(after)).toEqual(bystanderRows(before));
@@ -716,7 +736,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
   ])('refuses %s with zero writes', async (_name, extra, message) => {
     const before = await snapshot();
     await expect(
-      erasePerson(db, options((extra as () => Record<string, unknown>)())),
+      erasePersonRetrying(db, (extra as () => Record<string, unknown>)()),
     ).rejects.toThrow(message as RegExp);
     expect(await snapshot()).toEqual(before);
   });
@@ -740,9 +760,9 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       },
     });
     const before = await snapshot();
-    await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(/all-workspaces/);
+    await expect(erasePersonRetrying(db, { apply: true })).rejects.toThrow(/all-workspaces/);
     expect(await snapshot()).toEqual(before);
-    await erasePerson(db, options({ apply: true, allWorkspaces: true }));
+    await erasePersonRetrying(db, { apply: true, allWorkspaces: true });
     expect(
       await db.membership.count({ where: { userKey: people[0].key, status: 'REVOKED' } }),
     ).toBe(2);
@@ -768,9 +788,9 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
   });
 
   it('repeat apply is a no-op with one ledger holding no raw identity or content', async () => {
-    await erasePerson(db, options({ apply: true }));
+    await erasePersonRetrying(db, { apply: true });
     const before = await snapshot();
-    expect((await erasePerson(db, options({ apply: true }))).mode).toBe('no-op');
+    expect((await erasePersonRetrying(db, { apply: true })).mode).toBe('no-op');
     expect(await snapshot()).toEqual(before);
     const ledger = await db.agentActionEvent.findUniqueOrThrow({
       where: { id: `person-erasure-v1:${personHash(people[0].id)}` },
@@ -787,7 +807,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
   });
 
   it('cancels PENDING and CLAIMED sends and removes pending drafts; terminal content stays', async () => {
-    await erasePerson(db, options({ apply: true }));
+    await erasePersonRetrying(db, { apply: true });
     for (const state of ['PENDING', 'CLAIMED'])
       expect(
         await db.scheduledSend.findUnique({ where: { id: `${state}-${people[0].id}` } }),
@@ -820,7 +840,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       'CREATE TRIGGER eo_erase_test_retain BEFORE UPDATE ON email_messages FOR EACH ROW EXECUTE FUNCTION eo_erase_test_retain()',
     );
     const before = await snapshot();
-    await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(/Read-back failed/);
+    await expect(erasePersonRetrying(db, { apply: true })).rejects.toThrow(/Read-back failed/);
     expect(await snapshot()).toEqual(before);
   });
 
@@ -829,7 +849,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
     const injected = wrappedTransaction(undefined, async (tx) => {
       await tx.$executeRaw`SELECT 1 / 0`;
     });
-    await expect(erasePerson(injected, options({ apply: true }))).rejects.toThrow();
+    await expect(erasePersonRetrying(injected, { apply: true })).rejects.toThrow();
     expect(await snapshot()).toEqual(before);
   });
 
@@ -840,7 +860,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       >`SELECT current_setting('transaction_isolation') AS isolation, current_setting('lock_timeout') AS timeout`;
       expect(settings).toEqual({ isolation: 'serializable', timeout: '5s' });
     });
-    await erasePerson(checked, options());
+    await erasePersonRetrying(checked);
   });
 
   it('clears only the matched attribution on a mixed-person row', async () => {
@@ -852,7 +872,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
         reviewedByUcUid: people[1].key,
       },
     });
-    await erasePerson(db, options({ apply: true }));
+    await erasePersonRetrying(db, { apply: true });
     expect(await db.agentInboxItem.findUnique({ where: { id: row.id } })).toMatchObject({
       draftedBy: null,
       reviewedByUcUid: people[1].key,
@@ -864,7 +884,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       where: { userKey: people[0].key },
       data: { status: 'REVOKED', revokedAt: new Date() },
     });
-    await erasePerson(db, options({ apply: true }));
+    await erasePersonRetrying(db, { apply: true });
     expect(
       await db.membership.count({ where: { userKey: people[0].key, status: 'REVOKED' } }),
     ).toBe(1);
@@ -875,7 +895,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
     const ordinary = wrappedTransaction(async (tx) => {
       await tx.$executeRaw`SET LOCAL ROLE email_ops_app`;
     });
-    await expect(erasePerson(ordinary, options({ apply: true }))).rejects.toThrow(/BYPASSRLS/);
+    await expect(erasePersonRetrying(ordinary, { apply: true })).rejects.toThrow(/BYPASSRLS/);
     expect(await snapshot()).toEqual(before);
   });
 
@@ -887,7 +907,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
     const privateIds = [people[0].gmail, people[0].imap];
     const before = await visibleMailboxIds(db, workspace, people[1].key);
     expect(before.filter((id) => privateIds.includes(id))).toEqual([]);
-    const applied = await erasePerson(db, options({ apply: true }));
+    const applied = await erasePersonRetrying(db, { apply: true });
     const visible = await visibleMailboxIds(db, workspace, people[1].key);
     // The workspace-engine mailbox becomes SHARED and visible; private ones never do.
     expect(visible).toContain(people[0].mailbox);
@@ -914,7 +934,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       data: { provider: 'mystery' },
     });
     const before = await snapshot();
-    await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(
+    await expect(erasePersonRetrying(db, { apply: true })).rejects.toThrow(
       /unclassified provider/,
     );
     expect(await snapshot()).toEqual(before);
@@ -961,7 +981,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
         sentToday: 0,
       });
     expect(await guard()).not.toBe('kit_superseded');
-    await erasePerson(db, options({ apply: true }));
+    await erasePersonRetrying(db, { apply: true });
     expect(await db.agentSendKit.findUniqueOrThrow({ where: { kitId: kit.kitId } })).toMatchObject({
       state: 'SUPERSEDED',
       approvedBy: null,
@@ -971,8 +991,8 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
   });
 
   it('S3 scrubs the contact cache and reports each KEPT consent table with a count', async () => {
-    const plan = await erasePerson(db, options());
-    await erasePerson(db, options({ apply: true }));
+    const plan = await erasePersonRetrying(db);
+    await erasePersonRetrying(db, { apply: true });
     const contacts = await db.mailContact.findMany({ where: { workspaceId: workspace } });
     expect(contacts.map((row) => row.email.toLowerCase())).toEqual([people[1].email]);
     for (const table of ['recipient_opt_outs', 'suppressed_recipients', 'unsubscribe_tokens'])
@@ -1022,14 +1042,14 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
       `CREATE TRIGGER eo_erase_test_retain BEFORE UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION eo_erase_test_retain()`,
     );
     const before = await snapshot();
-    await expect(erasePerson(db, options({ apply: true }))).rejects.toThrow(
+    await expect(erasePersonRetrying(db, { apply: true })).rejects.toThrow(
       new RegExp(`Read-back failed for ${table}\\.`),
     );
     expect(await snapshot()).toEqual(before);
   });
 
   it('S5 states the James-store boundary in the output and never imports a mail-store client', async () => {
-    const plan = await erasePerson(db, options());
+    const plan = await erasePersonRetrying(db);
     expect(plan.kept).toContainEqual({
       tables: ['Apache James mail store (outside the database)'],
       action: 'NOT READ, NOT REMOVED',
@@ -1067,7 +1087,7 @@ describe('EO-ERASE-1 real PostgreSQL fences', () => {
         (await controls.getMetrics(workspace, people[1].key)).sent,
       ];
       const sentBefore = await sent();
-      await erasePerson(db, options({ apply: true }));
+      await erasePersonRetrying(db, { apply: true });
       const ledgerId = `person-erasure-v1:${personHash(people[0].id)}`;
       expect(await db.agentActionEvent.count({ where: { id: ledgerId } })).toBe(1);
       // 1. Activity feed (agent-controls listActivity -> AgentActivityFeed renders detail raw).
