@@ -1779,9 +1779,10 @@ export class McpService {
           'Update any subset of an inbound rule’s fields (name, enabled, priority, ' +
           'match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, ' +
           'NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. ' +
-          'Member-level write; runs AS the calling user. The rule only RUNS once automatic ' +
-          'processing is on for this mailbox. Returns the updated rule’s fields at the top level ' +
-          'plus processing and processing_note, or { status:"not_found", reason, processing, processing_note } when the rule is ' +
+          'Member-level write; runs AS the calling user. The rule is saved immediately; it ' +
+          'runs on new mail only while processing for this mailbox is on. Returns the updated ' +
+          'rule’s fields at the top level plus processing and processing_note, or ' +
+          '{ status:"not_found", reason, processing, processing_note } when the rule is ' +
           'not in this workspace + mailbox.',
         inputSchema: {
           workspace_id: z.string().optional(),

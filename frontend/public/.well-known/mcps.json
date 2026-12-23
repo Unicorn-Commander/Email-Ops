@@ -2592,7 +2592,7 @@
     },
     {
       "name": "update_mail_rule",
-      "description": "Update any subset of an inbound rule’s fields (name, enabled, priority, match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. Member-level write; runs AS the calling user. The rule only RUNS once automatic processing is on for this mailbox. Returns the updated rule’s fields at the top level (id, mailbox_id, name, enabled, priority, match, actions, hit_count, last_hit_at, created_at, updated_at) plus processing and processing_note, or { status: \"not_found\", reason, processing, processing_note } when the rule is not in this workspace + mailbox.",
+      "description": "Update any subset of an inbound rule’s fields (name, enabled, priority, match, actions); actions are MOVE_TO_FOLDER, ARCHIVE, TRASH, MARK_READ, NOTIFY, FORWARD_COPY, or STOP. Provided fields are re-validated exactly as on create. Member-level write; runs AS the calling user. The rule is saved immediately; it runs on new mail only while processing for this mailbox is on. Returns the updated rule’s fields at the top level (id, mailbox_id, name, enabled, priority, match, actions, hit_count, last_hit_at, created_at, updated_at) plus processing and processing_note, or { status: \"not_found\", reason, processing, processing_note } when the rule is not in this workspace + mailbox.",
       "input_schema": {
         "type": "object",
         "properties": {
