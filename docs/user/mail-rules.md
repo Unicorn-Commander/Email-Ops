@@ -31,7 +31,7 @@ Two switches control it, both off by default:
 So:
 
 - A Stalwart mailbox (your own Email-Ops mail) runs its rules when the master
-  switch is on and Email-Ops runs the James mail engine — the engine that polls
+  switch is on and Email-Ops runs the James mail engine, the engine that polls
   inbound mail (the legacy Stalwart engine has no inbound poll, so under it the
   mailbox is shown as off).
 - A connected Gmail or Microsoft mailbox needs both switches on; it is polled
@@ -41,8 +41,8 @@ So:
 - A connected mailbox that is waiting for a new sign-in is not read until its
   owner signs in again, so its rules do not run in that time.
 
-When the state is off, the Rules dialog says the rules are saved and do not run
-on new mail in that mailbox at the moment. Nothing is lost: turn the switch on
+When the state is off, the Rules dialog says, "Rules are saved. They do not run
+on new mail in this mailbox at the moment." Nothing is lost: turn the switch on
 and the saved rules start acting on new mail without changing anything you have
 set up.
 
