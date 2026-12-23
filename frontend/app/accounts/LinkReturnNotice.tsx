@@ -94,6 +94,10 @@ export function clearConnectIntentKeys(storage: IntentStorage): void {
 export type LinkNotice =
   | { kind: 'not_logged_in'; provider: ConnectedProvider | null }
   | { kind: 'not_logged_in_again'; provider: ConnectedProvider | null }
+  // EO-CONNECT-LINK-2: the browser is signed in at the sign-in service as
+  // somebody else; the person stopped at the provider's consent step.
+  | { kind: 'other_person' }
+  | { kind: 'cancelled' }
   | { kind: 'other_error' };
 
 export type LinkReturnOutcome =
@@ -101,6 +105,24 @@ export type LinkReturnOutcome =
   | { kind: 'success' }
   | { kind: 'resume'; provider: ConnectedProvider }
   | { kind: 'none' };
+
+/** The closed list: a link_error value is matched here and never rendered. */
+function noticeOfLinkError(
+  linkError: string,
+  attempt: ConnectedProvider | null,
+  provider: ConnectedProvider | null,
+): LinkNotice {
+  switch (linkError) {
+    case 'not_logged_in':
+      return { kind: attempt ? 'not_logged_in_again' : 'not_logged_in', provider };
+    case 'other_person':
+      return { kind: 'other_person' };
+    case 'cancelled':
+      return { kind: 'cancelled' };
+    default:
+      return { kind: 'other_error' };
+  }
+}
 
 /**
  * Decide what the accounts page does on arrival. An error is NEVER treated as
@@ -122,9 +144,7 @@ export function readLinkReturn(
     return {
       outcome: {
         kind: 'notice',
-        notice: linkError === 'not_logged_in'
-          ? { kind: attempt ? 'not_logged_in_again' : 'not_logged_in', provider }
-          : { kind: 'other_error' },
+        notice: noticeOfLinkError(linkError, attempt, provider),
       },
       hadReturnParams: true,
     };
@@ -141,6 +161,12 @@ export function readLinkReturn(
 // ---- the words ----------------------------------------------------------------
 
 export function linkNoticeWords(notice: LinkNotice): string {
+  if (notice.kind === 'other_person') {
+    return 'Your browser is signed in to the sign-in service as somebody else. Nothing was connected. Sign out there or use a private window, then try again.';
+  }
+  if (notice.kind === 'cancelled') {
+    return 'You stopped before the mailbox was connected. Nothing was changed.';
+  }
   const label =
     notice.kind !== 'other_error' && notice.provider
       ? providerMeta(notice.provider).label

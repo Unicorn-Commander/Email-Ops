@@ -158,14 +158,14 @@ export class AccountLinkService {
   ): Promise<{ next?: string; error?: LinkErrorWord }> {
     const leg = claim.p;
     const session = this.sessionSubject(req);
-    if (!session) return this.refuse(leg, 'not_logged_in', 'no session');
+    if (!session) return this.refuse(leg, 'not_logged_in', 'no session'); // check:no-session
     if (session !== claim.k) return this.refuse(leg, 'other_person', 'session changed'); // check:session
 
     const code = this.answerCode(req);
-    if (!code) return this.refuse(leg, 'failed', 'no usable answer');
+    if (!code) return this.refuse(leg, 'failed', 'no usable answer'); // check:code-param
 
     const claims = await this.idTokenClaims(code, claim);
-    if (!claims) return this.refuse(leg, 'failed', 'no verified ID token');
+    if (!claims) return this.refuse(leg, 'failed', 'no verified ID token'); // check:id-token
     if (claims.sub !== claim.k) return this.refuse(leg, 'other_person', 'subject differs'); // check:subject
 
     if (leg === 'who') {
@@ -188,8 +188,7 @@ export class AccountLinkService {
   private answerCode(req: any): string | null {
     const q = req?.query ?? {};
     if (typeof q.error === 'string' && q.error) return null; // check:error-param
-    if (typeof q.code !== 'string' || !q.code) return null; // check:code-param
-    return q.code;
+    return typeof q.code === 'string' ? q.code : null;
   }
 
   /** The email for the second leg's login_hint is the one in the ID token. */
@@ -254,7 +253,7 @@ export class AccountLinkService {
         redirect: 'manual',
         signal: AbortSignal.timeout(this.timeoutMs()),
       });
-      if (!response.ok) return null;
+      if (!response.ok) return null; // check:exchange-status
       idToken = ((await response.json()) as Record<string, unknown>)?.id_token;
     } catch (err) {
       this.logger.warn(`account link token exchange failed: ${(err as Error).name}`);

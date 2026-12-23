@@ -108,6 +108,33 @@ describe('EO-CONNECT-SAYS-1: reading the link return', () => {
     assert.ok(!container.innerHTML.includes('<img'));
   });
 
+  it('EO-CONNECT-LINK-2: other_person and cancelled have their own words, no retry button', () => {
+    const OTHER =
+      'Your browser is signed in to the sign-in service as somebody else. Nothing was connected. Sign out there or use a private window, then try again.';
+    const CANCELLED = 'You stopped before the mailbox was connected. Nothing was changed.';
+    const cases = [
+      ['other_person', { kind: 'other_person' }, OTHER],
+      ['cancelled', { kind: 'cancelled' }, CANCELLED],
+    ] as const;
+    for (const [value, notice, words] of cases) {
+      storage().clear();
+      const outcome = link.readLinkReturn(`?link_error=${value}`, storage());
+      assert.deepEqual(outcome.outcome, { kind: 'notice', notice });
+      assert.equal(link.linkNoticeWords(notice), words);
+      const { container } = testing.render(<link.LinkReturnNotice notice={notice} onSignInAgain={() => {}} />);
+      assert.ok(container.textContent?.includes(words));
+      assert.equal(container.querySelectorAll('button').length, 0);
+      testing.cleanup();
+    }
+  });
+
+  it('EO-CONNECT-LINK-2: failed and every value off the list get the general sentence', () => {
+    for (const value of ['failed', 'something_new', 'OTHER_PERSON', 'other_person%20']) {
+      const outcome = link.readLinkReturn(`?link_error=${value}`, storage());
+      assert.deepEqual(outcome.outcome, { kind: 'notice', notice: { kind: 'other_error' } });
+    }
+  });
+
   it('a plain success return clears both intent markers and answers success', () => {
     link.saveConnectIntent('gmail', storage());
     storage().setItem(link.CONNECT_ATTEMPT_KEY, JSON.stringify({ provider: 'gmail', exp: Date.now() + 1000 }));
