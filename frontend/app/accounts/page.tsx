@@ -10,6 +10,7 @@ import { useInboxStats } from '@/components/useInboxStats';
 import { RichTextEditor } from '@/components/mail/RichTextEditor';
 import { formatBytes, providerMeta, providerName, storagePercent } from '@/lib/cleaner-model';
 import {
+  CONNECT_COULD_NOT_START,
   fetchProfile,
   startProviderLink,
   type ConnectedProvider,
@@ -69,6 +70,9 @@ export default function AccountsPage() {
   // whose button was pressed; a refusal of the header button shows under the
   // header, in the same single status region as the words of a return (P3-3).
   const [linkingProvider, setLinkingProvider] = useState<ConnectedProvider | null>(null);
+  // Which button was pressed: "Opening..." shows only there, while EVERY
+  // connect button stays disabled until the call is over.
+  const [linkingInHeader, setLinkingInHeader] = useState(false);
   const [connectFault, setConnectFault] = useState<{
     provider: ConnectedProvider;
     inHeader: boolean;
@@ -80,16 +84,27 @@ export default function AccountsPage() {
     setLinkNotice(null);
     setConnectFault(null);
     setLinkingProvider(provider);
+    setLinkingInHeader(inHeader);
     try {
       await startProviderLink(provider);
     } catch (e) {
       setConnectFault({
         provider,
         inHeader,
-        message: e instanceof Error ? e.message : 'Could not start connecting. Try again.',
+        message: e instanceof Error ? e.message : CONNECT_COULD_NOT_START,
       });
       setLinkingProvider(null);
     }
+  }, []);
+
+  // A page that comes back from the browser's back/forward cache keeps its
+  // state: a button left on "Opening..." must not stay disabled.
+  useEffect(() => {
+    const reset = (event: PageTransitionEvent) => {
+      if (event.persisted) setLinkingProvider(null);
+    };
+    window.addEventListener('pageshow', reset);
+    return () => window.removeEventListener('pageshow', reset);
   }, []);
 
   // Returning from a Keycloak account-link round-trip. EO-CONNECT-SAYS-1: read
@@ -138,7 +153,7 @@ export default function AccountsPage() {
             title={firstUnlinked ? undefined : 'All providers are connected'}
           >
             {firstUnlinked
-              ? linkingProvider === firstUnlinked
+              ? linkingProvider !== null && linkingInHeader
                 ? 'Opening…'
                 : `Connect ${providerMeta(firstUnlinked).shortLabel}`
               : 'All connected'}
@@ -205,7 +220,8 @@ export default function AccountsPage() {
               workspaceId={workspaceId}
               selfEmail={selfEmail}
               onDisconnected={() => void refreshAccounts()}
-              isLinking={linkingProvider === account.provider}
+              isLinking={linkingProvider === account.provider && !linkingInHeader}
+              linkBusy={linkingProvider !== null}
               linkFault={
                 connectFault && !connectFault.inHeader && connectFault.provider === account.provider
                   ? connectFault.message
@@ -707,6 +723,7 @@ function AccountCard({
   selfEmail,
   onDisconnected,
   isLinking,
+  linkBusy,
   linkFault,
   onConnect,
 }: {
@@ -717,6 +734,8 @@ function AccountCard({
   /** EO-CONNECT-SAYS-1: the shared connect runs at page level; this card's
    *  buttons show its in-flight state. */
   isLinking: boolean;
+  /** Any connect call runs, in any card or the header: every connect button waits. */
+  linkBusy: boolean;
   /** EO-CONNECT-SAYS-1 (send-back P2-3): a refused link-url call keeps its
    *  provider, so the words show in the card whose button was pressed. */
   linkFault: string | null;
@@ -792,7 +811,7 @@ function AccountCard({
           <NeedsReconnectNotice
             mode={reconnectMode}
             reconnect={() => onConnect(account.provider)}
-            reconnectDisabled={isLinking}
+            reconnectDisabled={linkBusy}
           />
         )}
 
@@ -840,7 +859,7 @@ function AccountCard({
             <Button
               variant={account.linked ? 'secondary' : 'primary'}
               onClick={() => onConnect(account.provider)}
-              disabled={isLinking}
+              disabled={linkBusy}
             >
               {isLinking
                 ? 'Opening…'

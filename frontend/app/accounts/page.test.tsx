@@ -62,8 +62,18 @@ afterEach(() => {
 });
 
 const LINK_FAULT_MESSAGE = 'Could not start account linking: your SSO session may have expired.';
-const NOT_LOGGED_IN_GMAIL =
-  'Gmail could not be connected, because the sign-in service did not recognise your browser. Nothing was changed. This is a fault on our side, not in your mailbox.';
+const NOT_LOGGED_IN =
+  'You are not signed in here any more. Nothing was connected. Sign in, then press Connect again.';
+const COULD_NOT_START =
+  'Connecting could not start. Nothing was changed. Try again in a moment.';
+const WORDS: Record<string, string> = {
+  other_person:
+    'Your browser is signed in to the sign-in service as somebody else. Nothing was connected. Sign out there or use a private window, then try again.',
+  cancelled: 'You stopped before the mailbox was connected. Nothing was changed.',
+  unconfirmed:
+    'We could not confirm the connection. Look at the list below: if the mailbox is not shown as connected, press Connect again.',
+  expired: 'This attempt to connect is too old. Look at the list below, or press Connect again.',
+};
 const GENERIC = 'The mailbox could not be connected. Nothing was changed. Please try again.';
 
 let accountsCalls = 0;
@@ -71,12 +81,18 @@ const refusedLinkUrls = new Set<string>();
 // When set, the link-url answer waits until releaseLinkUrl() is called, so a
 // test can observe the in-flight state (all Connect buttons disabled).
 let holdLinkUrl = false;
+// How the link-url call breaks when it is not a plain 403: the browser's own
+// network error, or a 502 page of the proxy with no JSON body.
+let linkUrlBreak: 'network' | 'bad-gateway' | null = null;
+let gmailNeedsRelink = false;
 let releaseLinkUrl: () => void = () => undefined;
 
 function fixture(returnQuery = '') {
   accountsCalls = 0;
   refusedLinkUrls.clear();
   holdLinkUrl = false;
+  linkUrlBreak = null;
+  gmailNeedsRelink = false;
   releaseLinkUrl = () => undefined;
   const gate = new Promise<void>((resolve) => {
     releaseLinkUrl = resolve;
@@ -94,6 +110,13 @@ function fixture(returnQuery = '') {
     const linkMatch = url.match(/\/connected-accounts\/(gmail|microsoft)\/link-url/);
     if (linkMatch) {
       if (holdLinkUrl) await gate;
+      if (linkUrlBreak === 'network') throw new TypeError('fetch failed: ECONNRESET 10.0.0.1:443');
+      if (linkUrlBreak === 'bad-gateway') {
+        return new Response('<html><body>502 Bad Gateway nginx/1.25</body></html>', {
+          status: 502,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
       if (refusedLinkUrls.has(linkMatch[1])) {
         return response({ code: 'forbidden', message: LINK_FAULT_MESSAGE }, 403);
       }
@@ -103,7 +126,9 @@ function fixture(returnQuery = '') {
       accountsCalls += 1;
       return response({
         accounts: [
-          { provider: 'gmail', linked: false },
+          gmailNeedsRelink
+            ? { provider: 'gmail', linked: true, needsReconnect: 'relink' }
+            : { provider: 'gmail', linked: false },
           { provider: 'microsoft', linked: false },
         ],
       });
@@ -163,7 +188,7 @@ describe('EO-CONNECT-SAYS-1 (send-back P2-4): AccountsPage shows the truth', () 
     const { container } = await renderPage();
     const region = await testing.waitFor(() => {
       const el = topStatusRegion(container);
-      assert.ok(el?.textContent?.includes(NOT_LOGGED_IN_GMAIL), 'the not_logged_in words must show');
+      assert.ok(el?.textContent?.includes(NOT_LOGGED_IN), 'the not_logged_in words must show');
       return el as Element;
     });
     // An error is never a success: the announced region carries no button
@@ -233,6 +258,79 @@ describe('EO-CONNECT-SAYS-1 (send-back P2-4): AccountsPage shows the truth', () 
     );
     assert.equal(topStatusRegion(container), null);
     assert.ok(!cardOf(container, 'Gmail mailbox').textContent?.includes(LINK_FAULT_MESSAGE));
+  });
+
+  for (const kind of Object.keys(WORDS)) it(`link_error=${kind} shows its own words and no success`, async () => {
+    fixture(`?linked=gmail&link_error=${kind}`);
+    const { container } = await renderPage();
+    await testing.waitFor(() =>
+      assert.equal(topStatusRegion(container)?.textContent, WORDS[kind]),
+    );
+    assert.ok(cardOf(container, 'Gmail mailbox').textContent?.includes('Not connected'));
+  });
+
+  it('an empty link_error is an error, not a success', async () => {
+    fixture('?link_error=');
+    const { container } = await renderPage();
+    await testing.waitFor(() =>
+      assert.equal(topStatusRegion(container)?.textContent, GENERIC),
+    );
+  });
+
+  for (const [name, how] of [
+    ['a network failure', 'network'],
+    ['a 502 page without a body', 'bad-gateway'],
+  ] as const) it(`${name} becomes the plain sentence, no raw technical text`, async () => {
+    fixture();
+    linkUrlBreak = how;
+    const { container } = await renderPage();
+    const header = container.querySelector('header');
+    assert.ok(header);
+    testing.fireEvent.click(buttonIn(header, 'Connect Gmail'));
+    await testing.waitFor(() =>
+      assert.equal(topStatusRegion(container)?.textContent, COULD_NOT_START),
+    );
+    for (const raw of ['ECONNRESET', 'fetch failed', '502', 'nginx', 'GET /', '<html']) {
+      assert.ok(!container.textContent?.includes(raw), `raw text "${raw}" reached the page`);
+    }
+  });
+
+  it('while one connect call runs EVERY connect button is disabled, Opening only on the pressed one', async () => {
+    fixture();
+    gmailNeedsRelink = true;
+    holdLinkUrl = true;
+    const { container } = await renderPage();
+    const header = container.querySelector('header') as HTMLElement;
+    const gmail = cardOf(container, 'Gmail mailbox');
+    const microsoft = cardOf(container, 'Microsoft mailbox');
+    // the reconnect notice of the Gmail card is on the page with its own button
+    const again = buttonIn(gmail, 'Connect again');
+    assert.equal(again.disabled, false);
+    testing.fireEvent.click(buttonIn(microsoft, 'Connect M365'));
+    await testing.waitFor(() => assert.ok(buttonIn(microsoft, 'Opening').disabled));
+    assert.equal(again.disabled, true, 'the reconnect notice button of the other card');
+    assert.equal(buttonIn(gmail, 'Reconnect Gmail').disabled, true);
+    assert.equal(buttonIn(header, 'Connect').disabled, true);
+    // Opening... only on the pressed one
+    assert.ok(!gmail.textContent?.includes('Opening'));
+    assert.ok(!header.textContent?.includes('Opening'));
+    releaseLinkUrl();
+  });
+
+  it('a page restored from the back/forward cache is not left on Opening', async () => {
+    fixture();
+    holdLinkUrl = true;
+    const { container } = await renderPage();
+    const microsoft = cardOf(container, 'Microsoft mailbox');
+    testing.fireEvent.click(buttonIn(microsoft, 'Connect M365'));
+    await testing.waitFor(() => assert.ok(buttonIn(microsoft, 'Opening').disabled));
+    const event = new dom.window.Event('pageshow') as Event & { persisted: boolean };
+    Object.defineProperty(event, 'persisted', { value: true });
+    testing.act(() => {
+      dom.window.dispatchEvent(event);
+    });
+    await testing.waitFor(() => assert.equal(buttonIn(microsoft, 'Connect M365').disabled, false));
+    releaseLinkUrl();
   });
 
   it('the page opens when window.sessionStorage throws (send-back P2-2)', async () => {

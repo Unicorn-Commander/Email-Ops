@@ -4,6 +4,10 @@
  * value is input from outside: it is NEVER rendered raw. A closed map decides
  * the words and anything unknown gets one general sentence.
  *
+ * EO-CONNECT-LINK-2: the values are a closed list, each one true: `not_logged_in`
+ * (our own session is missing, leg a only), `other_person` (leg a only),
+ * `cancelled`, `unconfirmed` (the link may exist already), `expired`; anything
+ * else, and an empty value, gets the general sentence. History: before that
  * `not_logged_in` gets WORDS ONLY. Measured on the sign-in servers (Keycloak
  * 26.8.2 dogfood, 26.6.3 production): since Keycloak 26.1 a FIRST sign-in that
  * asks for offline_access leaves no normal browser session, and the link step
@@ -13,7 +17,6 @@
  * (EO-CONNECT-LINK-2). No storage is read or written on this path.
  */
 
-import { providerMeta } from '@/lib/cleaner-model';
 import type { ConnectedProvider } from '@/lib/api';
 
 const CONNECT_PROVIDERS: readonly ConnectedProvider[] = ['gmail', 'microsoft'];
@@ -24,51 +27,56 @@ export function providerFromFixedList(value: string | null | undefined): Connect
   return CONNECT_PROVIDERS.find((provider) => provider === value) ?? null;
 }
 
-export type LinkNotice =
-  | { kind: 'not_logged_in'; provider: ConnectedProvider | null }
-  | { kind: 'other_error' };
+export type LinkNotice = {
+  kind: 'not_logged_in' | 'other_person' | 'cancelled' | 'unconfirmed' | 'expired' | 'other_error';
+};
 
 export type LinkReturnOutcome =
   | { kind: 'notice'; notice: LinkNotice }
   | { kind: 'success' }
   | { kind: 'none' };
 
+const KNOWN_ERRORS = ['not_logged_in', 'other_person', 'cancelled', 'unconfirmed', 'expired'] as const;
+
 /**
  * Decide what the accounts page does on arrival. An error is NEVER treated as
- * a success: when `link_error` is present it wins over `linked`, whatever the
- * `linked` value says. This function reads nothing but the query string.
+ * a success: when `link_error` is present (even empty) it wins over `linked`,
+ * whatever the `linked` value says. This function reads nothing but the query
+ * string.
  */
 export function readLinkReturn(search: string): {
   outcome: LinkReturnOutcome;
   hadReturnParams: boolean;
 } {
   const params = new URLSearchParams(search);
-  const linked = params.get('linked');
-  const linkError = params.get('link_error');
-  if (linkError) {
-    const provider = providerFromFixedList(linked);
+  if (params.has('link_error')) {
+    const value = params.get('link_error');
+    const known = KNOWN_ERRORS.find((kind) => kind === value);
     return {
-      outcome: {
-        kind: 'notice',
-        notice:
-          linkError === 'not_logged_in'
-            ? { kind: 'not_logged_in', provider }
-            : { kind: 'other_error' },
-      },
+      outcome: { kind: 'notice', notice: { kind: known ?? 'other_error' } },
       hadReturnParams: true,
     };
   }
-  if (linked) {
+  if (params.get('linked')) {
     return { outcome: { kind: 'success' }, hadReturnParams: true };
   }
-  return { outcome: { kind: 'none' }, hadReturnParams: false };
+  return { outcome: { kind: 'none' }, hadReturnParams: params.has('linked') };
 }
+
+const WORDS: Record<LinkNotice['kind'], string> = {
+  not_logged_in:
+    'You are not signed in here any more. Nothing was connected. Sign in, then press Connect again.',
+  other_person:
+    'Your browser is signed in to the sign-in service as somebody else. Nothing was connected. Sign out there or use a private window, then try again.',
+  cancelled: 'You stopped before the mailbox was connected. Nothing was changed.',
+  unconfirmed:
+    'We could not confirm the connection. Look at the list below: if the mailbox is not shown as connected, press Connect again.',
+  expired:
+    'This attempt to connect is too old. Look at the list below, or press Connect again.',
+  other_error: 'The mailbox could not be connected. Nothing was changed. Please try again.',
+};
 
 /** The plain words for each outcome. The raw query value never appears. */
 export function linkNoticeWords(notice: LinkNotice): string {
-  if (notice.kind === 'not_logged_in') {
-    const label = notice.provider ? providerMeta(notice.provider).label : 'The mailbox';
-    return `${label} could not be connected, because the sign-in service did not recognise your browser. Nothing was changed. This is a fault on our side, not in your mailbox.`;
-  }
-  return 'The mailbox could not be connected. Nothing was changed. Please try again.';
+  return WORDS[notice.kind];
 }

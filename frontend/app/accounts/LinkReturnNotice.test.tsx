@@ -10,36 +10,24 @@ before(async () => {
   api = await import('../../lib/api');
 });
 
-const NOT_LOGGED_IN_GMAIL =
-  'Gmail could not be connected, because the sign-in service did not recognise your browser. Nothing was changed. This is a fault on our side, not in your mailbox.';
-const NOT_LOGGED_IN_M365 =
-  'Microsoft 365 could not be connected, because the sign-in service did not recognise your browser. Nothing was changed. This is a fault on our side, not in your mailbox.';
-const NOT_LOGGED_IN_NO_PROVIDER =
-  'The mailbox could not be connected, because the sign-in service did not recognise your browser. Nothing was changed. This is a fault on our side, not in your mailbox.';
+const NOT_LOGGED_IN =
+  'You are not signed in here any more. Nothing was connected. Sign in, then press Connect again.';
 const GENERIC = 'The mailbox could not be connected. Nothing was changed. Please try again.';
 
 describe('EO-CONNECT-SAYS-1 (send-back P1-1): reading the link return', () => {
   it('link_error is never treated as a success even when linked is present', () => {
-    const outcome = readLinkReturn('?linked=gmail&link_error=not_logged_in');
+    const outcome = readLinkReturn('?linked=gmail&link_error=cancelled');
     assert.equal(outcome.hadReturnParams, true);
     assert.equal(outcome.outcome.kind, 'notice');
     assert.notEqual(outcome.outcome.kind, 'success');
   });
 
-  it('not_logged_in names the provider only from the fixed list', () => {
+  it('the provider name is trusted only from the fixed list', () => {
     assert.deepEqual(providerFromFixedList('gmail'), 'gmail');
     assert.deepEqual(providerFromFixedList('microsoft'), 'microsoft');
     assert.equal(providerFromFixedList('<script>'), null);
     assert.equal(providerFromFixedList('https://evil.example.com'), null);
     assert.equal(providerFromFixedList(''), null);
-  });
-
-  it('a linked value off the fixed list keeps the notice without a provider', () => {
-    const outcome = readLinkReturn('?linked=%3Cscript%3E&link_error=not_logged_in');
-    assert.deepEqual(outcome.outcome, {
-      kind: 'notice',
-      notice: { kind: 'not_logged_in', provider: null },
-    });
   });
 
   it('any other link_error value gets the general sentence, never the raw value', () => {
@@ -65,22 +53,24 @@ describe('EO-CONNECT-SAYS-1 (send-back P1-1): reading the link return', () => {
 });
 
 describe('EO-CONNECT-SAYS-1 (send-back P1-1): the words, no button', () => {
-  it('not_logged_in says the sign-in service did not recognise the browser, naming Gmail', () => {
-    assert.equal(linkNoticeWords({ kind: 'not_logged_in', provider: 'gmail' }), NOT_LOGGED_IN_GMAIL);
+  it('not_logged_in says our own session is missing', () => {
+    assert.equal(linkNoticeWords({ kind: 'not_logged_in' }), NOT_LOGGED_IN);
   });
 
-  it('not_logged_in names Microsoft 365 with the person-facing label', () => {
-    assert.equal(
-      linkNoticeWords({ kind: 'not_logged_in', provider: 'microsoft' }),
-      NOT_LOGGED_IN_M365,
-    );
-  });
-
-  it('not_logged_in without a known provider still says the sentence', () => {
-    assert.equal(
-      linkNoticeWords({ kind: 'not_logged_in', provider: null }),
-      NOT_LOGGED_IN_NO_PROVIDER,
-    );
+  it('each value of the closed list has its own words; an empty one is an error', () => {
+    const kinds = ['other_person', 'cancelled', 'unconfirmed', 'expired'] as const;
+    const seen = new Set<string>();
+    for (const kind of kinds) {
+      const r = readLinkReturn(`?link_error=${kind}`);
+      assert.deepEqual(r.outcome, { kind: 'notice', notice: { kind } });
+      seen.add(linkNoticeWords({ kind }));
+    }
+    assert.equal(seen.size, 4);
+    assert.deepEqual(readLinkReturn('?link_error=').outcome, {
+      kind: 'notice',
+      notice: { kind: 'other_error' },
+    });
+    assert.deepEqual(readLinkReturn('?linked=gmail&link_error=').outcome.kind, 'notice');
   });
 
   it('the module exports no sign-in button, intent or storage helper any more', () => {
@@ -148,7 +138,26 @@ describe('EO-CONNECT-SAYS-1: startProviderLink, the ONE function every button ru
         throw new Error('offline');
       }) as unknown as typeof fetch,
       async () => {
-        await assert.rejects(api.startProviderLink('gmail', () => assert.fail('must not navigate')));
+        await assert.rejects(
+          api.startProviderLink('gmail', () => assert.fail('must not navigate')),
+          (err: unknown) =>
+            err instanceof Error &&
+            err.message === 'Connecting could not start. Nothing was changed. Try again in a moment.',
+        );
+      },
+    );
+  });
+
+  it('a 502 page without a body becomes the plain sentence, not the technical fallback', async () => {
+    await withFetch(
+      (async () => new Response('<html>502 Bad Gateway</html>', { status: 502 })) as typeof fetch,
+      async () => {
+        await assert.rejects(
+          api.startProviderLink('gmail', () => assert.fail('must not navigate')),
+          (err: unknown) =>
+            err instanceof Error &&
+            err.message === 'Connecting could not start. Nothing was changed. Try again in a moment.',
+        );
       },
     );
   });
