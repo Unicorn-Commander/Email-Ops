@@ -1,5 +1,6 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, ExecutionContext, Injectable, Optional } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
+import { AccountLinkService } from '../account-link.service';
 import { OAUTH_STATE_FAILURE } from '../strategies/oauth-state-cookie.store';
 
 /**
@@ -9,6 +10,27 @@ import { OAUTH_STATE_FAILURE } from '../strategies/oauth-state-cookie.store';
  */
 @Injectable()
 export class KeycloakAuthGuard extends AuthGuard('keycloak') {
+  constructor(@Optional() private readonly accountLink?: AccountLinkService) {
+    super();
+  }
+
+  /**
+   * EO-CONNECT-LINK-2: the account-link round trip comes back to this same
+   * callback. A request whose `state` is the live handle in this browser's
+   * sealed link cookie is a LINK answer: passport (the sign-in) is skipped and
+   * the controller finishes the leg. Anything else, including a sign-in answer
+   * with a stale link cookie lying around, goes to passport exactly as before.
+   */
+  canActivate(context: ExecutionContext) {
+    const req = context.switchToHttp().getRequest();
+    const claim = this.accountLink?.claims(req) ?? null;
+    if (claim) {
+      req.accountLinkClaim = claim;
+      return true;
+    }
+    return super.canActivate(context);
+  }
+
   handleRequest(err: any, user: any, info: any, context: any, status?: any) {
     if (!err && !user && info?.code === OAUTH_STATE_FAILURE) {
       throw new BadRequestException(

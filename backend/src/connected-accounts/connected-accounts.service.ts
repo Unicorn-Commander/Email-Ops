@@ -19,6 +19,7 @@ import {
 } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { BrokerTokenOutcome, KeycloakBrokerService } from '../auth/keycloak-broker.service';
+import { AccountLinkService } from '../auth/account-link.service';
 import { MembershipService } from '../common/workspace/membership.service';
 import { ucUidOf, WithWorkspaceClaim } from '../common/workspace/workspace.util';
 import { PrismaService } from '../prisma/prisma.service';
@@ -140,6 +141,8 @@ export class ConnectedAccountsService {
     // Wave 9: the Stable approval-notification seam. Optional (last) so the
     // positional-construction unit specs stay valid; guarded on every use.
     private readonly notifier?: StableNotifierService,
+    // EO-CONNECT-LINK-2: the account-link starter. Optional (last) like the notifier.
+    private readonly accountLink?: AccountLinkService,
   ) {}
 
   async listConnectedAccounts(user: User): Promise<ConnectedAccountsListResult> {
@@ -261,16 +264,22 @@ export class ConnectedAccountsService {
   }
 
   /**
-   * Mint an in-app Keycloak account-link URL so the user can connect a provider
-   * (gmail->google / microsoft) to their existing uchub identity. The return URL
-   * is derived server-side from FRONTEND_URL (no user-supplied redirect, so no
-   * open-redirect surface). Available to any authenticated user — linking
-   * necessarily precedes having a usable mailbox, so it is NOT entitlement-gated.
+   * Mint the in-app Keycloak account-link address so the user can connect a
+   * provider (gmail->google / microsoft) to their existing uchub identity.
+   * EO-CONNECT-LINK-2: the address is now step a of the two-step link (who is
+   * in the browser), a normal authorization address that works without a
+   * browser session at the sign-in server; the sealed cookie of the round trip
+   * is set on `res`. The return address is derived server-side (no
+   * user-supplied redirect, so no open-redirect surface). Available to any
+   * authenticated user: linking precedes having a usable mailbox, so it is NOT
+   * entitlement-gated. Without Keycloak (self-hosted) it answers as before.
    */
-  async getProviderLinkUrl(user: User, provider: ConnectedProvider): Promise<{ url: string }> {
-    const base = (process.env.FRONTEND_URL ?? '').replace(/\/$/, '');
-    const redirectUri = `${base}/accounts?linked=${provider}`;
-    const url = await this.broker.buildAccountLinkUrl(user, this.aliasFor(provider), redirectUri);
+  async getProviderLinkUrl(
+    user: User,
+    provider: ConnectedProvider,
+    res?: unknown,
+  ): Promise<{ url: string }> {
+    const url = this.accountLink?.start(user, this.aliasFor(provider), res) ?? null;
     if (!url) {
       throw new ForbiddenException(
         'Could not start account linking: your SSO session may have expired. Sign out and back in, then try again.',

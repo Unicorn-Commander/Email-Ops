@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Logger,
+  Optional,
   Post,
   UseFilters,
   UseGuards,
@@ -23,6 +24,7 @@ import { MembershipService } from '../common/workspace/membership.service';
 import { listMyWorkspaces } from '../common/workspace/list-my-workspaces';
 import { KeycloakBrokerService } from './keycloak-broker.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { AccountLinkService } from './account-link.service';
 
 export class LocalLoginDto {
   @ApiProperty({ example: 'admin@example.test' })
@@ -46,6 +48,7 @@ export class AuthController {
     private readonly membership: MembershipService,
     private readonly broker: KeycloakBrokerService,
     private readonly prisma: PrismaService,
+    @Optional() private readonly accountLink?: AccountLinkService,
   ) {}
 
   @Get('keycloak')
@@ -66,6 +69,12 @@ export class AuthController {
   @ApiOperation({ summary: 'Keycloak OAuth callback (uchub realm)' })
   @ApiResponse({ status: 302, description: 'Sets the session cookie + redirects to the frontend' })
   async keycloakCallback(@Req() req: any, @Res() res: any) {
+    // EO-CONNECT-LINK-2: told apart by the sealed purpose (see KeycloakAuthGuard).
+    // A link answer never reaches the sign-in code below: no user is upserted,
+    // no session cookie is set and no refresh token is stored.
+    if (req.accountLinkClaim && this.accountLink) {
+      return this.accountLink.complete(req, res, req.accountLinkClaim);
+    }
     const base = this.configService.get<string>('KEYCLOAK_URL')?.trim().replace(/\/+$/, '');
     const realm = this.configService.get<string>('KEYCLOAK_REALM', 'uchub')?.trim();
     const issuer = base && realm ? `${base}/realms/${realm}` : undefined;

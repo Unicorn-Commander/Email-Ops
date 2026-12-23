@@ -1,0 +1,315 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { User } from '@prisma/client';
+import { createHash } from 'crypto';
+import * as jsonwebtoken from 'jsonwebtoken';
+import jwksClient, { JwksClient } from 'jwks-rsa';
+import { AccountLinkStateStore, LinkAlias, LinkPayload } from './account-link.state';
+import { readRawCookie } from './strategies/oauth-state-cookie.store';
+
+/**
+ * EO-CONNECT-LINK-2: connect Gmail or Microsoft 365 for a person whose browser
+ * has no session at the sign-in server.
+ *
+ * Keycloak 26.1 and later leave no browser session after a FIRST sign-in that
+ * asked for offline_access, and 26.7.2 switched the old /broker/<alias>/link
+ * address off. The supported way is client initiated account linking: the
+ * normal authorization address with kc_action=idp_link:<alias>. Two legs, both
+ * with scope "openid" only (never offline_access):
+ *
+ *   a. 'who'  no kc_action, login_hint = the signed-in address. With a session
+ *             Keycloak answers at once, without one it shows its sign-in. The
+ *             callback reads the subject of the ID token and compares it with
+ *             the keycloakId of the person who pressed the button.
+ *   b. 'do'   only after a. said the same person: kc_action=idp_link:<alias>.
+ *
+ * Tokens of both legs are read for one claim (the ID token) and thrown away.
+ * This class has no database, never calls the sign-in code, and so cannot
+ * write, replace or delete the stored offline refresh token. No token, code
+ * or state value is ever logged.
+ */
+
+const PROVIDER_OF_ALIAS: Record<LinkAlias, string> = { google: 'gmail', microsoft: 'microsoft' };
+
+/** The closed list of values the accounts page gets in link_error. */
+export type LinkErrorWord = 'other_person' | 'cancelled' | 'failed' | 'not_logged_in';
+
+@Injectable()
+export class AccountLinkService {
+  private readonly logger = new Logger(AccountLinkService.name);
+  private jwks?: { uri: string; client: JwksClient };
+  readonly store: AccountLinkStateStore;
+
+  constructor(private readonly config: ConfigService) {
+    this.store = new AccountLinkStateStore({
+      secret: () => this.config.get<string>('JWT_SECRET') || undefined,
+      secure: () => {
+        const configured = this.config.get<string>('AUTH_COOKIE_SECURE');
+        return configured === undefined
+          ? (this.config.get<string>('FRONTEND_URL', '') || '').startsWith('https://')
+          : configured === 'true' || configured === '1';
+      },
+    });
+  }
+
+  // ---- configuration -------------------------------------------------------
+
+  private get issuer(): string | null {
+    const base = this.config.get<string>('KEYCLOAK_URL')?.trim();
+    const realm = this.config.get<string>('KEYCLOAK_REALM', 'uchub')?.trim();
+    if (!base || !realm) return null;
+    return `${base.replace(/\/+$/, '')}/realms/${realm}`;
+  }
+
+  private get clientId(): string | null {
+    return this.config.get<string>('KEYCLOAK_CLIENT_ID')?.trim() || null;
+  }
+
+  private get clientSecret(): string | null {
+    return this.config.get<string>('KEYCLOAK_CLIENT_SECRET')?.trim() || null;
+  }
+
+  private get frontendBase(): string {
+    return (this.config.get<string>('FRONTEND_URL') ?? '').trim().replace(/\/+$/, '');
+  }
+
+  /** The registered redirect address: the sign-in callback, the only one certain. */
+  private redirectUri(): string | null {
+    const configured = this.config.get<string>(
+      'KEYCLOAK_CALLBACK_URL',
+      '/api/v1/auth/keycloak/callback',
+    );
+    if (/^https?:\/\//i.test(configured)) return configured;
+    return this.frontendBase ? `${this.frontendBase}${configured}` : null;
+  }
+
+  // ---- start (the link-url answer) -----------------------------------------
+
+  /**
+   * Step a. Returns the authorization address, or null when it cannot be made
+   * (no Keycloak, no secret, no keycloakId, no address). Sets the sealed cookie.
+   */
+  start(user: User, alias: LinkAlias, res: any): string | null {
+    const subject = user.keycloakId?.trim();
+    const email = user.email?.trim();
+    if (!subject || !email) return null;
+    return this.issueLeg(res, 'who', subject, alias, email);
+  }
+
+  private issueLeg(
+    res: any,
+    purpose: LinkPayload['p'],
+    subject: string,
+    alias: LinkAlias,
+    loginHint: string,
+  ): string | null {
+    const issuer = this.issuer;
+    const clientId = this.clientId;
+    const redirectUri = this.redirectUri();
+    if (!issuer || !clientId || !redirectUri) return null;
+
+    const fresh = AccountLinkStateStore.fresh();
+    const payload: LinkPayload = {
+      p: purpose,
+      ...fresh,
+      k: subject,
+      a: alias,
+      e: this.store.now() + 10 * 60 * 1000,
+    };
+    if (!this.store.issue(res, payload)) return null;
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'openid',
+      state: payload.h,
+      nonce: payload.n,
+      code_challenge: createHash('sha256').update(payload.v).digest('base64url'),
+      code_challenge_method: 'S256',
+    });
+    if (loginHint) params.set('login_hint', loginHint);
+    if (purpose === 'do') params.set('kc_action', `idp_link:${alias}`);
+    return `${issuer}/protocol/openid-connect/auth?${params.toString()}`;
+  }
+
+  // ---- callback ---------------------------------------------------------------
+
+  /** The sealed leg this callback answers, or null (then it is a sign-in answer). */
+  claims(req: any): LinkPayload | null {
+    return this.store.peek(req, req?.query?.state);
+  }
+
+  /** Finish one leg. Always ends in a redirect to the accounts page. */
+  async complete(req: any, res: any, claim: LinkPayload): Promise<void> {
+    this.store.spend(res, claim);
+    const outcome = await this.decide(req, claim, res);
+    if (outcome.next) return res.redirect(outcome.next);
+    const query = outcome.error
+      ? `link_error=${outcome.error}`
+      : `linked=${PROVIDER_OF_ALIAS[claim.a]}`;
+    return res.redirect(`${this.frontendBase}/accounts?${query}`);
+  }
+
+  private async decide(
+    req: any,
+    claim: LinkPayload,
+    res: any,
+  ): Promise<{ next?: string; error?: LinkErrorWord }> {
+    const leg = claim.p;
+    const session = this.sessionSubject(req);
+    if (!session) return this.refuse(leg, 'not_logged_in', 'no session');
+    if (session !== claim.k) return this.refuse(leg, 'other_person', 'session changed'); // check:session
+
+    const code = this.answerCode(req);
+    if (!code) return this.refuse(leg, 'failed', 'no usable answer');
+
+    const claims = await this.idTokenClaims(code, claim);
+    if (!claims) return this.refuse(leg, 'failed', 'no verified ID token');
+    if (claims.sub !== claim.k) return this.refuse(leg, 'other_person', 'subject differs'); // check:subject
+
+    if (leg === 'who') {
+      const next = this.issueLeg(res, 'do', claim.k, claim.a, this.loginHintOf(claims));
+      return next ? { next } : this.refuse(leg, 'failed', 'next leg not issued');
+    }
+
+    const status = req?.query?.kc_action_status;
+    if (status === 'cancelled') return this.refuse(leg, 'cancelled', 'cancelled');
+    if (status !== 'success') return this.refuse(leg, 'failed', 'status not success'); // check:status
+    return {};
+  }
+
+  private refuse(leg: string, error: LinkErrorWord, why: string): { error: LinkErrorWord } {
+    this.logger.warn(`account link (${leg}) not completed: ${why}`);
+    return { error };
+  }
+
+  /** The code of a clean answer; null when Keycloak answered with an error. */
+  private answerCode(req: any): string | null {
+    const q = req?.query ?? {};
+    if (typeof q.error === 'string' && q.error) return null; // check:error-param
+    if (typeof q.code !== 'string' || !q.code) return null; // check:code-param
+    return q.code;
+  }
+
+  /** The email for the second leg's login_hint is the one in the ID token. */
+  private loginHintOf(claims: Record<string, unknown>): string {
+    return typeof claims.email === 'string' ? claims.email : '';
+  }
+
+  /**
+   * Subject of our own session: the HttpOnly access_token cookie, a session
+   * token we signed ourselves (HS256, JWT_SECRET), carries uc_uid = keycloakId.
+   */
+  private sessionSubject(req: any): string | null {
+    const secret = this.config.get<string>('JWT_SECRET');
+    const raw = readRawCookie(req?.headers?.cookie, 'access_token');
+    if (!secret || !raw) return null;
+    try {
+      const token = decodeURIComponent(raw);
+      const payload = jsonwebtoken.verify(token, secret, { algorithms: ['HS256'] }) as Record<
+        string,
+        unknown
+      >;
+      return typeof payload.uc_uid === 'string' && payload.uc_uid ? payload.uc_uid : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---- token exchange and ID token ------------------------------------------
+
+  /**
+   * Exchange the code and verify the ID token. Everything else in the token
+   * answer (access and refresh token) is dropped here, unread and unlogged.
+   */
+  private async idTokenClaims(
+    code: string,
+    claim: LinkPayload,
+  ): Promise<Record<string, unknown> | null> {
+    const issuer = this.issuer;
+    const clientId = this.clientId;
+    const redirectUri = this.redirectUri();
+    if (!issuer || !clientId || !redirectUri) return null;
+
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: clientId,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: claim.v,
+    });
+    const secret = this.clientSecret;
+    if (secret) form.set('client_secret', secret);
+
+    let idToken: unknown;
+    try {
+      const response = await fetch(`${issuer}/protocol/openid-connect/token`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: form.toString(),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.timeoutMs()),
+      });
+      if (!response.ok) return null;
+      idToken = ((await response.json()) as Record<string, unknown>)?.id_token;
+    } catch (err) {
+      this.logger.warn(`account link token exchange failed: ${(err as Error).name}`);
+      return null;
+    }
+    if (typeof idToken !== 'string' || !idToken) return null;
+
+    try {
+      const claims = (await this.verifyIdToken(idToken, issuer, clientId)) as Record<
+        string,
+        unknown
+      >;
+      if (claims.nonce !== claim.n) return null; // check:nonce
+      if (typeof claims.sub !== 'string' || !claims.sub) return null;
+      return claims;
+    } catch (err) {
+      this.logger.warn(`account link ID token refused: ${(err as Error).name}`);
+      return null;
+    }
+  }
+
+  private timeoutMs(): number {
+    const n = Number(this.config.get<string>('KEYCLOAK_TIMEOUT_MS'));
+    return Number.isFinite(n) && n > 0 ? n : 10000;
+  }
+
+  private jwksFor(issuer: string): JwksClient {
+    const uri = `${issuer}/protocol/openid-connect/certs`;
+    if (!this.jwks || this.jwks.uri !== uri) {
+      this.jwks = {
+        uri,
+        client: jwksClient({
+          jwksUri: uri,
+          cache: true,
+          cacheMaxAge: 10 * 60 * 1000,
+          rateLimit: true,
+          jwksRequestsPerMinute: 12,
+        }),
+      };
+    }
+    return this.jwks.client;
+  }
+
+  /** Signature, issuer, audience and expiry, the way the repo checks realm tokens. */
+  private async verifyIdToken(token: string, issuer: string, clientId: string): Promise<unknown> {
+    const decoded = jsonwebtoken.decode(token, { complete: true });
+    const kid = decoded?.header?.kid;
+    if (!kid) throw new Error('ID token names no key');
+    const key = await this.jwksFor(issuer).getSigningKey(kid);
+    return jsonwebtoken.verify(token, key.getPublicKey(), {
+      algorithms: ['RS256'], // check:algorithm
+      issuer, // check:issuer
+      audience: clientId, // check:audience
+      ignoreExpiration: false, // check:expiry
+      clockTolerance: 30,
+    });
+  }
+}
