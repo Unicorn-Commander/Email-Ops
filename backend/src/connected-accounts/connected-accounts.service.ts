@@ -281,9 +281,13 @@ export class ConnectedAccountsService {
   ): Promise<{ url: string }> {
     const url = this.accountLink?.start(user, this.aliasFor(provider), res) ?? null;
     if (!url) {
-      throw new ForbiddenException(
-        'Could not start account linking: your SSO session may have expired. Sign out and back in, then try again.',
-      );
+      this.logger.warn('account link could not start: no usable session or sign-in settings');
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'link_unavailable',
+        message: 'This account cannot be connected from here right now. Please contact support.',
+      });
     }
     return { url };
   }

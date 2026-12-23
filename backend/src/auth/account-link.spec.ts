@@ -6,6 +6,7 @@ import * as http from 'http';
 import { AddressInfo } from 'net';
 import * as jsonwebtoken from 'jsonwebtoken';
 import { AccountLinkService } from './account-link.service';
+import { PrismaService } from '../prisma/prisma.service';
 import { AuthController } from './auth.controller';
 import { KeycloakAuthGuard } from './guards/keycloak-auth.guard';
 import { OAuthStateCookieStore } from './strategies/oauth-state-cookie.store';
@@ -156,10 +157,12 @@ class Browser {
   setCookies: string[] = [];
   session: string | null;
 
-  constructor(sessionSub: string | null = ALICE) {
+  static issuer = '';
+
+  constructor(sessionSub: string | null = ALICE, loginIss: string | undefined = Browser.issuer) {
     this.session = sessionSub
       ? jsonwebtoken.sign(
-          { sub: 'local-user', uc_uid: sessionSub, login_sub: sessionSub },
+          { sub: `user-${sessionSub}`, uc_uid: sessionSub, login_sub: sessionSub, login_iss: loginIss },
           JWT_SECRET,
           {
             algorithm: 'HS256',
@@ -230,8 +233,19 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
     );
   }
 
+  const inactiveUsers = new Set<string>();
+  const fakePrisma = {
+    user: {
+      findUnique: async ({ where }: { where: { id: string } }) =>
+        where.id.startsWith('user-')
+          ? { id: where.id, isActive: !inactiveUsers.has(where.id), keycloakId: where.id.slice(5) }
+          : null,
+    },
+  } as unknown as PrismaService;
+
   function build(values?: Record<string, string | undefined>) {
-    const link = new AccountLinkService(configFor(values));
+    inactiveUsers.clear();
+    const link = new AccountLinkService(configFor(values), fakePrisma);
     const guard = new KeycloakAuthGuard(link);
     const authService = tripwire('authService');
     const controller = new AuthController(
@@ -255,6 +269,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
 
   beforeAll(async () => {
     await kc.start();
+    Browser.issuer = kc.issuer;
   });
   afterAll(() => kc.stop());
 
@@ -441,6 +456,25 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       );
       expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=unconfirmed`);
       expect(kc.tokenCalls).toBe(before);
+    });
+
+    it('a session of another issuer is no session (login_iss check)', async () => {
+      const parts = build();
+      const browser = new Browser(ALICE, 'https://other.example.com/realms/x');
+      const url = start(parts, browser);
+      const done = await callback(parts, browser, kc.authorize(url, ALICE));
+      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=not_logged_in`);
+      expect(kc.tokenCalls).toBe(0);
+    });
+
+    it('a deactivated user is no session (active check)', async () => {
+      const parts = build();
+      const browser = new Browser();
+      const url = start(parts, browser);
+      inactiveUsers.add(`user-${ALICE}`);
+      const done = await callback(parts, browser, kc.authorize(url, ALICE));
+      expect(done.redirect).toBe(`${FRONTEND}/accounts?link_error=not_logged_in`);
+      expect(kc.tokenCalls).toBe(0);
     });
 
     it('no session of ours at all in leg a: not_logged_in, no exchange', async () => {
@@ -774,7 +808,7 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
 
     it('the sign-in server is unreachable: failed', async () => {
       const parts = build({ KEYCLOAK_URL: 'http://127.0.0.1:1', KEYCLOAK_TIMEOUT_MS: '500' });
-      const browser = new Browser();
+      const browser = new Browser(ALICE, 'http://127.0.0.1:1/realms/uchub');
       const url = start(parts, browser);
       const query = {
         ...kc.authorize(url.replace('127.0.0.1:1', new URL(kc.issuer).host), ALICE),
@@ -802,11 +836,18 @@ describe('EO-CONNECT-LINK-2 two-step account link', () => {
       const { res } = browser.res();
       const svc = Object.create(ConnectedAccountsService.prototype) as any;
       svc.accountLink = parts.link;
+      svc.logger = { warn: jest.fn() };
       const answer = await svc.getProviderLinkUrl(alice, 'gmail', res);
       expect(Object.keys(answer)).toEqual(['url']);
       expect(new URL(answer.url).searchParams.get('scope')).toBe('openid');
       svc.accountLink = build({ KEYCLOAK_URL: '' }).link;
-      await expect(svc.getProviderLinkUrl(alice, 'gmail', res)).rejects.toThrow(/account linking/);
+      const refused = await svc.getProviderLinkUrl(alice, 'gmail', res).catch((e: any) => e);
+      expect(refused.getStatus()).toBe(403);
+      expect(refused.getResponse()).toMatchObject({
+        code: 'link_unavailable',
+        message: 'This account cannot be connected from here right now. Please contact support.',
+      });
+      expect(JSON.stringify(svc.logger.warn.mock.calls)).not.toContain('example.com');
     });
   });
 });

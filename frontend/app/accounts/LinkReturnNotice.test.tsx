@@ -113,8 +113,8 @@ describe('EO-CONNECT-SAYS-1: startProviderLink, the ONE function every button ru
       (async () =>
         new Response(
           JSON.stringify({
-            code: 'forbidden',
-            message: 'Could not start account linking: your SSO session may have expired.',
+            code: 'link_unavailable',
+            message: 'This account cannot be connected from here right now. Please contact support.',
           }),
           { status: 403, headers: { 'content-type': 'application/json' } },
         )) as typeof fetch,
@@ -125,7 +125,7 @@ describe('EO-CONNECT-SAYS-1: startProviderLink, the ONE function every button ru
           (err: unknown) =>
             err instanceof api.ApiError &&
             err.status === 403 &&
-            /SSO session may have expired/.test(err.message),
+            /Please contact support/.test(err.message),
         );
         assert.deepEqual(seen, []);
       },

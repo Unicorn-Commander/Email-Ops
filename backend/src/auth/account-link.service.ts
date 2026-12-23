@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { User } from '@prisma/client';
 import { createHash } from 'crypto';
@@ -6,6 +6,7 @@ import * as jsonwebtoken from 'jsonwebtoken';
 import jwksClient, { JwksClient } from 'jwks-rsa';
 import { AccountLinkStateStore, LinkAlias, LinkPayload } from './account-link.state';
 import { readRawCookie } from './strategies/oauth-state-cookie.store';
+import { PrismaService } from '../prisma/prisma.service';
 
 /**
  * EO-CONNECT-LINK-2: connect Gmail or Microsoft 365 for a person whose browser
@@ -45,7 +46,10 @@ export class AccountLinkService {
   private jwks?: { uri: string; client: JwksClient };
   readonly store: AccountLinkStateStore;
 
-  constructor(private readonly config: ConfigService) {
+  constructor(
+    private readonly config: ConfigService,
+    @Optional() private readonly prisma?: PrismaService,
+  ) {
     this.store = new AccountLinkStateStore({
       secret: () => this.config.get<string>('JWT_SECRET') || undefined,
       secure: () => {
@@ -181,7 +185,7 @@ export class AccountLinkService {
       if (hasError && status !== 'success') return this.refuse(leg, 'failed', 'keycloak error');
     }
 
-    const session = this.sessionSubject(req);
+    const session = await this.sessionSubject(req);
     if (!session)
       return this.refuse(leg, leg === 'do' ? 'unconfirmed' : 'not_logged_in', 'no session'); // check:no-session
     if (session !== claim.k)
@@ -222,7 +226,7 @@ export class AccountLinkService {
    * Subject of our own session: the HttpOnly access_token cookie, a session
    * token we signed ourselves (HS256, JWT_SECRET), carries uc_uid = keycloakId.
    */
-  private sessionSubject(req: any): string | null {
+  private async sessionSubject(req: any): Promise<string | null> {
     const secret = this.config.get<string>('JWT_SECRET');
     const raw = readRawCookie(req?.headers?.cookie, 'access_token');
     if (!secret || !raw) return null;
@@ -236,7 +240,12 @@ export class AccountLinkService {
       if (payload.act !== undefined) return null;
       if (typeof payload.sub === 'string' && payload.sub.startsWith('agent:')) return null;
       if (!payload.login_sub || payload.login_sub !== payload.uc_uid) return null;
-      return typeof payload.uc_uid === 'string' && payload.uc_uid ? payload.uc_uid : null;
+      if (!this.issuer || payload.login_iss !== this.issuer) return null;
+      if (typeof payload.uc_uid !== 'string' || !payload.uc_uid) return null;
+      if (typeof payload.sub !== 'string' || !payload.sub || !this.prisma) return null;
+      // the person must still exist, be active and own this Keycloak subject
+      const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
+      return user?.isActive && user.keycloakId === payload.login_sub ? payload.uc_uid : null;
     } catch {
       return null;
     }

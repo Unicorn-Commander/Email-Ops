@@ -1637,6 +1637,9 @@ export async function getProviderLinkUrl(
 export const CONNECT_COULD_NOT_START =
   'Connecting could not start. Nothing was changed. Try again in a moment.';
 
+/** The own `code` of the one link-url answer we wrote for a person ourselves. */
+const LINK_UNAVAILABLE_CODE = 'link_unavailable';
+
 export async function startProviderLink(
   provider: ConnectedProvider,
   navigate: (url: string) => void = (url) => {
@@ -1648,10 +1651,10 @@ export async function startProviderLink(
   try {
     ({ url } = await getProviderLinkUrl(provider, token));
   } catch (err) {
-    // P2-1: no raw technical text reaches a person. The server's own message
-    // is kept only when the answer carried one; a network failure or a 502
+    // No raw technical text reaches a person. The server's sentence is kept
+    // only for the answer carrying our own code (the 403 we wrote); a network failure or a 502
     // page becomes the plain sentence.
-    if (err instanceof ApiError && err.fromServer && err.message.trim()) throw err;
+    if (err instanceof ApiError && err.code === LINK_UNAVAILABLE_CODE && err.message.trim()) throw err;
     throw new Error(CONNECT_COULD_NOT_START);
   }
   if (!url) throw new Error(CONNECT_COULD_NOT_START);

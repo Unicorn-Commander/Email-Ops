@@ -61,7 +61,7 @@ afterEach(() => {
   delete (globalThis as { fetch?: unknown }).fetch;
 });
 
-const LINK_FAULT_MESSAGE = 'Could not start account linking: your SSO session may have expired.';
+const LINK_FAULT_MESSAGE = 'This account cannot be connected from here right now. Please contact support.';
 const NOT_LOGGED_IN =
   'You are not signed in here any more. Nothing was connected. Sign in, then press Connect again.';
 const COULD_NOT_START =
@@ -83,7 +83,7 @@ const refusedLinkUrls = new Set<string>();
 let holdLinkUrl = false;
 // How the link-url call breaks when it is not a plain 403: the browser's own
 // network error, or a 502 page of the proxy with no JSON body.
-let linkUrlBreak: 'network' | 'bad-gateway' | null = null;
+let linkUrlBreak: 'network' | 'bad-gateway' | 'json-500' | 'json-401' | 'json-429' | null = null;
 let gmailNeedsRelink = false;
 let releaseLinkUrl: () => void = () => undefined;
 
@@ -117,8 +117,14 @@ function fixture(returnQuery = '') {
           headers: { 'content-type': 'text/html' },
         });
       }
+      if (linkUrlBreak === 'json-500')
+        return response({ statusCode: 500, message: 'Internal server error' }, 500);
+      if (linkUrlBreak === 'json-401')
+        return response({ statusCode: 401, message: 'Unauthorized' }, 401);
+      if (linkUrlBreak === 'json-429')
+        return response({ statusCode: 429, message: 'ThrottlerException: Too Many Requests' }, 429);
       if (refusedLinkUrls.has(linkMatch[1])) {
-        return response({ code: 'forbidden', message: LINK_FAULT_MESSAGE }, 403);
+        return response({ code: 'link_unavailable', message: LINK_FAULT_MESSAGE }, 403);
       }
       return response({ url: `https://auth.example.com/link/${linkMatch[1]}` });
     }
@@ -280,6 +286,9 @@ describe('EO-CONNECT-SAYS-1 (send-back P2-4): AccountsPage shows the truth', () 
   for (const [name, how] of [
     ['a network failure', 'network'],
     ['a 502 page without a body', 'bad-gateway'],
+    ['a JSON 500 in the stock shape', 'json-500'],
+    ['a JSON 401 in the stock shape', 'json-401'],
+    ['a JSON 429 in the stock shape', 'json-429'],
   ] as const) it(`${name} becomes the plain sentence, no raw technical text`, async () => {
     fixture();
     linkUrlBreak = how;
@@ -290,7 +299,7 @@ describe('EO-CONNECT-SAYS-1 (send-back P2-4): AccountsPage shows the truth', () 
     await testing.waitFor(() =>
       assert.equal(topStatusRegion(container)?.textContent, COULD_NOT_START),
     );
-    for (const raw of ['ECONNRESET', 'fetch failed', '502', 'nginx', 'GET /', '<html']) {
+    for (const raw of ['ECONNRESET', 'fetch failed', '502', 'nginx', 'GET /', '<html', 'Internal server error', 'Unauthorized', 'Throttler', 'Too Many']) {
       assert.ok(!container.textContent?.includes(raw), `raw text "${raw}" reached the page`);
     }
   });
