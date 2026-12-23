@@ -178,7 +178,7 @@ export function SendersDialog({
       open={open}
       onOpenChange={handleOpenChange}
       title="Blocked & trusted senders"
-      description="Block a sender to keep their mail out, or trust one so it never lands in spam."
+      description="Block a sender or trust one. Your list is saved for this workspace."
       className="max-w-lg"
       footer={
         <Button variant="secondary" size="sm" onClick={() => handleOpenChange(false)}>
